@@ -1431,6 +1431,8 @@ function reply(profile: string, project: string, prompt: string, images: string[
   const calls = new Map<string, Promise<CliReply>>();
   const tokens = new CodexTokenUsage(onTokenUsage?.observe, onTokenUsage?.recover);
   let completed = false;
+  // Maintenance runs with reviewer permissions but belongs to manager activity.
+  const activityRole = session?.maintenance ? "manager" : options.role ?? (session ? "manager" : "executor");
   let finishRun: (() => void) | undefined;
   return withServer(profile, project, async ({ client, request, receive, refreshTimeout, reportProgress, setBudgetInterrupt }) => {
     const [models, defaults] = await Promise.all([
@@ -1862,7 +1864,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
       };
       const publishControl = () => {
         if (turn?.status === "inProgress" && !options.sharedBoardTurn) {
-          finishRun ??= trackActiveRun(project, options.role ?? (session ? "manager" : "executor"));
+          finishRun ??= trackActiveRun(project, activityRole);
         }
         session?.onGoalControl?.(runGoalChange);
         const control = {
@@ -1933,7 +1935,9 @@ function reply(profile: string, project: string, prompt: string, images: string[
             publishControl();
           } else if (followingGoal && turn.status === "completed") {
             turn = data.turn;
-            if (turn?.status === "inProgress") finishRun ??= trackActiveRun(project, options.role ?? (session ? "manager" : "executor"));
+            if (turn?.status === "inProgress") {
+              finishRun ??= trackActiveRun(project, activityRole);
+            }
           }
         }
         if (method === "turn/completed" && data.turn && data.turn.id === turn?.id) {

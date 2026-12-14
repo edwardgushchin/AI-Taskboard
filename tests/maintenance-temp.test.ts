@@ -9,7 +9,7 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { ApplicationUsage } from "../src/desktop/application-usage.ts";
 import { initializeBoard, locateBoard } from "../src/cli/storage.ts";
-import { enableSharedRuns } from "../src/desktop/active-runs.ts";
+import { activeRunSummary, enableSharedRuns, trackActiveRun } from "../src/desktop/active-runs.ts";
 import { runtimeEntries } from "../src/desktop/board-runtime.ts";
 
 test("maintenance owns the temporary files of its provider and child commands", {
@@ -47,11 +47,23 @@ test("maintenance owns the temporary files of its provider and child commands", 
     const cwd = project(name);
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, t.signal]);
+    const activity = () => activeRunSummary([{ path: cwd }]);
+    let during: ReturnType<typeof activity> | undefined;
+    let concurrent: ReturnType<typeof activity> | undefined;
     const started = performance.now();
     const result = replyToBoard(root, cwd, mode, [], async () => assert.fail("Unexpected tool"), [], "", signal, {
       maintenance, role: "reviewer", title: "Maintenance", mcpTools: [], save() {}, onActivity() {}, onWaiting() {},
       onControl() {
         times[name] = Math.round(performance.now() - started);
+        during = activity();
+        if (maintenance) {
+          const finishReview = trackActiveRun(cwd, "reviewer");
+          try {
+            concurrent = activity();
+          } finally {
+            finishReview();
+          }
+        }
         if (mode === "cancel") controller.abort(new Error("fixture cancelled"));
       },
     });
@@ -61,6 +73,17 @@ test("maintenance owns the temporary files of its provider and child commands", 
       assert.equal(answer.text, "done");
     } else {
       await assert.rejects(result, mode === "cancel" ? /fixture cancelled/ : /fixture failure/);
+    }
+    assert.equal(activity().total, 0);
+    if (mode !== "error") {
+      assert.equal(during?.total, 1);
+      assert.deepEqual(during.boards[0].roles, maintenance
+        ? { manager: 1, reviewer: 0, executor: 0 }
+        : { manager: 0, reviewer: 1, executor: 0 });
+      if (maintenance) {
+        assert.equal(concurrent?.total, 2);
+        assert.deepEqual(concurrent.boards[0].roles, { manager: 1, reviewer: 1, executor: 0 });
+      }
     }
     const record = JSON.parse(readFileSync(join(cwd, "provider.json"), "utf8"));
     assert.equal(readFileSync(join(cwd, "child-temp"), "utf8"), record.temp);
