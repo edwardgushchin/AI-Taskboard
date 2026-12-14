@@ -4090,6 +4090,7 @@ test("watch streams compact cards and sees new messages without a revision chang
 test("watch usage stamp changes only for inputs to project statistics", { timeout: 45_000 }, async t => {
   const root = fixture(t);
   cli(root, ["init"]);
+  cli(root, ["settings"], { archiveAfterDays: 0 });
   const child = spawn(process.execPath, commandArgs(root, ["watch", "--compact"]), {
     env, stdio: ["ignore", "pipe", "ignore"], windowsHide: true,
   });
@@ -4111,14 +4112,47 @@ test("watch usage stamp changes only for inputs to project statistics", { timeou
     assert.notEqual(added.cardUsageStamp, initial.cardUsageStamp);
     cli(root, ["update", task.id], { revision: task.revision, title: "Different card title" });
     assert.equal((await frame()).cardUsageStamp, added.cardUsageStamp);
-    cli(root, ["token-usage", task.id], {
-      id: "usage", sequence: 1, records: [{ threadId: "thread", turnId: "turn", model: null, incomplete: true,
-        totalTokens: 7, inputTokens: 7, outputTokens: 0, cachedInputTokens: null, cacheWriteInputTokens: null, reasoningOutputTokens: null }],
-    });
+    assert.equal(cli(root, ["project-usage"]).missingTasks, 1);
+    const record = {
+      threadId: "thread",
+      turnId: "turn",
+      model: null,
+      incomplete: true,
+      totalTokens: 7,
+      inputTokens: 7,
+      outputTokens: 0,
+      cachedInputTokens: null,
+      cacheWriteInputTokens: null,
+      reasoningOutputTokens: null,
+    };
+    cli(root, ["token-usage", task.id], { id: "usage", sequence: 1, records: [record] });
     const reported = await frame();
     assert.notEqual(reported.cardUsageStamp, added.cardUsageStamp);
+    const usage = cli(root, ["project-usage"]);
+    assert.equal(usage.missingTasks, 0);
+    const queue = cli(root, ["auto-queue"]);
+    cli(root, ["auto-queue"], { revision: queue.revision, paused: !queue.paused });
+    const changedQueue = await frame();
+    assert.equal(changedQueue.settings.autoQueue.paused, !queue.paused);
+    assert.equal(changedQueue.cardUsageStamp, reported.cardUsageStamp);
+    assert.deepEqual(cli(root, ["project-usage"]), usage);
     cli(root, ["settings"], { name: "Renamed project" });
-    assert.notEqual((await frame()).cardUsageStamp, reported.cardUsageStamp);
+    const renamed = await frame();
+    assert.notEqual(renamed.cardUsageStamp, reported.cardUsageStamp);
+    cli(root, ["cancel", task.id], { reason: "Archive fixture" });
+    assert.equal((await frame()).cardUsageStamp, renamed.cardUsageStamp);
+    cli(root, ["archive", "sweep"]);
+    const archived = await frame();
+    assert.equal(archived.archived[0].id, task.id);
+    assert.notEqual(archived.cardUsageStamp, renamed.cardUsageStamp);
+    assert.deepEqual(cli(root, ["project-usage"]), usage);
+    cli(root, ["token-usage", task.id], {
+      id: "usage",
+      sequence: 2,
+      records: [record, { ...record, turnId: "second" }],
+    });
+    assert.notEqual((await frame()).cardUsageStamp, archived.cardUsageStamp);
+    assert.equal(cli(root, ["project-usage"]).total, 14);
   } finally {
     reader.close();
     child.kill();
