@@ -2545,6 +2545,7 @@ function draftComposer() {
   bar.append(views, resize, pin);
   let currentGoal;
   let goalScope;
+  let goalConflict;
   let goalLogAvailable = false;
   let goalAvailabilityRevision = 0;
   let goalRunning = false;
@@ -2566,6 +2567,9 @@ function draftComposer() {
   goalHeading.append(icon("target"), goalStatus, goalTitle);
   goalSummary.append(goalHeading);
   const goalBody = element("div", undefined, "board-goal-body");
+  const goalConflictNotice = element("div", undefined, "board-goal-error board-goal-conflict");
+  goalConflictNotice.setAttribute("role", "alert");
+  goalConflictNotice.hidden = true;
   const goalText = element("textarea");
   goalText.rows = 2;
   const goalError = element("div", undefined, "board-goal-error");
@@ -2598,7 +2602,7 @@ function draftComposer() {
   }, "quiet");
   const clearGoal = button("", () => changeGoal("clear"), "quiet danger");
   goalActions.append(saveGoal, pauseGoal, resumeGoal, clearGoal);
-  goalBody.append(goalText, goalActions, goalPending, goalError);
+  goalBody.append(goalConflictNotice, goalText, goalActions, goalPending, goalError);
   goalPanel.append(goalSummary, goalBody);
   const goalLabels = {
     active: ["ui.active_goal_4b86aa5f"], paused: ["ui.goal_paused_9030eeb9"],
@@ -2634,10 +2638,11 @@ function draftComposer() {
     const wasEditing = currentGoal && goalText.value !== currentGoal.objective;
     if (!wasEditing || !goal) goalText.value = goal?.objective ?? "";
     currentGoal = goal;
-    goalPanel.hidden = !goal;
-    if (!goal) goalPanel.open = false;
+    goalPanel.hidden = !goal && !goalConflict;
+    if (!goal && !goalConflict) goalPanel.open = false;
     goalTitle.textContent = goal?.objective ?? "";
     goalTitle.title = goalTitle.textContent;
+    goalText.hidden = goalActions.hidden = !goal;
     syncGoal();
   };
   editor.updateGoal = (goal, running, resuming, metadata = {}) => {
@@ -2652,13 +2657,24 @@ function draftComposer() {
     if (metadata.goalDeferred !== undefined) goalDeferred = metadata.goalDeferred;
     else if (running || (goal !== undefined && goal?.status !== "active")) goalDeferred = false;
     if (metadata.goalRecoveryWaiting !== undefined) goalRecoveryWaiting = metadata.goalRecoveryWaiting;
+    if (metadata.goalConflict !== undefined) {
+      goalConflict = metadata.goalConflict;
+      goalConflictNotice.hidden = !goalConflict;
+      goalConflictNotice.textContent = goalConflict
+        ? t("ui.independent_goal_conflict", { objective: goalConflict.objective }) : "";
+      goalPanel.hidden = !currentGoal && !goalConflict;
+      if (goalConflict) goalPanel.open = true;
+    }
     if (resuming === true) goalError.textContent = "";
     if (metadata.goalResumeError) goalError.textContent = metadata.goalResumeError;
     if (metadata.goalLogAvailable !== undefined) {
       goalAvailabilityRevision++;
       goalLogAvailable = metadata.goalLogAvailable;
     }
-    if (metadata.goalId !== undefined) goalScope = metadata.goalId;
+    if (metadata.goalId !== undefined) {
+      goalScope = metadata.goalId;
+      goalPanel.dataset.goalId = goalScope;
+    }
     if (goal !== undefined) showGoal(goal);
     else syncGoal();
     syncViews();

@@ -462,6 +462,13 @@ async function readGoal(request: Request, threadId: string, notify?: Notificatio
   return (await request<{ goal: BoardGoal | null }>("thread/goal/get", { threadId }, notify)).goal;
 }
 
+export function readDialogueGoal(profile: string, project: string, threadId: string) {
+  return withServer(profile, project, async ({ request }) => {
+    const goal = await readGoal(request, threadId);
+    return goal && displayGoal(project, threadId, goal);
+  });
+}
+
 async function setGoal(request: Request, threadId: string, objective: string, status?: GoalStatus, notify?: Notification) {
   return (await request<{ goal: BoardGoal }>("thread/goal/set", {
     threadId, objective, ...(status ? { status } : {}), origin: "user",
@@ -963,6 +970,7 @@ export interface BoardSession {
   resumeGoal?: boolean;
   resumeExpectedObjective?: string;
   iterativeGoal?: boolean;
+  disableGoalCreation?: boolean;
   finishGoalTurn?: () => boolean;
   separateTurn?: boolean;
   readOnly?: boolean;
@@ -1465,10 +1473,10 @@ function reply(profile: string, project: string, prompt: string, images: string[
       developerInstructions: [options.instructions, researchInstructions,
         options.specialistDelegation ? await subagentInstructions(request) : undefined].filter(Boolean).join("\n\n"),
       ...(research ? { permissions: permissionProfile } : { sandbox: "read-only" }),
-      ...(session && (effort || session.iterativeGoal) ? { config: {
+      ...(session && (effort || session.iterativeGoal || session.disableGoalCreation) ? { config: {
         ...(effort ? { model_reasoning_effort: effort } : {}),
         // Keep the saved goal and its history. The board supplies the only turn trigger.
-        ...(session.iterativeGoal ? { "features.goals": false } : {}),
+        ...(session.iterativeGoal || session.disableGoalCreation ? { "features.goals": false } : {}),
       } } : {}),
     };
     type StartedThread = { thread: { id: string; name?: string | null; model?: string; path?: string | null }; model?: string;
@@ -1556,6 +1564,11 @@ function reply(profile: string, project: string, prompt: string, images: string[
     const updateGoal = (goal: BoardGoal | null) => {
       currentGoal = goal;
       if (stagingGoal) return;
+      if (session?.disableGoalCreation) {
+        session.onGoal?.(goal && displayGoal(project, thread.id, goal));
+        currentGoal = null;
+        return;
+      }
       if (goal?.status === "active" && !session?.separateTurn) followingGoal = true;
       refreshTimeout(goal?.status === "active" ? goalIdleTimeoutMs : idleTimeoutMs);
       session?.onGoal?.(goal && displayGoal(project, thread.id, goal));

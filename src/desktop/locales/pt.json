@@ -813,6 +813,7 @@
   "ui.usage_limit_reached_32616e2a": "Limite de uso atingido",
   "ui.token_budget_reached_7e820132": "Orçamento de token alcançado",
   "ui.goal_1730d64f": "Objetivo",
+  "ui.independent_goal_conflict": "Objetivo independente do Codex: {objective}. O texto, o histórico e os cartões vinculados são preservados. Escolha qual objetivo manter; o AI Taskboard não alterará os dados automaticamente.",
   "ui.running_a_command_012642be": "Executando um comando…",
   "ui.editing_files_9cbb7893": "Editando arquivos…",
   "ui.working_with_an_image_a130279c": "Trabalhando com uma imagem…",
