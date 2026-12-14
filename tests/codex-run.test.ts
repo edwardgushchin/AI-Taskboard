@@ -1831,14 +1831,18 @@ async function codexLaunchFixture(t: TestContext) {
     '      fs.writeFileSync(capture + ".space", (await space.json()).result.content[0].text);',
     '    }',
     '    if (outcome === "control" || outcome.startsWith("interrupt-")) return;',
-    '    if (outcome === "access-switch" || outcome === "access-switch-gui") {',
-    '      const windowsGui = outcome === "access-switch-gui";',
+    '    if (outcome.startsWith("access-switch")) {',
+    '      const args = { reason: "The required local git clone failed with NtCreateDirectoryObject." };',
+    '      if (outcome === "access-switch-cli") {',
+    '        args.windowsGui = false;',
+    '      } else if (outcome === "access-switch-gui") {',
+    '        args.reason = "The mandatory Electron UI check cannot open.";',
+    '        args.windowsGui = true;',
+    '      }',
     '      const url = flags.find(flag => flag.startsWith("mcp_servers.ai_taskboard=")).match(/http[^"]+/)[0];',
     '      const headers = { authorization: "Bearer " + process.env.AI_TASKBOARD_MCP_TOKEN };',
     '      const response = await fetch(url, { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",',
-    '        params: { name: "task_request_executor_access", arguments: windowsGui',
-    '          ? { reason: "The mandatory Electron UI check cannot open.", windowsGui: true }',
-    '          : { reason: "The required local git clone failed with NtCreateDirectoryObject." } } }) });',
+    '        params: { name: "task_request_executor_access", arguments: args } }) });',
     '      const { result } = await response.json();',
     '      const access = JSON.parse(result.content[0].text);',
     '      if (!access.data?.approved || access.data.appliesOn !== "current-execution") throw new Error("Unexpected access decision");',
@@ -2485,7 +2489,48 @@ test("executor discovery cancellation closes a pending request without retrying 
   if (process.platform === "win32") assert.equal(existsSync(temp), false);
 });
 
-test("the Codex launch probes access, applies settings, and monitors the turn", async t => {
+test("the Codex launch probes access only for Windows GUI requests under MXC", async t => {
+  const { folder, worktree, capture, task, client } = await codexLaunchFixture(t);
+  const card = await callCli<{ id: string; createdAt: string }>(folder, ["create"], plannedDraft({
+    title: "Verify UI", criteria: ["Run the required UI check."], workingDirectory: folder,
+  }));
+  assert.ok(card.ok, card.ok ? undefined : JSON.stringify(card.error));
+  assert.equal(card.data.id, task.id);
+  confirmFixtureDraft(folder, card.data.id);
+  assert.equal((await callCli(folder, ["approve", card.data.id])).ok, true);
+  assert.equal((await callCli(folder, ["start", card.data.id])).ok, true);
+  executorFullAccess(folder, folder, card.data, true);
+  for (const [variant, windowsSandbox, expectedProfiles] of [
+    ["access-switch", undefined, []],
+    ["access-switch-cli", "mxc", []],
+    ["access-switch-gui", "mxc", ["ai-taskboard", ":danger-full-access"]],
+    ["access-switch-gui", "elevated", []],
+  ] as const) {
+    const switching = await startCodexRun(
+      { ...client(variant), windowsSandbox }, folder, worktree, task, undefined, undefined, undefined, undefined, folder,
+    );
+    const deadline = new AbortController();
+    try {
+      const outcome = await Promise.race([switching.completion,
+        delay(5000, undefined, { signal: deadline.signal }).then(() => { throw new Error("Approval did not interrupt the active turn"); })]);
+      assert.deepEqual(outcome, { reason: "Turn interrupted", interrupted: true });
+      const calls = JSON.parse(readFileSync(capture, "utf8")).requests;
+      assert.equal(calls.at(-1).method, "turn/interrupt");
+      const guiProbes = calls.filter(({ method, params }: { method: string; params: { command: string[] } }) =>
+        method === "command/exec" && params.command.at(-1)?.includes("TaskboardWindowStation"));
+      assert.deepEqual(
+        guiProbes.map(({ params }: { params: { permissionProfile: string } }) => params.permissionProfile),
+        process.platform === "win32" ? expectedProfiles : [],
+      );
+    } finally {
+      deadline.abort();
+      await switching.interrupt().catch(() => {});
+      await switching.completion;
+    }
+  }
+});
+
+test("the Codex launch applies settings, and monitors the turn", async t => {
   const { folder, worktree, git, capture, thread, task, client } = await codexLaunchFixture(t);
   const activity: RunActivity[] = [];
   const launch = (outcome: string, writeUsage?: (report: TokenUsageReport) => Promise<void>) =>
@@ -3029,33 +3074,6 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
   await interrupted.interrupt();
   assert.equal(activeRunSummary().total, 0);
   assert.deepEqual(await interrupted.completion, { reason: "Turn interrupted", interrupted: true });
-  const card = await callCli<{ id: string; createdAt: string }>(folder, ["create"], plannedDraft({
-    title: "Verify UI", criteria: ["Run the required UI check."], workingDirectory: folder,
-  }));
-  assert.ok(card.ok, card.ok ? undefined : JSON.stringify(card.error));
-  assert.equal(card.data.id, task.id);
-  confirmFixtureDraft(folder, card.data.id);
-  assert.equal((await callCli(folder, ["approve", card.data.id])).ok, true);
-  assert.equal((await callCli(folder, ["start", card.data.id])).ok, true);
-  executorFullAccess(folder, folder, card.data, true);
-  for (const variant of ["access-switch", "access-switch-gui"]) {
-    const switching = await launch(variant);
-    const deadline = new AbortController();
-    try {
-      const outcome = await Promise.race([switching.completion,
-        delay(5000, undefined, { signal: deadline.signal }).then(() => { throw new Error("Approval did not interrupt the active turn"); })]);
-      assert.deepEqual(outcome, { reason: "Turn interrupted", interrupted: true });
-      const calls = JSON.parse(readFileSync(capture, "utf8")).requests;
-      assert.equal(calls.at(-1).method, "turn/interrupt");
-      const guiProbes = calls.filter(({ method, params }: { method: string; params: { command: string[] } }) =>
-        method === "command/exec" && params.command.at(-1)?.includes("TaskboardWindowStation"));
-      assert.equal(guiProbes.length, variant === "access-switch-gui" && process.platform === "win32" ? 2 : 0);
-    } finally {
-      deadline.abort();
-      await switching.interrupt().catch(() => {});
-      await switching.completion;
-    }
-  }
   const controller = new AbortController();
   const waiting = await startCodexRun(client("control"), folder, worktree, task, undefined, undefined, controller.signal);
   controller.abort();
