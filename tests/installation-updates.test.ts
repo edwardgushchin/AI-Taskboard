@@ -476,6 +476,7 @@ test("quit can retry a locked package and handles vetoes of a confirmed installa
     let confirmCalls = 0;
     let usageCollections = 0;
     let usageFlushes = 0;
+    let sessionSaves = 0;
     const closeGuards = new Set<number>();
     const messages: string[] = [];
     const applicationUpdates = new ApplicationUpdates({
@@ -553,7 +554,10 @@ test("quit can retry a locked package and handles vetoes of a confirmed installa
         closeGuards.add(id);
         return () => { closeGuards.delete(id); };
       },
-      saveSession: () => scenario !== "session failed",
+      saveSession: () => {
+        sessionSaves++;
+        return scenario !== "session failed";
+      },
       t: (key: string, { reason }: { reason: string }) => key + ": " + reason,
       dialog: {
         showMessageBox: async ({ message }: { message: string }) => { messages.push(message); },
@@ -576,6 +580,7 @@ test("quit can retry a locked package and handles vetoes of a confirmed installa
       assert.equal(closeGuards.size, 0, scenario);
       assert.equal(quits, 1);
       assert.equal(cleaned, 2);
+      assert.equal(usageCollections, 2);
       assert.equal(launched, 0);
       assert.equal(applicationUpdates.state.phase, "available");
       continue;
@@ -584,6 +589,7 @@ test("quit can retry a locked package and handles vetoes of a confirmed installa
       assert.equal(quits, lockedPackage ? 0 : 1);
       assert.equal(confirmCalls, 1);
       assert.equal(usageCollections, 0);
+      assert.equal(sessionSaves, 1);
       assert.equal(usageFlushes, lockedPackage ? 0 : 1);
       assert.equal(launched, 0);
       assert.deepEqual(messages, []);

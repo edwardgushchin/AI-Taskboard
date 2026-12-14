@@ -10,6 +10,8 @@ const source = readFileSync(new URL("../src/desktop/main.ts", import.meta.url), 
 const parsed = ts.createSourceFile("main.ts", source, ts.ScriptTarget.Latest, true);
 const names = new Set([
   "createWindow",
+  "bind",
+  "rememberBoard",
   "loadProject",
   "readProject",
   "openProject",
@@ -26,6 +28,7 @@ function fixture(projects = ["slow", "active", "broken"], selected = "active", h
   const calls: string[] = [];
   const frames: { project?: string; loading?: boolean; restoring: boolean; error?: any; board?: any; tabs: string[] }[] = [];
   const bound = new Set<any>();
+  const usageRequests: string[] = [];
   const navigationErrors: Error[] = [];
   const windowStates = new Map();
   let closingGuard = false;
@@ -57,6 +60,7 @@ function fixture(projects = ["slow", "active", "broken"], selected = "active", h
     console: { error: (error: Error) => navigationErrors.push(error) },
     BrowserWindow: Window, windowStates, customTitleBar: false, html: "app", fileURLToPath: (v: any) => v,
     checkWindowOptions: {}, checkWebPreferences: {},
+    registerLimitsWindow() {},
     projectPath: (v: string) => v, projectIdentity: (v: string) => v, existsSync: () => true,
     callCli: (project: string) => {
       calls.push(project);
@@ -65,7 +69,19 @@ function fixture(projects = ["slow", "active", "broken"], selected = "active", h
       return request.promise;
     },
     cliFailure: (code: string, message: string) => ({ ok: false, error: { code, message } }), lang: (v: string) => v,
-    bind: (tab: any, board: any) => { tab.board = board; tab.project = board.project; bound.add(tab); },
+    subscriptions: new Map(),
+    subscribe: (_project: string, board: unknown) => ({ board, tabs: bound }),
+    observeBoardNotices() {},
+    scheduleAutoReview() {},
+    commonCodexUsage: () => ({ register() {} }),
+    updateCommonBudget() {},
+    app: { getPath: () => "profile" },
+    rememberRecentBoard: (_app: string, _profile: string, path: string) => [path],
+    recentBoards: [],
+    recentBoardNames: new Map(),
+    collectProjectUsage: async (project: string) => {
+      usageRequests.push(project);
+    },
     unbind: (tab: any) => bound.delete(tab),
     confirmProjectClose: async () => {
       closingGuard = true;
@@ -94,10 +110,12 @@ function fixture(projects = ["slow", "active", "broken"], selected = "active", h
   const state = api.createWindow(projects, selected);
   const finish = async (project: string, ok = true) => {
     if (!requests.has(project)) await new Promise(resolve => setImmediate(resolve));
-    requests.get(project)!.resolve(ok ? { ok, data: { project, tasks: [], tags: [] } } : { ok, error: { code: "PROJECT_UNAVAILABLE" } });
+    requests.get(project)!.resolve(ok
+      ? { ok, data: { project, settings: { name: project }, tasks: [], tags: [] } }
+      : { ok, error: { code: "PROJECT_UNAVAILABLE" } });
     await new Promise(resolve => setImmediate(resolve));
   };
-  return { api, state, requests, calls, frames, bound, finish, htmlLoad, windowStates, navigationErrors, released: () => released };
+  return { api, state, requests, calls, frames, bound, usageRequests, finish, htmlLoad, windowStates, navigationErrors, released: () => released };
 }
 
 test("a snapshot read during navigation is published only after HTML, with other tabs still pending", async () => {
@@ -108,9 +126,11 @@ test("a snapshot read during navigation is published only after HTML, with other
   assert.equal(f.state.active.board, undefined);
   assert.equal(f.bound.size, 0);
   assert.equal(f.frames.length, 0);
+  assert.deepEqual(f.usageRequests, []);
   f.htmlLoad.resolve();
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(f.calls, ["html", "active", "slow", "broken"]);
+  assert.deepEqual(f.usageRequests, ["active"]);
   assert.equal(f.frames.at(-1)?.board?.project, "active");
   assert.equal(f.frames.at(-1)?.restoring, false);
   assert.equal(f.state.tabs[0].loading, true);
@@ -119,6 +139,7 @@ test("a snapshot read during navigation is published only after HTML, with other
   await f.finish("slow");
   await f.state.ready;
   assert.equal(f.calls.length, 4);
+  assert.deepEqual(f.usageRequests, ["active", "slow"]);
 });
 
 test("opening a pending saved project reuses its request and preserves explicit selection", async () => {
