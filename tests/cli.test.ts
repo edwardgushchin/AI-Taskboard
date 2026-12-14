@@ -4090,6 +4090,7 @@ test("watch streams compact cards and sees new messages without a revision chang
 test("watch usage stamp changes only for inputs to project statistics", { timeout: 45_000 }, async t => {
   const root = fixture(t);
   cli(root, ["init"]);
+  cli(root, ["settings"], { archiveAfterDays: 0 });
   const child = spawn(process.execPath, commandArgs(root, ["watch", "--compact"]), {
     env, stdio: ["ignore", "pipe", "ignore"], windowsHide: true,
   });
@@ -4111,14 +4112,47 @@ test("watch usage stamp changes only for inputs to project statistics", { timeou
     assert.notEqual(added.cardUsageStamp, initial.cardUsageStamp);
     cli(root, ["update", task.id], { revision: task.revision, title: "Different card title" });
     assert.equal((await frame()).cardUsageStamp, added.cardUsageStamp);
-    cli(root, ["token-usage", task.id], {
-      id: "usage", sequence: 1, records: [{ threadId: "thread", turnId: "turn", model: null, incomplete: true,
-        totalTokens: 7, inputTokens: 7, outputTokens: 0, cachedInputTokens: null, cacheWriteInputTokens: null, reasoningOutputTokens: null }],
-    });
+    assert.equal(cli(root, ["project-usage"]).missingTasks, 1);
+    const record = {
+      threadId: "thread",
+      turnId: "turn",
+      model: null,
+      incomplete: true,
+      totalTokens: 7,
+      inputTokens: 7,
+      outputTokens: 0,
+      cachedInputTokens: null,
+      cacheWriteInputTokens: null,
+      reasoningOutputTokens: null,
+    };
+    cli(root, ["token-usage", task.id], { id: "usage", sequence: 1, records: [record] });
     const reported = await frame();
     assert.notEqual(reported.cardUsageStamp, added.cardUsageStamp);
+    const usage = cli(root, ["project-usage"]);
+    assert.equal(usage.missingTasks, 0);
+    const queue = cli(root, ["auto-queue"]);
+    cli(root, ["auto-queue"], { revision: queue.revision, paused: !queue.paused });
+    const changedQueue = await frame();
+    assert.equal(changedQueue.settings.autoQueue.paused, !queue.paused);
+    assert.equal(changedQueue.cardUsageStamp, reported.cardUsageStamp);
+    assert.deepEqual(cli(root, ["project-usage"]), usage);
     cli(root, ["settings"], { name: "Renamed project" });
-    assert.notEqual((await frame()).cardUsageStamp, reported.cardUsageStamp);
+    const renamed = await frame();
+    assert.notEqual(renamed.cardUsageStamp, reported.cardUsageStamp);
+    cli(root, ["cancel", task.id], { reason: "Archive fixture" });
+    assert.equal((await frame()).cardUsageStamp, renamed.cardUsageStamp);
+    cli(root, ["archive", "sweep"]);
+    const archived = await frame();
+    assert.equal(archived.archived[0].id, task.id);
+    assert.notEqual(archived.cardUsageStamp, renamed.cardUsageStamp);
+    assert.deepEqual(cli(root, ["project-usage"]), usage);
+    cli(root, ["token-usage", task.id], {
+      id: "usage",
+      sequence: 2,
+      records: [record, { ...record, turnId: "second" }],
+    });
+    assert.notEqual((await frame()).cardUsageStamp, archived.cardUsageStamp);
+    assert.equal(cli(root, ["project-usage"]).total, 14);
   } finally {
     reader.close();
     child.kill();
@@ -5113,6 +5147,177 @@ function submitFixture(root: string, edit: (worktree: string) => void, target?: 
   });
   return { task: reviewed, worktree };
 }
+
+test("build output cleanup isolates sequential and parallel acceptance cycles", { timeout: 240_000 }, async t => {
+  const root = fixture(t, true);
+  const delay = promisify(setTimeout);
+  const buildBytes = 1024 * 1024;
+  const buildScript = `
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const [output, release] = process.argv.slice(1);
+    fs.mkdirSync(path.join(output, "bin"));
+    const manifest = {};
+    function produce(name, content) {
+      const file = path.join(output, name);
+      fs.writeFileSync(file, content, { flag: "wx" });
+      const s = fs.statSync(file, { bigint: true });
+      manifest[name] = [s.dev, s.ino, s.birthtimeNs, s.size, s.mtimeNs, s.ctimeNs].join(":");
+    }
+    if (release) {
+      produce("bin/edit.txt", "original");
+    }
+    produce("bin/result.bin", Buffer.alloc(${buildBytes}, 23));
+    fs.writeFileSync(process.env.AI_TASKBOARD_BUILD_MANIFEST, JSON.stringify(manifest), { flag: "wx" });
+    if (release) {
+      const timer = setInterval(() => {
+        if (fs.existsSync(release)) clearInterval(timer);
+      }, 20);
+    }
+  `;
+  const status = (id: string) => cli(root, ["cleanup-status", id]);
+  const prepare = (label: string) => submitFixture(root, worktree => {
+    writeFileSync(join(worktree, label + ".txt"), label);
+  });
+  const input = (release = "") => ({
+    executable: process.execPath,
+    args: ["-e", buildScript, "{output}", release],
+  });
+  const measure = (path: string) => existsSync(path) ? fs.statSync(path).size : 0;
+  const waitFor = async (predicate: () => boolean) => {
+    const deadline = Date.now() + 20_000;
+    while (!predicate()) {
+      assert.ok(Date.now() < deadline, "Timed out waiting for build output");
+      await delay(25);
+    }
+  };
+  const watchCleanup = async (id: string) => {
+    const watcher = spawn(process.execPath, commandArgs(root, ["watch"]), {
+      env, stdio: ["ignore", "pipe", "inherit"], windowsHide: true,
+    });
+    const exited = once(watcher, "close");
+    const reader = createInterface({ input: watcher.stdout });
+    const stop = () => watcher.kill();
+    t.signal.addEventListener("abort", stop, { once: true });
+    try {
+      for await (const line of reader) {
+        if (JSON.parse(line).data?.cleanedTasks.includes(id)) return;
+      }
+      assert.fail("Board watcher exited without cleaning " + id);
+    } finally {
+      t.signal.removeEventListener("abort", stop);
+      reader.close();
+      watcher.kill();
+      await exited;
+    }
+  };
+
+  // Two serial builds on the same board. The second cleanup encounters a temporary Git lock.
+  for (const locked of [false, true]) {
+    const { task, worktree } = prepare(locked ? "deferred" : "direct");
+    const before = cli(root, ["cleanup-status", task.id], undefined, "INVALID_TRANSITION");
+    assert.equal(existsSync(join(worktree, ".tasks", "build-outputs")), false);
+    if (!locked) {
+      cli(root, ["build", task.id], { ...input(), args: ["-v"] }, "INVALID_INPUT");
+      cli(root, ["build", task.id], { ...input(), executable: "node\0" }, "INVALID_INPUT");
+    }
+    const started = performance.now();
+    const { path } = cli(root, ["build", task.id], input());
+    const output = join(path, "bin", "result.bin");
+    assert.equal(measure(output), buildBytes);
+    const built = performance.now();
+    if (locked) git(root, "worktree", "lock", worktree);
+    const accepted = cli(root, ["accept", task.id], { revision: task.revision });
+    const afterAccept = status(task.id);
+    const acceptedBytes = measure(output);
+    assert.equal(accepted.status, "done");
+    assert.equal(afterAccept.pending, locked);
+    if (locked) {
+      assert.equal(afterAccept.reason, "WORKTREE_LOCKED");
+      assert.equal(acceptedBytes, buildBytes);
+      assert.deepEqual(cli(root, ["maintain"]).cleaned, []);
+      git(root, "worktree", "unlock", worktree);
+      await watchCleanup(task.id);
+    }
+    const afterCleanup = status(task.id);
+    assert.deepEqual(afterCleanup, { pending: false, entries: [] });
+    assert.equal(measure(output), 0);
+    assert.equal(existsSync(worktree), false);
+    t.diagnostic(JSON.stringify({
+      condition: locked ? "temporary Git lock" : "free at acceptance",
+      bytes: [0, buildBytes, acceptedBytes, 0],
+      before: before.code,
+      accepted: afterAccept,
+      cleaned: afterCleanup,
+      buildMs: Math.round(built - started),
+    }));
+  }
+
+  // Keep both producers live until both have written their respective output.
+  const parallel = [prepare("parallel-a"), prepare("parallel-b")].map(({ task, worktree }) => {
+    const release = join(root, ".git", task.id + ".release");
+    const child = spawn(process.execPath, commandArgs(root, ["build", task.id], input(release)), {
+      env, stdio: ["pipe", "pipe", "inherit"], windowsHide: true,
+    });
+    child.stdin.end(JSON.stringify(input(release)));
+    let stdout = "";
+    child.stdout.on("data", chunk => {
+      stdout += chunk;
+    });
+    const closed = once(child, "close");
+    const area = join(worktree, ".tasks", "build-outputs");
+    const run = () => join(area, fs.readdirSync(area)[0]!);
+    return { task, worktree, area, run, release, closed, response: () => JSON.parse(stdout) };
+  });
+  try {
+    for (const { area, run } of parallel) {
+      await waitFor(() => existsSync(area) && fs.readdirSync(area).length === 1 &&
+        measure(join(run(), "bin", "result.bin")) === buildBytes);
+    }
+    const [first, second] = parallel;
+    assert.ok(first && second);
+    const qa = join(second.worktree, ".tasks", "qa");
+    mkdirSync(qa);
+    writeFileSync(join(qa, "keep.txt"), "needed QA");
+    const outputFirst = join(first.run(), "bin", "result.bin");
+    const outputSecond = join(second.run(), "bin", "result.bin");
+    for (const { task } of parallel) {
+      assert.equal(cli(root, ["accept", task.id], { revision: task.revision }).status, "done");
+      assert.equal(status(task.id).reason, "DIRTY_WORKTREE");
+    }
+    assert.deepEqual(cli(root, ["maintain"]).cleaned, []);
+    assert.deepEqual([measure(outputFirst), measure(outputSecond)], [buildBytes, buildBytes]);
+    writeFileSync(first.release, "");
+    assert.equal((await first.closed)[0], 0, JSON.stringify(first.response()));
+    await watchCleanup(first.task.id);
+    assert.equal(measure(outputSecond), buildBytes);
+    const userFile = join(second.run(), "bin", "user-notes.txt");
+    const edited = join(second.run(), "bin", "edit.txt");
+    writeFileSync(edited, "changed by user");
+    writeFileSync(userFile, "keep handwritten notes");
+    assert.equal(readFileSync(userFile, "utf8"), "keep handwritten notes");
+    writeFileSync(second.release, "");
+    assert.equal((await second.closed)[0], 0, JSON.stringify(second.response()));
+    assert.deepEqual(cli(root, ["maintain"]).cleaned, []);
+    assert.deepEqual([measure(outputFirst), measure(outputSecond)], [0, 0]);
+    const residual = status(second.task.id);
+    assert.equal(residual.reason, "DIRTY_WORKTREE");
+    assert.equal(readFileSync(edited, "utf8"), "changed by user");
+    assert.equal(readFileSync(userFile, "utf8"), "keep handwritten notes");
+    assert.equal(readFileSync(join(qa, "keep.txt"), "utf8"), "needed QA");
+    assert.match(worklogText(root), /worktree cleanup: worktree removed/);
+    t.diagnostic(JSON.stringify({
+      condition: "two active builds",
+      perBuildBytes: [0, buildBytes, buildBytes, 0],
+      firstPending: status(first.task.id).pending,
+      secondPending: residual.pending,
+      secondReason: residual.reason,
+    }));
+  } finally {
+    for (const { release } of parallel) writeFileSync(release, "");
+    await Promise.allSettled(parallel.map(build => build.closed));
+  }
+});
 
 test("review return transfers link feedback to the same Git worktree", t => {
   const root = fixture(t, true);

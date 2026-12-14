@@ -20,7 +20,7 @@ import { openBoardMcp } from "./board-mcp.ts";
 import { checkExecutorSpace } from "./executor-temp.ts";
 import { expertCommands, executorExpertTools, leadInstructions, leadSkillInstructions, phaseStageReporter, watchTeamMail } from "./expert-tools.ts";
 import { skillCommandTool } from "./skill-evidence.ts";
-import { executorReviewModeInstructions } from "./codex-run.ts";
+import { executorCardReference, executorReviewModeInstructions } from "./codex-run.ts";
 import type { ExecutorTask } from "./codex-run.ts";
 import type { AgentControl } from "./codex-rpc.ts";
 import { stopCodexProcess } from "./codex-rpc.ts";
@@ -63,7 +63,8 @@ function kimiContextTools(recurring: boolean) {
 // executor instructions are assembled locally instead of reading the shared file.
 function kimiExecutorInstructions() {
   return boardAgentInstructions("executor", [
-    "AI Taskboard has already started this card and assigned its working directory. Read the current card, then work in that directory. Pass --project with the board root in every CLI invocation.",
+    "AI Taskboard has already started this card and assigned its working directory. Work there using the linked card. Pass --project with the board root in every CLI invocation.",
+    "After edits or conflicts reread the card. If show fails, createdAt differs or revision regresses, report why and retry show on the assigned board before writing.",
     checkWaitInstructions,
     "Before starting a check with a known space requirement, call check_executor_space with the absolute output path and the estimated bytes. Without an estimate, run the check as usual.",
     "Board tools are attached through the ai_taskboard MCP server; their names carry the mcp__ai_taskboard__ prefix (for example mcp__ai_taskboard__submit).",
@@ -281,7 +282,7 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
       "Корень доски: " + project,
       ...(task.universalHistory ? ["Продолжение предыдущей сессии. История карточки и предыдущей работы:\n" + task.universalHistory] : []),
       "Папка задачи: " + runDirectory,
-      "Прочитай актуальную карточку через show " + task.id + " --compact. Команды CLI доски запускай с --project, равным корню доски.",
+      executorCardReference(task, false),
       ...(task.workingDirectory ? [
         "У задачи нет отдельной ветки или worktree. Используй сценарий сдачи результата вне Git из инструкции.",
       ] : []),
@@ -295,7 +296,6 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
       "Перед сдачей сопоставь каждый критерий с результатом в diff или проверке. Для изменённого поведения перечисли существенно разные условия, в которых действует один критерий, и проверь сочетания, где результат может различаться. После возврата проверь другие затронутые сценарии того же критерия.",
       "Для сдачи через Git проверь пробельные ошибки командой git diff --check от базы карточки до сданных изменений.",
       "Если доступ к инструменту отклонён, продолжай разрешённым способом. При исчерпании доступных способов заблокируй задачу: в причине укажи шаг, нужный ресурс и причину отказа, в условии разблокировки — конкретное действие для продолжения.",
-      JSON.stringify({ title: task.title, description: task.description, criteria: task.criteria, summary: task.summary, nextStep: task.nextStep }),
       "Use the current description and criteria as active requirements. Resolve confirmed defects in the feedback within that scope. If a remark conflicts with an explicit requirement, preserve the requirement and ask the owner to decide.",
       "If you are continuing after asking a question through team_message, read team_inbox for the linked reply before proceeding.",
       ...(task.feedback ? ["Замечание к последней сдаче: " + task.feedback] : []),

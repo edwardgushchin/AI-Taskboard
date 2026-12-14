@@ -22,7 +22,7 @@ import { goalTaskWaitSeconds } from "../src/desktop/board-actions.ts";
 import { discardGoalObjective, finishGoalChange, fullGoalObjective, goalChangeCommitted, prepareGoalObjective,
   readGoalChange, stageGoalChange } from "../src/desktop/goal-objective.ts";
 import { responseLanguageInstructions, boardAgentInstructions, boardCodexArgs, managerCodexArgs, boardWorklog, worklogReminder, worklogTool } from "../src/desktop/board-agent-hooks.ts";
-import { CodexRpcRejection, codexOverload, codexRpc, dailyBudgetInterruption, DesktopRestartInterruption, ProjectClosed, stopCodexProcess, turnControl } from "../src/desktop/codex-rpc.ts";
+import { CodexModelUnavailable, CodexRpcRejection, codexOverload, codexRpc, dailyBudgetInterruption, DesktopRestartInterruption, ProjectClosed, stopCodexProcess, turnControl } from "../src/desktop/codex-rpc.ts";
 import type { AgentControl, RpcMessage } from "../src/desktop/codex-rpc.ts";
 import type { BoardGoal, BoardGoalAction } from "../src/desktop/codex-chat.ts";
 import { CodexTokenUsage } from "../src/desktop/codex-token-usage.ts";
@@ -418,6 +418,7 @@ test("discussion steering and interruption share the streaming connection, inclu
     });
   `);
   const runtime = runInNewContext(stripTypeScriptTypes(source) + "\nreplyToTask", {
+    boardProjectRulesPrompt,
     spawn: (command: string, args: string[], options: SpawnOptions) => {
       const child = spawn(command, args, { ...options, stdio: ["pipe", "pipe", "pipe"] });
       child.stderr.pipe(process.stderr);
@@ -724,7 +725,7 @@ test("board chat keeps a goal streaming across turns and times out only after in
     managerCliContext, probeManagerCli: async () => providerMode === "cli-ready"
       ? { gitOptions: ["--no-optional-locks", "-c", "core.fsmonitor=false"] } : {},
     manualContext: () => "", readBoardSettings: () => ({}), locateBoard: (path: string) => path, responseLanguageInstructions, boardAgentInstructions, boardCodexArgs, managerCodexArgs, providerActions, boardWorklog, worklogTool, worklogReminder,
-    trackActiveRun, trackProvider, claimDiscussion, CodexRpcRejection, codexRpc: (
+    trackActiveRun, trackProvider, claimDiscussion, CodexModelUnavailable, CodexRpcRejection, codexRpc: (
       child: Parameters<typeof codexRpc>[0], notify: Parameters<typeof codexRpc>[1],
       onRequest: Parameters<typeof codexRpc>[2], onProgress: Parameters<typeof codexRpc>[3],
     ) =>

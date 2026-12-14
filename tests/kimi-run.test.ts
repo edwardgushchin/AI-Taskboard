@@ -225,7 +225,8 @@ test("kimi executor run drives ACP, links the session and maps activity", async 
   assert.match(reply.text, /worklog_record/);
 
   const received = JSON.parse(await readFile(dump, "utf8")) as { prompt: string; mcpServers: { name: string; type: string; url: string }[] };
-  assert.match(received.prompt, /T-0001/);
+  assert.match(received.prompt, /Прочитай через show T-0001 --compact/);
+  assert.doesNotMatch(received.prompt, /"title":"Kimi run"/);
   assert.match(received.prompt, /Executor CURRENT rule/);
   assert.doesNotMatch(received.prompt, /Executor (OLD|DISABLED) rule|ai-taskboard:workflow/);
   assert.equal(await readFile(worktreeRules, "utf8"), oldFile);

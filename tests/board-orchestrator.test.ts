@@ -117,7 +117,7 @@ const handlerSource = stripTypeScriptTypes(main.statements.map(node => node.getT
   text.startsWith("function retryBoardReview(") ||
   text.startsWith('ipcMain.handle("board:retryReview",') ||
   text.startsWith("function interruptedForLimit(") || text.startsWith("function dailyBudgetFailure(") ||
-  /^(?:(?:async )?function (?:frame|boardUnread|publishManagerUnread|managerQuestion|publishReviewActivity|isPastedFile|readBoardThread|saveBoardGoal|parseOwnerGoalEdit|addToGoalPoint|goalDirectionTerms|goalDirectionClauses|goalDirectionSubject|namesGoalDirection|contextualGoalEdit|objectiveForGoalDirection|goalIterationAuthority|changeBoardGoal|resumeBoardGoal|boardThreadPath|broadcastBoardChat|prepareBoardAttachments|runBoardRequest|executorBusy|canScheduleAutoReview|reviewTaskPaused|autoReviewTab|availableReviewSlots|reviewAttempt|readyReviews|scheduleAutoReview|reviewSubmission|saveTaskTokenUsage|reserveAgent|scheduleReleaseMaintenance|scheduleAgentWork|continueAcceptance|returnTaskToDraft|scheduleMaintenance|scheduleRecurringTasks|taskRunLimit|readQueuedMessage|queuedFiles|listQueuedMessages)\(|const (?:imageExtensions|imageTypes|boardRequests|boardGoalClears|boardGoalResumes|boardWorkRequests|backgroundManagerRequests|maintenanceRequests|goalReadTool|goalChatTools|goalWorkTools|deferredExecutors|acceptanceWork|maintenanceWork|releaseMaintenance|returningDrafts|reviewOperations|managerReviewOperations|taskOperations|steeringOperations) =|let schedulingAgentWork =|imageTypes\.set\(|ipcMain\.handle\("board:(?:queue|request|stopOrchestrator|answerQuestion|goal|history|readManagerMessages)",)/.test(text)).join("\n"));
+  /^(?:(?:async )?function (?:frame|boardUnread|publishManagerUnread|managerQuestion|publishReviewActivity|isPastedFile|readBoardThread|saveBoardGoal|recordDialogueGoalConflict|parseOwnerGoalEdit|addToGoalPoint|goalDirectionTerms|goalDirectionClauses|goalDirectionSubject|namesGoalDirection|contextualGoalEdit|objectiveForGoalDirection|goalIterationAuthority|changeBoardGoal|resumeBoardGoal|boardThreadPath|broadcastBoardChat|prepareBoardAttachments|runBoardRequest|executorBusy|canScheduleAutoReview|reviewTaskPaused|autoReviewTab|availableReviewSlots|reviewAttempt|readyReviews|scheduleAutoReview|reviewSubmission|saveTaskTokenUsage|reserveAgent|scheduleReleaseMaintenance|scheduleAgentWork|continueAcceptance|returnTaskToDraft|scheduleMaintenance|scheduleRecurringTasks|taskRunLimit|readQueuedMessage|queuedFiles|listQueuedMessages)\(|const (?:imageExtensions|imageTypes|boardRequests|boardGoalClears|boardGoalResumes|boardWorkRequests|backgroundManagerRequests|maintenanceRequests|goalReadTool|goalChatTools|goalWorkTools|deferredExecutors|acceptanceWork|maintenanceWork|releaseMaintenance|returningDrafts|reviewOperations|managerReviewOperations|taskOperations|steeringOperations) =|let schedulingAgentWork =|imageTypes\.set\(|ipcMain\.handle\("board:(?:queue|request|stopOrchestrator|answerQuestion|goal|history|readManagerMessages)",)/.test(text)).join("\n"));
 const cliSource = fileURLToPath(new URL("../src/cli/main.ts", import.meta.url));
 let cliDirectory: string | undefined;
 let cliEntry: Promise<string> | undefined;
@@ -321,6 +321,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
     tokenUsageQueue: () => ({
       enqueue: (cwd: string, id: string, report: unknown) => callCli(cwd, ["token-usage", id], report),
     }),
+    readDialogueGoal: async () => null,
     readBoardHistory: (_profile: string, _project: string, _id: string, cursor: string | null) => {
       providerHistoryReads++;
       return legacyHistory(cursor);
@@ -487,7 +488,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
         ...(!reviewTurn && !cleanupTurn && !instructions.includes("This turn repairs")
           ? (session.goal || session.resumeGoal
             ? ["goal_read", "goal_dialogue", "goal_inbox", "goal_report", "goal_configure_iteration"]
-            : ["goal_read", "goal_send", "goal_edit"])
+            : ["goal_read", "goal_send", "goal_create", "goal_edit"])
           : []),
         ...(!reviewTurn && !cleanupTurn && !instructions.includes("This turn repairs") && !session.goal && !session.resumeGoal &&
           !prompt.startsWith("AI Taskboard queue:") ?
@@ -6516,6 +6517,96 @@ test("a paused legacy goal is retained locally without exposing its unclassified
   });
   assert.equal(result.ok, true, JSON.stringify(result));
   assert.equal(goalMessages(f.project, f.threadId)[0]?.text, "Continue after review");
+});
+
+test("dialogue creates one board goal after completion and preserves its ID across repeats and restart", async t => {
+  const f = fixture(t);
+  await f.cli(["init"]);
+  const previousId = randomUUID();
+  writeJson(f.binding, { provider: "codex", id: f.threadId, goalId: previousId, history: "local",
+    goal: { objective: "Completed pilot", status: "complete" } });
+  writeJson(f.chatBinding, { provider: "codex", id: f.dialogueId, history: "local" });
+  saveManagerHistory(f.project, Date.now() - 1000, randomUUID(), { lane: "work", goalId: previousId,
+    items: [{ id: "previous", at: new Date().toISOString(), type: "agentMessage", title: "", phase: "final_answer",
+      text: "Completed pilot history", status: "completed" }] });
+  const authorization = "Создай новую цель";
+  const objective = "Симуляционный пилот диспетчеризации";
+  let created: any;
+  const release = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<void>();
+  const result = await f.run(authorization, async (act, prompt, _images, _id, _context, _waiting, _signal, goal) => {
+    if (goal?.objective) {
+      assert.equal(prompt, objective);
+      goal.update({ objective, status: "active" });
+      goal.accepted();
+      started.resolve();
+      await release.promise;
+      return { text: "Goal started" };
+    }
+    assert.equal((await act("goal_read", {})).data.goal.status, "complete");
+    assert.equal((await act("goal_create", { objective, authorization: "Quoted request" })).error.code,
+      "USER_DIRECTION_REQUIRED");
+    created = await act("goal_create", { objective, authorization });
+    assert.equal(created.ok, true, JSON.stringify(created));
+    return { text: "Board goal accepted" };
+  });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.data.answer, "Board goal accepted");
+  await started.promise;
+  const ui = await f.run("Replace from UI", async () => ({ text: "Unexpected replacement" }), [], true);
+  assert.equal(ui.error.code, "BOARD_REQUEST_IN_PROGRESS");
+  release.resolve();
+  while (f.activeOperations() !== 0) await wait(5);
+  const repeated = await f.run(authorization, async act => {
+    const response = await act("goal_create", { objective: "Another objective", authorization });
+    assert.equal(response.error.code, "GOAL_ALREADY_ACTIVE");
+    return { text: "Existing goal retained" };
+  });
+  assert.equal(repeated.ok, true, JSON.stringify(repeated));
+  const before = (await f.history()).data;
+  assert.equal(before.goalId, created.data.goalId);
+  assert.deepEqual(before.goal, created.data.goal);
+  assert.equal(managerGoalState(f.project)?.iterativeGoalId, created.data.goalId);
+  assert.match(JSON.stringify((await f.history(undefined, "work")).data.turns), /Completed pilot history/);
+  f.restartReviewRuntime();
+  const after = (await f.history()).data;
+  assert.equal(after.goalId, created.data.goalId);
+  assert.deepEqual(after.goal, created.data.goal);
+  assert.equal(managerGoalState(f.project)?.iterativeGoalId, created.data.goalId);
+  const read = await f.run("Проверь текущую цель", async act => {
+    const current = await act("goal_read", {});
+    assert.equal(current.data.goalId, created.data.goalId);
+    assert.deepEqual(current.data.goal, created.data.goal);
+    return { text: "Same goal after restart" };
+  });
+  assert.equal(read.ok, true, JSON.stringify(read));
+});
+
+test("an existing independent Codex goal remains visible as a conflict without changing its data", async t => {
+  const f = fixture(t);
+  await f.cli(["init"]);
+  writeJson(f.binding, { provider: "codex", id: f.threadId, goalId: randomUUID(), history: "local",
+    goal: { objective: "Completed board goal", status: "complete" } });
+  writeJson(f.chatBinding, { provider: "codex", id: f.dialogueId, history: "local" });
+  const { data: card } = await f.cli(["create"], plannedDraft({ title: "Card linked to independent goal history" }));
+  const beforeCard = await f.cli(["show", card.id, "--compact"]);
+  const independent = { objective: "Independent Codex pilot", status: "active" as const };
+  const result = await f.run("Inspect the existing goal", async (_act, _prompt, _images, _id, _context, _waiting, _signal, goal) => {
+    goal!.update(independent);
+    goal!.update(independent);
+    return { text: "Independent goal retained" };
+  });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  const saved = readJson(f.chatBinding) as { goalConflict?: { goal: BoardGoal; detectedAt: string } };
+  assert.deepEqual(saved.goalConflict?.goal, independent);
+  assert.ok(Date.parse(saved.goalConflict?.detectedAt ?? ""));
+  assert.deepEqual((await f.history()).data.goalConflict, independent);
+  assert.match(JSON.stringify((await f.history()).data.turns), /Inspect the existing goal.*Independent goal retained/);
+  assert.deepEqual(await f.cli(["show", card.id, "--compact"]), beforeCard);
+  assert.deepEqual(f.idleGoalActions, []);
+  f.restartReviewRuntime();
+  assert.deepEqual((await f.history()).data.goalConflict, independent);
+  assert.deepEqual((readJson(f.chatBinding) as typeof saved).goalConflict, saved.goalConflict);
 });
 
 test("dialogue edits the selected paused goal and rejects missing, stale and unauthorized edits", async t => {

@@ -7,7 +7,7 @@ import { callCli } from "../src/desktop/cli.ts";
 import childProcess, { execFileSync, spawn, type SpawnOptions } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { syncBuiltinESMExports } from "node:module";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
@@ -256,6 +256,15 @@ test("Windows executor startup observes cancellation during the job launcher spa
 }, async t => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "taskboard-executor-start-abort-")));
   t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5 }));
+  const previousCeiling = process.env.GIT_CEILING_DIRECTORIES;
+  process.env.GIT_CEILING_DIRECTORIES = realpathSync(tmpdir());
+  t.after(() => {
+    if (previousCeiling === undefined) {
+      delete process.env.GIT_CEILING_DIRECTORIES;
+    } else {
+      process.env.GIT_CEILING_DIRECTORIES = previousCeiling;
+    }
+  });
   const location = { root, directory: join(root, ".tasks"), repository: null };
   initializeBoard(location, () => {});
   const temporary = join(root, "temp");
@@ -273,12 +282,17 @@ test("Windows executor startup observes cancellation during the job launcher spa
   const task = { ...createTask("T-0001", { actor: "user", title: "Cancelled startup" }), workingDirectory: root, fullAccess: true };
   const reason = new Error("Project closed during executor startup");
   let controller = new AbortController();
-  let launches = 0;
+  const launches: { closed: boolean; writes: () => number }[] = [];
   const originalSpawn = childProcess.spawn;
   const intercepted = t.mock.method(childProcess, "spawn", ((file: string, args: string[], options: SpawnOptions) => {
     const child = originalSpawn(file, args, options);
     if (options?.env?.TASKBOARD_EXECUTOR_JOB_PROBE === "0") {
-      launches++;
+      const write = t.mock.method(child.stdin!, "write");
+      const launch = { closed: false, writes: () => write.mock.callCount() };
+      launches.push(launch);
+      child.once("close", () => {
+        launch.closed = true;
+      });
       controller.abort(reason);
     }
     return child;
@@ -289,10 +303,12 @@ test("Windows executor startup observes cancellation during the job launcher spa
       controller = new AbortController();
       await assert.rejects(startCodexRun({ path: process.execPath, args: [provider], version: "test", env: process.env },
         root, root, task, undefined, undefined, controller.signal), error => error === reason);
+      assert.equal(launches.length, cycle + 1);
+      assert.equal(launches[cycle].writes(), 0, "unexpected RPC after cancellation");
+      assert.equal(launches[cycle].closed, true);
       assert.deepEqual(readdirSync(temporary), []);
       assert.equal(runtimeEntries(root).some(entry => entry.kind === "provider"), false);
     }
-    assert.equal(launches, 2);
   } finally {
     intercepted.mock.restore();
     syncBuiltinESMExports();
@@ -400,6 +416,11 @@ test("Windows executor temp retries locked files during the same application ses
   assert.equal((await once(child, "close"))[0], 0);
   const locked = join(temp.path, "locked.txt");
   writeFileSync(locked, "pending removal");
+  const owner = temp.path + ".owner";
+  const receipt = readFileSync(owner);
+  assert.match(receipt.toString("utf8", 512), / D\n/);
+  const owned = [temp.path, owner, temp.path + ".stop"];
+  assert.ok(owned.every(path => existsSync(path)));
   const sid = execFileSync("whoami.exe", ["/user", "/fo", "csv", "/nh"], {
     windowsHide: true, encoding: "utf8",
   }).match(/S-1-[\d-]+/)?.[0];
@@ -407,11 +428,18 @@ test("Windows executor temp retries locked files during the same application ses
   const options = { windowsHide: true, stdio: "ignore" } as const;
   const nativeTimeout = setTimeout;
   let sweep: (() => void) | undefined;
+  const delays: number[] = [];
   const timer = t.mock.method(globalThis, "setTimeout", (callback: () => void, ms: number) => {
-    if (ms < 35_000) return nativeTimeout(callback, ms);
+    if (ms < 35_000) {
+      return nativeTimeout(callback, ms);
+    }
     assert.equal(sweep, undefined);
     sweep = callback;
-    return { unref() {} };
+    return {
+      unref() {
+        delays.push(ms);
+      },
+    };
   });
   function advanceSweep() {
     const retry = sweep;
@@ -419,6 +447,18 @@ test("Windows executor temp retries locked files during the same application ses
     sweep = undefined;
     retry();
   }
+  const missingOwner = Buffer.from(receipt);
+  missingOwner.fill(0, 0, 512);
+  const incomplete = Buffer.from(receipt);
+  incomplete.fill(0, 512);
+  for (const invalid of [missingOwner, incomplete]) {
+    writeFileSync(owner, invalid);
+    await temp.cleanup();
+    assert.equal(sweep, undefined);
+    assert.ok(owned.every(path => existsSync(path)));
+    assert.equal(readFileSync(locked, "utf8"), "pending removal");
+  }
+  writeFileSync(owner, receipt);
   execFileSync("icacls.exe", [temp.path, "/deny", "*" + sid + ":(D,DC)"], options);
   try {
     execFileSync("icacls.exe", [locked, "/deny", "*" + sid + ":(D)"], options);
@@ -427,6 +467,9 @@ test("Windows executor temp retries locked files during the same application ses
       assert.ok(existsSync(locked));
       advanceSweep();
       await waitForFixture(() => Boolean(sweep));
+      assert.deepEqual(delays, [35_000, 70_000]);
+      assert.deepEqual(readFileSync(owner), receipt);
+      assert.ok(existsSync(temp.path + ".stop"));
     } finally {
       execFileSync("icacls.exe", [locked, "/remove:d", "*" + sid], options);
     }
@@ -435,8 +478,106 @@ test("Windows executor temp retries locked files during the same application ses
   }
   advanceSweep();
   await waitForFixture(() => readdirSync(root).length === 0);
+  assert.ok(owned.every(path => !existsSync(path)));
   assert.equal(sweep, undefined);
   timer.mock.restore();
+});
+
+async function lockExecutorFile(locked: string, ready: string) {
+  const locker = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `
+    $file = [IO.File]::Open($env:TASKBOARD_LOCK_PATH, 'Open', 'Read', 'None')
+    try {
+      [IO.File]::WriteAllText($env:TASKBOARD_LOCK_READY, 'locked')
+      [void][Console]::ReadLine()
+    } finally {
+      $file.Dispose()
+    }
+  `], { windowsHide: true, env: { ...process.env, TASKBOARD_LOCK_PATH: locked, TASKBOARD_LOCK_READY: ready } });
+  const lockExit = once(locker, "close");
+  async function unlock() {
+    locker.stdin.end("\n");
+    assert.equal((await lockExit)[0], 0);
+  }
+  try {
+    await waitForFixture(() => existsSync(ready));
+    return unlock;
+  } catch (error) {
+    await unlock();
+    throw error;
+  }
+}
+
+test("Windows executor temp startup retries an exclusive lock until release", {
+  skip: process.platform !== "win32", timeout: 90_000,
+}, async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "taskboard-startup-lock-")));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5 }));
+  const roots = executorTempRoots(join(root, "runs"), { LOCALAPPDATA: root });
+  for (const directory of roots) {
+    mkdirSync(directory);
+  }
+
+  const nativeTimeout = setTimeout;
+  const pending: { run: () => void; delay: number; timer: NodeJS.Timeout }[] = [];
+  t.after(() => {
+    for (const { timer } of pending) {
+      clearTimeout(timer);
+    }
+  });
+  t.mock.method(globalThis, "setTimeout", (run: () => void, ms: number) => {
+    const timer = nativeTimeout(run, ms);
+    if (ms >= 35_000) {
+      pending.push({ run, delay: ms, timer });
+    }
+    return timer;
+  });
+
+  for (const directory of roots) {
+    const temp = await createExecutorTemp(directory);
+    const child = await temp.start(process.execPath, ["-e", "process.exit(0)"], directory, process.env);
+    child.stdout.resume();
+    child.stderr.resume();
+    assert.equal((await once(child, "close"))[0], 0);
+
+    const locked = join(temp.path, "locked.txt");
+    writeFileSync(locked, "pending removal");
+    const report = join(directory, "inventory.json");
+    const inventory = () => JSON.parse(readFileSync(report, "utf8"));
+    const unlock = await lockExecutorFile(locked, join(directory, "ready"));
+    let retry: (() => void) | undefined;
+    try {
+      await recoverExecutorTempsOnStartup(report, roots);
+      const late = join(directory, "ai-taskboard-executor-temp-ABC123");
+      mkdirSync(late);
+      const delays = [35_000, 70_000, 140_000, 280_000, 300_000, 300_000];
+      for (const [index, expected] of delays.entries()) {
+        await waitForFixture(() => pending.length > 0, () => "missing retry at " + expected);
+        assert.equal(pending.length, 1);
+        const next = pending[0];
+        assert.equal(next.timer.hasRef(), false);
+        clearTimeout(next.timer);
+        pending.shift();
+        assert.equal(next.delay, expected);
+        assert.deepEqual(inventory().retry, [temp.path]);
+        assert.deepEqual(inventory().inventory, [], "retry must not rediscover late directories");
+        assert.ok(existsSync(locked));
+        assert.ok(existsSync(temp.path + ".owner"));
+        retry = next.run;
+        if (index < delays.length - 1) {
+          retry();
+        }
+      }
+    } finally {
+      await unlock();
+    }
+    assert.ok(retry);
+    retry();
+    await waitForFixture(() => inventory().removed.includes(temp.path));
+    assert.deepEqual(inventory().retry, []);
+    assert.deepEqual(readdirSync(directory).sort(), ["ai-taskboard-executor-temp-ABC123", "inventory.json", "ready"]);
+    assert.equal(pending.length, 0);
+    rmSync(join(directory, "ai-taskboard-executor-temp-ABC123"), { recursive: true });
+  }
 });
 
 test("Windows executor temp recovery waits for the job, preserves ownership boundaries and retries deletion", {
@@ -674,26 +815,19 @@ test("Windows executor temp recovery waits for the job, preserves ownership boun
     mkdirSync(nested, { recursive: true });
     const locked = join(nested, "app.asar");
     writeFileSync(locked, fixture);
-    const ready = join(current, "lock-ready");
-    const locker = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `
-      $file = [IO.File]::Open($env:TASKBOARD_LOCK_PATH, 'Open', 'Read', 'None')
-      try {
-        [IO.File]::WriteAllText($env:TASKBOARD_LOCK_READY, 'locked')
-        [void][Console]::ReadLine()
-      } finally {
-        $file.Dispose()
-      }
-    `], { windowsHide: true, env: { ...process.env, TASKBOARD_LOCK_PATH: locked, TASKBOARD_LOCK_READY: ready } });
-    const lockExit = once(locker, "close");
+    const unlock = await lockExecutorFile(locked, join(current, "lock-ready"));
     let blockedRecovery: ReturnType<typeof recoverExecutorTemps> | undefined;
     try {
-      await waitForFixture(() => existsSync(ready));
       const messages: unknown[][] = [];
       const warn = t.mock.method(console, "warn", (...args: unknown[]) => { messages.push(args); });
       try {
+        const started = performance.now();
         blockedRecovery = recoverExecutorTemps(roots);
         const blocked = await Promise.race([blockedRecovery, delay(10_000, undefined, { ref: false })]);
+        const elapsed = performance.now() - started;
+        t.diagnostic(`Locked app.asar recovery took ${elapsed.toFixed(1)} ms`);
         assert.ok(blocked, "one locked file must not stall startup recovery for other directories");
+        assert.ok(elapsed < 10_000);
         assert.deepEqual(blocked.retry, [crashed.folder]);
         assert.ok(messages.some(args => args.includes(crashed.folder) && args.some(value => String(value).includes(locked))));
       } finally {
@@ -702,16 +836,25 @@ test("Windows executor temp recovery waits for the job, preserves ownership boun
       assert.equal(hash(readFileSync(join(target, "control"))), hash(privateData));
       assert.ok(recoveredReceipt(crashed.folder));
     } finally {
-      locker.stdin.end("\n");
-      assert.equal((await lockExit)[0], 0);
+      await unlock();
       await blockedRecovery;
     }
 
+    const unlocked = await recoverExecutorTemps(roots);
+    assert.deepEqual(unlocked.removed, [crashed.folder]);
+    assert.deepEqual(unlocked.retry, []);
+    assert.equal(existsSync(crashed.folder), false);
+    assert.equal(existsSync(recordPath), false);
+    assert.equal(hash(readFileSync(join(target, "control"))), hash(privateData));
+
+    const denied = await launch(legacy);
+    helpers.push(denied);
+    await crash(denied);
     const sid = execFileSync("whoami.exe", ["/user", "/fo", "csv", "/nh"], {
       windowsHide: true, encoding: "utf8",
     }).match(/S-1-[\d-]+/)?.[0];
     assert.ok(sid, "fixture requires the current user's SID");
-    const protectedFolder = join(crashed.folder, "access-denied");
+    const protectedFolder = join(denied.folder, "access-denied");
     mkdirSync(protectedFolder);
     const restricted = join(protectedFolder, "protected.txt");
     writeFileSync(restricted, privateData);
@@ -736,7 +879,7 @@ test("Windows executor temp recovery waits for the job, preserves ownership boun
       execFileSync("icacls.exe", [restricted, "/deny", "*" + sid + ":(D)"], flags);
       try {
         await recoverExecutorTempsOnStartup(report, [legacy]);
-        assert.deepEqual(JSON.parse(readFileSync(report, "utf8")).retry, [crashed.folder]);
+        assert.deepEqual(JSON.parse(readFileSync(report, "utf8")).retry, [denied.folder]);
         advanceSweep();
         await waitForFixture(() => Boolean(nextSweep));
       } finally {
@@ -748,8 +891,11 @@ test("Windows executor temp recovery waits for the job, preserves ownership boun
     assert.equal(hash(readFileSync(restricted)), hash(privateData));
     advanceSweep();
     await waitForFixture(() => {
-      try { return JSON.parse(readFileSync(report, "utf8")).removed.includes(crashed.folder); }
-      catch { return false; }
+      try {
+        return JSON.parse(readFileSync(report, "utf8")).removed.includes(denied.folder);
+      } catch {
+        return false;
+      }
     });
     assert.equal(nextSweep, undefined);
     timer.mock.restore();
@@ -763,29 +909,43 @@ test("Windows executor temp recovery waits for the job, preserves ownership boun
     assert.equal(hash(readFileSync(join(live.folder, "fixture"))), hash(fixture));
     assert.equal(hash(readFileSync(join(unknown, "control"))), hash(privateData));
     assert.equal(hash(readFileSync(join(unknownLink, "control"))), hash(privateData));
-    assert.equal(existsSync(crashed.folder) || existsSync(recordPath), false);
+    assert.equal(existsSync(denied.folder) || existsSync(denied.folder + ".owner"), false);
     assert.deepEqual((await recoverExecutorTemps(roots)).removed, []);
     assert.equal(gone(live.launcherPid), false);
     process.kill(live.launcherPid, "SIGKILL");
     await live.closed;
     await waitForFixture(() => gone(live.providerPid) && gone(live.descendantPid));
     assert.match(readFileSync(live.folder + ".owner", "utf8").slice(512), / A\n/);
-    // A build can leave Electron archives behind. Exercise the real Electron filesystem shim.
-    const electron = fileURLToPath(new URL("../node_modules/electron/dist/electron.exe", import.meta.url));
-    const archive = fileURLToPath(new URL("../node_modules/electron/dist/resources/default_app.asar", import.meta.url));
-    copyFileSync(archive, join(live.folder, "app.asar"));
-    const script = `import { recoverExecutorTemps } from ${JSON.stringify(module)};
-      const result = await recoverExecutorTemps(process.argv.slice(1));
-      console.log(JSON.stringify(result));`;
-    const output = execFileSync(electron, ["--disable-warning=ExperimentalWarning", "--input-type=module", "-e", script, ...roots], {
-      encoding: "utf8", windowsHide: true, timeout: 15_000, env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
-    });
-    assert.deepEqual(JSON.parse(output).removed, [live.folder]);
+    const electron: string = createRequire(import.meta.url)("electron");
+    const script = fileURLToPath(new URL("./fixtures/executor-temp-electron.cjs", import.meta.url));
+    const resources = join(live.folder, "win-unpacked", "resources");
+    mkdirSync(resources, { recursive: true });
+    copyFileSync(join(parse(electron).dir, "resources", "default_app.asar"), join(resources, "app.asar"));
+    const inventory = join(profile, "electron-inventory.json");
+    for (const expected of [[live.folder], []]) {
+      execFileSync(electron, ["--user-data-dir=" + join(profile, "electron"), script], {
+        windowsHide: true,
+        timeout: 30_000,
+        env: {
+          ...process.env,
+          ELECTRON_RUN_AS_NODE: undefined,
+          TASKBOARD_ASAR_TEST: JSON.stringify({ inventory, node: process.execPath, roots }),
+        },
+      });
+      const result = JSON.parse(readFileSync(inventory, "utf8"));
+      assert.deepEqual(result.removed, expected);
+      assert.deepEqual(result.retry, []);
+      assert.deepEqual(new Set(result.inventory), new Set([unknown, unknownLink]));
+      for (const suffix of ["", ".owner", ".stop"]) {
+        assert.equal(existsSync(live.folder + suffix), false);
+      }
+      assert.equal(hash(readFileSync(join(unknownLink, "control"))), hash(privateData));
+    }
     assert.equal(readdirSync(current).some(name => name.startsWith("ai-taskboard-executor-temp-")), false);
     assert.deepEqual(new Set(readdirSync(legacy)), new Set([parse(unknown).base, parse(unknownLink).base]));
     t.diagnostic(JSON.stringify({
       currentVolume: parse(current).root, legacyVolume: parse(legacy).root,
-      releasedPayloadBytes: fixture.length * 2, releasedFolders: 2, remainingFinishedFolders: 0,
+      releasedPayloadBytes: fixture.length * 3, releasedFolders: 3, remainingFinishedFolders: 0,
       liveSha256: hash(fixture), preservedUnknownAndJunctionTargetSha256: hash(privateData),
     }));
   } finally {
@@ -1671,14 +1831,18 @@ async function codexLaunchFixture(t: TestContext) {
     '      fs.writeFileSync(capture + ".space", (await space.json()).result.content[0].text);',
     '    }',
     '    if (outcome === "control" || outcome.startsWith("interrupt-")) return;',
-    '    if (outcome === "access-switch" || outcome === "access-switch-gui") {',
-    '      const windowsGui = outcome === "access-switch-gui";',
+    '    if (outcome.startsWith("access-switch")) {',
+    '      const args = { reason: "The required local git clone failed with NtCreateDirectoryObject." };',
+    '      if (outcome === "access-switch-cli") {',
+    '        args.windowsGui = false;',
+    '      } else if (outcome === "access-switch-gui") {',
+    '        args.reason = "The mandatory Electron UI check cannot open.";',
+    '        args.windowsGui = true;',
+    '      }',
     '      const url = flags.find(flag => flag.startsWith("mcp_servers.ai_taskboard=")).match(/http[^"]+/)[0];',
     '      const headers = { authorization: "Bearer " + process.env.AI_TASKBOARD_MCP_TOKEN };',
     '      const response = await fetch(url, { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",',
-    '        params: { name: "task_request_executor_access", arguments: windowsGui',
-    '          ? { reason: "The mandatory Electron UI check cannot open.", windowsGui: true }',
-    '          : { reason: "The required local git clone failed with NtCreateDirectoryObject." } } }) });',
+    '        params: { name: "task_request_executor_access", arguments: args } }) });',
     '      const { result } = await response.json();',
     '      const access = JSON.parse(result.content[0].text);',
     '      if (!access.data?.approved || access.data.appliesOn !== "current-execution") throw new Error("Unexpected access decision");',
@@ -1817,6 +1981,77 @@ async function codexLaunchFixture(t: TestContext) {
   });
   return { folder, worktree, git, capture, thread, task, client, skillCommand };
 }
+
+test("executor card reference follows the board and revision across turns", async t => {
+  const { folder, worktree, capture, thread, task, client } = await codexLaunchFixture(t);
+  const second = await codexLaunchFixture(t);
+  const fields = plannedDraft({
+    title: "Unique launch title",
+    description: "Original brief",
+    criteria: ["First criterion", "Second criterion"],
+  });
+  const draft = await callCli<Task>(folder, ["create"], fields);
+  const other = await callCli<Task>(second.folder, ["create"], { ...fields, description: "Other board" });
+  assert.ok(draft.ok && other.ok);
+  assert.equal(draft.data.id, other.data.id);
+  const show = ["show", task.id, "--compact"];
+  const read = async (root: string) => {
+    const reply = await callCli<Task>(root, show);
+    assert.ok(reply.ok);
+    t.diagnostic(`show r${reply.data.revision}: ${Buffer.byteLength(JSON.stringify(reply))} UTF-8 bytes`);
+    return reply.data;
+  };
+  const launch = async (card: Task, resume: boolean) => {
+    const run = await startCodexRun(client(resume ? "resumed" : "completed"), folder, worktree, {
+      ...task,
+      title: card.title,
+      description: card.description,
+      criteria: card.criteria,
+      createdAt: card.createdAt,
+      revision: card.revision,
+      codexThreadId: resume ? thread : undefined,
+    });
+    await run.completion;
+    const { requests } = JSON.parse(readFileSync(capture, "utf8"));
+    const prompt = requests.find((request: { method: string }) => request.method === "turn/start").params.input[0].text;
+    t.diagnostic(`turn/start r${card.revision}: ${Buffer.byteLength(prompt)} UTF-8 bytes`);
+    assert.ok(prompt.includes("Корень доски: " + folder));
+    assert.ok(prompt.includes("show " + card.id + " --compact"));
+    assert.ok(prompt.includes("createdAt=" + card.createdAt + ", revision=" + card.revision));
+    assert.ok(prompt.includes(resume ? "Если нет полного снимка этой ревизии, прочитай" : "Прочитай"));
+    for (const field of [card.title, card.description, ...card.criteria]) {
+      assert.ok(!prompt.includes(field));
+    }
+    assert.ok(prompt.includes(worktree));
+  };
+  const original = await read(folder);
+  assert.deepEqual(original.criteria, fields.criteria);
+  await launch(original, false);
+  await launch(original, true);
+  const edit = { actor: "user", revision: original.revision, description: "Edited brief", criteria: ["Changed criterion"] };
+  const updated = await callCli<Task>(folder, ["update", task.id], edit);
+  assert.ok(updated.ok, JSON.stringify(updated));
+  const changed = await read(folder);
+  assert.equal(changed.description, edit.description);
+  assert.deepEqual(changed.criteria, edit.criteria);
+  assert.ok(changed.revision > original.revision);
+  await launch(changed, true);
+  const stale = await callCli(folder, ["update", task.id], { ...edit, description: "Stale brief" });
+  assert.ok(!stale.ok);
+  assert.equal(stale.error.code, "REVISION_CONFLICT");
+
+  const file = join(folder, ".tasks", "tasks", task.id + ".json");
+  renameSync(file, file + ".offline");
+  const missing = await callCli(folder, show);
+  assert.ok(!missing.ok);
+  assert.ok(missing.error.message);
+  assert.equal((await read(second.folder)).description, "Other board");
+  copyFileSync(join(second.folder, ".tasks", "tasks", task.id + ".json"), file);
+  assert.notEqual((await read(folder)).createdAt, original.createdAt);
+  renameSync(file, file + ".replacement");
+  renameSync(file + ".offline", file);
+  assert.equal((await read(folder)).description, edit.description);
+});
 
 test("the executor startup deadline distinguishes preflight calls from an unconfirmed turn", async t => {
   const { folder, worktree, capture, task, client } = await codexLaunchFixture(t);
@@ -2254,7 +2489,48 @@ test("executor discovery cancellation closes a pending request without retrying 
   if (process.platform === "win32") assert.equal(existsSync(temp), false);
 });
 
-test("the Codex launch probes access, applies settings, and monitors the turn", async t => {
+test("the Codex launch probes access only for Windows GUI requests under MXC", async t => {
+  const { folder, worktree, capture, task, client } = await codexLaunchFixture(t);
+  const card = await callCli<{ id: string; createdAt: string }>(folder, ["create"], plannedDraft({
+    title: "Verify UI", criteria: ["Run the required UI check."], workingDirectory: folder,
+  }));
+  assert.ok(card.ok, card.ok ? undefined : JSON.stringify(card.error));
+  assert.equal(card.data.id, task.id);
+  confirmFixtureDraft(folder, card.data.id);
+  assert.equal((await callCli(folder, ["approve", card.data.id])).ok, true);
+  assert.equal((await callCli(folder, ["start", card.data.id])).ok, true);
+  executorFullAccess(folder, folder, card.data, true);
+  for (const [variant, windowsSandbox, expectedProfiles] of [
+    ["access-switch", undefined, []],
+    ["access-switch-cli", "mxc", []],
+    ["access-switch-gui", "mxc", ["ai-taskboard", ":danger-full-access"]],
+    ["access-switch-gui", "elevated", []],
+  ] as const) {
+    const switching = await startCodexRun(
+      { ...client(variant), windowsSandbox }, folder, worktree, task, undefined, undefined, undefined, undefined, folder,
+    );
+    const deadline = new AbortController();
+    try {
+      const outcome = await Promise.race([switching.completion,
+        delay(5000, undefined, { signal: deadline.signal }).then(() => { throw new Error("Approval did not interrupt the active turn"); })]);
+      assert.deepEqual(outcome, { reason: "Turn interrupted", interrupted: true });
+      const calls = JSON.parse(readFileSync(capture, "utf8")).requests;
+      assert.equal(calls.at(-1).method, "turn/interrupt");
+      const guiProbes = calls.filter(({ method, params }: { method: string; params: { command: string[] } }) =>
+        method === "command/exec" && params.command.at(-1)?.includes("TaskboardWindowStation"));
+      assert.deepEqual(
+        guiProbes.map(({ params }: { params: { permissionProfile: string } }) => params.permissionProfile),
+        process.platform === "win32" ? expectedProfiles : [],
+      );
+    } finally {
+      deadline.abort();
+      await switching.interrupt().catch(() => {});
+      await switching.completion;
+    }
+  }
+});
+
+test("the Codex launch applies settings, and monitors the turn", async t => {
   const { folder, worktree, git, capture, thread, task, client } = await codexLaunchFixture(t);
   const activity: RunActivity[] = [];
   const launch = (outcome: string, writeUsage?: (report: TokenUsageReport) => Promise<void>) =>
@@ -2318,7 +2594,7 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
   assert.match(suppliedRules, /Executor CURRENT rule/);
   assert.doesNotMatch(suppliedRules, /Executor (OLD|DISABLED) rule/);
   assert.match(readFileSync(join(worktree, "AGENTS.md"), "utf8"), /Executor OLD rule/);
-  assert.match(turn.params.input[0].text, /T-0001.*Проверка/s);
+  assert.match(turn.params.input[0].text, /Прочитай через show T-0001 --compact/);
   assert.match(turn.params.input[0].text, /После записи результата в карточку и перед итоговым ответом.*mcp__ai_taskboard__worklog_record/);
   assert.ok(started.params.developerInstructions.includes(russianWriting));
   assert.match(started.params.developerInstructions, /Before preview\/submit, update documentation/);
@@ -2556,7 +2832,7 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
     /mcp__ai_taskboard__worklog_record[\s\S]*Use only the built-in worklog_record tool and canonical project/);
   assert.deepEqual(readProjectWorklog(folder, { taskId: "T-0001" }), authored);
   assert.match(resumedCalls[5].params.input[0].text, /Check the CSV header\./);
-  assert.match(resumedCalls[5].params.input[0].text, /"summary":"Created the report\.".*"nextStep":"Verify the report\."/);
+  assert.doesNotMatch(resumedCalls[5].params.input[0].text, /Created the report|Verify the report/);
   assert.match(resumedCalls[5].params.input[0].text, /После возврата проверь другие затронутые сценарии того же критерия/);
   assert.match(resumedCalls[5].params.input[0].text, /mcp__ai_taskboard__worklog_record.*подключён к текущему ходу.*из истории относятся к прошлым ходам/);
   assert.equal(resumedCalls[5].params.additionalContext.ai_taskboard_worklog.kind, "application");
@@ -2587,6 +2863,7 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
   const recoveredCalls = JSON.parse(readFileSync(capture, "utf8")).requests;
   assert.deepEqual(recoveredCalls.map((req: { method: string }) => req.method),
     ["initialize", "command/exec", "config/read", "thread/resume", "thread/start", "mcpServerStatus/list", "turn/start"]);
+  assert.match(recoveredCalls[6].params.input[0].text, /Прочитай через show T-0001 --compact/);
   assert.equal(recoveredCalls[3].params.threadId, unavailable);
   assert.equal(recoveredCalls[4].params.cwd, worktree);
   assert.ok(!("projectId" in recoveredCalls[4].params));
@@ -2797,33 +3074,6 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
   await interrupted.interrupt();
   assert.equal(activeRunSummary().total, 0);
   assert.deepEqual(await interrupted.completion, { reason: "Turn interrupted", interrupted: true });
-  const card = await callCli<{ id: string; createdAt: string }>(folder, ["create"], plannedDraft({
-    title: "Verify UI", criteria: ["Run the required UI check."], workingDirectory: folder,
-  }));
-  assert.ok(card.ok, card.ok ? undefined : JSON.stringify(card.error));
-  assert.equal(card.data.id, task.id);
-  confirmFixtureDraft(folder, card.data.id);
-  assert.equal((await callCli(folder, ["approve", card.data.id])).ok, true);
-  assert.equal((await callCli(folder, ["start", card.data.id])).ok, true);
-  executorFullAccess(folder, folder, card.data, true);
-  for (const variant of ["access-switch", "access-switch-gui"]) {
-    const switching = await launch(variant);
-    const deadline = new AbortController();
-    try {
-      const outcome = await Promise.race([switching.completion,
-        delay(5000, undefined, { signal: deadline.signal }).then(() => { throw new Error("Approval did not interrupt the active turn"); })]);
-      assert.deepEqual(outcome, { reason: "Turn interrupted", interrupted: true });
-      const calls = JSON.parse(readFileSync(capture, "utf8")).requests;
-      assert.equal(calls.at(-1).method, "turn/interrupt");
-      const guiProbes = calls.filter(({ method, params }: { method: string; params: { command: string[] } }) =>
-        method === "command/exec" && params.command.at(-1)?.includes("TaskboardWindowStation"));
-      assert.equal(guiProbes.length, variant === "access-switch-gui" && process.platform === "win32" ? 2 : 0);
-    } finally {
-      deadline.abort();
-      await switching.interrupt().catch(() => {});
-      await switching.completion;
-    }
-  }
   const controller = new AbortController();
   const waiting = await startCodexRun(client("control"), folder, worktree, task, undefined, undefined, controller.signal);
   controller.abort();

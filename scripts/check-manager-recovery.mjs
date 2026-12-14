@@ -8,6 +8,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { strToU8, zipSync } from "fflate";
 import { runtimeEntries } from "../src/desktop/board-runtime.ts";
+import { saveManagerHistory } from "../src/desktop/manager-history.ts";
 import { locateBoard, onBoard } from "../src/cli/storage.ts";
 import { changeTask, createTask } from "../src/cli/tasks.ts";
 import { plannedFields } from "../tests/fixtures/planned-draft.ts";
@@ -15,6 +16,7 @@ import { electronCheck } from "./electron-check.mjs";
 
 const baseline = process.argv.includes("--baseline");
 const unblockOnly = process.argv.includes("--unblock");
+const chronology = process.argv.includes("--chronology");
 const phases = baseline || unblockOnly ? [["--first"]] : [["--first"], ["--restart"]];
 const { scratch, artifacts } = await electronCheck(import.meta.url, "manager-recovery", unblockOnly ? 840_000 : 480_000, phases);
 const { app, BrowserWindow, nativeImage } = await import("electron");
@@ -556,19 +558,25 @@ function instrument(name, transform) {
 const chat = instrument("codex-chat", code => {
   assert.ok(code.includes("const idleTimeoutMs = 180_000;"));
   const startup = "let timeoutMs = idleTimeoutMs;";
-  const initialTimer = "let timeout = setTimeout(timeoutError, idleTimeoutMs);";
   assert.ok(code.includes(startup));
-  assert.ok(code.includes(initialTimer));
+  assert.ok(code.includes("let timeout = setTimeout(timeoutError, timeoutMs);"));
   return code.replace("configuredCodex, executorFullAccess", "executorFullAccess")
     // Initialization runs the real manager CLI probe. Accelerate only the turn's idle timeout.
     .replace(startup, "let timeoutMs = 30_000;")
-    .replace(initialTimer, "let timeout = setTimeout(timeoutError, timeoutMs);")
     .replace("const idleTimeoutMs = 180_000;", "const idleTimeoutMs = " + (unblockOnly ? "20_000" : "2800") + ";")
     // Fake turns have no provider usage counters. Skip the unrelated stats writer in the focused scenario.
     .replace("onTokenUsage: session.onTokenUsage", unblockOnly ? "onTokenUsage: undefined" : "onTokenUsage: session.onTokenUsage")
     .concat("\nconst configuredCodex = async () => globalThis.managerRecoveryClient;");
 });
+const historyGate = chronology && first ? Promise.withResolvers() : undefined;
+globalThis.managerHistoryGate = historyGate;
 const entry = instrument("main", code => code
+  .replace('const saved = readBoardThread(boardThreadPath(project));', `
+    if (view === "chat" && globalThis.managerHistoryGate) {
+      globalThis.managerHistoryGate.pending = true;
+      await globalThis.managerHistoryGate.promise;
+    }
+    const saved = readBoardThread(boardThreadPath(project));`)
   .replace("const managerRecoveryRecheckMs = 60_000;", "const managerRecoveryRecheckMs = 25_000;")
   .replace("codexStatus, configuredCodex,", "codexStatus,")
   .replace("providerLimitSource, readCodexLimits,", "providerLimitSource,")
@@ -576,7 +584,9 @@ const entry = instrument("main", code => code
   .replace("shell.openPath(verifyFileLink(link))", "globalThis.managerRecoveryCheck.openFile(verifyFileLink(link))")
   .concat(`
 const configuredCodex = async () => globalThis.managerRecoveryClient;
-const readCodexLimits = async () => ({ provider: "Codex", state: "unknown", windows: [] });
+async function readCodexLimits() {
+  return { provider: "Codex", state: "unknown", windows: [] };
+}
 globalThis.managerRecoveryCheck = {
   createWindow,
   hasProjectOperations(project) {
@@ -759,13 +769,24 @@ async function openDocument(window, path, name) {
 async function capture(window, name) {
   await evaluate(window, `(async () => {
     const resize = document.querySelector("#board-draft .board-chat-resize");
-    for (let i = 0; i < 5; i++) {
+    for (let i = 0; i < ${chronology ? 10 : 5}; i++) {
       resize?.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }));
       await new Promise(resolve => setTimeout(resolve, 220));
     }
-    document.querySelector(${JSON.stringify(logSelector)}).scrollTo(0, 1000000);
+    const log = document.querySelector(${JSON.stringify(logSelector)});
+    if (${chronology}) {
+      for (const fold of log.querySelectorAll("details.chat-work")) {
+        fold.open = Boolean(fold.querySelector("[data-item='item:show']"));
+      }
+      log.querySelector("[data-item='item:show']").scrollIntoView({ block: "center" });
+    } else {
+      log.scrollTo(0, 1000000);
+    }
   })()`);
   await wait(120);
+  if (chronology) {
+    assert.ok(await contains(window, "16:07", "task_show", "16:09"));
+  }
   const image = await window.webContents.capturePage();
   assert.deepEqual(image.getSize(), { width: 1440, height: 900 });
   writeFileSync(join(artifacts, name + ".png"), image.toPNG());
@@ -1008,11 +1029,116 @@ async function checkUnblocks(window) {
   console.log("Unblock recovery: all cases passed.");
 }
 
+async function checkChronology(window) {
+  const at = minute => new Date(2026, 11, 2, 16, minute).toISOString();
+  const note = {
+    id: "note", type: "agentMessage", phase: "commentary", status: "completed",
+    text: "Проверю состояние карточки.", title: "", at: at(7),
+  };
+  const tool = {
+    id: "show", type: "mcpToolCall", status: "inProgress",
+    title: "ai_taskboard / task_show", text: "", at: at(7),
+  };
+  const answer = {
+    ...note, id: "result", phase: "final_answer", text: "Проверка завершена.", at: at(9),
+  };
+  const update = (type, data) => window.webContents.send("chat:update", { type, project, ...data });
+  const replay = () => update("orchestrator", { items: [note, tool] });
+  const report = join(artifacts, "manager-chronology-check.txt");
+  const rows = [];
+  async function verify(view, stage) {
+    await until(() => contains(view, "Второй ответ."), "saved dialogue");
+    const state = await evaluate(view, `(() => {
+      const log = document.querySelector(${JSON.stringify(logSelector)});
+      for (const fold of log.querySelectorAll("details.chat-work")) fold.open = true;
+      return {
+        order: [...log.querySelectorAll(".board-manager-message, [data-item='item:show']")]
+          .map(node => node.dataset.item),
+        times: [...log.querySelectorAll(".board-manager-message time")].map(time => time.textContent),
+        tool: log.querySelector("[data-item='item:show']")?.dataset.state,
+        active: log.querySelectorAll("[data-state='running'], .chat-thinking:not([hidden])").length,
+        text: log.innerText,
+      };
+    })()`);
+    console.log(stage, JSON.stringify(state));
+    assert.deepEqual(state.order, ["message:note", "item:show", "final:result", "message:next-note", "final:next-result"]);
+    assert.deepEqual(state.times, ["16:07", "16:09", "16:10", "16:11"]);
+    assert.equal(state.tool, "completed");
+    assert.equal(state.active, 0);
+    assert.doesNotMatch(state.text, /Выполняется/);
+    assert.equal(state.text.split(note.text).length - 1, 2);
+    assert.equal(state.text.split(answer.text).length - 1, 1);
+    rows.push(stage + " — " + JSON.stringify(state));
+  }
+  if (first) {
+    await until(() => historyGate.pending, "pending history read");
+    const run = randomUUID();
+    const clientId = randomUUID();
+    rows.push("run " + run + ", clientId " + clientId);
+    update("orchestrator-run", { managerRun: { id: run, phase: "running" } });
+    replay();
+    await until(() => contains(window, note.text), "live commentary");
+    saveManagerHistory(project, Date.parse(at(6)), run, {
+      message: { text: "Проверь карточку", files: [], clientId, at: at(6) },
+      items: [note, tool, answer], lane: "chat", outcome: { status: "completed" },
+    });
+    saveManagerHistory(project, Date.parse(at(10)), randomUUID(), {
+      message: { text: "Проверь ещё раз", files: [], clientId: randomUUID(), at: at(10) },
+      items: [
+        { ...note, id: "next-note", at: at(10) },
+        { ...answer, id: "next-result", text: "Второй ответ.", at: at(11) },
+      ],
+      lane: "chat", outcome: { status: "completed" },
+    });
+    historyGate.resolve();
+    await verify(window, "Завершение при загрузке истории");
+    update("orchestrator", { items: [tool] });
+    await verify(window, "Запоздалое действие");
+    replay();
+    replay();
+    await verify(window, "Повторная доставка, note и show в 16:07");
+    await capture(window, "manager-chronology-live");
+    update("orchestrator-run", { managerRun: null });
+    const reopened = globalThis.managerRecoveryCheck.createWindow([project, other], project).window;
+    await prepare(reopened);
+    await verify(reopened, "Повторное открытие");
+    await capture(reopened, "manager-chronology-reopened");
+    reopened.webContents.send("chat:update", { type: "orchestrator-run", project, managerRun: { id: run, phase: "running" } });
+    reopened.webContents.send("chat:update", { type: "orchestrator", project, items: [tool] });
+    await verify(reopened, "Начало хода получено после истории");
+    writeFileSync(join(scratch, "chronology.json"), JSON.stringify(rows));
+    return;
+  }
+  await verify(window, "Перезапуск Electron");
+  const source = path => readFileSync(new URL("../" + path, import.meta.url));
+  assert.match(source("docs/explanation/architecture.md").toString(), /сохраняет порядок журнала/);
+  const paths = [
+    "scripts/check-manager-recovery.mjs", "scripts/electron-check.mjs", "src/desktop/renderer.js",
+    "src/desktop/main.ts", "src/desktop/chat.js", "src/desktop/manager-history.ts", "docs/explanation/architecture.md",
+  ];
+  writeFileSync(report, [
+    `${process.platform} ${process.arch}, Electron ${process.versions.electron}, Chromium ${process.versions.chrome}, 1440 × 900, zoom 1.`,
+    "node scripts/check-manager-recovery.mjs --chronology --artifacts .tasks/qa/T-0573",
+    "Скрытые окна. Локальная история и события chat:update. Внешний провайдер не запускался для отправки сообщений.",
+    "Журнал completed, show сохранил inProgress. Архитектура подтверждает сохранение порядка журнала.",
+    ...JSON.parse(readFileSync(join(scratch, "chronology.json"), "utf8")), ...rows,
+    "База " + revision + ". SHA-256 байтов рабочего дерева и снимков",
+    ...paths.map(path => createHash("sha256").update(source(path)).digest("hex") + "  " + path),
+    ...["manager-chronology-live.png", "manager-chronology-reopened.png"].map(name =>
+      createHash("sha256").update(readFileSync(join(artifacts, name))).digest("hex") + "  " + name),
+  ].join("\n"));
+}
+
 void app.whenReady().then(async () => {
   console.log(baseline ? "Manager recovery: baseline check." : first
     ? "Manager recovery: live check." : "Manager recovery: restart check.");
   const window = await until(() => BrowserWindow.getAllWindows()[0], "first window");
   await prepare(window);
+  if (chronology) {
+    await checkChronology(window);
+    app.quit();
+    return;
+  }
   if (unblockOnly) {
     try {
       await checkUnblocks(window);

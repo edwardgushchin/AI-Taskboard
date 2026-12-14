@@ -51,6 +51,7 @@ function fixture(options: { upload?: boolean; writeFailure?: boolean; attachment
   task.history.push({ at: new Date().toISOString(), actor: "user", action: "comment", text: "Discuss", chat: { model: "test", effort: "low", files: [] } });
   const response = Promise.withResolvers<{ text: string } | { interrupted: true }>();
   const delivered: string[] = [];
+  const deliveredImages: string[][] = [];
   const removed: string[] = [];
   const created: string[] = [];
   const scheduled: boolean[] = [];
@@ -116,7 +117,11 @@ function fixture(options: { upload?: boolean; writeFailure?: boolean; attachment
     boardRequests: new Map(), boardWorkRequests: new Map(), backgroundManagerRequests: new Map(), boardUnread: () => [], projectIdentity: (path: string) => path,
     app: { getPath: () => "profile" }, managerAccess: () => "auto",
     t: (key: string, parameters = {}) => localization.text(key, parameters, "en"), localization,
-    createAttachmentScratch: async () => { created.push("scratch/chat"); return "scratch/chat"; },
+    createAttachmentScratch: async () => {
+      const directory = created.length ? `scratch/chat-${created.length}` : "scratch/chat";
+      created.push(directory);
+      return directory;
+    },
     removeAttachmentScratch: async (_profile: string, path: string) => { removed.push(path); },
     writeFile: async () => {},
     Buffer,
@@ -124,7 +129,10 @@ function fixture(options: { upload?: boolean; writeFailure?: boolean; attachment
     taskChatActions: (project: string, card: typeof task, text: string, changed: () => void, callback: any) =>
       taskChatActions(project, structuredClone(card), text, changed, callback),
     maxAttachmentBytes: 64 * 1024 * 1024,
-    callCli: async (_project: string, args: string[], input: { actor?: string; text?: string; model?: string; effort?: string; replyTo?: number; revision?: number; reason?: string; unavailableAt?: number; retryAt?: number }) => {
+    callCli: async (_project: string, args: string[], input: {
+      actor?: string; text?: string; model?: string; effort?: string; replyTo?: number; revision?: number;
+      reason?: string; unavailableAt?: number; retryAt?: number; attachmentSources?: { name: string }[]; file?: string;
+    }) => {
       if (args[0] === "list") return { ok: true, data: subscriptions.get(_project).board };
       if (args[0] === "review") return { ok: true, data: { revision: task.revision, targetHead: null, settings: { reviewMode: "human" } } };
       if (args[0] === "request-changes") {
@@ -135,7 +143,12 @@ function fixture(options: { upload?: boolean; writeFailure?: boolean; attachment
         task.revision++;
         task.discussionReturn = task.revision;
       }
-      if (args[0] === "attachment") return { ok: false, error: { code: "ATTACHMENT_MISSING" } };
+      if (args[0] === "attachment") {
+        if (!options.attachmentFailure && task.attachments.some(item => item.file === input.file)) {
+          return { ok: true };
+        }
+        return { ok: false, error: { code: "ATTACHMENT_MISSING" } };
+      }
       if (args[0] === "chat" && input.unavailableAt !== undefined) {
         task.unavailableChat = input.unavailableAt;
         return { ok: true, data: task };
@@ -155,9 +168,14 @@ function fixture(options: { upload?: boolean; writeFailure?: boolean; attachment
         await options.beforeMessageWrite?.(input.text);
         writes.push(input);
         if (options.controlled) {
+          const files = Array.from(input.attachmentSources ?? [], ({ name }) => {
+            const file = `upload-${task.attachments.length}`;
+            task.attachments.push({ file, name, bytes: 1, sha256: "0".repeat(64) });
+            return file;
+          });
           task.revision++;
           task.history.push({ at: new Date().toISOString(), actor: input.actor === "agent" ? "agent" : "user",
-            action: "chat", text: input.text, chat: { model: "test", effort: "low" } });
+            action: "chat", text: input.text, chat: { model: "test", effort: "low", files } });
         }
       }
       if (args[0] === "return-to-draft") {
@@ -177,8 +195,9 @@ function fixture(options: { upload?: boolean; writeFailure?: boolean; attachment
       action = args[6] as typeof action;
       publish = args[13] as typeof publish;
       (args[10] as Function)({
-        steer: async (prompt: string) => {
+        steer: async (prompt: string, images: string[]) => {
           if (options.steerFailure) throw options.steerFailure;
+          deliveredImages.push([...images]);
           delivered.push(JSON.parse(prompt).latestUserMessage.text);
         },
         interrupt: async () => {
@@ -221,7 +240,7 @@ function fixture(options: { upload?: boolean; writeFailure?: boolean; attachment
     { ...request, ...(retry ? { retryAt: task.history.length - 1 } : {}) }, () => {});
   const active = (index = 0): string[] => Array.from(runtime.frame(windows[index].state).replyingTasks);
   return { task, runtime, sharedRuns, savedRuns, windows, run, active, request, response, delivered, writes, slots, claimedWriters, removed, scheduled, corrections,
-    created, action: (args: unknown, name = "task_request_changes") => action(name, args),
+    created, deliveredImages, action: (args: unknown, name = "task_request_changes") => action(name, args),
     publish: (items: RunActivity[]) => publish(items), started: started.promise, launches, subscriptions };
 }
 
@@ -499,21 +518,34 @@ test("a delivery rejection keeps the saved user message and does not start anoth
 test("a confirmed steering refusal releases only that upload before the active reply ends", async () => {
   for (const deliveryError of [new CodexRpcRejection("Refused"), new Error("Connection lost"), undefined]) {
     const f = fixture({ controlled: true, steerFailure: deliveryError, upload: true });
-    const pending = f.runtime.sendChat("project-a", f.task.id, { ...f.request, files: [] }, () => {});
+    const pending = f.runtime.sendChat("project-a", f.task.id, { ...f.request, text: "Original" }, () => {});
+    const refused = deliveryError instanceof CodexRpcRejection;
     try {
       await f.started;
       const reply = await f.run();
       assert.equal(reply.saved, true);
-      if (deliveryError) assert.equal(reply.result.error.code, "CHAT_FAILED");
-      else assert.equal(reply.result.ok, true);
-      assert.deepEqual(f.created, ["scratch/chat"]);
+      if (deliveryError) {
+        assert.equal(reply.result.error.code, "CHAT_FAILED");
+        assert.deepEqual(f.delivered, []);
+      } else {
+        assert.equal(reply.result.ok, true);
+        assert.deepEqual(f.delivered, ["Discuss"]);
+        assert.deepEqual(f.deliveredImages, [[join("scratch/chat-1", "attachment-1.png")]]);
+      }
+      assert.deepEqual(f.created, ["scratch/chat", "scratch/chat-1"]);
       assert.deepEqual(f.active(), ["T-0001"]);
-      assert.deepEqual(f.removed, deliveryError instanceof CodexRpcRejection ? ["scratch/chat"] : []);
+      assert.deepEqual(f.removed, refused ? ["scratch/chat-1"] : []);
     } finally {
       f.response.resolve({ text: "Original reply" });
       await pending;
     }
-    assert.deepEqual(f.removed, ["scratch/chat"]);
+    const message = f.task.history.findLast(event => event.actor === "user");
+    assert.equal(message?.text, "Discuss");
+    assert.deepEqual(message?.chat?.files, ["upload-1"]);
+    assert.deepEqual(f.removed.slice().sort(), f.created);
+    assert.equal(f.runtime.activeAgents.size, 0);
+    assert.equal(f.runtime.chatRuns.size, 0);
+    assert.equal(f.runtime.projectOperations.size, 0);
   }
 });
 

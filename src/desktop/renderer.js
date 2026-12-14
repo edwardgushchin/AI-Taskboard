@@ -2545,6 +2545,7 @@ function draftComposer() {
   bar.append(views, resize, pin);
   let currentGoal;
   let goalScope;
+  let goalConflict;
   let goalLogAvailable = false;
   let goalAvailabilityRevision = 0;
   let goalRunning = false;
@@ -2566,6 +2567,9 @@ function draftComposer() {
   goalHeading.append(icon("target"), goalStatus, goalTitle);
   goalSummary.append(goalHeading);
   const goalBody = element("div", undefined, "board-goal-body");
+  const goalConflictNotice = element("div", undefined, "board-goal-error board-goal-conflict");
+  goalConflictNotice.setAttribute("role", "alert");
+  goalConflictNotice.hidden = true;
   const goalText = element("textarea");
   goalText.rows = 2;
   const goalError = element("div", undefined, "board-goal-error");
@@ -2598,7 +2602,7 @@ function draftComposer() {
   }, "quiet");
   const clearGoal = button("", () => changeGoal("clear"), "quiet danger");
   goalActions.append(saveGoal, pauseGoal, resumeGoal, clearGoal);
-  goalBody.append(goalText, goalActions, goalPending, goalError);
+  goalBody.append(goalConflictNotice, goalText, goalActions, goalPending, goalError);
   goalPanel.append(goalSummary, goalBody);
   const goalLabels = {
     active: ["ui.active_goal_4b86aa5f"], paused: ["ui.goal_paused_9030eeb9"],
@@ -2634,10 +2638,11 @@ function draftComposer() {
     const wasEditing = currentGoal && goalText.value !== currentGoal.objective;
     if (!wasEditing || !goal) goalText.value = goal?.objective ?? "";
     currentGoal = goal;
-    goalPanel.hidden = !goal;
-    if (!goal) goalPanel.open = false;
+    goalPanel.hidden = !goal && !goalConflict;
+    if (!goal && !goalConflict) goalPanel.open = false;
     goalTitle.textContent = goal?.objective ?? "";
     goalTitle.title = goalTitle.textContent;
+    goalText.hidden = goalActions.hidden = !goal;
     syncGoal();
   };
   editor.updateGoal = (goal, running, resuming, metadata = {}) => {
@@ -2652,13 +2657,24 @@ function draftComposer() {
     if (metadata.goalDeferred !== undefined) goalDeferred = metadata.goalDeferred;
     else if (running || (goal !== undefined && goal?.status !== "active")) goalDeferred = false;
     if (metadata.goalRecoveryWaiting !== undefined) goalRecoveryWaiting = metadata.goalRecoveryWaiting;
+    if (metadata.goalConflict !== undefined) {
+      goalConflict = metadata.goalConflict;
+      goalConflictNotice.hidden = !goalConflict;
+      goalConflictNotice.textContent = goalConflict
+        ? t("ui.independent_goal_conflict", { objective: goalConflict.objective }) : "";
+      goalPanel.hidden = !currentGoal && !goalConflict;
+      if (goalConflict) goalPanel.open = true;
+    }
     if (resuming === true) goalError.textContent = "";
     if (metadata.goalResumeError) goalError.textContent = metadata.goalResumeError;
     if (metadata.goalLogAvailable !== undefined) {
       goalAvailabilityRevision++;
       goalLogAvailable = metadata.goalLogAvailable;
     }
-    if (metadata.goalId !== undefined) goalScope = metadata.goalId;
+    if (metadata.goalId !== undefined) {
+      goalScope = metadata.goalId;
+      goalPanel.dataset.goalId = goalScope;
+    }
     if (goal !== undefined) showGoal(goal);
     else syncGoal();
     syncViews();
@@ -2686,6 +2702,7 @@ function draftComposer() {
     }
   }
   const log = element("div", undefined, "board-chat-log");
+  const messageWidths = userMessageWidths(log);
   const savedQuestion = element("section", undefined, "chat-entry chat-coordination board-notification-question");
   savedQuestion.hidden = true;
   savedQuestion.tabIndex = -1;
@@ -3499,6 +3516,7 @@ function draftComposer() {
       const message = actor === "agent" ? chatText(text, { agent: true }) : element("p", text, "chat-text");
       if (actor !== "agent") showHexColors(message, true);
       entry.append(message);
+      if (actor === "user") messageWidths.observe(message);
     }
     appendChatTime(entry, at);
     if (insert) log.append(entry);
@@ -3686,6 +3704,7 @@ function draftComposer() {
     clearTimeout(workStatusTimer);
     cancelAnimationFrame(readFrame);
     readObserver.disconnect();
+    messageWidths.disconnect();
     dialogueViewport.dispose();
     workViewport.dispose();
     editor.closeQuestion();
@@ -3712,6 +3731,12 @@ function draftComposer() {
     for (const { node, height } of measured) deferHistoryRunLayout(node, height);
   }
 
+  function completedDialogueItems(items) {
+    // Stop showing activity without inventing a successful tool or image result.
+    return items.map(item => item.status === "inProgress" && item.type !== "agentMessage"
+      ? { ...item, status: undefined } : item);
+  }
+
   function* renderHistoryTurns(turns, page, delivered, messages, reuseHeights, deferLayout = false) {
     const liveIds = new Set(active?.items?.map(item => item.id));
     let markdownCache = historyMarkup.get(turns);
@@ -3721,13 +3746,15 @@ function draftComposer() {
       historyMarkup.set(turns, markdownCache);
     }
     for (const turn of turns) {
+      const finished = turn.outcome?.status === "completed";
       for (const { text, files, clientId, at } of turn.messages) {
-        if (clientId && (active?.id === clientId || liveIds.has(clientId))) continue;
+        if (!finished && clientId && (active?.id === clientId || liveIds.has(clientId))) continue;
         page.append(chatMessage("user", text, files, false, false, clientId, at));
         if (clientId) delivered.add(clientId);
       }
       const container = element("div", undefined, "chat-run");
-      renderRunActivity(container, turn.items.filter(item => !liveIds.has(item.id)), true, turn.durationMs, undefined,
+      const items = finished ? completedDialogueItems(turn.items) : turn.items.filter(item => !liveIds.has(item.id));
+      renderRunActivity(container, items, true, turn.durationMs, undefined,
         { dialogue: true, seenMessages: messages, markdownCache, managerIncomplete: Boolean(turn.recovery) });
       const recovering = turn.outcome?.status === "recovering" &&
         (active || managerBusy || queued.some(job => job.recovery === turn.recovery && job.retryAt));
@@ -3918,8 +3945,10 @@ function draftComposer() {
               if (!previousReplies.has(reply.dataset.messageId)) reply.setAttribute("data-enter", "");
             }
             log.replaceChildren(olderHistory, greeting, next.page);
-            if (active?.entry) log.append(active.entry);
-            if (active) log.append(active.container, active.thinking);
+            if (active && !useCompletedHistory(active)) {
+              if (active.entry) log.append(active.entry);
+              log.append(active.container, active.thinking);
+            }
             updateOlderHistory();
             greeting.hidden = log.childElementCount > 2;
             updateUnreadMessages();
@@ -3976,6 +4005,7 @@ function draftComposer() {
       const { page } = renderHistoryPage(recentTurns, reuseHeights);
       recentNodes = [...page.children];
       greeting.after(page);
+      if (active) useCompletedHistory(active);
       for (const turns of olderPages) {
         const { page } = renderHistoryPage(turns, reuseHeights);
         olderNodes.push(...page.children);
@@ -4102,8 +4132,25 @@ function draftComposer() {
   input.addEventListener("input", syncAction);
   for (const event of ["input", "select", "click", "compositionend"]) input.addEventListener(event, syncMentions);
   input.addEventListener("blur", closeMentions);
+  function useCompletedHistory(turn) {
+    // History and live snapshots can arrive in either order. Keep the saved
+    // block in place even when a newer request is already visible below it.
+    if (turn.saved) return true;
+    const saved = recentTurns?.findLast(candidate => candidate.outcome?.status === "completed" &&
+      (candidate.runId === turn.id || turn.recovery?.endsWith("-" + candidate.runId + ".json") ||
+        candidate.messages.some(message => message.clientId === turn.id) ||
+        candidate.items.some(item => item.phase === "final_answer" && item.id === turn.id)));
+    if (!saved) return false;
+    turn.entry?.remove();
+    turn.container.remove();
+    turn.thinking.remove();
+    turn.saved = true;
+    return true;
+  }
+
   const renderTurn = (turn, items, completed, managerIncomplete = false) => {
     turn.items = items;
+    if (turn.saved) return;
     const timeline = turn.deliveries.size ? [...items] : items;
     // A delivery can replace the local bubble, but must follow activity already shown at send time.
     for (const [id, delivery] of turn.deliveries) {
@@ -4121,9 +4168,13 @@ function draftComposer() {
       }
     }
     turn.lastItem = timeline.at(-1)?.id;
-    renderActivity(turn.container, completed ? timeline :
-      timeline.filter(item => item.type !== "reasoning" || item.status !== "inProgress"), completed,
-      { dialogue: true, seenMessages, managerIncomplete });
+    let visible = timeline;
+    if (!completed) {
+      visible = timeline.filter(item => item.type !== "reasoning" || item.status !== "inProgress");
+    } else if (!managerIncomplete) {
+      visible = completedDialogueItems(timeline);
+    }
+    renderActivity(turn.container, visible, completed, { dialogue: true, seenMessages, managerIncomplete });
   };
   function runningLabel(running) {
     let status = thinkingLabel();
@@ -4489,13 +4540,13 @@ function draftComposer() {
       sendNext();
     }
   }
-  function beginTurn(id, entry, shared = false) {
+  function beginTurn(id, entry, shared = false, recovery) {
     const container = element("div", undefined, "chat-run");
     const thinking = element("div", undefined, "chat-thinking");
     const label = element("span");
     label.append(element("span", thinkingLabel(), "chat-thinking-text"));
     thinking.append(label);
-    const turn = { id, entry, container, thinking, shared, deliveries: new Map(), items: [] };
+    const turn = { id, entry, container, thinking, shared, recovery, deliveries: new Map(), items: [] };
     active = turn;
     syncGoal();
     busy(true);
@@ -4503,6 +4554,7 @@ function draftComposer() {
     thinking.setAttribute("role", "status");
     thinking.setAttribute("data-enter", "");
     dialogueViewport.update(() => {
+      if (useCompletedHistory(turn)) return;
       if (entry) log.append(entry);
       greeting.hidden = true;
       log.append(container, thinking);
@@ -4668,7 +4720,7 @@ function draftComposer() {
         next.row.remove();
         const entry = next.recovery || next.historyPending ? undefined :
           next.entry ?? chatMessage("user", request, next.messageFiles, true, false, next.id);
-        turn = beginTurn(next.id, entry);
+        turn = beginTurn(next.id, entry, false, next.recovery);
       }
       return turn;
     };
@@ -4711,7 +4763,9 @@ function draftComposer() {
       dialogueViewport.update(() => {
         renderTurn(turn, items, true, Boolean(error));
         updateUnreadMessages();
-        if (answer && !container.querySelector(".chat-run-final")) chatMessage("agent", answer, [], true, true, undefined, items.findLast(item => item.type === "agentMessage")?.at);
+        if (answer && !turn.saved && !container.querySelector(".chat-run-final")) {
+          chatMessage("agent", answer, [], true, true, undefined, items.findLast(item => item.type === "agentMessage")?.at);
+        }
         if (error) chatMessage("agent", error, [], true);
       });
       readVisibleMessages();
