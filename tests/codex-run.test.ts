@@ -439,6 +439,103 @@ test("Windows executor temp retries locked files during the same application ses
   timer.mock.restore();
 });
 
+async function lockExecutorFile(locked: string, ready: string) {
+  const locker = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `
+    $file = [IO.File]::Open($env:TASKBOARD_LOCK_PATH, 'Open', 'Read', 'None')
+    try {
+      [IO.File]::WriteAllText($env:TASKBOARD_LOCK_READY, 'locked')
+      [void][Console]::ReadLine()
+    } finally {
+      $file.Dispose()
+    }
+  `], { windowsHide: true, env: { ...process.env, TASKBOARD_LOCK_PATH: locked, TASKBOARD_LOCK_READY: ready } });
+  const lockExit = once(locker, "close");
+  async function unlock() {
+    locker.stdin.end("\n");
+    assert.equal((await lockExit)[0], 0);
+  }
+  try {
+    await waitForFixture(() => existsSync(ready));
+    return unlock;
+  } catch (error) {
+    await unlock();
+    throw error;
+  }
+}
+
+test("Windows executor temp startup retries an exclusive lock until release", {
+  skip: process.platform !== "win32", timeout: 90_000,
+}, async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "taskboard-startup-lock-")));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5 }));
+  const roots = executorTempRoots(join(root, "runs"), { LOCALAPPDATA: root });
+  for (const directory of roots) {
+    mkdirSync(directory);
+  }
+
+  const nativeTimeout = setTimeout;
+  const pending: { run: () => void; delay: number; timer: NodeJS.Timeout }[] = [];
+  t.after(() => {
+    for (const { timer } of pending) {
+      clearTimeout(timer);
+    }
+  });
+  t.mock.method(globalThis, "setTimeout", (run: () => void, ms: number) => {
+    const timer = nativeTimeout(run, ms);
+    if (ms >= 35_000) {
+      pending.push({ run, delay: ms, timer });
+    }
+    return timer;
+  });
+
+  for (const directory of roots) {
+    const temp = await createExecutorTemp(directory);
+    const child = await temp.start(process.execPath, ["-e", "process.exit(0)"], directory, process.env);
+    child.stdout.resume();
+    child.stderr.resume();
+    assert.equal((await once(child, "close"))[0], 0);
+
+    const locked = join(temp.path, "locked.txt");
+    writeFileSync(locked, "pending removal");
+    const report = join(directory, "inventory.json");
+    const inventory = () => JSON.parse(readFileSync(report, "utf8"));
+    const unlock = await lockExecutorFile(locked, join(directory, "ready"));
+    let retry: (() => void) | undefined;
+    try {
+      await recoverExecutorTempsOnStartup(report, roots);
+      const late = join(directory, "ai-taskboard-executor-temp-ABC123");
+      mkdirSync(late);
+      const delays = [35_000, 70_000, 140_000, 280_000, 300_000, 300_000];
+      for (const [index, expected] of delays.entries()) {
+        await waitForFixture(() => pending.length > 0, () => "missing retry at " + expected);
+        assert.equal(pending.length, 1);
+        const next = pending[0];
+        assert.equal(next.timer.hasRef(), false);
+        clearTimeout(next.timer);
+        pending.shift();
+        assert.equal(next.delay, expected);
+        assert.deepEqual(inventory().retry, [temp.path]);
+        assert.deepEqual(inventory().inventory, [], "retry must not rediscover late directories");
+        assert.ok(existsSync(locked));
+        assert.ok(existsSync(temp.path + ".owner"));
+        retry = next.run;
+        if (index < delays.length - 1) {
+          retry();
+        }
+      }
+    } finally {
+      await unlock();
+    }
+    assert.ok(retry);
+    retry();
+    await waitForFixture(() => inventory().removed.includes(temp.path));
+    assert.deepEqual(inventory().retry, []);
+    assert.deepEqual(readdirSync(directory).sort(), ["ai-taskboard-executor-temp-ABC123", "inventory.json", "ready"]);
+    assert.equal(pending.length, 0);
+    rmSync(join(directory, "ai-taskboard-executor-temp-ABC123"), { recursive: true });
+  }
+});
+
 test("Windows executor temp recovery waits for the job, preserves ownership boundaries and retries deletion", {
   skip: process.platform !== "win32",
   timeout: 180_000,
@@ -674,20 +771,9 @@ test("Windows executor temp recovery waits for the job, preserves ownership boun
     mkdirSync(nested, { recursive: true });
     const locked = join(nested, "app.asar");
     writeFileSync(locked, fixture);
-    const ready = join(current, "lock-ready");
-    const locker = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `
-      $file = [IO.File]::Open($env:TASKBOARD_LOCK_PATH, 'Open', 'Read', 'None')
-      try {
-        [IO.File]::WriteAllText($env:TASKBOARD_LOCK_READY, 'locked')
-        [void][Console]::ReadLine()
-      } finally {
-        $file.Dispose()
-      }
-    `], { windowsHide: true, env: { ...process.env, TASKBOARD_LOCK_PATH: locked, TASKBOARD_LOCK_READY: ready } });
-    const lockExit = once(locker, "close");
+    const unlock = await lockExecutorFile(locked, join(current, "lock-ready"));
     let blockedRecovery: ReturnType<typeof recoverExecutorTemps> | undefined;
     try {
-      await waitForFixture(() => existsSync(ready));
       const messages: unknown[][] = [];
       const warn = t.mock.method(console, "warn", (...args: unknown[]) => { messages.push(args); });
       try {
@@ -706,8 +792,7 @@ test("Windows executor temp recovery waits for the job, preserves ownership boun
       assert.equal(hash(readFileSync(join(target, "control"))), hash(privateData));
       assert.ok(recoveredReceipt(crashed.folder));
     } finally {
-      locker.stdin.end("\n");
-      assert.equal((await lockExit)[0], 0);
+      await unlock();
       await blockedRecovery;
     }
 
