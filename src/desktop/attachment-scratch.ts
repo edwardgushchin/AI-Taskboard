@@ -13,6 +13,10 @@ async function identity(directory: string) {
   if (stat.isDirectory()) return [stat.dev, stat.ino, stat.birthtimeNs].join("/");
 }
 
+function pendingMarker(directory: string, id: string) {
+  return join(directory, ".registering-" + id.replaceAll("/", "-"));
+}
+
 export async function createAttachmentScratch(profile: string, kind: "chat" | "orchestrator", root = tmpdir()) {
   const parent = await realpath(root);
   await mkdir(records(profile), { recursive: true, mode: 0o700 });
@@ -21,21 +25,30 @@ export async function createAttachmentScratch(profile: string, kind: "chat" | "o
   const receipt = join(records(profile), name);
   const file = await open(receipt, "wx", 0o600);
   let created = false;
+  let id: string | undefined;
+  let marked = false;
   try {
     try {
       // The newline commits the parent before mkdir. Only a complete JSON object authorizes recursive cleanup.
       await file.writeFile('{"parent":' + JSON.stringify(parent) + '\n');
       await mkdir(directory, { mode: 0o700 });
       created = true;
-      const id = await identity(directory);
+      id = await identity(directory);
       if (!id) throw new Error("Could not identify the temporary attachment directory.");
+      // Bind the in-progress write to this directory even if the JSON is truncated.
+      await mkdir(pendingMarker(directory, id), { mode: 0o700 });
+      marked = true;
       await file.writeFile("," + JSON.stringify({ id, pid: process.pid }).slice(1));
     } finally {
       await file.close();
     }
+    await rmdir(pendingMarker(directory, id));
     return directory;
   } catch (error) {
-    if (created) await rmdir(directory);
+    if (created && (!id || await identity(directory) === id)) {
+      if (marked && id) await rmdir(pendingMarker(directory, id));
+      await rmdir(directory);
+    }
     await unlink(receipt);
     throw error;
   }
@@ -65,7 +78,12 @@ async function removeRegistered(profile: string, name: string, requestedDirector
         const { parent } = JSON.parse(data.slice(0, end) + "}");
         if (typeof parent !== "string" || !isAbsolute(parent) || await realpath(parent) !== parent) return;
         try {
-          await rmdir(join(parent, name));
+          const directory = join(parent, name);
+          const current = await identity(directory);
+          if (!current || current.split("/")[1] === "0") return;
+          // A replacement cannot prove ownership with the old marker.
+          await rmdir(pendingMarker(directory, current));
+          if (await identity(directory) === current) await rmdir(directory);
         } catch (error) {
           if (!missing(error)) throw error;
         }

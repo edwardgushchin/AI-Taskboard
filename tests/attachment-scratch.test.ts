@@ -138,3 +138,29 @@ test("an incomplete receipt cannot authorize recursive deletion", async t => {
   await recoverAttachmentScratch(profile);
   assert.equal(await readFile(file, "utf8"), "keep");
 });
+
+for (const copyMarker of [false, true]) {
+  const scenario = copyMarker ? "a replacement with a copied marker" : "an empty replacement directory";
+  test("an incomplete receipt preserves " + scenario, async t => {
+    const { profile, root } = await fixture(t);
+    const owner = await interruptedChild(profile, root, "identity");
+    await owner.kill();
+    assert.equal(owner.ready, "identity");
+    const registry = join(profile, "attachment-scratch");
+    const [name] = await readdir(registry);
+    const path = join(root, name);
+    const original = join(root, "original");
+    await rename(path, original);
+    await mkdir(path);
+    const [marker] = await readdir(original);
+    if (copyMarker) {
+      await mkdir(join(path, marker));
+    }
+    const replacement = await stat(path, { bigint: true });
+    await recoverInTemp(profile, root);
+    assert.equal((await stat(path, { bigint: true })).ino, replacement.ino);
+    assert.deepEqual(await readdir(path), copyMarker ? [marker] : []);
+    assert.deepEqual(await readdir(original), [marker]);
+    assert.deepEqual(await readdir(registry), []);
+  });
+}
