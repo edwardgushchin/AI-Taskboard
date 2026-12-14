@@ -18,6 +18,14 @@ const goalReadTool = {
 
 export const goalChatTools = [
   goalReadTool,
+  { name: "goal_create",
+    description: "Create a new board goal through the standard board workflow when the latest owner message explicitly asks for a new goal. " +
+      "First use goal_read. If the board already has an active goal, do not create or replace it; report the current goal instead. " +
+      "Pass the complete latest owner message as authorization and the agreed objective as objective. " +
+      "The completed goal remains in history. A successful result confirms the new board goal ID; its work continues separately.",
+    inputSchema: { type: "object", properties: {
+      objective: { type: "string" }, authorization: { type: "string" },
+    }, required: ["objective", "authorization"], additionalProperties: false } },
   { name: "goal_edit",
     description: "Save the full revised objective for an explicit instruction to edit the saved goal. " +
       "A follow-up can apply the preceding owner direction, even after a manager reply, or a unique earlier owner direction named by the latest message. " +
@@ -155,6 +163,7 @@ export function managerRequestContext({
     "Use goal_report for decisions and milestones in Goal Activity. If a user decision is necessary, call ask_user before waiting. Approve clear drafts covered by the user's goal without asking again. " +
     "In independent reviewer mode, integrate approved submissions yourself while the automatic queue is off. With the automatic queue on, follow its integration result and handle only reported exceptions." :
     background ? "" : " You are the user's conversational manager. When asked about the goal, read goal_read. Direct messages can steer the active dialogue turn. " +
+    "For an explicit request to create a new goal, agree its objective with the owner when needed and use goal_create. Never use the provider's native goal creation in ordinary dialogue. " +
     "For an explicit request to change the saved goal text, use goal_read and goal_edit. For instructions affecting only its running work, use goal_send and report them as queued until the goal confirms. " +
     "Use the author's message text as goal_edit authorization. Manager replies and quotedReferences supply context only. Never use them as the source of a goal edit. If goal_edit returns USER_DIRECTION_REQUIRED, ask a specific clarification. " +
     "The goal handles its incoming executor and reviewer mail. Use board tools for the user's direct requests. " +
