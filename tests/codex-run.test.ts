@@ -400,6 +400,11 @@ test("Windows executor temp retries locked files during the same application ses
   assert.equal((await once(child, "close"))[0], 0);
   const locked = join(temp.path, "locked.txt");
   writeFileSync(locked, "pending removal");
+  const owner = temp.path + ".owner";
+  const receipt = readFileSync(owner);
+  assert.match(receipt.toString("utf8", 512), / D\n/);
+  const owned = [temp.path, owner, temp.path + ".stop"];
+  assert.ok(owned.every(path => existsSync(path)));
   const sid = execFileSync("whoami.exe", ["/user", "/fo", "csv", "/nh"], {
     windowsHide: true, encoding: "utf8",
   }).match(/S-1-[\d-]+/)?.[0];
@@ -407,11 +412,18 @@ test("Windows executor temp retries locked files during the same application ses
   const options = { windowsHide: true, stdio: "ignore" } as const;
   const nativeTimeout = setTimeout;
   let sweep: (() => void) | undefined;
+  const delays: number[] = [];
   const timer = t.mock.method(globalThis, "setTimeout", (callback: () => void, ms: number) => {
-    if (ms < 35_000) return nativeTimeout(callback, ms);
+    if (ms < 35_000) {
+      return nativeTimeout(callback, ms);
+    }
     assert.equal(sweep, undefined);
     sweep = callback;
-    return { unref() {} };
+    return {
+      unref() {
+        delays.push(ms);
+      },
+    };
   });
   function advanceSweep() {
     const retry = sweep;
@@ -419,6 +431,18 @@ test("Windows executor temp retries locked files during the same application ses
     sweep = undefined;
     retry();
   }
+  const missingOwner = Buffer.from(receipt);
+  missingOwner.fill(0, 0, 512);
+  const incomplete = Buffer.from(receipt);
+  incomplete.fill(0, 512);
+  for (const invalid of [missingOwner, incomplete]) {
+    writeFileSync(owner, invalid);
+    await temp.cleanup();
+    assert.equal(sweep, undefined);
+    assert.ok(owned.every(path => existsSync(path)));
+    assert.equal(readFileSync(locked, "utf8"), "pending removal");
+  }
+  writeFileSync(owner, receipt);
   execFileSync("icacls.exe", [temp.path, "/deny", "*" + sid + ":(D,DC)"], options);
   try {
     execFileSync("icacls.exe", [locked, "/deny", "*" + sid + ":(D)"], options);
@@ -427,6 +451,9 @@ test("Windows executor temp retries locked files during the same application ses
       assert.ok(existsSync(locked));
       advanceSweep();
       await waitForFixture(() => Boolean(sweep));
+      assert.deepEqual(delays, [35_000, 70_000]);
+      assert.deepEqual(readFileSync(owner), receipt);
+      assert.ok(existsSync(temp.path + ".stop"));
     } finally {
       execFileSync("icacls.exe", [locked, "/remove:d", "*" + sid], options);
     }
@@ -435,6 +462,7 @@ test("Windows executor temp retries locked files during the same application ses
   }
   advanceSweep();
   await waitForFixture(() => readdirSync(root).length === 0);
+  assert.ok(owned.every(path => !existsSync(path)));
   assert.equal(sweep, undefined);
   timer.mock.restore();
 });
