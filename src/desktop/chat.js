@@ -77,7 +77,8 @@ function appendChatTime(entry, at) {
 
 const chatDrafts = new Map();
 function matchesTaskChatDraft(draft, message) {
-  return message.text === quoteMessage(draft.text, draft.quotes ?? []) &&
+  return message.ownerQuestionSequence === draft.ownerQuestionSequence &&
+    message.text === quoteMessage(draft.text, draft.quotes ?? []) &&
     message.files.length === draft.files.length &&
     message.files.every((file, index) => file === draft.files[index]);
 }
@@ -89,6 +90,7 @@ function confirmTaskChatMessage(draft, message) {
     draft.pending = "replying";
   }
   if (draft.waitingForSave === message) {
+    if (draft.ownerQuestionSequence === message.ownerQuestionSequence) delete draft.ownerQuestionSequence;
     if (draft.text === message.draftText) draft.text = "";
     draft.files = draft.files.filter(file => !message.files.includes(file));
     const quotes = draft.quotes ?? [];
@@ -1741,7 +1743,7 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
         (audience === undefined && repeatsLegacyManagerQuestion(event.text, managerQuestions)));
     }
     const conversation = ["chat", "comment", "questions"].includes(event.action) || returned || ownerQuestion;
-    if (event.expertMessage && !ownerQuestion) continue;
+    if (event.expertMessage && !ownerQuestion && event.action !== "chat") continue;
 
     if (stages && event.action === "run-log" && event.run?.length) savedStageItems.set(index, event.run);
     const eventKey = historyKey(index);
@@ -2268,6 +2270,25 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
     controls.append(draftReviewButton(false));
   }
   controls.append(send);
+  const canAnswer = openOwnerQuestions.size && ["in_progress", "review"].includes(task.status);
+  if (!canAnswer || !openOwnerQuestions.has(draft.ownerQuestionSequence)) {
+    delete draft.ownerQuestionSequence;
+  }
+  if (canAnswer) {
+    const target = element("select", undefined, "owner-question-select");
+    target.setAttribute("aria-label", t("task_question.needs_answer"));
+    target.style.maxWidth = "100%";
+    target.add(new Option(t("ui.dialogue_e154ab04"), ""));
+    for (const sequence of openOwnerQuestions) {
+      const question = task.history[sequence - 1];
+      target.add(new Option(t("ui.internal_reply", { sequence }) + " · " + question.text, String(sequence)));
+    }
+    target.value = String(draft.ownerQuestionSequence ?? "");
+    target.addEventListener("change", () => {
+      draft.ownerQuestionSequence = [...openOwnerQuestions].find(sequence => String(sequence) === target.value);
+    });
+    composer.append(target);
+  }
   composer.append(quoteDraft.root, pendingFiles, input, fileInput, controls, feedback);
   if (agentDraft && (discussionPhase === "failed" || discussionPhase === "recovering")) {
     const phase = discussionPhase;
@@ -2461,6 +2482,7 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
         id: crypto.randomUUID(),
         text,
         draftText: draft.text,
+        ownerQuestionSequence: draft.ownerQuestionSequence,
         files: [...draft.files],
         quotes: [...quotes],
         attachmentNames: draft.files.map(file => file.name),
@@ -2487,7 +2509,7 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
       if (frame.project !== project) throw new Error(t("task_chat.project_changed"));
       const { saved, result, waitForLimit } = await api.chatSend(task.id, {
         model, effort, text: retrying ? "" : message.text, files,
-        ...(retrying ? { retryAt, replaceSettings } : { requestId: message.id }),
+        ...(retrying ? { retryAt, replaceSettings } : { requestId: message.id, ownerQuestionSequence: message.ownerQuestionSequence }),
       });
       if (saved && message) confirmTaskChatMessage(draft, message);
       if (!result.ok) {

@@ -348,6 +348,7 @@ type TaskLink = Pick<Task, "id" | "title" | "status" | "revision">;
 export type BoardChange = TaskLink & { action: string; reason?: string };
 type ReviewChanges = { paths: string[]; total: number };
 type TaskReview = { revision: number; targetHead: string | null; stale: boolean; criteria: string[]; title: string; description: string;
+  questionAudience?: "owner" | "manager";
   reviewNoted?: boolean;
   reviewStagePause?: { targetHead: string | null; missingStages: { key: string; title: string }[] };
   result?: Task["result"];
@@ -886,7 +887,7 @@ export function boardActions(project: string, attachments: { path: string; name:
         const runReview = typeof reviewRunner === "function" ? reviewRunner : reviewRunner?.run;
         const resumeStagePause = typeof reviewRunner === "object" && reviewRunner.resumeStagePause;
         if (reviewerRunning || !runReview || !usesIndependentReviewer(data.reviewMode) || data.stale ||
-            data.expertPlanPending || data.reviewSkillActionIssue ||
+            data.questionAudience === "owner" || data.expertPlanPending || data.reviewSkillActionIssue ||
             data.reviewNoted || (data.reviewStagePause && !resumeStagePause) ||
             data.reviewerApproval?.targetHead === targetHead) {
           const current = { ...data, targetChangesSinceApproval: data.reviewerApproval ? targetChangesSinceReview : undefined,

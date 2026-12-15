@@ -6,11 +6,11 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import { addChatMessage, readTask } from "../src/cli/archive.ts";
-import { sendTeamMessage, teamInbox } from "../src/cli/expert-team.ts";
+import { reviewDecisionSequence, sendTeamMessage, teamInbox } from "../src/cli/expert-team.ts";
 import { TaskboardError } from "../src/cli/model.ts";
 import { BoardStore, initializeBoard, validateCard } from "../src/cli/storage.ts";
 import { acknowledgeTaskMessages, draftDependencyDecision, draftDependencyRequest, draftDependencySubject, managerInbox,
-  sendTaskMessage, taskQuestionAudience, taskQuestionState } from "../src/cli/task-messages.ts";
+  currentReviewApproval, sendTaskMessage, taskQuestionAudience, taskQuestionState } from "../src/cli/task-messages.ts";
 import { changeTask, createTask } from "../src/cli/tasks.ts";
 import { boardAgentInstructions } from "../src/desktop/board-agent-hooks.ts";
 
@@ -612,6 +612,81 @@ test("manager relay saves the owner chat source and closes only the quoted quest
   assert.deepEqual(sendTeamMessage(store, id, "manager", { ...relay, ownerAnswerSequence }), sent);
   sendTeamMessage(store, id, "owner", { to: "reviewer", replyTo: other.sequence, text: "Keep the draft." });
   assert.deepEqual(taskQuestionState(read()), { openOwnerQuestionSequences: [] });
+});
+
+test("owner reply in the dialogue reaches only the selected sender once", t => {
+  const root = mkdtempSync(join(tmpdir(), "task-owner-selection-"));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const location = { root, directory: join(root, ".tasks"), repository: null };
+  const store = initializeBoard(location, store => store);
+  const id = "T-0001";
+  store.create({ ...createTask(id, { actor: "user", title: "Report" }), status: "review" });
+  const read = () => readTask(new BoardStore(location), id);
+  const ask = { to: "owner", kind: "question", text: "Достаточно кода?" };
+  const first = sendTeamMessage(store, id, "reviewer", ask).sequence;
+  const second = sendTeamMessage(store, id, id, ask).sequence;
+  const input = {
+    text: "можно по коду", model: "fixture", effort: "low", ownerQuestionSequence: first,
+    requestId: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+  };
+  for (const invalid of [0, "2e0", "2x", 1.5, 999]) {
+    assert.throws(() => addChatMessage(store, read(), { ...input, ownerQuestionSequence: invalid }));
+  }
+  const saved = addChatMessage(store, read(), input);
+  const repeated = addChatMessage(store, read(), { ...input, ownerQuestionSequence: second });
+  assert.equal(repeated.history.length, saved.history.length);
+  assert.deepEqual(taskQuestionState(read()).openOwnerQuestionSequences, [second]);
+  const mail = teamInbox(new BoardStore(location), id, "reviewer", second).messages;
+  assert.equal(mail.length, 1);
+  assert.equal(mail[0].replyTo, first);
+  assert.equal(mail[0].text, input.text);
+  const relay = sendTeamMessage(store, id, "manager", {
+    kind: "decision", to: "reviewer", replyTo: first, ownerAnswerSequence: saved.history.length, text: input.text,
+  });
+  assert.equal(relay.sequence, saved.history.length);
+  assert.equal(read().history.length, saved.history.length);
+});
+
+test("legacy manager confirmation closes #79 without #103, a brief edit alone cannot bind an answer", () => {
+  const task = createTask("T-0001", { actor: "user", title: "Review" });
+  const at = task.createdAt;
+  const pad = (to: number) => {
+    while (task.history.length < to) {
+      task.history.push({ at, action: "comment", actor: "agent" });
+    }
+  };
+  const question = {
+    at, action: "coordination", actor: "reviewer", messageKind: "question",
+    expertMessage: { from: "reviewer", to: "owner" }, text: "Достаточно кода и проверок?",
+  } as const;
+  const answer = { at, action: "chat", actor: "user", text: "можно по коду", chat: { model: "fixture", effort: "low" } } as const;
+  pad(78);
+  task.history.push(question);
+  pad(81);
+  task.history.push(answer);
+  pad(83);
+  const decision = {
+    at, action: "coordination", actor: "manager", messageKind: "decision",
+    expertMessage: { from: "manager", to: "reviewer", replyTo: 79 },
+    text: "Владелец подтвердил через форму ответа AI Taskboard: достаточно кода и сохранённых проверок.",
+  } as const;
+  for (const status of ["in_progress", "review"] as const) {
+    const open = (history = task.history) => taskQuestionState({ ...task, status, history }).openOwnerQuestionSequences;
+    assert.deepEqual(open(), [79]);
+    assert.deepEqual(open([...task.history, { ...decision, text: "Владелец не подтвердил решение." }]), [79]);
+    assert.deepEqual(open([...task.history, { ...decision, messageKind: "update" }]), [79]);
+    assert.deepEqual(open([...task.history, decision]), []);
+  }
+  task.history.push(decision);
+  assert.equal(reviewDecisionSequence(task), 84);
+  pad(180);
+  task.history.push(question, answer, { at, action: "update", actor: "user", ownerBriefSource: 182, text: answer.text });
+  pad(236);
+  const reviewApproval = { revision: task.revision, targetHead: null, evidence: [] };
+  task.history.push({ at, action: "review-approve", actor: "reviewer", reviewApproval });
+  const review = { ...task, status: "review" as const };
+  assert.deepEqual(taskQuestionState(review).openOwnerQuestionSequences, [181]);
+  assert.equal(currentReviewApproval(review)?.reviewApproval, reviewApproval);
 });
 
 test("legacy owner relay requires an unambiguous quotation and a prior accepted chat source", t => {

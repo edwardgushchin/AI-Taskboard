@@ -11,7 +11,7 @@ import { hasDraftConfirmation, imageAttachmentPattern, invalidateDraftDiscussion
 import type { ArchiveLink, Attachment, BoardTag, Task } from "./model.ts";
 import { directory, exists, readBinary, removeFile, validateCard, writeAtomic, writeJson } from "./storage.ts";
 import type { BoardStore } from "./storage.ts";
-import { linkedDraftManagerReply, managerInbox, taskNoticeHistory } from "./task-messages.ts";
+import { linkedDraftManagerReply, taskQuestionState, managerInbox, taskNoticeHistory } from "./task-messages.ts";
 import { actorFor, parseRunEntries, withoutVerification } from "./tasks.ts";
 
 const maxCard = 16 * 1024 * 1024;
@@ -361,6 +361,16 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
     throw new TaskboardError("INVALID_INPUT", "Only an agent reply can supply an ISO timestamp from its first event.");
   }
   const message = text(input.text, "text");
+  const replyTo = input.ownerQuestionSequence === undefined
+    ? undefined : number(input.ownerQuestionSequence, "ownerQuestionSequence");
+  if (replyTo !== undefined) {
+    if (actor !== "user" || !message || !["in_progress", "review"].includes(task.status)) {
+      throw new TaskboardError("INVALID_INPUT", "Only the owner can answer a work or review question.");
+    }
+    if (!taskQuestionState(task).openOwnerQuestionSequences.includes(replyTo)) {
+      throw new TaskboardError("CHAT_CHANGED", "This question is no longer open.");
+    }
+  }
   const model = text(input.model, "model", true);
   const effort = text(input.effort, "effort", true);
   if (input.awaitingAnswer !== undefined && (actor !== "agent" || typeof input.awaitingAnswer !== "boolean")) {
@@ -496,6 +506,11 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
     }
     const updated = record(current, "chat", actor, task.status, message);
     const event = updated.history.at(-1)!;
+    if (replyTo !== undefined) {
+      // The chat entry is also the delivery. Keep request deduplication and the inbox atomic.
+      event.messageKind = "decision";
+      event.expertMessage = { from: "owner", to: task.history[replyTo - 1].expertMessage!.from, replyTo };
+    }
     if (draftReply && !staleDraftReply && task.awaitingOwnerAnswer && confirmsDraft && current.draftConfirmed) {
       event.ownerQuestionsResolved = true;
     }
