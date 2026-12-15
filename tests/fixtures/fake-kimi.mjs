@@ -43,6 +43,12 @@ async function finishPrompt(id, params) {
     return;
   }
   if (received.toolNames === undefined) await probeBoardTools(received.mcpServers?.[0]);
+  let text = "Готово: " + (received.toolNames?.join(",") ?? "no-tools");
+  if (scenario === "no-worklog" || scenario === "write-failure") {
+    const { submitWithWorklogFailure } = await import("./worklog-submission.mjs");
+    const { url, headers } = received.mcpServers[0];
+    text = await submitWithWorklogFailure(process.cwd(), url, headers, scenario);
+  }
   if (scenario === "worklog") {
     const server = received.mcpServers[0];
     const name = received.toolNames.find(tool => tool === "worklog_record");
@@ -70,7 +76,7 @@ async function finishPrompt(id, params) {
   send({ method: "session/update", params: { sessionId: params.sessionId,
     update: { sessionUpdate: "tool_call_update", toolCall: { id: "call-1", title: "npm test", kind: "command", status: "completed", content: "tests passed" } } } });
   send({ method: "session/update", params: { sessionId: params.sessionId,
-    update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Готово: " + (received.toolNames?.join(",") ?? "no-tools") } } } });
+    update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } });
   send({ id, result: { stopReason: "end_turn" } });
   if (dumpPath) {
     const { writeFileSync } = await import("node:fs");

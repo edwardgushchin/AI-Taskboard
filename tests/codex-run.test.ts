@@ -5,6 +5,8 @@ import { activeRunSummary } from "../src/desktop/active-runs.ts";
 import { BoardCodexUsage } from "../src/desktop/codex-daily-budget.ts";
 import { CodexTokenUsage } from "../src/desktop/codex-token-usage.ts";
 import assert from "node:assert/strict";
+import { startKimiRun } from "../src/desktop/kimi-run.ts";
+import { runLog } from "../src/desktop/run-activity.ts";
 import { callCli } from "../src/desktop/cli.ts";
 import childProcess, { execFileSync, spawn, type SpawnOptions } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -1919,6 +1921,14 @@ async function codexLaunchFixture(t: TestContext) {
     '    }',
     '    const turnId = result.turn.id;',
     '    const itemEvent = (method, params) => send({ method: "item/" + method, params: { threadId: thread, ...params } });',
+    '    if (process.env.FIXTURE_PREVIEW && ["no-worklog", "write-failure"].includes(outcome)) {',
+    '      const { submitWithWorklogFailure } = await import(' + JSON.stringify(new URL("./fixtures/worklog-submission.mjs", import.meta.url).href) + ');',
+    '      const url = flags.find(flag => flag.startsWith("mcp_servers.ai_taskboard=")).match(/http[^"]+/)[0];',
+    '      const text = await submitWithWorklogFailure(require("node:path").dirname(capture), url, { authorization: "Bearer " + process.env.AI_TASKBOARD_MCP_TOKEN }, outcome);',
+    '      itemEvent("completed", { turnId, item: { id: "final", type: "agentMessage", phase: "final_answer", text } });',
+    '      send({ method: "turn/completed", params: { threadId: thread, turn: { id: turnId, status: "completed" } } });',
+    '      return;',
+    '    }',
     '    if (outcome === "editing") {',
     '      const { editDocument } = await import(' + JSON.stringify(new URL("./fixtures/editing-session.mjs", import.meta.url).href) + ');',
     '      const { cwd, developerInstructions } = requests.find(request => request.method === "thread/start").params;',
@@ -2679,6 +2689,62 @@ test("executor Worklog uses the current Codex inventory on resume, replacement a
     }
   }
 });
+
+for (const [agent, outcome, code] of [
+  ["codex", "no-worklog", "WORKLOG_NOT_LISTED"],
+  ["codex", "write-failure", "WORKLOG_WRITE_FAILED"],
+  ["kimi", "no-worklog", "WORKLOG_NO_SUBMISSION"],
+  ["kimi", "write-failure", "WORKLOG_WRITE_FAILED"],
+] as const) {
+  test("executor Worklog persists the diagnostic separately from the final reply: " + agent + " " + outcome, async t => {
+    const { folder, client } = await codexLaunchFixture(t);
+    const draft = await callCli<Task>(folder, ["create"], plannedDraft({
+      title: "Check report", criteria: ["Verify report"], workingDirectory: folder,
+    }));
+    assert.ok(draft.ok);
+    const id = draft.data.id;
+    confirmFixtureDraft(folder, id);
+    assert.ok((await callCli(folder, ["approve", id])).ok);
+    assert.ok((await callCli(folder, ["start", id])).ok);
+    const card = await callCli<Task>(folder, ["show", id]);
+    assert.ok(card.ok);
+    const preview = await callCli<{ token: string }>(folder, ["preview", id]);
+    assert.ok(preview.ok);
+    const activity = new Map<string, RunActivity>();
+    const track = (item: RunActivity) => activity.set(item.id, item);
+    const provider = client(outcome);
+    const env = { ...provider.env, FIXTURE_PREVIEW: preview.data.token };
+    const run = agent === "codex"
+      ? await startCodexRun({ ...provider, env }, folder, folder, card.data, track)
+      : await startKimiRun({
+        path: process.execPath, args: [fileURLToPath(new URL("./fixtures/fake-kimi.mjs", import.meta.url))],
+        version: "1.2.3", env: { ...env, FAKE_KIMI_SCENARIO: outcome },
+      }, folder, folder, card.data, track);
+    const thread = run.threadId;
+    const turn = agent === "codex" ? "turn-1" : "kimi-turn";
+    assert.equal(await run.completion, undefined);
+    const receipt = await callCli<{ runLogSequence: number }>(folder, ["run-log", id, "--compact"], {
+      entries: runLog(activity, 900_000, true), runThreadId: run.threadId,
+    });
+    assert.ok(receipt.ok, JSON.stringify(receipt));
+    const saved = await callCli<Task>(folder, ["show", id]);
+    assert.ok(saved.ok);
+    assert.equal(saved.data.status, "review");
+    assert.equal(saved.data.result?.summary, "Проверка отчёта завершена.");
+    const event = saved.data.history[receipt.data.runLogSequence - 1]!;
+    assert.equal(event.action, "run-log");
+    assert.equal(event.runThreadId, thread);
+    const diagnostic = event.run!.find(item => item.text.includes(code));
+    assert.equal(diagnostic?.type, "mcpToolCall");
+    assert.equal(diagnostic?.threadId, thread);
+    assert.equal(diagnostic?.providerTurnId, turn);
+    assert.ok(diagnostic?.text.startsWith([id, thread, turn, code].join(" ")));
+    const replies = event.run!.filter(item => item.phase === "final_answer");
+    assert.deepEqual(replies.map(item => item.text), [saved.data.result.summary]);
+    const blocks = readProjectWorklog(folder, { taskId: id, search: "Исполнитель проверил отчёт" });
+    assert.equal(blocks.length, outcome === "write-failure" ? 1 : 0);
+  });
+}
 
 test("the Codex launch applies settings, and monitors the turn", async t => {
   const { folder, worktree, git, capture, thread, task, client } = await codexLaunchFixture(t);
