@@ -34,6 +34,7 @@ import { beginTurnRecovery, bindRecoveredExecutorTurn, exhaustExecutorRoutingRet
 import type { ExecutorFollowUp, ExecutorRequeueReason, RuntimeEntry } from "./board-runtime.ts";
 import { queuedRequestMissing, type RolloutEvidence, type TurnReference } from "./codex-queued-turn.ts";
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, Notification, protocol, session, shell, Tray } from "electron";
+import { recordDesktopExits } from "./exit-diagnostics.ts";
 import type { IpcMainInvokeEvent, MessageBoxOptions } from "electron";
 import { showServerBoards } from "./server-boards.ts";
 import { hash, randomUUID } from "node:crypto";
@@ -10527,6 +10528,7 @@ const shutdownForRestart = process.argv.includes("--shutdown-for-restart");
 if (!app.requestSingleInstanceLock({ shutdownForRestart }) || shutdownForRestart) app.quit();
 else {
   const profile = app.getPath("userData");
+  recordDesktopExits(app, profile);
   let handoff: ReturnType<typeof restartHandoff>;
   try {
     handoff = restartHandoff(profile, process.argv);
