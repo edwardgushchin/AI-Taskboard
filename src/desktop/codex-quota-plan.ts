@@ -22,7 +22,7 @@ export interface QuotaPlanView {
 
 export function quotaViewState(view: QuotaPlanView | undefined, now: number) {
   if (view?.reason === "unsupported") return "available";
-  if (!view?.observedAt || view.observedAt > now || now - view.observedAt >= 65_000 ||
+  if (!view?.observedAt || view.observedAt > now || now - view.observedAt >= 60_000 ||
       !((view.nextAt ?? 0) > now)) return "waiting";
   return view.reason ?? "available";
 }

@@ -1,4 +1,5 @@
 import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
+import { confirmedQuota, type ProviderLimits } from "../src/desktop/provider-limits.ts";
 import { activeRunSummary } from "../src/desktop/active-runs.ts";
 import { BoardCodexUsage } from "../src/desktop/codex-daily-budget.ts";
 import { CodexTokenUsage } from "../src/desktop/codex-token-usage.ts";
@@ -2029,6 +2030,51 @@ async function codexLaunchFixture(t: TestContext) {
   });
   return { folder, worktree, git, capture, thread, task, client, skillCommand };
 }
+
+test("executor checks subscription quota after thread preparation before sending turn/start", async t => {
+  const { folder, worktree, capture, thread, task, client } = await codexLaunchFixture(t);
+  let now = 59_000;
+  const snapshot: ProviderLimits = {
+    provider: "Codex",
+    state: "ready",
+    windows: [{ name: "weekly", remaining: 40 }],
+    observedAt: 0,
+  };
+  const sent: string[] = [];
+  const interruption = new Error("Quota expired");
+  const launch = (resume: boolean) => {
+    const controller = new AbortController();
+    assert.equal(confirmedQuota(snapshot, now), "available");
+    return startCodexRun(client(resume ? "resumed" : "completed"), folder, worktree, {
+      ...task,
+      codexThreadId: resume ? thread : undefined,
+    }, undefined, undefined, controller.signal, async id => {
+      assert.equal(id, thread);
+      await new Promise(resolve => setImmediate(resolve));
+      now = 60_000;
+    }, undefined, undefined, false, undefined, false, false, request => {
+      sent.push(request.threadId);
+    }, () => {
+      if (confirmedQuota(snapshot, now) !== "available") {
+        controller.abort(interruption);
+        controller.signal.throwIfAborted();
+      }
+    });
+  };
+  const methods = () => JSON.parse(readFileSync(capture, "utf8")).requests.map(
+    (request: { method: string }) => request.method,
+  ) as string[];
+  await assert.rejects(launch(false), interruption);
+  assert.ok(methods().includes("thread/start"));
+  assert.ok(!methods().includes("turn/start"));
+  assert.deepEqual(sent, []);
+
+  snapshot.observedAt = now;
+  const run = await launch(true);
+  await run.completion;
+  assert.equal(methods().filter(method => method === "turn/start").length, 1);
+  assert.equal(sent[0], thread);
+});
 
 test("executor card reference follows the board and revision across turns", async t => {
   const { folder, worktree, capture, thread, task, client } = await codexLaunchFixture(t);

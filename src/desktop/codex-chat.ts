@@ -981,6 +981,7 @@ export interface BoardSession {
   onMessage?: (id: string) => void;
   onGoal?: (goal: BoardGoal | null) => void;
   onGoalControl?: (control: (action: BoardGoalAction) => Promise<BoardGoal | null>) => void;
+  checkTurnQuota?: () => void;
   onTurnStarting?: () => void;
   onTurnInterrupted?: () => void;
   onTurnAccepted?: (threadId: string, turnId: string) => void;
@@ -1790,6 +1791,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
         const projectRules = options.taskDiscussion || options.role === "reviewer" || session
           ? boardProjectRulesPrompt(project) : "";
         signal?.throwIfAborted();
+        session?.checkTurnQuota?.();
         session?.onTurnStarting?.();
         const reviewClientId = reviewThread?.saveTurn ? randomUUID() : undefined;
         const skillAttempt = options.reviewSkill && { agentId: thread.id, sessionId: options.reviewSkill.sessionId };
