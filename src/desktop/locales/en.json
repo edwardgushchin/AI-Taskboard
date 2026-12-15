@@ -762,6 +762,7 @@
   "ui.task_reference_board_unavailable": "Board “{name}” is unavailable. Check the name and the list of recent boards.",
   "ui.task_reference_board_ambiguous": "Several boards are named “{name}”. Open the task from the intended board.",
   "ui.could_not_save_open_projects_ca8ee196": "Could not save open projects.",
+  "ui.stop_timeout": "Some operations did not stop within 30 seconds. Try again.",
   "ui.the_project_is_closing_beb637fb": "The project is closing.",
   "ui.a_task_is_still_running_in_the_project_closing_w_52cab0f1": "The project still has operations in progress. Closing will interrupt them.",
   "ui.interrupt_and_close_03ea6433": "Interrupt and close",

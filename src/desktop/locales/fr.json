@@ -599,6 +599,7 @@
   "ui.updates_paused_reconnecting_4108c957": "Les mises à jour ont été suspendues. Reconnexion…",
   "ui.the_folder_is_unavailable_a85a1dc3": "Le dossier n'est pas disponible.",
   "ui.could_not_save_open_projects_ca8ee196": "Impossible d'enregistrer les projets ouverts.",
+  "ui.stop_timeout": "Certaines opérations ne se sont pas arrêtées en 30 secondes. Réessayez.",
   "ui.the_project_is_closing_beb637fb": "Le projet est en train de se clôturer.",
   "ui.a_task_is_still_running_in_the_project_closing_w_52cab0f1": "Une tâche est toujours en cours d'exécution dans le projet. La fermeture l'interrompra.",
   "ui.interrupt_and_close_03ea6433": "Interrompre et fermer",

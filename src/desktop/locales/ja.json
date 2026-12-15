@@ -599,6 +599,7 @@
   "ui.updates_paused_reconnecting_4108c957": "更新は一時停止されました。再接続中…",
   "ui.the_folder_is_unavailable_a85a1dc3": "フォルダーが使用できません。",
   "ui.could_not_save_open_projects_ca8ee196": "開いているプロジェクトを保存できませんでした。",
+  "ui.stop_timeout": "30 秒以内に停止しなかった処理があります。もう一度お試しください。",
   "ui.the_project_is_closing_beb637fb": "プロジェクトは終了しています。",
   "ui.a_task_is_still_running_in_the_project_closing_w_52cab0f1": "プロジェクト内でタスクがまだ実行中です。閉じると中断されます。",
   "ui.interrupt_and_close_03ea6433": "中断して閉じる",

@@ -39,7 +39,8 @@ import { boardActions } from "../src/desktop/board-actions.ts";
 const source = readFileSync(new URL("../src/desktop/main.ts", import.meta.url), "utf8");
 const parsed = ts.createSourceFile("main.ts", source, ts.ScriptTarget.Latest, true);
 const names = new Set(["launchTask", "launchManagerTask", "recordRunFailure", "publishRunActivity", "notifyRunChange", "saveTaskTokenUsage",
-  "beginOperation", "draftWrites", "stopProjectOperations", "confirmProjectClose", "projectOperations", "closingProjects", "projectClosing", "restartQuiescing", "launchingTasks", "runningTasks", "runActivityByTask",
+  "beginOperation", "draftWrites", "waitForProjectStop", "stopProjectOperations", "confirmProjectClose",
+  "projectOperations", "closingProjects", "projectClosing", "restartQuiescing", "launchingTasks", "runningTasks", "runActivityByTask",
   "activeAgents", "chatRuns", "windowStates", "executorBusy", "reserveAgent", "scheduleAgentWork", "scheduleRecurringTasks",
   "releaseMaintenance", "scheduleReleaseMaintenance",
   "queuedRecoveryDelay", "schedulingAgentWork", "taskRunLimit", "acceptanceWork", "continueAcceptance",
@@ -2695,6 +2696,33 @@ test("restart interrupts all projects without prompting and releases their closi
     release();
     assert.equal(f.runtime.closingProjects.size, 0);
   }
+});
+
+test("confirmed close reports only stalled operations and permits retry", async () => {
+  const f = fixture("started");
+  const owner = { window: {} };
+  const tabs = [{ project: "project" }];
+  const unrelated = f.runtime.beginOperation("other", "Other manager");
+  for (let cycle = 0; cycle < 2; cycle++) {
+    const stalled = f.runtime.beginOperation("project", "Executor · T-0001");
+    const ready = f.runtime.beginOperation("project", "Manager");
+    ready.controller.signal.addEventListener("abort", ready.finish, { once: true });
+    const fallback = setTimeout(stalled.finish, 500);
+    try {
+      assert.equal(await f.runtime.confirmProjectClose(owner, tabs, 10), undefined);
+    } finally {
+      clearTimeout(fallback);
+    }
+    assert.equal(f.closeDialogs.at(-1)?.detail, "project · Executor · T-0001");
+    assert.equal(f.runtime.closingProjects.size, 0);
+    stalled.finish();
+    const release = await f.runtime.confirmProjectClose(owner, tabs);
+    assert.ok(release);
+    release();
+    assert.equal(unrelated.controller.signal.aborted, false);
+  }
+  unrelated.finish();
+  assert.equal(f.runtime.projectOperations.size, 0);
 });
 
 test("restart advances when an interrupted operation does not acknowledge cancellation", async () => {
