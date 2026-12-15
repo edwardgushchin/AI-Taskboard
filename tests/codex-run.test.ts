@@ -1761,10 +1761,14 @@ async function codexLaunchFixture(t: TestContext) {
     '    const response = await fetch(url, { method: "POST", headers: { authorization: "Bearer " + process.env.AI_TASKBOARD_MCP_TOKEN },',
     '      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) });',
     '    const { tools } = (await response.json()).result;',
+    '    const first = requests.filter(request => request.method === method).length === 1;',
+    '    if (outcome === "no-worklog" || (outcome === "late-worklog" && first)) {',
+    '      tools.splice(tools.findIndex(tool => tool.name === "worklog_record"), 1);',
+    '    }',
     '    result = { data: [{ name: "ai_taskboard", tools: Object.fromEntries(tools.map(tool => [tool.name, tool])) }] };',
     '  } else if (method === "thread/start" || method === "thread/resume") {',
     '    if (outcome === "busy") { send({ id, error: { message: "thread " + thread + " already has an active writer" } }); return; }',
-    '    if (outcome === "missing" && method === "thread/resume") { send({ id, error: { message: "no rollout found for thread id " + params.threadId } }); return; }',
+    '    if (["missing", "replace-worklog"].includes(outcome) && method === "thread/resume") { send({ id, error: { message: "no rollout found for thread id " + params.threadId } }); return; }',
     '    if (outcome === "archived" && method === "thread/resume" && !requests.some(request => request.method === "thread/unarchive")) {',
     '      send({ id, error: { message: "session " + params.threadId + " is archived. Run codex unarchive first." } });',
     '      return;',
@@ -1853,7 +1857,8 @@ async function codexLaunchFixture(t: TestContext) {
     '        if (payload.error?.code !== "GITHUB_REMOTE_REQUIRED") throw new Error("Unexpected GitHub reply for " + name);',
     '      }',
     '    }',
-    '    if (outcome === "authored-worklog") {',
+    '    if (["authored-worklog", "resume-worklog", "replace-worklog", "late-worklog"].includes(outcome)) {',
+    '      if (!params.input[0].text.includes("mcp__ai_taskboard__worklog_record")) throw Error("Missing tool name");',
     '      const endpoint = flags.find(flag => flag.startsWith("mcp_servers.ai_taskboard=")).match(/http[^"]+/)[0];',
     '      const invalid = await fetch(endpoint, { method: "POST", headers: { authorization: "Bearer " + process.env.AI_TASKBOARD_MCP_TOKEN },',
     '        body: JSON.stringify({ jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "task_request_executor_access", arguments: { id: "T-9999" } } }) });',
@@ -2639,6 +2644,38 @@ test("the Codex launch probes access only for Windows GUI requests under MXC", a
       deadline.abort();
       await switching.interrupt().catch(() => {});
       await switching.completion;
+    }
+  }
+});
+
+test("executor Worklog uses the current Codex inventory on resume, replacement and delayed discovery", async t => {
+  for (const outcome of ["authored-worklog", "resume-worklog", "replace-worklog", "late-worklog", "no-worklog"]) {
+    const { folder, worktree, capture, thread, task, client } = await codexLaunchFixture(t);
+    const activity: RunActivity[] = [];
+    const run = await startCodexRun(client(outcome), folder, worktree, {
+      ...task,
+      codexThreadId: outcome === "authored-worklog" ? undefined :
+        outcome === "replace-worklog" ? "01234567-1234-5678-1234-000000000001" : thread,
+    }, item => activity.push(item), undefined, undefined, undefined, folder);
+    assert.equal(await run.completion, undefined);
+    const { requests } = JSON.parse(readFileSync(capture, "utf8"));
+    const methods = requests.map((r: { method: string }) => r.method);
+    assert.equal(methods.includes("thread/resume"), outcome !== "authored-worklog");
+    assert.equal(methods.includes("thread/start"), outcome === "replace-worklog" || outcome === "authored-worklog");
+    const flags: string[] = JSON.parse(readFileSync(capture, "utf8")).flags;
+    const endpoint = flags.find(flag => flag.startsWith("mcp_servers.ai_taskboard="))!.match(/http[^"]+/)![0];
+    await assert.rejects(fetch(endpoint), /fetch failed/);
+    const prompt = requests.at(-1).params.input[0].text;
+    const blocks = readProjectWorklog(folder, { taskId: task.id, search: "Исполнитель записал результат" });
+    if (outcome === "no-worklog") {
+      assert.equal(blocks.length, 0);
+      assert.doesNotMatch(prompt, /Инструмент подключён/);
+      assert.ok(activity.some(item => item.threadId === thread &&
+        item.providerTurnId === "turn-1" && item.text.includes("WORKLOG_NOT_LISTED")));
+    } else {
+      assert.match(prompt, /Инструмент подключён/);
+      assert.equal(blocks.length, 1);
+      assert.ok(blocks[0]!.text.includes(thread + " turn:turn-1"));
     }
   }
 });

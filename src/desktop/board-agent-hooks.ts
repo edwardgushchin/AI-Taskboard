@@ -5,7 +5,7 @@ import { worklogInstructions } from "./board-worklog.ts";
 import { russianWriting } from "./russian-writing.ts";
 import { expertInstructions, managerExpertDiscovery, managerExpertPlanning } from "./expert-tools.ts";
 
-export { boardWorklog, worklogReminder, worklogTool } from "./board-worklog.ts";
+export { boardWorklog, worklogCall, worklogReminder, worklogTool } from "./board-worklog.ts";
 export const managerCodexArgs = ["app-server", "--disable", "hooks"];
 export const boardCodexArgs = [...managerCodexArgs, "--disable", "plugins"];
 type Role = "manager" | "executor" | "reviewer";
