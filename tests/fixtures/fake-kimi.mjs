@@ -143,7 +143,8 @@ const handlers = {
   "session/close": () => ({}),
   "session/delete": () => ({}),
   "session/load": params => {
-    received.sessionLoads.push(params.sessionId);
+    received.sessionLoads.push({ sessionId: params.sessionId, cwd: params.cwd });
+    received.mcpServers = params.mcpServers ?? [];
     return {};
   },
   "session/resume": () => ({}),

@@ -134,7 +134,7 @@ export async function replyToBoardWithKimi(
     }
     if (!boardToken) throw new Error("The board MCP configuration is unavailable for the Kimi manager.");
     if (sessionId) {
-      await acpLoadSession(rpc, sessionId, {
+      await acpLoadSession(rpc, sessionId, project, {
         ai_taskboard: { type: "http", url: mcp.url, headers: { Authorization: "Bearer " + boardToken } },
       });
     } else {

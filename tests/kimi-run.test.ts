@@ -330,15 +330,18 @@ describe("isolated Kimi sessions", { concurrency: 3 }, () => {
     const { root } = board(t);
     const dump = join(root, "reviewer-dump.json");
     const saved: string[] = [];
-    const result = await reviewWithCodex(root, root,
+    const review = (id: string) => reviewWithCodex(root, root,
       { provider: "kimi", model: "kimi-code/k3.1-pro", effort: "high" }, "{}", [], async () => ({ ok: true, data: {} }),
       new AbortController().signal, async () => {}, undefined, undefined, undefined, undefined, undefined,
-      { id: "01a25eaa-f3e7-7c33-8dd7-b78f2dda1eaa", save: (id: string) => saved.push(id) }, undefined,
+      { id, save: (id: string) => saved.push(id) }, undefined,
       kimiClient({ FAKE_KIMI_DUMP: dump }));
-    assert.match(String(result), /Готово/);
+    assert.match(String(await review("01a25eaa-f3e7-7c33-8dd7-b78f2dda1eaa")), /Готово/);
     assert.ok(sessionPattern.test(saved[0]));
-    const received = JSON.parse(await readFile(dump, "utf8")) as { sessionLoads: string[] };
+    const received = JSON.parse(await readFile(dump, "utf8"));
     assert.deepEqual(received.sessionLoads, []);
+    assert.match(String(await review(saved[0])), /Готово/);
+    const resumed = JSON.parse(await readFile(dump, "utf8"));
+    assert.deepEqual(resumed.sessionLoads, [{ sessionId: saved[0], cwd: root }]);
   });
 
   test("kimi API run uses temporary model credentials without OAuth", async t => {
