@@ -177,18 +177,27 @@ export async function confirmExecutorTurn(request: Request, reference: TurnRefer
   observeRollout: (evidence: RolloutEvidence) => void, allowCrashRecovery: boolean, allowActive = false,
   bindTurn?: (turnId: string) => void) {
   const threadId = reference.threadId;
-  const metadata = await request<{ thread: { id: string; path?: string | null } }>("thread/read", {
-    threadId, includeTurns: false,
+  const legacy = !("clientId" in reference);
+  const metadata = await request<{ thread: { id: string; path?: string | null; status?: { type: string } } }>(
+    "thread/read", { threadId, includeTurns: false }).catch(error => {
+    if (legacy && (unloadedCodexThread(error, threadId) ||
+        (error instanceof CodexRpcRejection && missingCodexThread(error.message, threadId)))) {
+      return undefined;
+    }
+    throw error;
   });
-  if (metadata.thread.id !== threadId) throw new Error("Codex returned an unexpected thread ID.");
-  const path = metadata.thread.path;
+  if (metadata && metadata.thread.id !== threadId) throw new Error("Codex returned an unexpected thread ID.");
+  const path = metadata?.thread.path;
   const rolloutPath = path && isAbsolute(path) ? path : undefined;
   const stamp = rolloutPath ? rolloutStamp(rolloutPath) : undefined;
   if (rolloutPath) observeRollout({ path: rolloutPath, stamp });
   const interruptedWithoutCompletion = (turn: SavedTurn | undefined) =>
     turn?.status === "interrupted" && turn.completedAt === null;
-  if (!("clientId" in reference)) {
-    const previous = await latestExecutorTurn(request, threadId, "notLoaded").catch(error => {
+  if (legacy) {
+    if (metadata?.thread.status?.type === "active") {
+      throw new Error(lastTurnUnconfirmed);
+    }
+    const previous = !metadata ? "unloaded" : await latestExecutorTurn(request, threadId, "notLoaded").catch(error => {
       if (unloadedCodexThread(error, threadId)) return "unloaded" as const;
       throw error;
     });
@@ -196,8 +205,19 @@ export async function confirmExecutorTurn(request: Request, reference: TurnRefer
     if (previous !== "unloaded" && !terminalTurn(previous) && !canRecoverCrash) {
       throw new Error(lastTurnUnconfirmed);
     }
-    const { thread } = await request<{ thread: { id: string; path?: string | null; status?: { type: string } } }>(
-      "thread/resume", { threadId, excludeTurns: true, permissions: ":read-only" });
+    const resumed = await request<{ thread: { id: string; path?: string | null; status?: { type: string } } }>(
+      "thread/resume", { threadId, excludeTurns: true, permissions: ":read-only" }).catch(error => {
+      // Only a rejection from resume for this exact ID establishes a missing session.
+      if (allowCrashRecovery && previous === "unloaded" && !stamp && (!path || (rolloutPath && !rolloutStamp(rolloutPath))) &&
+          error instanceof CodexRpcRejection && missingCodexThread(error.message, threadId)) {
+        return "missing" as const;
+      }
+      throw error;
+    });
+    if (resumed === "missing") {
+      return resumed;
+    }
+    const { thread } = resumed;
     if (thread.id !== threadId || thread.status?.type !== "idle") {
       throw new Error("Codex did not confirm that the saved chat is idle.");
     }
