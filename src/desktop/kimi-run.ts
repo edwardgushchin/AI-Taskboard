@@ -1,4 +1,5 @@
 import { execFile, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { promisify } from "node:util";
 import { boardProjectRulesPrompt } from "../cli/board-agents.ts";
@@ -130,7 +131,10 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
     if (name === "expert_stage") return worklog.remind(await stages.report(args));
     if (name === "expert_verify_skills") return worklog.remind(await stages.verify(args));
     if (name === skillCommandTool.name && hasSkillCommand) {
-      return worklog.remind(await stages.runCommand(args as Record<string, unknown>, command =>
+      // ACP does not provide Codex item events. Observe the board's own MCP execution.
+      const item = { id: randomUUID(), type: "mcpToolCall", server: "ai_taskboard", tool: name, arguments: args };
+      stages.observe({ method: "item/started", params: { threadId: sessionId, item } }, sessionId);
+      const reply = await stages.runCommand(args as Record<string, unknown>, command =>
         runExec(process.platform === "win32" ? "powershell.exe" : "/bin/bash",
           process.platform === "win32"
             ? ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command]
@@ -141,7 +145,15 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
             const failure = error as Error & { code?: number; stdout?: string; stderr?: string };
             return { exitCode: typeof failure.code === "number" ? failure.code : 1,
               stdout: failure.stdout ?? "", stderr: failure.stderr ?? failure.message };
-          })));
+          }));
+      stages.observe({
+        method: "item/completed",
+        params: {
+          threadId: sessionId,
+          item: { ...item, status: "completed", result: { isError: !reply.ok } },
+        },
+      }, sessionId);
+      return worklog.remind(reply);
     }
     if (Object.hasOwn(expertCommands, name)) {
       const input = args as Record<string, unknown>;
@@ -270,6 +282,7 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
     });
     sessionId = session.sessionId;
     if (!kimiSessionPattern.test(sessionId)) throw new Error("Kimi returned an unexpected session ID.");
+    stages.bind(undefined, sessionId);
     await acpSetMode(rpc, sessionId, "auto").catch(() => {});
     if (model && client.authMode !== "api") await acpSetModel(rpc, sessionId, model);
     if (task.execution?.effort) await acpSetConfigOption(rpc, sessionId, "thinking", task.execution.effort);

@@ -1,4 +1,4 @@
-import { editingTask, checkEditingPrompt } from "./fixtures/editing-skills.ts";
+import { editingTask, checkEditingProof } from "./fixtures/editing-skills.ts";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import type { ChildProcess } from "node:child_process";
@@ -328,9 +328,9 @@ test("kimi executor run cancellation interrupts the turn", async t => {
 
 test("Kimi loads project editing skills from the work plan", async t => {
   const { root, work } = board(t);
-  const dump = join(root, "prompt.json");
   const card = editingTask(t, root, work);
-  const run = await startKimiRun(kimiClient({ FAKE_KIMI_DUMP: dump }), root, work, card);
-  await run.completion;
-  checkEditingPrompt(JSON.parse(await readFile(dump, "utf8")).prompt, work);
+  const client = kimiClient({ FAKE_KIMI_SCENARIO: "editing", EDITING_REVISION: String(card.revision) });
+  const run = await startKimiRun(client, root, work, card);
+  assert.equal(await run.completion, undefined);
+  checkEditingProof(root, work, card.id, run.threadId);
 });

@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
@@ -51,21 +50,20 @@ export function editingTask(t: TestContext, root: string, work: string) {
   });
 }
 
-export function checkEditingPrompt(prompt: string, work: string) {
-  assert.match(prompt, /Loaded board skill humanizer \(.*?Remove empty introductions\./s);
-  assert.match(prompt, /Loaded board skill humanizer-ru \(.*?Замените «осуществляет проверку» на «проверяет»/s);
-  const plan = JSON.parse(prompt.match(/Assigned work plan: (\{.*\})/)![1]);
-
-  // Apply the fixture procedures from the actual provider payload to the isolated document.
-  const [, original, replacement] = prompt.match(/Замените «([^»]+)» на «([^»]+)»/) ?? [];
-  const file = join(work, "guide.md");
-  const input = readFileSync(file, "utf8");
-  const edited = input.replace("Важно отметить, что д", "Д").replace(original, replacement);
-  writeFileSync(file, edited);
-  assert.equal(readFileSync(file, "utf8"), "Доска проверяет.");
-  for (const [id, pattern] of [["humanizer", "^Доска"], ["humanizer-ru", "проверяет"]]) {
-    const check = editingCheck(pattern);
-    assert.equal(plan.skillChecks[id].command, `node -e "${check}"`);
-    execFileSync(process.execPath, ["-e", check], { cwd: work, windowsHide: true });
-  }
+export function checkEditingProof(root: string, work: string, taskId: string, agentId: string) {
+  const reply = JSON.parse(readFileSync(join(work, "verified.json"), "utf8"));
+  assert.equal(reply.ok, true);
+  assert.equal(reply.data.agentId, agentId);
+  assert.deepEqual(Object.keys(reply.data.skillItems).sort(), ["humanizer", "humanizer-ru"]);
+  assert.equal(new Set(Object.values(reply.data.skillItems)).size, 2);
+  assert.equal(readFileSync(join(work, "guide.md"), "utf8"), "Доска проверяет.");
+  onBoard(locateBoard(root), store => {
+    const proofs = store.card(taskId).history.filter(event => event.expertSkillProof);
+    assert.equal(proofs.length, 1);
+    const proof = proofs[0].expertSkillProof!;
+    assert.equal(proof.phase, "work");
+    assert.ok(proof.sessionId);
+    assert.equal(proof.agentId, agentId);
+    assert.deepEqual(proof.items, reply.data.skillItems);
+  });
 }
