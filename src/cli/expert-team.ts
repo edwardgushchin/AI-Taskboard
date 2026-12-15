@@ -12,7 +12,7 @@ import { assignedExpertSkills, expertSkill, projectEditingSkills, expertSkillRea
 import { readTask } from "./archive.ts";
 import { artifactSource, canReadReviewArtifact, reviewArtifactFiles } from "./artifacts.ts";
 import type { ReviewArtifactTask } from "./artifacts.ts";
-import { acceptedOwnerAnswer, activeManagerQuestion, currentReviewApproval, draftDependencyDecision, draftDependencySubject, draftManagerQuestion, draftManagerReply, matchesOwnerAnswer, ownerRelayQuestion, pendingDraftDependency, taskQuestionAudience } from "./task-messages.ts";
+import { acceptedOwnerAnswer, confirmedOwnerRelay, activeManagerQuestion, currentReviewApproval, draftDependencyDecision, draftDependencySubject, draftManagerQuestion, draftManagerReply, matchesOwnerAnswer, ownerRelayQuestion, pendingDraftDependency, taskQuestionAudience } from "./task-messages.ts";
 import { runtimeEntries } from "../desktop/board-runtime.ts";
 import { changeTask } from "./tasks.ts";
 import { isDeepStrictEqual } from "node:util";
@@ -870,6 +870,10 @@ export function sendTeamMessage(store: BoardStore, taskId: string, sender: strin
     ownerAnswerSequence = acceptedOwnerAnswer(parent.history, relayQuestion, sequence);
   }
   if (ownerAnswerSequence !== undefined) {
+    const source = parent.history[ownerAnswerSequence - 1];
+    if (source.expertMessage?.from === "owner") {
+      return { parentId: parent.id, sequence: ownerAnswerSequence, at: source.at };
+    }
     const existing = parent.history.findIndex(event => event.action === "coordination" && event.actor === "manager" &&
       event.messageKind === kind && event.text === message && event.expertMessage?.from === "manager" &&
       event.expertMessage.to === to && event.expertMessage.replyTo === replyTo &&
@@ -901,7 +905,9 @@ export function sendTeamMessage(store: BoardStore, taskId: string, sender: strin
 
 export function reviewDecisionSequence(task: Task) {
   const submission = task.history.findLastIndex(event => event.action === "submit" && event.to === "review");
-  const latest = task.history.findLastIndex(event => event.ownerBriefSource !== undefined ||
+  const latest = task.history.findLastIndex((event, index) => event.ownerBriefSource !== undefined ||
+    ((event.expertMessage?.to === "reviewer" || event.expertMessage?.to.startsWith("review:")) &&
+      confirmedOwnerRelay(task.history, event, index)) ||
     (event.messageKind === "decision" && event.expertMessage &&
     event.expertMessage.from === "owner" &&
     (["team", "reviewer", "manager"].includes(event.expertMessage.to) || event.expertMessage.to.startsWith("review:"))));

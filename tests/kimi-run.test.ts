@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
-import { test } from "node:test";
+import { describe, test } from "node:test";
 import type { TestContext } from "node:test";
 import { setTimeout as delay } from "timers/promises";
 import { readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-agents.ts";
@@ -21,7 +21,7 @@ import { startKimiRun } from "../src/desktop/kimi-run.ts";
 import { replyToBoardWithKimi } from "../src/desktop/kimi-chat.ts";
 import { listKimiModels } from "../src/desktop/kimi-models.ts";
 import { universalConversationHistory, universalSessionHistory, withUniversalHistory } from "../src/desktop/universal-session.ts";
-import { reviewWithCodex } from "../src/desktop/codex-chat.ts";
+import { replyToTask, reviewWithCodex } from "../src/desktop/codex-chat.ts";
 import type { BoardSession } from "../src/desktop/codex-chat.ts";
 import type { ExecutorTask } from "../src/desktop/codex-run.ts";
 import type { RunActivity } from "../src/cli/model.ts";
@@ -181,176 +181,210 @@ function kimiClient(env: NodeJS.ProcessEnv = {}) {
   return { path: process.execPath, args: [fixture], version: "1.2.3", env: { ...process.env, ...env } };
 }
 
-function launchTask(work: string) {
-  return { ...createTask("T-0001", { actor: "user", title: "Kimi run", description: "" }), workingDirectory: work } as unknown as ExecutorTask;
-}
-
-test("Kimi writes one executor report in fresh ACP sessions with and without transferred history", async t => {
-  for (const universalHistory of [undefined, "Previous Kimi session", "Replaced Codex session"]) {
-    const { root, work } = board(t);
-    const dump = join(root, "worklog-session.json");
-    const client = kimiClient({ FAKE_KIMI_SCENARIO: "worklog", FAKE_KIMI_DUMP: dump });
-    const run = await startKimiRun(client, root, work,
-      { ...launchTask(work), universalHistory });
-    assert.equal(await run.completion, undefined);
-    const received = JSON.parse(await readFile(dump, "utf8"));
-    if (universalHistory) {
-      assert.ok(received.prompt.includes(universalHistory));
+// Each ACP test has its own temporary board, client process and output files.
+describe("isolated Kimi sessions", { concurrency: 3 }, () => {
+  test("task discussion starts independent Kimi turns and reports unavailable settings", async t => {
+    async function send(model: string, effort: string, available = true) {
+      const { root, work } = board(t);
+      const dump = join(work, "discussion.json");
+      const client = kimiClient({ FAKE_KIMI_DUMP: dump, FAKE_KIMI_SCENARIO: "discussion" });
+      const answer = await replyToTask(
+        work, root, { provider: "kimi", model, effort }, "Вопрос владельца", [], () => {},
+        async () => assert.fail("Unexpected card mutation"), work, 1024, undefined, undefined,
+        new AbortController().signal, "T-0001", undefined, undefined, true, false, false,
+        () => assert.fail("Unexpected Codex session"), {
+          accepted: () => assert.fail("Unexpected Codex continuation"),
+          kimiClient: async () => available ? client : undefined,
+        });
+      assert.equal("text" in answer && answer.text, "Ответ");
+      const received = JSON.parse(await readFile(dump, "utf8"));
+      assert.deepEqual(received.sessionLoads, []);
+      assert.equal(received.model, model);
+      assert.equal(received.effort, effort);
+      assert.match(received.prompt, /Вопрос владельца/);
+      assert.ok(received.toolNames.includes("task_request_changes"));
     }
-    await assert.rejects(fetch(received.mcpServers[0].url), /fetch failed/);
-    const blocks = readProjectWorklog(root, { taskId: "T-0001" });
-    assert.equal(blocks.length, 1);
-    assert.ok(blocks[0]!.text.includes(run.threadId + " turn:kimi-turn"));
+    const model = "kimi-code/k3.1-pro";
+    await Promise.all([
+      assert.rejects(send(model, "high", false), /Kimi executable/),
+      assert.rejects(send("missing-model", "high"), /Kimi model missing-model/),
+      assert.rejects(send(model, "missing-effort"), /Kimi thinking missing-effort/),
+      send(model, "high"),
+      send(model, "low"),
+    ]);
+  });
+
+  function launchTask(work: string) {
+    return { ...createTask("T-0001", { actor: "user", title: "Kimi run", description: "" }), workingDirectory: work } as unknown as ExecutorTask;
   }
-});
 
-test("kimi executor run drives ACP, links the session and maps activity", async t => {
-  const { root, work } = board(t);
-  const old = writeBoardProjectRules(root, {
-    revision: readBoardProjectRules(root).revision,
-    text: "Executor OLD rule",
+  test("Kimi writes one executor report in fresh ACP sessions with and without transferred history", async t => {
+    for (const universalHistory of [undefined, "Previous Kimi session", "Replaced Codex session"]) {
+      const { root, work } = board(t);
+      const dump = join(root, "worklog-session.json");
+      const client = kimiClient({ FAKE_KIMI_SCENARIO: "worklog", FAKE_KIMI_DUMP: dump });
+      const run = await startKimiRun(client, root, work,
+        { ...launchTask(work), universalHistory });
+      assert.equal(await run.completion, undefined);
+      const received = JSON.parse(await readFile(dump, "utf8"));
+      if (universalHistory) {
+        assert.ok(received.prompt.includes(universalHistory));
+      }
+      await assert.rejects(fetch(received.mcpServers[0].url), /fetch failed/);
+      const blocks = readProjectWorklog(root, { taskId: "T-0001" });
+      assert.equal(blocks.length, 1);
+      assert.ok(blocks[0]!.text.includes(run.threadId + " turn:kimi-turn"));
+    }
   });
-  const worktreeRules = join(work, "AGENTS.md");
-  const oldFile = await readFile(join(root, "AGENTS.md"), "utf8");
-  writeFileSync(worktreeRules, oldFile);
-  writeBoardProjectRules(root, {
-    revision: old.revision,
-    rules: [
-      { text: "Executor CURRENT rule", enabled: true },
-      { text: "Executor DISABLED rule", enabled: false },
-    ],
+
+  test("kimi executor run drives ACP, links the session and maps activity", async t => {
+    const { root, work } = board(t);
+    const old = writeBoardProjectRules(root, {
+      revision: readBoardProjectRules(root).revision,
+      text: "Executor OLD rule",
+    });
+    const worktreeRules = join(work, "AGENTS.md");
+    const oldFile = await readFile(join(root, "AGENTS.md"), "utf8");
+    writeFileSync(worktreeRules, oldFile);
+    writeBoardProjectRules(root, {
+      revision: old.revision,
+      rules: [
+        { text: "Executor CURRENT rule", enabled: true },
+        { text: "Executor DISABLED rule", enabled: false },
+      ],
+    });
+    const dump = join(root, "dump.json");
+    const activities = new Map<string, RunActivity>();
+    const linked: string[] = [];
+    const task = launchTask(work);
+    task.universalHistory = "Previous Codex session context";
+    const run = await startKimiRun(kimiClient({ FAKE_KIMI_DUMP: dump }), root, work, task,
+      item => activities.set(item.id, item), undefined,
+      async threadId => { linked.push(threadId); });
+    assert.ok(sessionPattern.test(run.threadId));
+    assert.deepEqual(linked, [run.threadId]);
+    const outcome = await run.completion;
+    assert.equal(outcome, undefined);
+
+    const tool = activities.get("kimi:tool:call-1");
+    assert.ok(tool);
+    assert.equal(tool.type, "commandExecution");
+    assert.equal(tool.status, "completed");
+    assert.match(tool.text, /tests passed/);
+    const reply = activities.get("kimi:reply:1");
+    assert.ok(reply);
+    assert.equal(reply.status, "completed");
+    assert.match(reply.text, /Готово/);
+    assert.match(reply.text, /task_record_result/);
+    assert.match(reply.text, /worklog_record/);
+
+    const received = JSON.parse(await readFile(dump, "utf8")) as { prompt: string; mcpServers: { name: string; type: string; url: string }[] };
+    assert.match(received.prompt, /Прочитай через show T-0001 --compact/);
+    assert.doesNotMatch(received.prompt, /"title":"Kimi run"/);
+    assert.match(received.prompt, /Executor CURRENT rule/);
+    assert.doesNotMatch(received.prompt, /Executor (OLD|DISABLED) rule|ai-taskboard:workflow/);
+    assert.equal(await readFile(worktreeRules, "utf8"), oldFile);
+    assert.match(received.prompt, /Previous Codex session context/);
+    assert.match(received.prompt, new RegExp(root.replaceAll("\\", "\\\\")));
+    assert.equal(received.mcpServers[0].name, "ai_taskboard");
+    assert.equal(received.mcpServers[0].type, "http");
+    assert.match(received.mcpServers[0].url, /^http:\/\/127\.0\.0\.1:/);
   });
-  const dump = join(root, "dump.json");
-  const activities = new Map<string, RunActivity>();
-  const linked: string[] = [];
-  const task = launchTask(work);
-  task.universalHistory = "Previous Codex session context";
-  const run = await startKimiRun(kimiClient({ FAKE_KIMI_DUMP: dump }), root, work, task,
-    item => activities.set(item.id, item), undefined,
-    async threadId => { linked.push(threadId); });
-  assert.ok(sessionPattern.test(run.threadId));
-  assert.deepEqual(linked, [run.threadId]);
-  const outcome = await run.completion;
-  assert.equal(outcome, undefined);
 
-  const tool = activities.get("kimi:tool:call-1");
-  assert.ok(tool);
-  assert.equal(tool.type, "commandExecution");
-  assert.equal(tool.status, "completed");
-  assert.match(tool.text, /tests passed/);
-  const reply = activities.get("kimi:reply:1");
-  assert.ok(reply);
-  assert.equal(reply.status, "completed");
-  assert.match(reply.text, /Готово/);
-  assert.match(reply.text, /task_record_result/);
-  assert.match(reply.text, /worklog_record/);
-
-  const received = JSON.parse(await readFile(dump, "utf8")) as { prompt: string; mcpServers: { name: string; type: string; url: string }[] };
-  assert.match(received.prompt, /Прочитай через show T-0001 --compact/);
-  assert.doesNotMatch(received.prompt, /"title":"Kimi run"/);
-  assert.match(received.prompt, /Executor CURRENT rule/);
-  assert.doesNotMatch(received.prompt, /Executor (OLD|DISABLED) rule|ai-taskboard:workflow/);
-  assert.equal(await readFile(worktreeRules, "utf8"), oldFile);
-  assert.match(received.prompt, /Previous Codex session context/);
-  assert.match(received.prompt, new RegExp(root.replaceAll("\\", "\\\\")));
-  assert.equal(received.mcpServers[0].name, "ai_taskboard");
-  assert.equal(received.mcpServers[0].type, "http");
-  assert.match(received.mcpServers[0].url, /^http:\/\/127\.0\.0\.1:/);
-});
-
-test("kimi model catalog reads aliases and thinking efforts", async t => {
-  const { root } = board(t);
-  const models = await listKimiModels(kimiClient(), root);
-  assert.deepEqual(models, [{ id: "kimi-code/k3.1-pro", name: "K3.1 Pro", effort: "high", efforts: ["low", "high", "max"] }]);
-});
-
-test("kimi manager uses a persistent ACP session and board MCP", async t => {
-  const { root } = board(t);
-  const dump = join(root, "manager-dump.json");
-  const saved: string[] = [];
-  const waiting: boolean[] = [];
-  const session = {
-    id: "01a25eaa-f3e7-7c33-8dd7-b78f2dda1eaa",
-    universalHistory: "Previous Codex manager context",
-    settings: { provider: "kimi", model: "kimi-code/k3.1-pro", effort: "high" },
-    mcpTools: [],
-    save: (id: string) => saved.push(id),
-    title: "Manager",
-    onActivity: () => {},
-    onControl: () => {},
-    onWaiting: (value: boolean) => waiting.push(value),
-  } as unknown as BoardSession;
-  const result = await replyToBoardWithKimi(root, "Reply to the owner", [], async () => ({ ok: true, data: {} }), [],
-    "Follow the manager instructions", new AbortController().signal, session, kimiClient({ FAKE_KIMI_DUMP: dump }));
-  assert.match(result.text, /Готово/);
-  assert.ok(sessionPattern.test(saved[0]));
-  assert.deepEqual(waiting, [false]);
-  const received = JSON.parse(await readFile(dump, "utf8")) as { prompt: string; toolNames: string[]; sessionLoads: string[] };
-  assert.match(received.prompt, /Follow the manager instructions/);
-  assert.match(received.prompt, /Previous Codex manager context/);
-  assert.match(received.prompt, /Reply to the owner/);
-  assert.deepEqual(received.sessionLoads, []);
-  assert.ok(received.toolNames.includes("worklog_record"));
-});
-
-test("kimi reviewer uses ACP and saves the review session", async t => {
-  const { root } = board(t);
-  const dump = join(root, "reviewer-dump.json");
-  const saved: string[] = [];
-  const result = await reviewWithCodex(root, root,
-    { provider: "kimi", model: "kimi-code/k3.1-pro", effort: "high" }, "{}", [], async () => ({ ok: true, data: {} }),
-    new AbortController().signal, async () => {}, undefined, undefined, undefined, undefined, undefined,
-    { id: "01a25eaa-f3e7-7c33-8dd7-b78f2dda1eaa", save: (id: string) => saved.push(id) }, undefined,
-    kimiClient({ FAKE_KIMI_DUMP: dump }));
-  assert.match(String(result), /Готово/);
-  assert.ok(sessionPattern.test(saved[0]));
-  const received = JSON.parse(await readFile(dump, "utf8")) as { sessionLoads: string[] };
-  assert.deepEqual(received.sessionLoads, []);
-});
-
-test("kimi API run uses temporary model credentials without OAuth", async t => {
-  const { root, work } = board(t);
-  const dump = join(root, "dump.json");
-  const task = launchTask(work);
-  task.execution = { model: "kimi-api-test" };
-  const client = {
-    ...kimiClient({ FAKE_KIMI_DUMP: dump, FAKE_KIMI_SCENARIO: "auth-required" }),
-    authMode: "api" as const,
-    apiKey: "sk-test",
-  };
-  const run = await startKimiRun(client, root, work, task);
-  assert.equal(await run.completion, undefined);
-  const received = JSON.parse(await readFile(dump, "utf8")) as {
-    api: { model: string; providerType: string; baseUrl: string; hasKey: boolean };
-  };
-  assert.deepEqual(received.api, {
-    model: "kimi-api-test",
-    providerType: "kimi",
-    baseUrl: "https://api.moonshot.ai/v1",
-    hasKey: true,
+  test("kimi model catalog reads aliases and thinking efforts", async t => {
+    const { root } = board(t);
+    const models = await listKimiModels(kimiClient(), root);
+    assert.deepEqual(models, [{ id: "kimi-code/k3.1-pro", name: "K3.1 Pro", effort: "high", efforts: ["low", "high", "max"] }]);
   });
-});
 
-test("kimi executor run asks to sign in when Kimi reports authRequired", async t => {
-  const { root, work } = board(t);
-  await assert.rejects(startKimiRun(kimiClient({ FAKE_KIMI_SCENARIO: "auth-required" }), root, work, launchTask(work)),
-    /Sign in to Kimi Code/);
-});
+  test("kimi manager uses a persistent ACP session and board MCP", async t => {
+    const { root } = board(t);
+    const dump = join(root, "manager-dump.json");
+    const saved: string[] = [];
+    const waiting: boolean[] = [];
+    const session = {
+      id: "01a25eaa-f3e7-7c33-8dd7-b78f2dda1eaa",
+      universalHistory: "Previous Codex manager context",
+      settings: { provider: "kimi", model: "kimi-code/k3.1-pro", effort: "high" },
+      mcpTools: [],
+      save: (id: string) => saved.push(id),
+      title: "Manager",
+      onActivity: () => {},
+      onControl: () => {},
+      onWaiting: (value: boolean) => waiting.push(value),
+    } as unknown as BoardSession;
+    const result = await replyToBoardWithKimi(root, "Reply to the owner", [], async () => ({ ok: true, data: {} }), [],
+      "Follow the manager instructions", new AbortController().signal, session, kimiClient({ FAKE_KIMI_DUMP: dump }));
+    assert.match(result.text, /Готово/);
+    assert.ok(sessionPattern.test(saved[0]));
+    assert.deepEqual(waiting, [false]);
+    const received = JSON.parse(await readFile(dump, "utf8")) as { prompt: string; toolNames: string[]; sessionLoads: string[] };
+    assert.match(received.prompt, /Follow the manager instructions/);
+    assert.match(received.prompt, /Previous Codex manager context/);
+    assert.match(received.prompt, /Reply to the owner/);
+    assert.deepEqual(received.sessionLoads, []);
+    assert.ok(received.toolNames.includes("worklog_record"));
+  });
 
-test("kimi executor run cancellation interrupts the turn", async t => {
-  const { root, work } = board(t);
-  const run = await startKimiRun(kimiClient({ FAKE_KIMI_SCENARIO: "cancel" }), root, work, launchTask(work));
-  const outcome = await run.interrupt().then(() => run.completion);
-  assert.ok(outcome);
-  assert.match(outcome.reason, /cancelled/i);
-  assert.equal(outcome.interrupted, true);
-});
+  test("kimi reviewer uses ACP and saves the review session", async t => {
+    const { root } = board(t);
+    const dump = join(root, "reviewer-dump.json");
+    const saved: string[] = [];
+    const result = await reviewWithCodex(root, root,
+      { provider: "kimi", model: "kimi-code/k3.1-pro", effort: "high" }, "{}", [], async () => ({ ok: true, data: {} }),
+      new AbortController().signal, async () => {}, undefined, undefined, undefined, undefined, undefined,
+      { id: "01a25eaa-f3e7-7c33-8dd7-b78f2dda1eaa", save: (id: string) => saved.push(id) }, undefined,
+      kimiClient({ FAKE_KIMI_DUMP: dump }));
+    assert.match(String(result), /Готово/);
+    assert.ok(sessionPattern.test(saved[0]));
+    const received = JSON.parse(await readFile(dump, "utf8")) as { sessionLoads: string[] };
+    assert.deepEqual(received.sessionLoads, []);
+  });
 
-test("Kimi loads project editing skills from the work plan", async t => {
-  const { root, work } = board(t);
-  const card = editingTask(t, root, work);
-  const client = kimiClient({ FAKE_KIMI_SCENARIO: "editing", EDITING_REVISION: String(card.revision) });
-  const run = await startKimiRun(client, root, work, card);
-  assert.equal(await run.completion, undefined);
-  checkEditingProof(root, work, card.id, run.threadId);
+  test("kimi API run uses temporary model credentials without OAuth", async t => {
+    const { root, work } = board(t);
+    const dump = join(root, "dump.json");
+    const task = launchTask(work);
+    task.execution = { model: "kimi-api-test" };
+    const client = {
+      ...kimiClient({ FAKE_KIMI_DUMP: dump, FAKE_KIMI_SCENARIO: "auth-required" }),
+      authMode: "api" as const,
+      apiKey: "sk-test",
+    };
+    const run = await startKimiRun(client, root, work, task);
+    assert.equal(await run.completion, undefined);
+    const received = JSON.parse(await readFile(dump, "utf8")) as {
+      api: { model: string; providerType: string; baseUrl: string; hasKey: boolean };
+    };
+    assert.deepEqual(received.api, {
+      model: "kimi-api-test",
+      providerType: "kimi",
+      baseUrl: "https://api.moonshot.ai/v1",
+      hasKey: true,
+    });
+  });
+
+  test("kimi executor run asks to sign in when Kimi reports authRequired", async t => {
+    const { root, work } = board(t);
+    await assert.rejects(startKimiRun(kimiClient({ FAKE_KIMI_SCENARIO: "auth-required" }), root, work, launchTask(work)),
+      /Sign in to Kimi Code/);
+  });
+
+  test("kimi executor run cancellation interrupts the turn", async t => {
+    const { root, work } = board(t);
+    const run = await startKimiRun(kimiClient({ FAKE_KIMI_SCENARIO: "cancel" }), root, work, launchTask(work));
+    const outcome = await run.interrupt().then(() => run.completion);
+    assert.ok(outcome);
+    assert.match(outcome.reason, /cancelled/i);
+    assert.equal(outcome.interrupted, true);
+  });
+
+  test("Kimi loads project editing skills from the work plan", async t => {
+    const { root, work } = board(t);
+    const card = editingTask(t, root, work);
+    const client = kimiClient({ FAKE_KIMI_SCENARIO: "editing", EDITING_REVISION: String(card.revision) });
+    const run = await startKimiRun(client, root, work, card);
+    assert.equal(await run.completion, undefined);
+    checkEditingProof(root, work, card.id, run.threadId);
+  });
 });

@@ -599,6 +599,7 @@
   "ui.updates_paused_reconnecting_4108c957": "Actualizaciones pausadas. Reconectando…",
   "ui.the_folder_is_unavailable_a85a1dc3": "La carpeta no está disponible.",
   "ui.could_not_save_open_projects_ca8ee196": "No se pudieron guardar los proyectos abiertos.",
+  "ui.stop_timeout": "Algunas operaciones no se detuvieron en 30 segundos. Vuelve a intentarlo.",
   "ui.the_project_is_closing_beb637fb": "El proyecto se está cerrando.",
   "ui.a_task_is_still_running_in_the_project_closing_w_52cab0f1": "Todavía hay una tarea ejecutándose en el proyecto. El cierre lo interrumpirá.",
   "ui.interrupt_and_close_03ea6433": "Interrumpir y cerrar",

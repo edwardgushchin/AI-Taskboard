@@ -77,7 +77,8 @@ function appendChatTime(entry, at) {
 
 const chatDrafts = new Map();
 function matchesTaskChatDraft(draft, message) {
-  return message.text === quoteMessage(draft.text, draft.quotes ?? []) &&
+  return message.ownerQuestionSequence === draft.ownerQuestionSequence &&
+    message.text === quoteMessage(draft.text, draft.quotes ?? []) &&
     message.files.length === draft.files.length &&
     message.files.every((file, index) => file === draft.files[index]);
 }
@@ -89,6 +90,7 @@ function confirmTaskChatMessage(draft, message) {
     draft.pending = "replying";
   }
   if (draft.waitingForSave === message) {
+    if (draft.ownerQuestionSequence === message.ownerQuestionSequence) delete draft.ownerQuestionSequence;
     if (draft.text === message.draftText) draft.text = "";
     draft.files = draft.files.filter(file => !message.files.includes(file));
     const quotes = draft.quotes ?? [];
@@ -1741,7 +1743,7 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
         (audience === undefined && repeatsLegacyManagerQuestion(event.text, managerQuestions)));
     }
     const conversation = ["chat", "comment", "questions"].includes(event.action) || returned || ownerQuestion;
-    if (event.expertMessage && !ownerQuestion) continue;
+    if (event.expertMessage && !ownerQuestion && event.action !== "chat") continue;
 
     if (stages && event.action === "run-log" && event.run?.length) savedStageItems.set(index, event.run);
     const eventKey = historyKey(index);
@@ -1823,7 +1825,7 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
     if (coordination) entry.classList.add("chat-coordination");
     entry.append(element("span", author, "chat-author"));
     if (task.unavailableChat === index) {
-      entry.append(element("span", () => t("task_chat.unavailable_settings"), "chat-status"));
+      entry.append(element("span", () => task.unavailableChatReason || t("task_chat.unavailable_settings"), "chat-status"));
     } else if (task.pendingLimitChat?.includes(index)) {
       entry.append(element("span", () => t("task_chat.waiting_for_limit"), "chat-status"));
     }
@@ -2268,6 +2270,25 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
     controls.append(draftReviewButton(false));
   }
   controls.append(send);
+  const canAnswer = openOwnerQuestions.size && ["in_progress", "review"].includes(task.status);
+  if (!canAnswer || !openOwnerQuestions.has(draft.ownerQuestionSequence)) {
+    delete draft.ownerQuestionSequence;
+  }
+  if (canAnswer) {
+    const target = element("select", undefined, "owner-question-select");
+    target.setAttribute("aria-label", t("task_question.needs_answer"));
+    target.style.maxWidth = "100%";
+    target.add(new Option(t("ui.dialogue_e154ab04"), ""));
+    for (const sequence of openOwnerQuestions) {
+      const question = task.history[sequence - 1];
+      target.add(new Option(t("ui.internal_reply", { sequence }) + " · " + question.text, String(sequence)));
+    }
+    target.value = String(draft.ownerQuestionSequence ?? "");
+    target.addEventListener("change", () => {
+      draft.ownerQuestionSequence = [...openOwnerQuestions].find(sequence => String(sequence) === target.value);
+    });
+    composer.append(target);
+  }
   composer.append(quoteDraft.root, pendingFiles, input, fileInput, controls, feedback);
   if (agentDraft && (discussionPhase === "failed" || discussionPhase === "recovering")) {
     const phase = discussionPhase;
@@ -2406,8 +2427,10 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
   async function discussionSettings() {
     const configured = task.agents?.executor ?? task.execution ?? frame.board?.settings?.executor;
     if (configured?.effort) return configured;
-    if (chatCatalog?.project !== project) {
-      chatCatalog = { project, request: api.chatModels() };
+    const provider = configured?.provider ?? "codex";
+    if (chatCatalog?.project !== project || chatCatalog.provider !== provider) {
+      const request = provider === "kimi" ? api.kimiModels(project) : api.chatModels();
+      chatCatalog = { project, provider, request };
     }
     const catalog = chatCatalog;
     try {
@@ -2417,7 +2440,7 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
         (result.data.find(entry => entry.default) ?? result.data[0]);
       if (configured && !model) throw new Error(t("ui.the_task_model_is_unavailable_cc563f3b"));
       if (!model?.id || !model.effort) throw new Error(t("ui.no_models_available_f15531d2"));
-      return { model: model.id, effort: model.effort };
+      return { provider, model: model.id, effort: model.effort };
     } catch (error) {
       if (chatCatalog === catalog) chatCatalog = undefined;
       throw error;
@@ -2461,6 +2484,7 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
         id: crypto.randomUUID(),
         text,
         draftText: draft.text,
+        ownerQuestionSequence: draft.ownerQuestionSequence,
         files: [...draft.files],
         quotes: [...quotes],
         attachmentNames: draft.files.map(file => file.name),
@@ -2482,12 +2506,12 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
     try {
       const replaceSettings = retrying && task.unavailableChat === retryAt;
       if (replaceSettings) chatCatalog = undefined;
-      const { model, effort } = retrying && !replaceSettings ? lastMessage.chat : await discussionSettings();
+      const { provider, model, effort } = retrying && !replaceSettings ? lastMessage.chat : await discussionSettings();
       const files = retrying ? [] : await Promise.all(message.files.map(file => api.filePayload(file)));
       if (frame.project !== project) throw new Error(t("task_chat.project_changed"));
       const { saved, result, waitForLimit } = await api.chatSend(task.id, {
-        model, effort, text: retrying ? "" : message.text, files,
-        ...(retrying ? { retryAt, replaceSettings } : { requestId: message.id }),
+        provider, model, effort, text: retrying ? "" : message.text, files,
+        ...(retrying ? { retryAt, replaceSettings } : { requestId: message.id, ownerQuestionSequence: message.ownerQuestionSequence }),
       });
       if (saved && message) confirmTaskChatMessage(draft, message);
       if (!result.ok) {

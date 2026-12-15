@@ -131,7 +131,7 @@ interface Board {
   expertCatalogVersion?: string;
   settings: BoardSettings;
   tags: BoardTag[];
-  tasks: (Task & { activity?: ReturnType<typeof taskActivity>; historyLength?: number; reviewApproved?: boolean; reviewApprovalTargetHead?: string | null; acceptanceWaitUnchanged?: boolean; reviewNoted?: true;
+  tasks: (Task & { questionAudience?: "owner" | "manager"; activity?: ReturnType<typeof taskActivity>; historyLength?: number; reviewApproved?: boolean; reviewApprovalTargetHead?: string | null; acceptanceWaitUnchanged?: boolean; reviewNoted?: true;
     reviewStagePause?: { targetHead: string | null; missingStages: { key: string; title: string }[] };
     reviewHasCommit?: true; reviewPending?: true; reviewSubmissionSequence?: number; reviewDecision?: number; mergeRepair?: true; unfinishedDependencies?: string[];
     reviewSkillActionIssue?: string;
@@ -1259,12 +1259,12 @@ function beginOperation(project: string, label?: string, agent = false, budgeted
   const controller = new AbortController();
   const completion = Promise.withResolvers<void>();
   const operation: ProjectOperation = { label, agent, budgeted, controller, done: completion.promise, finish: () => {
+    completion.resolve();
     projectOperations.get(project)?.delete(operation);
     if (!projectOperations.get(project)?.size) {
       projectOperations.delete(project);
       if (!subscriptions.has(project)) releaseBoardUsage(project);
     }
-    completion.resolve();
   } };
   const operations = projectOperations.get(project) ?? new Set();
   operations.add(operation);
@@ -1279,6 +1279,39 @@ async function stopProjectOperations(operations: ProjectOperation[], reason: Err
   await Promise.all(operations.map(operation => operation.done));
   // A finishing discussion can register its last writes before releasing the slot.
   await Promise.allSettled([...draftWrites.keys()].filter(write => !projects || projects.has(draftWrites.get(write)!)));
+}
+
+async function waitForProjectStop(settled: Promise<unknown>, projects?: Set<string>, timeoutMs = 30_000) {
+  const deadline = new AbortController();
+  try {
+    const stopped = await Promise.race([
+      settled.then(() => true),
+      wait(timeoutMs, false, { signal: deadline.signal, ref: false }),
+    ]);
+    if (stopped) return;
+  } finally {
+    deadline.abort();
+  }
+  const pending = new Set<string>();
+  for (const [project, operations] of projectOperations) {
+    if (projects && !projects.has(project)) continue;
+    for (const operation of operations) {
+      pending.add([project, operation.label].filter(Boolean).join(" · "));
+    }
+  }
+  for (const project of draftWrites.values()) {
+    if (!projects || projects.has(project)) {
+      pending.add(project + " · " + t("ui.task_discussion_97daf76e") + " · Worklog");
+    }
+  }
+  if (!projects) {
+    for (const [project, watch] of subscriptions) {
+      for (const id of watch.reviewerRuns.keys()) {
+        pending.add(project + " · " + t("ui.reviewer_50c42665") + " · " + id);
+      }
+    }
+  }
+  return [...pending].join("\n");
 }
 
 async function confirmProjectClose(state: WindowState | undefined, tabs: ProjectTab[], settleTimeoutMs?: number):
@@ -1317,8 +1350,24 @@ async function confirmProjectClose(state: WindowState | undefined, tabs: Project
     const active = [...projects].flatMap(project => [...(projectOperations.get(project) ?? [])]);
     const settled = stopProjectOperations(active, new ProjectClosed(t("ui.the_project_was_closed_ef8bc05a")),
       state ? projects : undefined);
-    if (settleTimeoutMs === undefined || !active.length) await settled;
-    else {
+    if (state) {
+      const pending = await waitForProjectStop(settled, projects, settleTimeoutMs);
+      if (pending !== undefined) {
+        const parent = state.inTray ? visibleWindow()?.window : state.window;
+        const options: MessageBoxOptions = {
+          type: "error", title: "AI Taskboard", message: t("ui.stop_timeout"), detail: pending,
+        };
+        if (parent) {
+          await dialog.showMessageBox(parent, options);
+        } else {
+          await dialog.showMessageBox(options);
+        }
+        release();
+        return;
+      }
+    } else if (settleTimeoutMs === undefined || !active.length) {
+      await settled;
+    } else {
       const deadline = new AbortController();
       try {
         await Promise.race([settled, wait(settleTimeoutMs, undefined, { signal: deadline.signal, ref: false })]);
@@ -1701,6 +1750,7 @@ ipcMain.handle("chat:models", async event => {
 });
 
 interface ChatRequest {
+  provider?: "kimi" | "codex";
   model: string;
   effort: string;
   text: string;
@@ -1708,6 +1758,7 @@ interface ChatRequest {
   retryAt?: number;
   replaceSettings?: boolean;
   requestId?: string;
+  ownerQuestionSequence?: number;
 }
 
 type ChatUpdate = { type: "saved"; requestId?: string } | { type: "changed" } | { type: "commentary"; text: string };
@@ -2092,6 +2143,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
   let managerReply: number | undefined;
   let deferredIndex: number | undefined;
   let queuedRetry = false;
+  let awaitingKimiReply = false;
   let discussionThreadId: string | undefined;
   let settledReplyIndex: (() => Promise<number>) | undefined;
   const finishOwnerDiscussion = !automatic && !active && !persistOnly ? Promise.withResolvers<void>() : undefined;
@@ -2228,7 +2280,8 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
       signal.throwIfAborted();
       const waitForLimit = persistOnly || Boolean(quotaWait || boardBudgetFailure(project) || active?.ownerDiscussion?.ended);
       reply = await callCli<Task>(project, ["chat", id], {
-        text, model, effort, attachmentSources: sources, waitForLimit, requestId: request.requestId,
+        text, model, effort, provider: request.provider, attachmentSources: sources, waitForLimit, requestId: request.requestId,
+        ownerQuestionSequence: request.ownerQuestionSequence,
       });
       saved = reply.ok;
       if (saved) notify({ type: "saved", requestId: request.requestId });
@@ -2243,7 +2296,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
     } else {
       reply = await callCli<Task>(project, ["chat", id], {
         retryAt,
-        ...(request.replaceSettings ? { model, effort } : {}),
+        ...(request.replaceSettings ? { model, effort, provider: request.provider } : {}),
       });
     }
     if (!reply.ok) return { saved, result: reply };
@@ -2429,7 +2482,13 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
         steering.resolve();
       };
     } });
-    const answer = await writer!.run(() => replyToTask(app.getPath("userData"), project, { model, effort }, prompt, images,
+    const executor = task.agents?.executor ?? task.execution ?? readBoardSettings(runtimeLocation(project)).executor;
+    const savedProvider = task.limitChatSettings?.index === last ? task.limitChatSettings.provider : message?.chat?.provider;
+    const boundProvider = executor?.model === model ? executor.provider : undefined;
+    const inferredProvider = /^kimi(?:[-/]|$)/i.test(model) ? "kimi" : boundProvider;
+    const provider = automatic ? "codex" : savedProvider ?? inferredProvider ?? "codex";
+    awaitingKimiReply = provider === "kimi";
+    const answer = await writer!.run(() => replyToTask(app.getPath("userData"), project, { model, effort, provider }, prompt, images,
       text => notify({ type: "commentary", text }),
       (name, args) => runAction(name, args),
       scratchDirectory, maxAttachmentBytes - task.attachments.reduce((sum, file) => sum + (file.link ? 0 : file.bytes), 0),
@@ -2448,6 +2507,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
           preparedDiscussionId = undefined;
         } else if (quotaWait || boardBudgetFailure(project)) throw deferReply;
       }, automatic ? undefined : {
+        kimiClient: () => configuredKimiProfile(app.getPath("userData")),
         id: continuation?.threadId,
         accepted: threadId => { discussionThreadId = threadId; },
       }, automatic ? {
@@ -2478,6 +2538,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
         settled() { discussionPending = false; },
       } : undefined, task.draftDiscussion?.readOnlyReplay === true || task.draftDiscussion?.timeoutReplay === true))
       .finally(() => ready.reject(new Error("The agent session ended.")));
+    awaitingKimiReply = false;
     signal.throwIfAborted();
     if ("interrupted" in answer) {
       discussionFailure = t("draft_discussion.stopped");
@@ -2513,7 +2574,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
       ...answer,
       ...(replyTarget.reviewConfirmation ? { dialogueAudience: "owner" } : {}),
       text: replyText,
-      actor: "agent", model, effort, replyTo: replyTarget.index, durationMs: Math.round(performance.now() - replyStarted),
+      actor: "agent", model, effort, provider, replyTo: replyTarget.index, durationMs: Math.round(performance.now() - replyStarted),
       ...(ownerDiscussion ? { queueUnsteered: true } : {}),
       ...(inspectDraft ? { revision: replyTarget.revision } : {}),
       ...(automatic ? { draftDiscussion: true, managerReply } : {}),
@@ -2528,8 +2589,13 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
   } catch (error) {
     const deferredForBudget = signal.reason === dailyBudgetInterruption && !automatic;
     const restarting = signal.reason instanceof DesktopRestartInterruption;
-    if (queuedRetry && !signal.aborted && error instanceof CodexModelUnavailable) {
-      const result = await callCli<Task>(project, ["chat", id], { unavailableAt: request.retryAt });
+    const message = error instanceof Error ? error.message : String(error);
+    // API credentials and model availability can also be rejected on the first prompt.
+    if (queuedRetry && !signal.aborted && (awaitingKimiReply || error instanceof CodexModelUnavailable)) {
+      const result = await callCli<Task>(project, ["chat", id], {
+        unavailableAt: request.retryAt,
+        reason: message.trim() || undefined,
+      });
       if (result.ok) savedDiscussionRevision = result.data.revision;
     }
     if (deferredIndex !== undefined &&
@@ -2548,7 +2614,6 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
       return { saved, result: dailyBudgetFailure(operation.commonBudgetPaused) };
     }
     if (signal.reason === quotaInterruption) return { saved, result: quotaFailure() };
-    const message = error instanceof Error ? error.message : String(error);
     discussionFailure = message;
     return { saved, result: cliFailure("CHAT_FAILED", message.slice(0, 1500)) };
   } finally {
@@ -2585,17 +2650,22 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
       for (const directory of directories) await removeAttachmentScratch(app.getPath("userData"), directory).catch(() => {});
       chatRuns.delete(key);
       taskOperations.delete(key);
-      writer?.();
     } else {
       if (scratch && directories.has(scratch)) {
         await removeAttachmentScratch(app.getPath("userData"), scratch).catch(() => {});
       }
-      writer?.();
       steering?.delete(operation);
       if (!steering?.size) steeringOperations.delete(key);
     }
-    operation.finish();
-    finishOwnerDiscussion?.resolve();
+    try {
+      writer?.();
+    } catch (error) {
+      if (!(signal.reason instanceof DesktopRestartInterruption)) throw error;
+      signal.reason.failures.push(project + " · " + operation.label + ": " + (error as Error).message);
+    } finally {
+      operation.finish();
+      finishOwnerDiscussion?.resolve();
+    }
     if (wasReplying || savedDiscussionRevision !== undefined) {
       publishDiscussionActivity(project, id, undefined, savedDiscussionRevision);
       notifyRunChange(project);
@@ -2608,10 +2678,13 @@ ipcMain.handle("chat:send", async (event, id: unknown, request: unknown) => {
   const project = stateOf(event).board?.project;
   const input = request as Partial<ChatRequest> | undefined;
   if (!project || typeof id !== "string" || !/^T-\d{4,}$/.test(id) || !input ||
+      (input.provider !== undefined && !isAgentProvider(input.provider)) ||
       typeof input.model !== "string" || !input.model.trim() || typeof input.effort !== "string" || !input.effort.trim() ||
       typeof input.text !== "string" || !Array.isArray(input.files) || !input.files.every(isPastedFile) ||
       (input.requestId !== undefined && (typeof input.requestId !== "string" ||
         !/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/.test(input.requestId))) ||
+      (input.ownerQuestionSequence !== undefined && (!Number.isSafeInteger(input.ownerQuestionSequence) ||
+        input.ownerQuestionSequence < 1 || input.retryAt !== undefined || !input.text.trim())) ||
       (input.replaceSettings !== undefined && (typeof input.replaceSettings !== "boolean" || input.retryAt === undefined)) ||
       (input.retryAt !== undefined && (!Number.isSafeInteger(input.retryAt) || input.retryAt < 0)) ||
       (input.retryAt === undefined && !input.text.trim() && !input.files.length)) {
@@ -3386,6 +3459,7 @@ function nextDeferredExecutor(board: Board, watch: BoardWatch, available: { exec
       notifyRunChange(project);
       continue;
     }
+    if (task.questionAudience === "owner") continue;
     if (entry.reviewReturnFailure && !executorBusy(project, id)) {
       candidates.push({ task, entry });
       continue;
@@ -3403,6 +3477,7 @@ function nextDeferredExecutor(board: Board, watch: BoardWatch, available: { exec
   if (available.executor) {
     for (const task of tasks) {
       const requested = task.expertLaunchRequested && ["ready", "in_progress"].includes(task.status);
+      if (task.questionAudience === "owner") continue;
       if (paced(task) || (!requested && (task.status !== "in_progress" || task.discussionReturn === undefined)) || task.expertPlanPending || attempted.has(task.id) ||
           queued.some(entry => matchesQueuedExecutor(entry, task)) || executorBusy(project, task.id) ||
           (watch.failedDiscussionStarts?.get(task.id) ?? -1) >= task.revision) continue;
@@ -4921,8 +4996,11 @@ async function changeBoardGoal(project: string, key: string, action: BoardGoalAc
       operation.changingGoal = false;
       if (!running) boardWorkRequests.delete(key);
     }
-    writer?.();
-    activity?.finish();
+    try {
+      writer?.();
+    } finally {
+      activity?.finish();
+    }
   }
 }
 
@@ -5227,7 +5305,13 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       }
     }
   }
-  const release = Object.assign(() => { repairSlot?.(); writer(); }, {
+  const release = Object.assign(() => {
+    try {
+      repairSlot?.();
+    } finally {
+      writer();
+    }
+  }, {
     run: <T>(callback: () => T) => writer.run(() => repairSlot ? repairSlot.run(callback) : callback()),
   });
   const reviewThreadPath = managerReviewId
@@ -7285,13 +7369,19 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       }
     }
     requests.delete(projectKey);
-    agentSlots.discardUpdate(writer.id);
-    release?.();
     if (managerReviewKey) managerReviewOperations.delete(managerReviewKey);
-    if (running.goalRunning) publishGoal({ goalRunning: false });
-    running.managerRun = undefined;
-    broadcastRun();
-    operation.finish();
+    try {
+      agentSlots.discardUpdate(writer.id);
+      release();
+      if (running.goalRunning) publishGoal({ goalRunning: false });
+      running.managerRun = undefined;
+      broadcastRun();
+    } catch (error) {
+      if (!(signal.reason instanceof DesktopRestartInterruption)) throw error;
+      signal.reason.failures.push(project + " · " + operation.label + ": " + (error as Error).message);
+    } finally {
+      operation.finish();
+    }
     if (updateOwner === operation && applicationUpdates.prepared) {
       updateOwner = undefined;
       updateProject = undefined;
@@ -7379,7 +7469,7 @@ function readyReviews(watch: BoardWatch) {
   const entries = agentSlots.entries(project);
   const now = Date.now();
   return tasks.filter(task => {
-    if (task.status !== "review" || task.expertPlanPending) return false;
+    if (task.status !== "review" || task.expertPlanPending || task.questionAudience === "owner") return false;
     const mode = taskReviewMode(task, settings);
     const independent = usesIndependentReviewer(mode);
     const pending = independent ? watch.reviewReports.get(task.id)?.pendingDecision : undefined;
@@ -7600,6 +7690,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
         const verifyCurrentSubmission = async () => {
           const current = await callCli<{
             stale: boolean; revision: number; targetHead: string | null; submitted?: string; submissionSequence: number;
+            questionAudience?: "owner" | "manager";
             reviewDecision?: number; reviewNoted?: boolean; reviewStagePause?: unknown; reviewerApproval?: { targetHead: string | null };
             settings: { reviewMode: ReviewMode; reviewModeVersion?: number };
           }>(project, ["review", id, "--compact"], { includeReviewerSettings: true });
@@ -7608,7 +7699,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
             throw new TaskboardError(current.error.code, current.error.message);
           }
           const { data } = current;
-          if (data.stale || data.reviewNoted || (data.reviewStagePause && !resumeStagePause) ||
+          if (data.stale || data.questionAudience === "owner" || data.reviewNoted || (data.reviewStagePause && !resumeStagePause) ||
               data.reviewerApproval?.targetHead === data.targetHead ||
               data.revision !== evidence.revision || data.targetHead !== evidence.targetHead ||
               data.submitted !== evidence.submitted || data.submissionSequence !== submissionSequence ||
@@ -8837,7 +8928,7 @@ async function recordRunFailure(project: string, id: string, reason: string, con
   if (!result.ok && result.error.code !== "INVALID_TRANSITION" && result.error.code !== "REVISION_CONFLICT") return result.error.message;
 }
 
-type LaunchState = Pick<Task, "acceptanceRepair" | "discussionReturn" | "reviewReturn" | "execution" | "agents" | "id" | "title" | "status" | "revision" | "createdAt" | "codexThreadId" | "blocked" | "summary" | "nextStep"> & { mergeRepair?: true; expertPlanPending?: true };
+type LaunchState = Pick<Task, "acceptanceRepair" | "discussionReturn" | "reviewReturn" | "execution" | "agents" | "id" | "title" | "status" | "revision" | "createdAt" | "codexThreadId" | "blocked" | "summary" | "nextStep"> & { questionAudience?: "owner" | "manager"; mergeRepair?: true; expertPlanPending?: true };
 
 function launchManagerTask(project: string, id: string, revision: number, newThread = false, resolveConflicts = false) {
   return launchTask(project, id, undefined, newThread ? "manager" : false, revision, undefined, false, resolveConflicts,
@@ -8990,6 +9081,9 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       : known ? { ok: true, data: known }
         : await callCli<LaunchState>(project, ["show", id, "--compact"], { launchDetails: true });
     if (!current.ok) return current;
+    if (current.data.questionAudience === "owner") {
+      return cliFailure("PENDING_OPERATION", t("task_question.needs_answer"));
+    }
     if (manual === "manager" && revision !== undefined && revision !== current.data.revision) {
       return cliFailure("REVISION_CONFLICT", t("ui.the_task_changed_read_the_current_revision_befor_1dce8f11"));
     }
@@ -9765,8 +9859,8 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
           if (!(signal.reason instanceof DesktopRestartInterruption)) throw error;
           signal.reason.failures.push("Could not save executor recovery for " + id + ": " + (error as Error).message);
         } finally {
-          notifyRunChange(project);
           operation.finish();
+          notifyRunChange(project);
         }
       }
     });
@@ -10451,17 +10545,9 @@ async function shutDownDesktop(restart?: Attempt, shellExit = false) {
       const operations = [...projectOperations.values()].flatMap(set => [...set]);
       const reviewers = [...subscriptions.values()].flatMap(watch => [...watch.reviewerRuns.values()]);
       const reason = new DesktopRestartInterruption();
-      let stopTimer: NodeJS.Timeout | undefined;
-      try {
-        await Promise.race([
-          Promise.all([stopProjectOperations(operations, reason), ...reviewers]),
-          new Promise<never>((_, reject) => {
-            stopTimer = setTimeout(() => reject(new TaskboardError("DESKTOP_RESTART_REFUSED",
-              "The desktop could not confirm that all operations had stopped.")), 30_000);
-          }),
-        ]);
-      } finally {
-        clearTimeout(stopTimer);
+      const pending = await waitForProjectStop(Promise.all([stopProjectOperations(operations, reason), ...reviewers]));
+      if (pending !== undefined) {
+        return refuse([t("ui.stop_timeout"), pending, ...reason.failures].join("\n"));
       }
       if (reason.failures.length) return refuse([...new Set(reason.failures)].join("\n"));
     } else {

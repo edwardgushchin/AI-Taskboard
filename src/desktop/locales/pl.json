@@ -599,6 +599,7 @@
   "ui.updates_paused_reconnecting_4108c957": "Aktualizacje wstrzymane. Ponowne łączenie…",
   "ui.the_folder_is_unavailable_a85a1dc3": "Folder jest niedostępny.",
   "ui.could_not_save_open_projects_ca8ee196": "Nie można zapisać otwartych projektów.",
+  "ui.stop_timeout": "Nie wszystkie operacje zakończyły się w ciągu 30 sekund. Spróbuj ponownie.",
   "ui.the_project_is_closing_beb637fb": "Projekt dobiega końca.",
   "ui.a_task_is_still_running_in_the_project_closing_w_52cab0f1": "Zadanie jest nadal uruchomione w projekcie. Zamknięcie spowoduje jego przerwanie.",
   "ui.interrupt_and_close_03ea6433": "Przerwij i zamknij",

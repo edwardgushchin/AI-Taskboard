@@ -599,6 +599,7 @@
   "ui.updates_paused_reconnecting_4108c957": "Atualizações pausadas. Reconectando…",
   "ui.the_folder_is_unavailable_a85a1dc3": "A pasta não está disponível.",
   "ui.could_not_save_open_projects_ca8ee196": "Não foi possível salvar projetos abertos.",
+  "ui.stop_timeout": "Algumas operações não foram interrompidas em 30 segundos. Tente novamente.",
   "ui.the_project_is_closing_beb637fb": "O projeto está fechando.",
   "ui.a_task_is_still_running_in_the_project_closing_w_52cab0f1": "Uma tarefa ainda está em execução no projeto. Fechar irá interrompê-lo.",
   "ui.interrupt_and_close_03ea6433": "Interromper e fechar",

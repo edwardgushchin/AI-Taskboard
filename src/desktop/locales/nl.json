@@ -599,6 +599,7 @@
   "ui.updates_paused_reconnecting_4108c957": "Updates onderbroken. Opnieuw verbinding maken…",
   "ui.the_folder_is_unavailable_a85a1dc3": "De map is niet beschikbaar.",
   "ui.could_not_save_open_projects_ca8ee196": "Kan geopende projecten niet opslaan.",
+  "ui.stop_timeout": "Niet alle bewerkingen zijn binnen 30 seconden gestopt. Probeer het opnieuw.",
   "ui.the_project_is_closing_beb637fb": "Het project wordt afgesloten.",
   "ui.a_task_is_still_running_in_the_project_closing_w_52cab0f1": "Er wordt nog steeds een taak uitgevoerd in het project. Het sluiten zal het onderbreken.",
   "ui.interrupt_and_close_03ea6433": "Onderbreken en afsluiten",

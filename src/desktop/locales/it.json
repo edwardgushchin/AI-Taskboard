@@ -599,6 +599,7 @@
   "ui.updates_paused_reconnecting_4108c957": "Aggiornamenti sospesi. Riconnessione…",
   "ui.the_folder_is_unavailable_a85a1dc3": "La cartella non è disponibile.",
   "ui.could_not_save_open_projects_ca8ee196": "Impossibile salvare i progetti aperti.",
+  "ui.stop_timeout": "Alcune operazioni non si sono fermate entro 30 secondi. Riprova.",
   "ui.the_project_is_closing_beb637fb": "Il progetto si sta chiudendo.",
   "ui.a_task_is_still_running_in_the_project_closing_w_52cab0f1": "Un'attività è ancora in esecuzione nel progetto. La chiusura lo interromperà.",
   "ui.interrupt_and_close_03ea6433": "Interrompi e chiudi",
