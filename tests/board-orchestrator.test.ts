@@ -497,6 +497,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
         ...(!reviewTurn && !manualTurn && !cleanupTurn && !session.goal && !session.resumeGoal &&
           !instructions.includes("This turn repairs") && session.role === "manager" && !prompt.startsWith("AI Taskboard queue:") ?
           ["task_set_review_mode"] : []),
+        ...(!manualTurn && !reviewTurn && ownerDialogueUnblocks(prompt).length ? ["task_unblock"] : []),
         ...(reviewTurn && mode === "reviewer" ? ["manager_ack", "task_cancel", "task_start"] : [])].sort());
       }
       if (reviewTurn && !session.recovery) {
@@ -5861,14 +5862,24 @@ test("the project manager can revise an approved task and resolve its blocker fr
     const revised = await act("task_update", update);
     assert.equal(revised.ok, true, JSON.stringify(revised.error));
     assert.equal(revised.data.status, "blocked");
-    const unblocked = await act("task_unblock", {
+    const denied = await act("task_unblock", {
       id: task.id, revision: revised.data.revision, reason: "The task no longer requires the unavailable integration",
     });
-    assert.equal(unblocked.ok, true, JSON.stringify(unblocked));
-    return { text: "Уточнил критерии и снял блокировку." };
+    assert.equal(denied.error.code, "USER_DIRECTION_REQUIRED");
+    return { text: "Уточнил критерии." };
   });
   assert.equal(result.ok, true, JSON.stringify(result.error));
-  assert.deepEqual(Array.from(result.data.changes, (change: { action: string }) => change.action), ["update", "unblock"], JSON.stringify(result));
+  assert.deepEqual(Array.from(result.data.changes, (change: { action: string }) => change.action), ["update"]);
+  const resolved = await f.run(`Разблокируй ${task.id}`, async act => {
+    const { data: current } = await act("task_show", { id: task.id });
+    const unblocked = await act("task_unblock", {
+      id: task.id, revision: current.revision, reason: "The task no longer requires the unavailable integration",
+    });
+    assert.equal(unblocked.ok, true, JSON.stringify(unblocked));
+    return { text: "Снял блокировку." };
+  });
+  assert.equal(resolved.ok, true, JSON.stringify(resolved.error));
+  assert.deepEqual(Array.from(resolved.data.changes, (change: { action: string }) => change.action), ["unblock"]);
   const board = (await f.cli(["list"])).data;
   assert.equal(board.tasks.length, 1);
   const updated = board.tasks[0];
