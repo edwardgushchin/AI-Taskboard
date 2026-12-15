@@ -134,6 +134,7 @@ interface Board {
     reviewStagePause?: { targetHead: string | null; missingStages: { key: string; title: string }[] };
     reviewHasCommit?: true; reviewPending?: true; reviewSubmissionSequence?: number; reviewDecision?: number; mergeRepair?: true; unfinishedDependencies?: string[];
     reviewSkillActionIssue?: string;
+    repairReviewDiff?: true;
     expertWorkPlanned?: boolean; expertReviewPlanned?: boolean; expertPlanPending?: true; expertPlanMissing?: string;
     managerCanApproveDraft?: true;
     ownerNoticeHistory?: TaskNotice[]; ownerAcceptanceReady?: true; reviewTargetHead?: string | null; reviewSubmitted?: string })[];
@@ -3151,6 +3152,28 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
       // unclaimed so the queue can retry on release even if the card revision is unchanged.
       const needsPlan = unplanned.filter(task => !activeSlots.has("review:" + task.id) &&
         !chatRuns.has(project + "\0" + task.id) && (task.expertPlanPending || !activeSlots.has(task.id))).slice(0, 4);
+      const repair = needsPlan.find(task => task.repairReviewDiff && !task.expertPlanPending && !task.reviewNoted);
+      const plan = repair?.expertTeam?.review;
+      if (repair && plan) {
+        const reason = "Сдача noChanges без diff и артефактов. Сверьте критерии с результатом и проверками сдачи. Если данных мало, укажите, чего не хватает.";
+        const saved = await callCli(project, ["expert-plan", repair.id], {
+          revision: repair.revision,
+          phase: "review",
+          lead: plan.lead,
+          reason,
+          skills: [],
+          replace: true,
+          stages: plan.stages.map(stage => stage.skillChecks ? {
+            ...stage,
+            description: [stage.description, reason].filter(Boolean).join("\n"),
+            skills: [],
+            skillChecks: undefined,
+          } : stage),
+        });
+        if (saved.ok) continue;
+        if (["BOARD_BUSY", "REVISION_CONFLICT", "EXPERT_PHASE_RUNNING"].includes(saved.error.code)) return;
+        failed(repair.id + ": " + saved.error.message);
+      }
       const iterativeId = board.settings.autoMode && currentActiveGoal(project);
       const state = iterativeId ? readIterativeGoal(project, iterativeId) : undefined;
       const iterative = iterativeId && state && iterativeEnabled(board.settings, state);
