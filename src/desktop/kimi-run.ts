@@ -68,7 +68,7 @@ function kimiExecutorInstructions() {
     "After edits or conflicts reread the card. If show fails, createdAt differs or revision regresses, report why and retry show on the assigned board before writing.",
     checkWaitInstructions,
     "Before starting a check with a known space requirement, call check_executor_space with the absolute output path and the estimated bytes. Without an estimate, run the check as usual.",
-    "Board tools are attached through the ai_taskboard MCP server; their names carry the mcp__ai_taskboard__ prefix (for example mcp__ai_taskboard__submit).",
+    "Board tools are attached through the ai_taskboard MCP server; their names carry the mcp__ai_taskboard__ prefix (for example mcp__ai_taskboard__task_record_result).",
   ].join("\n\n"));
 }
 
@@ -124,7 +124,7 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
     (task.expertStage ? "\nAssigned stage: " + JSON.stringify(task.expertStage) + ". Read team_inbox for prerequisite results and peer questions. Produce the declared outputs before submitting." : "") +
     (task.schedule ? "\n" + recurringChildTool.description : "") +
     executorReviewModeInstructions(boardReviewMode(settings.data));
-  const worklog = boardWorklog(project, "executor", task.id);
+  const worklog = boardWorklog(project, "executor", task.id, undefined, onActivity);
   const tools = kimiContextTools(Boolean(task.schedule));
   if (hasSkillCommand) tools.push(skillCommandTool);
   const mcp = await openBoardMcp(tools, async (name, args, requestSignal) => {
@@ -164,7 +164,9 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
           ...(name === "expert_list" ? { catalogOnly: true } : {}) }));
     }
     if (name === recurringChildTool.name && task.schedule) return worklog.remind(await callCli(project, ["spawn-child", task.id, "--compact"], args));
-    if (name === executorResultTool.name) return worklog.remind(await recordExecutorResult(project, task.id, args));
+    if (name === executorResultTool.name) {
+      return recordExecutorResult(project, task.id, args, worklog);
+    }
     if (name === requestTool.name) return worklog.remind(await callCli(project, ["tool-request", task.id, "--compact"], args));
     if (name === checkWaitTool.name) {
       return worklog.remind(await waitForCheck(runDirectory, args, signal ? AbortSignal.any([signal, requestSignal]) : requestSignal));

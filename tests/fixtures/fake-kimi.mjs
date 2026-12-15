@@ -43,6 +43,24 @@ async function finishPrompt(id, params) {
     return;
   }
   if (received.toolNames === undefined) await probeBoardTools(received.mcpServers?.[0]);
+  if (scenario === "worklog") {
+    const server = received.mcpServers[0];
+    const name = received.toolNames.find(tool => tool === "worklog_record");
+    if (!name || !received.prompt.includes("mcp__" + server.name + "__" + name)) {
+      throw Error("Worklog discovery failed");
+    }
+    const entry = { title: "Kimi recorded the result", timeline: [{ time: null, items: ["Checked the result."] }] };
+    for (const field of ["context", "changes", "decisions", "checks", "next_steps"]) {
+      entry[field] = ["Fixture result."];
+    }
+    const response = await fetch(server.url, {
+      method: "POST", headers: { "Content-Type": "application/json", ...server.headers },
+      body: JSON.stringify({ jsonrpc: "2.0", id: nextId++, method: "tools/call",
+        params: { name, arguments: { language: "en", entries: [entry] } } }),
+    });
+    const receipt = JSON.parse((await response.json()).result.content[0].text);
+    if (!receipt.data?.recorded || receipt.data.staged !== false) throw Error("Worklog write failed");
+  }
   if (scenario === "editing") {
     const { editDocument } = await import("./editing-session.mjs");
     await editDocument(received.prompt, process.cwd(), received.mcpServers[0]);
@@ -51,9 +69,14 @@ async function finishPrompt(id, params) {
     update: { sessionUpdate: "tool_call", toolCall: { id: "call-1", title: "npm test", kind: "command", status: "in_progress" } } } });
   send({ method: "session/update", params: { sessionId: params.sessionId,
     update: { sessionUpdate: "tool_call_update", toolCall: { id: "call-1", title: "npm test", kind: "command", status: "completed", content: "tests passed" } } } });
-  const text = scenario === "discussion"
+  let text = scenario === "discussion"
     ? JSON.stringify({ text: "Ответ", awaitingAnswer: false, awaitingOwnerAnswer: false, dialogueAudience: "owner" })
     : "Готово: " + (received.toolNames?.join(",") ?? "no-tools");
+  if (scenario === "no-worklog" || scenario === "write-failure") {
+    const { submitWithWorklogFailure } = await import("./worklog-submission.mjs");
+    const { url, headers } = received.mcpServers[0];
+    text = await submitWithWorklogFailure(process.cwd(), url, headers, scenario);
+  }
   send({
     method: "session/update",
     params: {

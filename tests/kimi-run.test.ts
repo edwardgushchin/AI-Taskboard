@@ -1,3 +1,4 @@
+import { readProjectWorklog } from "../src/cli/worklog-migration.ts";
 import { editingTask, checkEditingProof } from "./fixtures/editing-skills.ts";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
@@ -216,6 +217,25 @@ describe("isolated Kimi sessions", { concurrency: 3 }, () => {
   function launchTask(work: string) {
     return { ...createTask("T-0001", { actor: "user", title: "Kimi run", description: "" }), workingDirectory: work } as unknown as ExecutorTask;
   }
+
+  test("Kimi writes one executor report in fresh ACP sessions with and without transferred history", async t => {
+    for (const universalHistory of [undefined, "Previous Kimi session", "Replaced Codex session"]) {
+      const { root, work } = board(t);
+      const dump = join(root, "worklog-session.json");
+      const client = kimiClient({ FAKE_KIMI_SCENARIO: "worklog", FAKE_KIMI_DUMP: dump });
+      const run = await startKimiRun(client, root, work,
+        { ...launchTask(work), universalHistory });
+      assert.equal(await run.completion, undefined);
+      const received = JSON.parse(await readFile(dump, "utf8"));
+      if (universalHistory) {
+        assert.ok(received.prompt.includes(universalHistory));
+      }
+      await assert.rejects(fetch(received.mcpServers[0].url), /fetch failed/);
+      const blocks = readProjectWorklog(root, { taskId: "T-0001" });
+      assert.equal(blocks.length, 1);
+      assert.ok(blocks[0]!.text.includes(run.threadId + " turn:kimi-turn"));
+    }
+  });
 
   test("kimi executor run drives ACP, links the session and maps activity", async t => {
     const { root, work } = board(t);

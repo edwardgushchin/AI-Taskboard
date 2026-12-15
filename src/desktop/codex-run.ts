@@ -13,7 +13,7 @@ import { directory } from "../cli/storage.ts";
 import { boardProjectRulesPrompt } from "../cli/board-agents.ts";
 import { redactSecrets } from "../cli/redact.ts";
 import { runActivity } from "./run-activity.ts";
-import { boardAgentInstructions, boardCodexArgs, boardWorklog, worklogReminder, worklogTool } from "./board-agent-hooks.ts";
+import { boardAgentInstructions, boardCodexArgs, boardWorklog, worklogCall, worklogReminder, worklogTool } from "./board-agent-hooks.ts";
 import { githubCreateMilestoneTool, githubSetMilestoneDueTool, milestonesListTool, recurringChildTool } from "./board-actions.ts";
 import { openBoardMcp } from "./board-mcp.ts";
 import { computerUseServer, computerUseSurfaceStatus, openComputerUse } from "./computer-use.ts";
@@ -296,7 +296,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     (hasSkillCommand ? "\nFor a command in skillChecks, call expert_run_skill_command with its exact text and the current revision. For a stage, bind the specialist first and have that agent call the tool with the stage key. This route produces a verifiable board tool event even when a provider shell wrapper does not expose a command execution event. If verification rejects the proof, retry only the assigned check and verify again before submitting." : "") +
     (task.expertStage ? "\nAssigned stage: " + JSON.stringify(task.expertStage) + ". Read team_inbox for prerequisite results and peer questions. Produce the declared outputs before submitting." : "") +
     (task.schedule ? "\n" + recurringChildTool.description : "") + executorReviewModeInstructions(boardReviewMode(settings.data));
-  const worklog = boardWorklog(project, "executor", task.id);
+  const worklog = boardWorklog(project, "executor", task.id, undefined, onActivity);
   const readOnlyWorktrees = [join(boardData, "expert-work"), join(boardData, "worktrees"), join(dirname(boardData), ".taskboard-worktrees"), join(dirname(boardData), isolatedWorktreesDirectory)].filter(existsSync);
   const isolatedRoot = join(dirname(boardData), isolatedWorktreesDirectory);
   if (insideProject(runDirectory, isolatedRoot)) {
@@ -330,7 +330,9 @@ export async function startCodexRun(client: Client, project: string, cwd: string
           ...(name === "expert_list" ? { catalogOnly: true } : {}) }));
     }
     if (name === recurringChildTool.name && task.schedule) return worklog.remind(await callCli(project, ["spawn-child", task.id, "--compact"], args));
-    if (name === executorResultTool.name) return worklog.remind(await recordExecutorResult(project, task.id, args));
+    if (name === executorResultTool.name) {
+      return recordExecutorResult(project, task.id, args, worklog);
+    }
     if (name === accessTool.name && desktopProfile) {
       const input = args as { reason?: unknown; windowsGui?: unknown } | null;
       const reason = typeof input?.reason === "string" ? input.reason.trim() : "";
@@ -789,9 +791,15 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     signal?.throwIfAborted();
     const discoveryRequest = <T>(method: string, params: object) =>
       request<T>(method, params, toolDiscoveryPageTimeoutMs);
-    const localTools = await verifyExecutorTools(discoveryRequest, threadId, task.toolGrants, [
+    const discover = () => verifyExecutorTools(discoveryRequest, threadId, task.toolGrants, [
       ...(assigned.size ? executorExpertTools.map(tool => tool.name) : []), ...(task.schedule ? [recurringChildTool.name] : []),
       ...(hasSkillCommand ? [skillCommandTool.name] : [])], signal);
+    let localTools = await discover();
+    if (!localTools.includes(worklogTool.name)) {
+      localTools = await discover();
+    }
+    const hasWorklog = localTools.includes(worklogTool.name);
+    worklog.setToolListed(hasWorklog);
     const githubTools = localTools.filter(name => name.startsWith("github_") || name === milestonesListTool.name);
     const browserTools = (task.toolGrants ?? []).filter(grant => grant.server === computerUseServer);
     signal?.throwIfAborted();
@@ -831,8 +839,9 @@ export async function startCodexRun(client: Client, project: string, cwd: string
       task.schedule
         ? "Это очередной запуск повторяющейся задачи. Выполни один проход по текущим условиям и запиши результат через progress с summary и nextStep. Карточка вернётся в готовые до следующего запуска. Не используй submit. Если без посторонней помощи выполнить задачу нельзя, используй block."
         : "Продолжай работу по всем критериям до сдачи через submit. Если сохранён прогресс, возобнови работу с указанного следующего шага и проверь актуальное состояние. Запись progress сохраняет промежуточный результат. Заверши ход только после сдачи, при блокировке с конкретным условием продолжения или по команде пользователя.",
-      "После записи результата в карточку и перед итоговым ответом один раз вызови mcp__ai_taskboard__worklog_record с языком и массивом entries. " +
-        "Инструмент подключён к текущему ходу. Команды Worklog из истории относятся к прошлым ходам. Объедини изменения и проверки в одну запись. Успешная запись завершает Worklog этого хода.",
+      "После записи результата в карточку и перед итоговым ответом один раз вызови " + worklogCall + " с языком и массивом entries. " +
+        (hasWorklog ? "Инструмент подключён к текущему ходу. " : "Если инструмент не найден, заверши работу без служебного сообщения. ") +
+        "Команды Worklog из истории относятся к прошлым ходам. Объедини изменения и проверки в одну запись. Успешная запись завершает Worklog этого хода.",
       "Перед сдачей сопоставь каждый критерий с результатом в diff или проверке. Для изменённого поведения перечисли существенно разные условия, в которых действует один критерий, и проверь сочетания, где результат может различаться. Например, для изменений поставки это чистая и повторная сборка, сборка и публикация, настройки по умолчанию и переопределения. После возврата проверь другие затронутые сценарии того же критерия. Если проверка выполнена на более ранней ревизии, покажи, почему она ещё применима, либо повтори затронутую проверку.",
       "Для сдачи через Git проверь пробельные ошибки командой git diff --check от базы карточки до сданных изменений. Для заменяемых данных проверь каждое место вывода, включая зависимые подписи, описания и состояния. Убедись, что старые значения исчезли и вернулись после восстановления исходных данных.",
       "Перед сдачей проверь читаемость написанных вручную исходников и тестов. Разверни разметку, ветви и многооператорные строки в обычные блоки. Для ввода сначала проверяй допустимый формат и символы, затем нормализуй и преобразуй значения. В проверках используй допустимые варианты и строки, которые преобразователь ошибочно сделал бы допустимыми, например цифры с буквами или специальные записи числа в десятичном поле. Проверь исправление ошибочного ввода. После форматирования запусти проверку затронутого поведения.",
