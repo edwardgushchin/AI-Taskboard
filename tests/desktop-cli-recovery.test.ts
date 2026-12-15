@@ -350,7 +350,10 @@ test("queued duplicates reuse current totals across open and closed boards", asy
 
 test("deferred usage survives archiving, duplicate delivery, failed publication and reopening", async t => {
   const scratch = mkdtempSync(join(tmpdir(), "taskboard-archived-usage-"));
-  t.after(() => rmSync(scratch, { recursive: true }));
+  t.after(() => {
+    rmSync(scratch, { recursive: true });
+    assert.equal(fs.existsSync(scratch), false);
+  });
   const project = join(scratch, "project");
   const profile = join(scratch, "profile");
   const journal = join(profile, "pending-token-usage");
@@ -359,13 +362,28 @@ test("deferred usage survives archiving, duplicate delivery, failed publication 
   const attachment = join(project, "sample.txt");
   writeFileSync(attachment, "preserved");
   const location = locateBoard(project, true);
-  const report = { id: "late", sequence: 2, records: [
-    { ...emptyTokenCounts(), totalTokens: 17, threadId: "thread", turnId: "turn", model: "model", incomplete: true },
-  ] };
+  const queueSnapshot = (task: string, sequence: number) => {
+    const id = sequence <= 5 ? "early" : "late";
+    const report = {
+      id,
+      sequence,
+      records: [{
+        ...emptyTokenCounts(),
+        totalTokens: sequence * 10,
+        threadId: "thread",
+        turnId: id,
+        model: "model",
+        incomplete: true,
+      }],
+    };
+    writeFileSync(join(journal, `t-${sequence}.json`), JSON.stringify({ project, task, report }));
+    return report;
+  };
   const { id, revision, history } = initializeBoard(location, store => {
     const task = createWithAttachments(store, createTask(store.allocateId(), { actor: "user", title: "Archive" }), [{ path: attachment }]);
-    writeFileSync(join(journal, "earlier.json"), JSON.stringify({ project, task: task.id, report: { ...report, sequence: 1 } }));
-    writeFileSync(join(journal, "queued.json"), JSON.stringify({ project, task: task.id, report }));
+    for (const sequence of [1, 2, 3, 4, 5]) {
+      queueSnapshot(task.id, sequence);
+    }
     const closed = store.save(changeTask(task, "cancel", { reason: "Fixture" }));
     assert.deepEqual(archiveCancelled(store).archived, [task.id]);
     return closed;
@@ -373,21 +391,39 @@ test("deferred usage survives archiving, duplicate delivery, failed publication 
   const archive = join(location.directory, "archive", id + ".zip");
   const original = readFileSync(archive);
   const snapshot = onBoard(location, store => captureArchivedCard(store, id));
+  for (const sequence of [6, 7, 8, 9]) {
+    queueSnapshot(id, sequence);
+  }
+  assert.equal(readdirSync(journal).length, 9);
   for (let pass = 0; pass < 2; pass++) {
-    // A lost CLI acknowledgement leaves exactly this journal entry on disk.
-    if (pass) writeFileSync(join(journal, "replayed.json"), JSON.stringify({ project, task: id, report }));
+    if (pass) {
+      // Commit the update but leave its journal file as if the acknowledgement was lost.
+      const update = queueSnapshot(id, 10);
+      await successful(project, ["token-usage", id, "--compact"], update);
+      queueSnapshot(id, 6);
+      assert.equal(readdirSync(journal).length, 2);
+    }
     new TokenUsageQueue(profile, []).restore();
     await until(() => readdirSync(journal).length === 0);
+    const shown = await successful<Task>(project, ["show", id]);
+    assert.deepEqual(shown.tokenUsage?.reports.map(entry => [entry.id, entry.sequence]), [
+      ["early", 5], ["late", 9 + pass],
+    ]);
+    assert.equal(shown.status, "cancelled");
+    assert.deepEqual(shown.history, history);
+    const usage = await successful<{ total: number }>(project, ["project-usage"]);
+    assert.equal(usage.total, pass ? 150 : 140);
+    assert.equal(onBoard(location, store => store.index.archive[id].usageVersion), pass + 1);
   }
   assert.equal(snapshot().tokenUsage, undefined);
   const archived = onBoard(location, store => readTask(store, id));
-  assert.equal(archived.tokenUsage?.reports.length, 1);
+  assert.equal(archived.tokenUsage?.reports.length, 2);
   assert.deepEqual(archived.history, history);
   assert.equal(archived.revision, revision);
   assert.equal(archived.status, "cancelled");
   onBoard(location, store => {
     const old = store.index.archive[id].usageVersion!;
-    assert.equal(old, 1);
+    assert.equal(old, 2);
     const fault = t.mock.method(store, "saveIndex", () => { throw new Error("index unavailable"); });
     assert.throws(() => saveArchivedUsage(store, archived), /index unavailable/);
     fault.mock.restore();
@@ -397,17 +433,16 @@ test("deferred usage survives archiving, duplicate delivery, failed publication 
     assert.equal(archiveDiagnostics(store, true).issues.length, 0);
     assert.equal(fs.existsSync(store.archivedUsagePath(id, old + 1)), false);
   });
-  await successful(project, ["token-usage", id, "--compact"], { ...report, sequence: 1 });
-  const latest = { ...report, sequence: 3, records: [{ ...report.records[0], totalTokens: 24 }] };
-  await successful(project, ["token-usage", id, "--compact"], latest);
-  const stats = await successful<{ total: number }>(project, ["project-usage"]);
-  assert.equal(stats.total, 24);
   assert.deepEqual(readFileSync(archive), original);
   const restored = await successful<Task>(project, ["return-to-draft", id], { revision });
-  assert.equal(restored.tokenUsage?.reports[0].sequence, 3);
+  assert.equal(restored.status, "draft");
+  const reopened = await successful<Task>(project, ["show", id]);
+  assert.deepEqual(reopened.tokenUsage, archived.tokenUsage);
+  const stats = await successful<{ total: number }>(project, ["project-usage"]);
+  assert.equal(stats.total, 150);
   assert.equal(readFileSync(join(location.directory, "attachments", id, restored.attachments[0].file), "utf8"), "preserved");
   assert.equal(readdirSync(join(location.directory, "archive")).some(name => name.includes(".usage-")), false);
-  const missing = await callCli(project, ["token-usage", "T-9999", "--compact"], report);
+  const missing = await callCli(project, ["token-usage", "T-9999", "--compact"], archived.tokenUsage!.reports[0]);
   assert.ok(!missing.ok);
   assert.equal(missing.error.code, "TASK_NOT_FOUND");
 });
