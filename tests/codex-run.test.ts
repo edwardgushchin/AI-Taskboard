@@ -22,7 +22,10 @@ import { checkExecutorSpace, createExecutorTemp, executorSpaceError, executorTem
 import { confirmExecutorTurn, confirmResumedExecutorTurn, lastTurnUnconfirmed } from "../src/desktop/codex-queued-turn.ts";
 import { readDraftDiscussion, readExecutorRecovery, readLegacyDraftDiscussion } from "../src/desktop/codex-chat.ts";
 import { executorFullAccess, setCodexExecutable } from "../src/desktop/codex.ts";
-import { beginTurnRecovery, prepareQueuedTurn, registerRuntime, runtimeEntries, runtimeTransaction, settleCrashedExecutorTurn, turnRecoveryDue } from "../src/desktop/board-runtime.ts";
+import {
+  beginTurnRecovery, prepareQueuedTurn, recordTurnRecoveryFailure, registerRuntime, runtimeEntries,
+  runtimeTransaction, settleCrashedExecutorTurn, turnRecoveryDue, turnRecoveryExhausted, waitingForWriter,
+} from "../src/desktop/board-runtime.ts";
 import { initializeBoard } from "../src/cli/storage.ts";
 import { CodexMalformedMessage, CodexRpcRejection, codexRpc, dailyBudgetInterruption,
   stopCodexProcess, watchCodexQuotaExceeded } from "../src/desktop/codex-rpc.ts";
@@ -1259,7 +1262,7 @@ test("legacy executor queue recovers an interrupted turn only with an idle chat 
   initializeBoard({ root: project, directory: join(project, ".tasks"), repository: null }, () => {});
   runtimeTransaction(project, entries => {
     entries.push({ id: "queue:" + task.id, kind: "queue", owner: 0, task: task.id, revision: task.revision,
-      restart: { threadId, cwd: project }, automaticContinuation: true, confirmPreviousTurn: true,
+      restart: { threadId, cwd: project }, automaticContinuation: true, confirmPreviousTurn: true, budgetPaused: true,
       turnRecovery: { attempts: 4, notBefore: 0, reason: lastTurnUnconfirmed } });
   });
   const slot = registerRuntime(project, { kind: "slot", role: "executor", task: task.id });
@@ -1272,10 +1275,53 @@ test("legacy executor queue recovers an interrupted turn only with an idle chat 
     assert.equal(settleCrashedExecutorTurn(project, slot.id, task, undefined), true);
     const queued = runtimeEntries(project).find(entry => entry.kind === "queue" && entry.task === task.id);
     assert.deepEqual(queued?.restart, { threadId, cwd: project });
+    assert.equal(queued?.budgetPaused, true);
     assert.equal(queued?.confirmPreviousTurn, undefined);
     assert.equal(prepareQueuedTurn(project, task, threadId)?.recover, false);
   } finally {
     slot();
+  }
+});
+
+test("legacy executor queue stops polling after a writer conflict exhausts recovery", t => {
+  const project = mkdtempSync(join(tmpdir(), "taskboard-legacy-writer-"));
+  t.after(() => rmSync(project, { recursive: true, maxRetries: 5 }));
+  initializeBoard({ root: project, directory: join(project, ".tasks"), repository: null }, () => {});
+  const task = { id: "T-0001", revision: 4, status: "in_progress" as const, codexThreadId: "saved" };
+  const restart = { threadId: task.codexThreadId, cwd: project };
+  const pending = () => runtimeEntries(project).find(entry => entry.kind === "queue")!;
+  for (const attempts of [4, 0]) {
+    runtimeTransaction(project, entries => {
+      entries.splice(0, entries.length, {
+        id: "queue:" + task.id, kind: "queue", owner: 0, task: task.id, revision: task.revision,
+        restart, automaticContinuation: true, confirmPreviousTurn: true, budgetPaused: true,
+        turnRecovery: { attempts, notBefore: 0, reason: lastTurnUnconfirmed },
+      });
+    });
+    const slot = registerRuntime(project, { kind: "slot", role: "executor", task: task.id });
+    assert.ok(slot);
+    try {
+      const failures = attempts === 4 ? 1 : 4;
+      for (let i = 0; i < failures; i++) {
+        const now = pending().turnRecovery!.notBefore;
+        assert.equal(beginTurnRecovery(project, slot.id, task, undefined, false, now), true);
+        const reason = i === 0 ? "already has an active writer" : lastTurnUnconfirmed;
+        assert.equal(recordTurnRecoveryFailure(project, slot.id, task, undefined, reason, undefined, i === 0), true);
+        const entry = pending();
+        assert.equal(waitingForWriter(entry), true);
+        assert.equal(turnRecoveryDue(entry, entry.turnRecovery!.notBefore - 1), false);
+        assert.equal(turnRecoveryDue(entry, entry.turnRecovery!.notBefore), i + 1 < failures);
+      }
+      assert.equal(beginTurnRecovery(project, slot.id, task, undefined, false, Number.MAX_SAFE_INTEGER), false);
+    } finally {
+      slot();
+    }
+    const saved = pending();
+    assert.equal(turnRecoveryExhausted(saved), true);
+    assert.equal(turnRecoveryDue(saved, Number.MAX_SAFE_INTEGER), false);
+    assert.deepEqual(saved.restart, restart);
+    assert.equal(saved.confirmPreviousTurn, true);
+    assert.equal(saved.budgetPaused, true);
   }
 });
 
