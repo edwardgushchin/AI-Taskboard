@@ -44,7 +44,7 @@ import { buildWorktree, checkoutTaskWorktree, cleanTaskWorktree, finishTaskStart
 import { prepareBuild } from "./build-output.ts";
 import { hasMultipleReviewSubmissions, openReviewArtifact, readReviewArtifact, reviewArtifactFiles } from "./artifacts.ts";
 import { readTaskDetails } from "./task-details.ts";
-import { acknowledgeTaskMessages, currentReviewApproval, draftDependencyDecision, draftDependencyRequest, draftManagerQuestion, draftManagerReply, managerInbox, matchesDraftDependency, pendingDraftDependency, sendTaskMessage, taskMessages, taskNoticeHistory, taskQuestionAudience } from "./task-messages.ts";
+import { acknowledgeTaskMessages, currentReviewApproval, draftDependencyDecision, draftDependencyRequest, draftManagerQuestion, draftManagerReply, linkedDraftManagerReply, managerInbox, matchesDraftDependency, pendingDraftDependency, sendTaskMessage, taskMessages, taskNoticeHistory, taskQuestionAudience } from "./task-messages.ts";
 import { taskActivity } from "./task-activity.ts";
 import packageInfo from "../../package.json" with { type: "json" };
 import { grantTaskTool, requestTaskTool } from "./task-tools.ts";
@@ -1464,11 +1464,21 @@ function run(
       const start = task.history.findLastIndex(event => event.action === "draft-discussion-running");
       const sentMail = task.history.slice(start + 1).filter(event => event.expertMessage?.from === task.id);
       if (start >= 0 && sentMail.some(event => event.messageKind === "question" && event.expertMessage?.to === "manager")) {
-        // The durable question takes precedence over the missing assistant reply.
-        const nextReply = managerReply !== request.managerReply;
-        return store.save(record({ ...task, draftConfirmed: false, awaitingAnswer: true,
+        // Reassessment can answer a question in history while the original request is still in flight.
+        const answered = task.history.findLastIndex((event, index) => {
+          if (index <= start || event.expertMessage?.to !== task.id) return false;
+          const reply = linkedDraftManagerReply(task, event);
+          return reply && reply.replyTo > start + 1 && reply.replyTo <= index &&
+            reply.replyTo !== task.expertPlanReview?.question;
+        }) + 1;
+        const pending = Math.max(managerReply ?? 0, answered);
+        const nextReply = pending > (request.managerReply ?? task.draftManagerReplyThrough ?? 0);
+        return store.save(record({
+          ...task,
+          draftConfirmed: false,
+          awaitingAnswer: true,
           draftManagerReplyThrough: request.managerReply ?? task.draftManagerReplyThrough,
-          draftDiscussion: nextReply ? { phase: "queued", managerReply } : undefined,
+          draftDiscussion: nextReply ? { phase: "queued", managerReply: pending } : undefined,
         }, "draft-discussion-" + (nextReply ? "queued" : "completed"), "agent"));
       }
       const newManagerReply = managerReply !== undefined && managerReply !== request.managerReply;
