@@ -819,6 +819,13 @@ function renderRunActivity(container, items, completed = false, durationMs, task
           t("ui.executor_manager_f5311347");
         const heading = element("div", undefined, "chat-coordination-header");
         heading.append(element("span", direction), button(message.id, () => showTask(message.id), "quiet board-chat-task"));
+        if (message.actor !== "reviewer") {
+          const label = message.kind === "question" ? "ui.internal_question" : "ui.internal_message";
+          heading.append(element("span", () => t(label, { sequence: message.sequence })));
+          if (message.replyTo) {
+            heading.append(element("span", () => t("ui.internal_reply", { sequence: message.replyTo })));
+          }
+        }
         if (returned) heading.append(element("span", () => t("ui.changes_requested_086dd071"), "chat-review-status"));
         entry.append(heading, returned ? reviewerFindings(message.text, message.id) :
           chatText(message.text, { taskId: message.id, coordination: true }));
