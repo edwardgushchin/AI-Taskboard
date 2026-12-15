@@ -496,6 +496,9 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
     }
     const updated = record(current, "chat", actor, task.status, message);
     const event = updated.history.at(-1)!;
+    if (draftReply && !staleDraftReply && task.awaitingOwnerAnswer && confirmsDraft && current.draftConfirmed) {
+      event.ownerQuestionsResolved = true;
+    }
     if (resolution?.answers.length) event.draftOwnerAnswers = resolution.answers;
     if (waitsForOwner) {
       event.ownerQuestion = true;

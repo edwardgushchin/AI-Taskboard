@@ -17,6 +17,16 @@ export function markOwnerDecision(before: Task, updated: Task) {
   event.addedOwnerDecision = !briefLines(before).has(decision) && briefLines(updated).has(decision);
 }
 
+// Match quoteMessage in desktop/chat.js. Each block has its own fence.
+function quoteBlock(value: string) {
+  let length = 3;
+  for (const match of value.matchAll(/`+/g)) {
+    length = Math.max(length, match[0].length + 1);
+  }
+  const fence = "`".repeat(length);
+  return [fence, value, fence].join("\n");
+}
+
 // A manager note is not an owner reply. Match a complete saved quotation,
 // the owner's comment and the same decision in the brief under review.
 export function draftOwnerAnswers(project: string, task: Task) {
@@ -26,12 +36,16 @@ export function draftOwnerAnswers(project: string, task: Task) {
   const seen = new Set<string>();
   const duplicates = new Set<string>();
   for (const [index, event] of history.entries()) {
-    if (event.to === "draft" || (event.chat && event.actor === "user")) {
+    const confirmed = event.action === "chat" && event.actor === "agent" && event.ownerQuestionsResolved === true;
+    if (event.to === "draft" || confirmed) {
       questions.clear();
+      seen.clear();
+      duplicates.clear();
     }
     if (event.ownerQuestion && event.text) {
-      if (seen.has(event.text)) duplicates.add(event.text);
-      seen.add(event.text);
+      const source = event.text.replaceAll("\r\n", "\n");
+      if (seen.has(source)) duplicates.add(source);
+      seen.add(source);
     }
     if (event.action === "chat" && event.actor === "agent" && event.ownerQuestion &&
         event.chat?.dialogueAudience === "owner") {
@@ -62,15 +76,16 @@ export function draftOwnerAnswers(project: string, task: Task) {
     return waiting;
   }
   for (const [question, event] of questions) {
-    if (!event.text || duplicates.has(event.text)) continue;
-    const prefix = [task.id, "", "Quote 1:", "```", event.text, "```", "User comment:", "```"].join("\n") + "\n";
+    const source = event.text?.replaceAll("\r\n", "\n");
+    if (!source || duplicates.has(source)) continue;
+    const prefix = [task.id, "", "Quote 1:", quoteBlock(source), "User comment:", ""].join("\n");
     const replies = messages.filter(message =>
       Date.parse(message.at) >= Date.parse(event.at) && message.text.startsWith(prefix));
     if (replies.length !== 1) continue;
     const [reply] = replies;
     const matches = updates.filter(update => update.sequence > question &&
       Date.parse(update.at) >= Date.parse(reply.at) &&
-      reply.text === prefix + update.decision + "\n```");
+      reply.text === prefix + quoteBlock(update.decision));
     if (matches.length === 1) {
       answers.push({ question, messageId: reply.id, update: matches[0].sequence, revision: task.revision });
     }

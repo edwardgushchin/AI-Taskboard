@@ -154,6 +154,7 @@ export interface TaskEvent {
     attempt: 1 | 2;
   };
   ownerQuestion?: true;
+  ownerQuestionsResolved?: true;
   ownerBriefSource?: number;
   addedOwnerDecision?: boolean;
   draftOwnerAnswers?: { question: number; messageId: string; update: number; revision: number }[];
