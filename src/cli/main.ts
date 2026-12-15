@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { legacyDraftTurn, recoveringLegacyDraftTurn, resumeLegacyDraft } from "./legacy-draft-discussion.ts";
+import { draftOwnerAnswers, markOwnerDecision } from "./draft-owner-answer.ts";
 import { beginBoardOperation } from "../desktop/board-worklog.ts";
 import { recoverStageJournal } from "../desktop/stage-run-recovery.ts";
 import { legacyWorklogPath, migrateWorklog, readProjectWorklog } from "./worklog-migration.ts";
@@ -1439,10 +1440,13 @@ function run(
     requireRevision(task, input.revision, true);
     const canStart = input.phase === "running" && (phase === "queued" || phase === "failed" ||
       (phase === undefined && task.awaitingAnswer !== true && !hasDraftConfirmation(task)));
+    const canRecheck = input.phase === "queued" && phase === undefined && task.status === "draft" &&
+      task.awaitingAnswer && task.awaitingOwnerAnswer && draftOwnerAnswers(store.location.root, task).complete;
     const canRecover = (phase === "running" || phase === "failed") && input.phase === "recovering";
     const canFinish = (phase === "running" || phase === "recovering") &&
       (input.phase === "failed" || input.phase === "completed" || input.phase === "queued");
-    if (isManual(store.index.settings) || task.status !== "draft" || task.closedAt || !(canStart || canRecover || canFinish)) {
+    if (isManual(store.index.settings) || task.status !== "draft" || task.closedAt ||
+        !(canStart || canRecheck || canRecover || canFinish)) {
       throw new TaskboardError("CHAT_CHANGED", "The draft discussion is no longer in this state.");
     }
     if (input.unsentClientId !== undefined && (input.phase !== "queued" || discussion?.phase !== "running" ||
@@ -1567,6 +1571,9 @@ function run(
     throw new TaskboardError("DRAFT_DISCUSSION_REQUIRED", "The agent must confirm the current draft before approval.");
   }
   const briefFields = ["title", "description", "criteria", "questions", "subtasks", "dependencies"] as const;
+  if (command === "update" && updated !== task) {
+    markOwnerDecision(task, updated);
+  }
   if ((command === "update" || command === "unblock") &&
       briefFields.some(key => !isDeepStrictEqual(task[key], updated[key]))) {
     updated = invalidateDraftDiscussion(updated);

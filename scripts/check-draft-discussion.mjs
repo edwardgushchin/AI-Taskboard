@@ -29,7 +29,10 @@ const handoffOnly = process.argv.includes("--handoff-only");
 const handoffBaseline = process.argv.includes("--expect-handoff-gap");
 const dialogueOrder = process.argv.includes("--dialogue-order");
 const dialogueBaseline = process.argv.includes("--expect-dialogue-order-gap");
-const planOnly = process.argv.includes("--plan-only");
+const ownerAnswer = process.argv.includes("--owner-answer");
+const ownerPrompt = "Сохранить функции ПГР, перехватчика, сканера следа и помощи в суперкруизе?";
+const decision = "Все четыре функции сохраняются и работают с прыжковым модулем.";
+const planOnly = ownerAnswer || process.argv.includes("--plan-only");
 const planPrimaryOnly = process.argv.includes("--plan-primary-only");
 const planBaseline = process.argv.includes("--expect-plan-gap");
 const planQuestionBaseline = process.argv.includes("--expect-plan-question-gap");
@@ -38,7 +41,7 @@ const unloadedOnly = process.argv.includes("--unloaded-only");
 const missingHistoryOnly = process.argv.includes("--missing-history-only");
 const recoveryOnly = process.argv.includes("--recovery-only");
 const defaultRun = !live && !creationOnly && !revisionOnly && !approvalOnly && !handoffOnly && !planOnly && !dialogueOrder;
-const wideViewport = defaultRun || planOnly || preflightLimit || handoffOnly;
+const wideViewport = defaultRun || (planOnly && !ownerAnswer) || preflightLimit || handoffOnly;
 const timeout = clarificationComparison ? 1200000 : planOnly || defaultRun ? 480000 : 240000;
 const singlePass = live || creationOnly || revisionOnly || preflightLimit || handoffOnly || planPrimaryOnly ||
   planBaseline || planQuestionBaseline || crashOnly || missingHistoryOnly || unloadedOnly;
@@ -308,6 +311,10 @@ globalThis.draftFixtureReply = async (_profile, cwd, configured, prompt, images,
     return { text: JSON.stringify({ questions: "" }) };
   }
   const approvedDialogue = approvalOnly && context.task.title === returnedTitle && mode !== "initial";
+  if (ownerAnswer) {
+    const revised = context.task.description.includes(decision);
+    return { text: JSON.stringify({ questions: revised ? "" : ownerPrompt, awaitingOwnerAnswer: !revised }) };
+  }
   assert.equal(context.task.status, approvedDialogue ? "ready" : "draft");
   if (mode === "initial") {
     assert.equal(_commentary, undefined);
@@ -509,7 +516,7 @@ try {
     cli(["init"], { git: false, boardType: "manual" }, manual);
     cli(["settings"], { executor: { provider: "codex", model: "gpt-6.1-sol", effort: "medium" }, taskLimits: { executor: 1, reviewer: 1 } });
     writeFileSync(join(project, "AGENTS.md"), "Use the project fixture.");
-    if (planOnly) {
+    if (planOnly && !ownerAnswer) {
       const titles = planPrimaryOnly || planBaseline || planQuestionBaseline
         ? [planTitle] : [planTitle, planOtherTitle, planOwnerTitle, planRaceTitle, planPendingTitle];
       for (const title of titles) {
@@ -1286,6 +1293,79 @@ try {
       assert.equal(attempts(id).at(-1).context.task.expertTeam.review.lead, "desktop-qa");
       return current;
     };
+    if (ownerAnswer) {
+      const { saveManagerHistory, readDialogueReference } = await import("../src/desktop/manager-history.ts");
+      const needsAnswer = () => evaluate("document.body.innerText.includes('Нужен ответ')");
+      if (!restart) {
+        const draft = cli(["create"], plannedDraft({
+          title: "Согласовать оснащение для прыжкового модуля",
+          description: "Уточнить работу четырёх функций оснащения при смене двигателя.",
+          criteria: ["В описании указано, какие функции сохраняются."],
+          execution: settings,
+        }));
+        const { id } = draft;
+        await waitPlanReply(id, draft.revision);
+        const waiting = show(id);
+        assert.equal(waiting.awaitingOwnerAnswer, true);
+        assert.equal(waiting.awaitingAnswer, true);
+        assert.equal(waiting.draftConfirmed, false);
+        await until(needsAnswer, "owner badge");
+        await capture("draft-owner-wait.png");
+        await display(id);
+        await until(() => visibleReply(ownerPrompt), "owner question");
+        assert.equal(await available(), false);
+        const quotes = [{ source: ownerPrompt, comment: decision }];
+        const text = await evaluate(`quoteMessage(${JSON.stringify(id)}, ${JSON.stringify(quotes)})`);
+        const clientId = randomUUID();
+        saveManagerHistory(project, Date.now(), randomUUID(), {
+          lane: "chat",
+          message: { clientId, text, at: new Date().toISOString(), files: [] },
+          items: [],
+        });
+        assert.ok(readDialogueReference(project).messages.some(message =>
+          message.author === "user" && message.id === clientId && message.text === text));
+        const updated = cli(["update", id], {
+          actor: "manager",
+          revision: waiting.revision,
+          description: waiting.description + "\n" + decision,
+          note: decision,
+        });
+        if (updated.expertPlanReview) {
+          reassess(updated);
+        }
+        await waitPlanReply(id, updated.revision);
+        const ready = show(id);
+        assert.equal(ready.draftConfirmed, true);
+        const question = waiting.history.length;
+        const update = updated.history.length;
+        const link = { question, messageId: clientId, update, revision: ready.revision - 1 };
+        assert.deepEqual(ready.history.at(-1).draftOwnerAnswers, [link]);
+        console.log(id, waiting.revision, updated.revision, ready.revision, ready.history.length, link);
+        await until(available, "approval after review");
+        await reopen(id);
+        await until(available, "approval after reopening");
+        report.id = id;
+        report.revision = ready.revision;
+        writeFileSync(evidence, JSON.stringify(report));
+      } else {
+        await display(report.id);
+        await until(available, "approval after restart");
+        await capture("draft-approval-available.png");
+      }
+      const current = show(report.id);
+      assert.equal(current.status, "draft");
+      assert.equal(current.revision, report.revision);
+      assert.equal(current.draftConfirmed, true);
+      assert.equal(current.awaitingOwnerAnswer, false);
+      assert.equal(current.awaitingAnswer, false);
+      assert.equal(await needsAnswer(), false);
+      if (restart) {
+        await evaluate(approvalButton + ".click()");
+        await until(async () => (await watchCard(report.id))?.status === "ready", "manual approval");
+      }
+      check(restart ? "Manual approval after restart" : "Owner decision and reopening");
+      return;
+    }
     const testedPaths = [
       "src/cli/archive.ts", "src/cli/expert-team.ts", "src/cli/main.ts", "src/cli/model.ts", "src/cli/task-messages.ts",
       "src/desktop/main.ts", "src/desktop/chat-actions.ts", "src/desktop/codex-chat.ts", "src/desktop/renderer.js",

@@ -130,7 +130,7 @@ const actions = {
         description: "Required. Choose relevant topic tags from board_list. If none fit, include a new descriptive tag name in this call to register and assign it. Use these rules in dialogue and goal turns on both board types." },
       exactTags: { type: "array", items: string, description: "Names in tags explicitly requested by the owner. Preserve these names verbatim apart from existing catalog capitalization." },
       attachmentIds, expertTeam }, required: ["title"] },
-  task_update: { description: "Edit an existing task without changing its status. To edit tags on a completed, cancelled, or archived task, send only id, revision, note, tags, and optional exactTags. Lists replace existing lists. Propose requirement changes in chat if applying them would reopen a submitted task.",
+  task_update: { description: "Edit an existing task without changing its status. To edit tags on a completed, cancelled, or archived task, send only id, revision, note, tags, and optional exactTags. Lists replace existing lists. Propose requirement changes in chat if applying them would reopen a submitted task. When the owner sends just the draft ID and quotes one full draft question with a clear decision in the quote comment, copy that decision verbatim into note and a new description line or criterion for the agent to review.",
     properties: { ...taskReference, ...managerTaskFields,
       exactTags: { type: "array", items: string, description: "Names in tags explicitly requested by the owner." },
       schedulePaused: { type: "boolean", description: "Pause (true) or resume (false) an existing recurring schedule. Keeps the rule, task status and running executor. Resume sets the next future run; manual starts keep the pause." },

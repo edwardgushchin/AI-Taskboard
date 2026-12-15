@@ -567,7 +567,7 @@ export function hasGoalHistory(project: string) {
   });
 }
 
-export function readDialogueReference(project: string) {
+export function readDialogueReference(project: string, ownerSince?: number) {
   directory(join(project, ".tasks"));
   const folder = join(project, ".tasks", "manager-chat");
   const messages: { id: string; author: "user" | "manager"; at: string; text: string }[] = [];
@@ -577,6 +577,7 @@ export function readDialogueReference(project: string) {
   }
   directory(folder);
   for (const name of readdirSync(folder).filter(name => filePattern.test(name)).sort().reverse()) {
+    if (ownerSince !== undefined && Number(name.slice(0, 13)) < ownerSince) break;
     const run = readJson(join(folder, name)) as Run;
     if (run.lane !== "chat" || run.goalId) {
       continue;
@@ -590,12 +591,18 @@ export function readDialogueReference(project: string) {
         .map(item => ({ id: item.id, author: "manager" as const, at: item.at ?? at, text: item.text })),
     ]);
     for (const entry of entries.reverse()) {
+      if (ownerSince !== undefined && (entry.author !== "user" || Date.parse(entry.at) < ownerSince)) {
+        continue;
+      }
       if (!entry.text.trim()) {
         continue;
       }
       const text = entry.text.slice(0, Math.min(2000, remaining));
       if (!text) {
         break;
+      }
+      if (ownerSince !== undefined && text !== entry.text) {
+        return { referenceOnly: true, messages: [] };
       }
       messages.unshift({ ...entry, text });
       remaining -= text.length;
@@ -604,6 +611,7 @@ export function readDialogueReference(project: string) {
       }
     }
     if (messages.length === 40 || remaining === 0) {
+      if (ownerSince !== undefined) return { referenceOnly: true, messages: [] };
       break;
     }
   }

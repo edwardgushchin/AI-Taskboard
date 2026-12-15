@@ -516,9 +516,10 @@ test("saved owner and manager questions resolve independently", t => {
     revision: read().revision, managerReply: destinationReply.sequence,
     text: "Both clarifications are complete.", awaitingAnswer: false, awaitingOwnerAnswer: false,
   });
-  assert.equal(audience(), undefined);
-  assert.equal(read().draftConfirmed, true);
-  assert.equal(changeTask(read(), "approve", {}).status, "ready");
+  // The destination reply does not identify who signs off on the CSV.
+  assert.equal(audience(), "owner");
+  assert.equal(read().draftConfirmed, false);
+  assert.throws(() => changeTask(read(), "approve", {}), { code: "TASK_AWAITING_ANSWER" });
 });
 
 test("an active task waits only for explicitly linked manager answers", () => {

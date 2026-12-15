@@ -155,6 +155,8 @@ export interface TaskEvent {
   };
   ownerQuestion?: true;
   ownerBriefSource?: number;
+  addedOwnerDecision?: boolean;
+  draftOwnerAnswers?: { question: number; messageId: string; update: number; revision: number }[];
   submissionBrief?: Pick<Task, "title" | "description" | "criteria">;
   draftDependency?: {
     question: number;
