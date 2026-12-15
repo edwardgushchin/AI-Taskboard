@@ -812,29 +812,41 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
       };
       const queueIconSize = runIconSize('.task-queue-indicator');
     `);
-    for (const [key, limit] of [
-      ['quotaWait', {}], ['commonBudget', { reason: 'exhausted' }], ['dailyBudget', { reason: 'exhausted' }],
-    ]) {
-      await evaluate(`fixture.${key} = ${JSON.stringify(limit)}; push(); void 0`);
-      await check(`(() => {
-        const card = findCard('T-0096');
-        const pause = card.querySelector('.task-card-footer .task-budget-pause');
-        return pause?.title === t('task_chat.waiting_for_limit') &&
-          pause.getAttribute('aria-label') === pause.title && !card.querySelector('.task-queue-indicator') &&
-          runIconSize('.task-budget-pause') === queueIconSize;
-      })()`, key + ' replaces an existing queue icon with a same-size pause');
-      await evaluate(`delete fixture.${key}; push(); void 0`);
-      await check(`Boolean(findCard('T-0096').querySelector('.task-queue-indicator'))`,
-        key + ' clearing restores the queue icon');
-    }
-    await evaluate(`fixture.waitingTasks = []; fixture.waitingReviewTasks = ['T-0096'];
-      fixture.commonBudget = { reason: 'exhausted' }; push(); void 0`);
+    await evaluate(`
+      fixture.queuePauses = { 'T-0096': {} };
+      push();
+    `);
+    await check(`(() => {
+      const card = findCard('T-0096');
+      const pause = card.querySelector('.task-card-footer .task-budget-pause');
+      return pause?.title === t('task_chat.waiting_for_limit') &&
+        pause.getAttribute('aria-label') === pause.title && !card.querySelector('.task-queue-indicator') &&
+        runIconSize('.task-budget-pause') === queueIconSize;
+    })()`, 'unknown reset replaces the queue icon with a same-size pause');
+    await evaluate(`
+      fixture.queuePauses['T-0096'].resetsAt = 1900000000000;
+      push();
+    `);
+    await check(`findCard('T-0096').querySelector('.task-budget-pause').title.includes(shortDate(1900000000000))`,
+      'a newly known reset updates the existing pause');
+    await evaluate(`
+      fixture.queuePauses = {};
+      push();
+    `);
+    await check(`Boolean(findCard('T-0096').querySelector('.task-queue-indicator'))`,
+      'clearing the pause restores the queue icon');
+    await evaluate(`
+      fixture.waitingTasks = [];
+      fixture.waitingReviewTasks = ['T-0096'];
+      fixture.queuePauses = { 'T-0096': {} };
+      push();
+    `);
     await check(`Boolean(findCard('T-0096').querySelector('.task-budget-pause'))`,
       'the reviewer queue also pauses at the shared limit');
     await evaluate(`fixture.reviewingTasks = { 'T-0096': 'reviewer' }; push(); void 0`);
     await check(`Boolean(findCard('T-0096').querySelector('.agent-spinner'))`,
       'a still-running review keeps its activity icon during limit exhaustion');
-    await evaluate(`delete fixture.commonBudget; delete fixture.reviewingTasks;
+    await evaluate(`delete fixture.queuePauses; delete fixture.reviewingTasks;
       delete fixture.waitingReviewTasks; fixture.waitingTasks = ['T-0096']; push(); void 0`);
     await evaluate(`fixture.budgetPausedTasks = ['T-0096']; push(); void 0`);
     await check(`(() => {

@@ -1194,18 +1194,19 @@ function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
     const waitsForReview = frame.waitingReviewTasks?.includes(task.id);
     const waitsForExecutor = frame.waitingTasks?.includes(task.id);
     const budgetPaused = frame.budgetPausedTasks?.includes(task.id);
-    const queuePaused = (waitsForReview ||
-      (waitsForExecutor && !(task.mergeRepair || boardTask?.mergeRepair))) && boardPausedByLimit();
+    const queuePause = frame.queuePauses?.[task.id];
+    const pauseLabel = t(budgetPaused ? "ui.waiting_to_resume" : "task_chat.waiting_for_limit") +
+      (queuePause?.resetsAt ? " · " + shortDate(queuePause.resetsAt) : "");
     const reviewerSlotLabel = "ui.waiting_for_a_reviewer_slot_8918dd95";
     let status = "";
     if (repair && !stagePause && !(hybridReview && repair.phase === "checking" && !task.reviewApproved)) {
       status = acceptanceRepairStatus(repair);
     } else if (boardTask?.acceptanceWaitUnchanged === true) {
       status = t("ui.acceptance_wait_local_changes");
-    } else if (routingRetry?.stoppedExecutor || routingRetry?.waitingForChat) {
+    } else if (routingRetry?.stoppedExecutor || (routingRetry?.waitingForChat && !queuePause)) {
       status = routingRetry.reason;
-    } else if (budgetPaused || queuePaused) {
-      status = t(budgetPaused ? "ui.waiting_to_resume" : "task_chat.waiting_for_limit");
+    } else if ((budgetPaused || queuePause) && (compactQueue || !routingRetry?.exhausted)) {
+      status = pauseLabel;
       if (compactQueue) {
         const pause = icon("debug-pause");
         pause.classList.add("task-budget-pause");
@@ -1220,7 +1221,8 @@ function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
     } else if (routingRetry) {
       if (routingRetry.exhausted && !compactQueue) {
         const previous = target.querySelector("button");
-        if (target.firstElementChild?.textContent !== routingRetry.reason || !previous ||
+        const label = budgetPaused || queuePause ? pauseLabel : routingRetry.reason;
+        if (target.firstElementChild?.textContent !== label || !previous ||
             previous.dataset.recovery !== routingRetry.executorRecovery) {
           const retry = routingRetry.executorRecovery
             ? button(() => t("ui.retry_executor_recovery"), async () => {
@@ -1235,7 +1237,7 @@ function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
             })
             : button(() => t("ui.retry_review"), () => api.retryReview(task.id));
           if (routingRetry.executorRecovery) retry.dataset.recovery = routingRetry.executorRecovery;
-          target.replaceChildren(element("span", routingRetry.reason), retry);
+          target.replaceChildren(element("span", label), retry);
         }
         target.hidden = false;
         return;
@@ -1337,7 +1339,7 @@ function cardSignature(task, cover) {
   return JSON.stringify([frame.localization?.locale, task.title, task.description,
     task.tags?.map(name => boardTags.get(tagKey(name)) ?? { name }), cover?.file,
     frame.runningTasks?.includes(task.id) ?? false, waitsForExecutor,
-    frame.reviewingTasks?.[task.id], waitsForReview, (waitsForExecutor || waitsForReview) && boardPausedByLimit(), frame.routingRetries?.[task.id],
+    frame.reviewingTasks?.[task.id], waitsForReview, frame.queuePauses?.[task.id], frame.routingRetries?.[task.id],
     frame.budgetPausedTasks?.includes(task.id), task.status, task.mergeRepair, task.acceptanceRepair,
     task.acceptanceWaitUnchanged, task.expertPlanPending, task.expertPlanMissing, task.reviewStagePause, Boolean(task.codexThreadId),
     task.reviewModeOverride?.mode ?? frame.board?.settings.reviewMode, task.reviewApproved,

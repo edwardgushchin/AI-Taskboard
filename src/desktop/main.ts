@@ -579,9 +579,44 @@ function frame(state: ProjectTab) {
     return [];
   }) ?? []);
   const reviewCapacity = watch ? availableReviewSlots(watch) : 0;
+  const queuePauses: Record<string, QuotaWait> = {};
+  const now = Date.now();
+  function queuePause(provider: QuotaProvider): QuotaWait | undefined {
+    if (provider === "Codex") {
+      if (quotaWait) {
+        return quotaWait;
+      }
+      if (commonBudget?.reason === "exhausted") {
+        return { resetsAt: commonBudget.resetsAt };
+      }
+      if (dailyBudget?.reason === "exhausted") {
+        return { resetsAt: dailyBudget.resetsAt };
+      }
+      if (codexApiMode) {
+        return;
+      }
+    }
+    const quota = confirmedQuota(latestProviderLimits.find(limit => limit.provider === provider), now);
+    if (quota && quota !== "available") {
+      return quota;
+    }
+    const plan = quotaPlanStatus[provider];
+    if (quotaPlanSettings(provider).enabled && quotaViewState(plan, now) === "exhausted") {
+      return { resetsAt: plan?.nextAt };
+    }
+  }
   const waitingReviewTasks = watch && canScheduleAutoReview(watch) && autoReviewTab(watch)
-    ? readyReviews(watch).filter(task => !Object.hasOwn(reviewingTasks, task.id) &&
-      (reviewTaskPaused(watch.board.project, task, watch.board.settings) || reviewCapacity === 0)).map(task => task.id)
+    ? readyReviews(watch, (task, ready) => {
+      if (Object.hasOwn(reviewingTasks, task.id)) {
+        return false;
+      }
+      const settings = watch.board.settings;
+      const pause = queuePause(reviewQuotaProvider(task, settings));
+      if (pause) {
+        queuePauses[task.id] = pause;
+      }
+      return Boolean(pause) || (ready && reviewCapacity === 0);
+    }).map(task => task.id)
     : [];
   let goalLimitLabel: string | undefined;
   if (quotaWait) {
@@ -642,14 +677,33 @@ function frame(state: ProjectTab) {
       return runningTasks.has(key) || sharedRuns.some(entry => entry.kind === "slot" && entry.task === task.id);
     }).map(task => task.id),
     replyingTasks: state.board?.tasks.filter(task => (replyingTasks.has(state.project + "\0" + task.id) || sharedRuns.some(entry => entry.kind === "task" && entry.task === task.id))).map(task => task.id),
+    queuePauses,
     waitingTasks: state.board?.tasks.filter(task => {
+      if (task.status !== "in_progress") {
+        return false;
+      }
       const key = state.project + "\0" + task.id;
-      const failedRevision = subscriptions.get(state.project ?? "")?.failedDiscussionStarts?.get(task.id);
-      return task.status === "in_progress" && ((task.discussionReturn !== undefined && (failedRevision ?? -1) < task.revision) ||
-        sharedRuns.some(entry => matchesQueuedExecutor(entry, task) &&
-          (!entry.quotaPaused || entry.reviewReturn || entry.earlyLaunch || isManualExecutorRequest(entry) || entry.writeProbeRetry || entry.confirmPreviousTurn ||
-            entry.routingRetryAt || entry.writerRetryAt !== undefined || quotaWait || state.board?.settings.autoMode))) &&
-        !runningTasks.has(key) && !replyingTasks.has(key) && !sharedRuns.some(entry => entry.kind === "slot" && entry.task === task.id);
+      if (runningTasks.has(key) || replyingTasks.has(key) ||
+          sharedRuns.some(entry => entry.kind === "slot" && entry.task === task.id)) {
+        return false;
+      }
+      const failedRevision = watch?.failedDiscussionStarts?.get(task.id);
+      const settings = state.board!.settings;
+      const queued = sharedRuns.find(entry => matchesQueuedExecutor(entry, task));
+      const discussion = task.discussionReturn !== undefined && (failedRevision ?? -1) < task.revision;
+      if (!queued && !discussion) {
+        return false;
+      }
+      if (!task.mergeRepair) {
+        const provider = taskQuotaProvider(task, settings);
+        const pause = queuePause(provider);
+        if (pause || (queued?.newThread && quotaPlanPaused(now, provider))) {
+          queuePauses[task.id] = pause ?? {};
+        }
+      }
+      return discussion || !queued?.quotaPaused || queued.newThread || queued.reviewReturn || queued.earlyLaunch ||
+        isManualExecutorRequest(queued) || queued.writeProbeRetry || queued.confirmPreviousTurn ||
+        queued.routingRetryAt || queued.writerRetryAt !== undefined || queuePauses[task.id] || settings.autoMode;
     }).map(task => task.id),
     reviewingTasks,
     waitingReviewTasks,
@@ -7418,9 +7472,13 @@ function canScheduleAutoReview(watch: BoardWatch) {
     subscriptions.get(project) === watch;
 }
 
-function reviewTaskPaused(project: string, task: Task, settings: BoardSettings, now = Date.now()) {
+function reviewQuotaProvider(task: Task, settings: BoardSettings) {
   const role = taskReviewMode(task, settings) === "manager" ? "manager" : "reviewer";
-  const provider = taskQuotaProvider(task, settings, role);
+  return taskQuotaProvider(task, settings, role);
+}
+
+function reviewTaskPaused(project: string, task: Task, settings: BoardSettings, now = Date.now()) {
+  const provider = reviewQuotaProvider(task, settings);
   return (provider === "Codex" && Boolean(quotaWait || boardBudgetFailure(project, settings))) ||
     quotaPlanPaused(now, provider);
 }
@@ -7464,7 +7522,7 @@ function writeReviewRetry(project: string, id: string, next?: NonNullable<Runtim
   });
 }
 
-function readyReviews(watch: BoardWatch) {
+function readyReviews(watch: BoardWatch, display?: (task: Board["tasks"][number], ready: boolean) => boolean) {
   const { project, tasks, settings } = watch.board;
   const entries = agentSlots.entries(project);
   const now = Date.now();
@@ -7477,9 +7535,14 @@ function readyReviews(watch: BoardWatch) {
     const previous = watch.reviewAttempts.get(task.id);
     const sameSubmission = previous?.key === reviewAttempt(task, settings);
     const retryAfter = sameSubmission ? previous.retryAfter : 0;
-    if (retryAfter !== undefined && retryAfter > now) return false;
     const attempt = retry ? !retry.exhausted && retry.notBefore <= now :
       retryAfter !== undefined || previous?.targetHead !== task.reviewTargetHead;
+    const ready = !(retryAfter !== undefined && retryAfter > now) &&
+      (pending ? pending.retryAfter <= now : attempt);
+    // A provider retry can be waiting on quota even before it is eligible to run.
+    if (!ready && (!display || !retry || retry.invalidReports)) {
+      return false;
+    }
     return (settings.autoMode || independent) && mode !== "human" && (!task.reviewPending || pending) &&
       !task.acceptanceWaitUnchanged &&
       (!task.acceptanceRepair || reviewsAcceptanceRepair(task, settings)) && !watch.reviewerRuns.has(task.id) &&
@@ -7487,10 +7550,8 @@ function readyReviews(watch: BoardWatch) {
         (!task.reviewApproved && !task.reviewNoted && !task.reviewSkillActionIssue)) &&
       (!task.reviewStagePause || retry?.pauseRevision === task.revision ||
         (pending?.resumeStagePause && pending.revision === task.revision)) &&
-      (pending
-        ? pending.retryAfter <= now
-        : attempt) &&
-      ((independent && task.reviewHasCommit) || !executorBusy(project, task.id));
+      ((independent && task.reviewHasCommit) || !executorBusy(project, task.id)) &&
+      (!display || display(task, ready));
   });
 }
 
@@ -10282,11 +10343,18 @@ function refreshQuota() {
     const now = Date.now();
     const waitingCodex = quotaPlanPaused(now);
     const waitingKimi = quotaPlanPaused(now, "Kimi");
+    const previousKimi = confirmedQuota(latestProviderLimits.find(limit => limit.provider === "Kimi"), now);
     latestProviderLimits = limits;
     const codex = limits.find(limit => limit.provider === "Codex");
     updateQuotaPlan(codex, Boolean(codexApiMode));
     const kimi = limits.find(limit => limit.provider === "Kimi");
     updateQuotaPlan(kimi, kimi?.state === "unsupported", "Kimi");
+    // Kimi has no persisted quotaWait to notify cards when the account limit changes.
+    if (!isDeepStrictEqual(previousKimi, confirmedQuota(kimi, now))) {
+      for (const { active } of windowStates.values()) {
+        send(active);
+      }
+    }
     if ((waitingCodex && !quotaPlanPaused(now)) || (waitingKimi && !quotaPlanPaused(now, "Kimi"))) {
       scheduleAgentWork();
     }
