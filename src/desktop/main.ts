@@ -4934,7 +4934,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   if (planned && !immediate) {
     await refreshQuota();
   }
-  const managerProvider = planned ? taskQuotaProvider({}, board.settings, "manager") : "Codex";
+  const managerProvider = taskQuotaProvider({}, board.settings, "manager");
   if (quotaWait && managerProvider === "Codex") {
     return typeof messageId === "string" && goal === false ? queuedQuotaFailure() : quotaFailure();
   }
@@ -4951,7 +4951,8 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   const broadcastMaintenanceSafe: typeof broadcastBoardChat = (...args) => { if (!cleanupJob) broadcastBoardChat(...args); };
   const projectKey = projectIdentity(board.project);
   const background = Boolean(reviewIds || autoNotice || draftNotice || repairTask || cleanupJob || approvalNotices);
-  if (!immediate && quotaPlanPaused(Date.now(), managerProvider)) {
+  const automatic = Boolean(background || goal);
+  if (!immediate && quotaPlanPaused(Date.now(), managerProvider, automatic)) {
     return messageId ? queuedQuotaFailure() : quotaPlanFailure(managerProvider);
   }
   const common = commonCodexBalance()?.reason;
@@ -6338,7 +6339,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
           : managerChain[managerAttempt];
         managerAttempt = managerChain.indexOf(selected, managerAttempt);
         const provider = selected?.provider === "kimi" ? "Kimi" : "Codex";
-        if (quotaPlanPaused(Date.now(), provider)) {
+        if (quotaPlanPaused(Date.now(), provider, automatic)) {
           deferredRecovery = true;
           throw new TaskboardError("BOARD_CODEX_BUDGET", quotaPlanFailure(provider).error.message);
         }
@@ -9063,8 +9064,8 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       return cliFailure("PROVIDER_UNSUPPORTED", "Kimi does not support merge or conflict repair yet. Choose Codex for this repair.");
     }
     const quotaProvider = kimiLaunch ? "Kimi" : "Codex";
-    if (quotaPlanPaused(Date.now(), quotaProvider)) {
-      return quotaPlanFailure(quotaProvider);
+    if (quotaPlanPaused(Date.now(), quotaProvider, !manual)) {
+      return revisionRequest ? current : quotaPlanFailure(quotaProvider);
     }
     if (manual === "manager" && current.data.status === "blocked" && !current.data.blocked?.retryExecutor) {
       return cliFailure("INVALID_TRANSITION", current.data.blocked?.condition ?? "This task does not allow an executor retry.");
@@ -9974,9 +9975,6 @@ function quotaPlanSettings(provider: QuotaProvider = "Codex") {
 }
 
 function managerQuotaPaused(settings: BoardSettings, now = Date.now()) {
-  if (!quotaPlanSettings("Codex").enabled && !quotaPlanSettings("Kimi").enabled) {
-    return Boolean(quotaWait);
-  }
   const provider = taskQuotaProvider({}, settings, "manager");
   return (provider === "Codex" && Boolean(quotaWait)) || quotaPlanPaused(now, provider);
 }
@@ -9993,12 +9991,27 @@ function taskQuotaProvider(task: Pick<Task, "execution" | "agents">, settings: B
   return availableRoleModel(chain, latestProviderLimits, pacing)?.provider === "kimi" ? "Kimi" : "Codex";
 }
 
-function quotaPlanPaused(now = Date.now(), provider: QuotaProvider = "Codex") {
+let codexApiMode: boolean | undefined;
+
+function quotaPlanPaused(now = Date.now(), provider: QuotaProvider = "Codex", automatic = true) {
+  if (provider === "Codex" && codexApiMode) {
+    return false;
+  }
+  if (automatic) {
+    const snapshot = latestProviderLimits.find(limit => limit.provider === provider);
+    const moonshotApi = provider === "Kimi" && snapshot?.state === "unsupported";
+    if (!moonshotApi && confirmedQuota(snapshot, now) !== "available") {
+      return true;
+    }
+  }
   return quotaPlanSettings(provider).enabled && quotaViewPaused(quotaPlanStatus[provider], now);
 }
 
 function quotaPlanFailure(provider: QuotaProvider = "Codex") {
   const reason = quotaViewState(quotaPlanStatus[provider], Date.now());
+  if (reason === "available") {
+    return quotaFailure();
+  }
   const key = provider === "Kimi" ? "limits.pacing.kimi." + reason : "limits.pacing." + reason;
   return cliFailure("BOARD_CODEX_BUDGET", t(key));
 }
@@ -10118,16 +10131,24 @@ watchCodexQuotaExceeded(() => {
 });
 
 function refreshQuota() {
+  codexApiMode ??= codexAuthMode(app.getPath("userData")) === "api";
   const revision = quotaRejectionRevision;
   quotaRefresh ??= readProviderLimits().then(limits => {
     if (revision !== quotaRejectionRevision) return limits;
+    const now = Date.now();
+    const waitingCodex = quotaPlanPaused(now);
+    const waitingKimi = quotaPlanPaused(now, "Kimi");
     latestProviderLimits = limits;
-    const api = codexAuthMode(app.getPath("userData")) === "api";
     const codex = limits.find(limit => limit.provider === "Codex");
-    updateQuotaPlan(codex, api || codex?.state === "unsupported");
+    updateQuotaPlan(codex, Boolean(codexApiMode));
     const kimi = limits.find(limit => limit.provider === "Kimi");
     updateQuotaPlan(kimi, kimi?.state === "unsupported", "Kimi");
-    if (api) return limits;
+    if ((waitingCodex && !quotaPlanPaused(now)) || (waitingKimi && !quotaPlanPaused(now, "Kimi"))) {
+      scheduleAgentWork();
+    }
+    if (codexApiMode) {
+      return limits;
+    }
     try {
       const notice = ownerNotificationStore().observeReset(codex);
       if (notice) {
@@ -10142,6 +10163,7 @@ function refreshQuota() {
     else if (confirmation) updateQuota(confirmation);
     return limits;
   }).catch(error => {
+    latestProviderLimits = [];
     console.warn("Could not refresh provider quota.", error);
     updateQuotaPlan(undefined, false);
     updateQuotaPlan(undefined, false, "Kimi");
@@ -10156,6 +10178,8 @@ function publishProviderLimits(clearWeeklyWindow = false) {
 }
 
 function resetProviderLimits(clearWeeklyWindow = true) {
+  latestProviderLimits = [];
+  codexApiMode = codexAuthMode(app.getPath("userData")) === "api";
   readProviderLimits.invalidate();
   for (const provider of ["Codex", "Kimi"] as const) {
     if (quotaPlanSettings(provider).enabled) publishQuotaPlan({ enabled: true, reason: "waiting" }, provider);

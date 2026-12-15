@@ -18,6 +18,7 @@ app.disableHardwareAcceleration();
 const read = name => readFileSync(new URL("../src/desktop/" + name, import.meta.url), "utf8");
 const results = [];
 const weeklyOnly = process.argv.includes("--weekly") || process.argv.includes("--forecast");
+const retryOnly = process.argv.includes("--retry");
 
 function installFixtureClock() {
   let now = Date.UTC(2026, 11, 4, 18, 30);
@@ -88,6 +89,87 @@ function sourceHashes(revision, root) {
       bytes.equals(Buffer.from(blob.toString("utf8").replaceAll("\n", "\r\n"))));
     return `${rawHash}  ${blobHash}  ${matches ? "match" : "checkout differs"}  ${path}`;
   });
+}
+
+async function checkRetry({ win, evaluate, settle, check }) {
+  win.setContentSize(1280, 800);
+  nativeTheme.themeSource = "dark";
+  await evaluate(`
+    window.codex = {
+      provider: "Codex", state: "ready", observedAt: Date.now(),
+      windows: [{ name: "Codex", remaining: 66, durationMins: 10080, resetsAt: Date.now() + 172800000 }],
+    };
+    window.failed = { provider: "Kimi", state: "error", windows: [] };
+    window.waiting = { enabled: true, reason: "waiting" };
+    window.kimiSection = () => query("#limits-quota-plan-switch-kimi").closest("section");
+    window.fixture = [codex, failed];
+    renderProviderLimits(undefined, undefined, undefined, undefined, waiting, waiting);
+    refreshFixture(true);
+    button.click();
+  `);
+  await settle();
+  const capture = async filename => {
+    await evaluate("document.fonts.ready.then(() => true)");
+    await settle();
+    const area = await evaluate(`(() => {
+      const { left, top, right, bottom } = popup.getBoundingClientRect();
+      const x = Math.floor(left);
+      const y = Math.floor(top);
+      return { x, y, width: Math.ceil(right) - x, height: Math.ceil(bottom) - y };
+    })()`);
+    assert.ok(area.x >= 0 && area.y >= 0 && area.x + area.width <= 1280 && area.y + area.height <= 800);
+    writeFileSync(join(artifacts, filename), (await win.webContents.capturePage(area)).toPNG());
+  };
+  const checkFailure = phase => check(`(() => {
+    const kimi = kimiSection();
+    const toggle = kimi.querySelector("input");
+    const header = kimi.querySelector(".limits-header");
+    const gap = kimi.querySelector(".limits-quota-plan").getBoundingClientRect().top -
+      header.getBoundingClientRect().bottom;
+    return toggle.checked && !toggle.disabled && toggle.getAttribute("aria-disabled") !== "true" &&
+      gap === parseFloat(getComputedStyle(header).marginBottom) &&
+      kimi.children.length === 2 && !kimi.querySelector(".limits-window, meter") &&
+      !kimi.textContent.includes("Ошибка чтения лимитов");
+  })()`, phase + ": Kimi retains the switch without a placeholder, error row or unconfirmed balance");
+  const retry = async remaining => {
+    await evaluate(`
+      window.beforeRetry = reads;
+      window.fixture = [codex, {
+        provider: "Kimi", state: "ready", observedAt: Date.now(),
+        windows: [{ name: "limit5h", remaining: ${remaining}, durationMins: 300, resetsAt: Date.now() + 3600000 }],
+      }];
+      clock.advance(15000);
+      renderProviderLimits(undefined, undefined, undefined, undefined, waiting,
+        { enabled: true, allowance: 10, remaining: 8, observedAt: Date.now() });
+    `);
+    await check(`reads === beforeRetry + 1 && kimiSection().querySelector(".limits-window meter")?.value === ${remaining}`,
+      `Kimi automatic retry after 15 seconds shows ${remaining}%`);
+  };
+  await checkFailure("First failure");
+  await capture("kimi-limits-retry.png");
+  await retry(75);
+  await evaluate(`
+    window.fixture = [codex, failed];
+    clock.poll();
+    renderProviderLimits(undefined, undefined, undefined, undefined, waiting, waiting);
+  `);
+  await checkFailure("Failure after success");
+  await retry(43);
+  await evaluate(`
+    window.ipcMode = "pending";
+    clock.advance(30000);
+  `);
+  await check(`innerWidth === 1280 && innerHeight === 800 && popup.matches(":popover-open") &&
+    typeof completeRead === "function" && query("#limits-quota-plan-switch").checked &&
+    query("#limits-quota-plan-switch").closest(".limits-quota-plan").children.length === 1 &&
+    query(".limits-weekly meter").value === 66 && query(".limits-weekly .limits-reset").textContent.includes("(")`,
+    "Pending read: Codex switch, 66% weekly balance and reset date without a waiting row");
+  await capture("quota-wait-limits.png");
+  await evaluate(`
+    const updated = { ...codex, observedAt: Date.now(), windows: [{ ...codex.windows[0], remaining: 58 }] };
+    completeRead([updated, fixture[1]]);
+  `);
+  await check('query(".limits-weekly meter").value === 58', "Delayed response updates the Codex balance");
 }
 
 async function checkWeekly({ win, evaluate, settle, check, key }) {
@@ -314,7 +396,7 @@ app.whenReady().then(async () => {
     await page.insertCSS(read("themes.css") + "\n" + iconStyles + "\n" + read("styles.css") +
       "\n.status-bar { position: fixed; inset: auto 0 0; }");
     await evaluate(`
-      ${weeklyOnly ? `window.clock = (${installFixtureClock})();` : ""}
+      ${weeklyOnly || retryOnly ? `window.clock = (${installFixtureClock})();` : ""}
       window.fixture = [];
       window.reads = 0;
       window.writes = 0;
@@ -362,6 +444,11 @@ app.whenReady().then(async () => {
       void 0;
     `);
 
+    if (retryOnly) {
+      await checkRetry({ win, evaluate, settle, check });
+      app.exit(0);
+      return;
+    }
     if (weeklyOnly) {
       await checkWeekly({ win, evaluate, settle, check, key });
       app.exit(0);
