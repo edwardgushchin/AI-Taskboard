@@ -76,6 +76,7 @@ function fixture(options: { upload?: boolean; writeFailure?: boolean; attachment
     reviewModeConfirmation, reviewModeQuestion,
     CodexQuotaExceeded, CodexRpcRejection, dailyBudgetInterruption, DesktopRestartInterruption, ProjectClosed, serialize, isDeepStrictEqual,
     taskQuotaProvider: () => "Codex",
+    codexApiMode: true,
     quotaWait: undefined,
     quotaPlanStatus: { Codex: undefined, Kimi: undefined },
     quotaPlanPaused: () => false,

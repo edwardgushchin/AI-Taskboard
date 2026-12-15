@@ -14,9 +14,10 @@ import { confirmExecutorTurn, findQueuedTurn } from "../src/desktop/codex-queued
 import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-draft.ts";
 import { electronCheck } from "./electron-check.mjs";
 
+const quotaScenario = process.argv.includes("--quota");
 const { scratch, artifacts } = await electronCheck(import.meta.url, "queued-executor-retry",
   process.argv.includes("--review-return") ? 540_000 : 300_000,
-  [["--queue"], ["--restart"]]);
+  quotaScenario ? [["--quota"]] : [["--queue"], ["--restart"]]);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow } = require("electron");
 const { transformSync } = require("esbuild");
@@ -138,7 +139,25 @@ function seed() {
   git(project, "config", "user.email", "fixture@example.invalid");
   git(project, "commit", "--allow-empty", "-m", "Initial fixture");
   cli(["init"]);
-  cli(["settings"], { reviewMode: "human", autoMode: false, taskLimits: { executor: 1, reviewer: 1 } });
+  cli(["settings"], { reviewMode: "human", autoMode: quotaScenario, taskLimits: { executor: 1, reviewer: 1 } });
+  if (quotaScenario) {
+    const title = "Продолжить работу в новой сессии";
+    const card = ready(title);
+    const { id, git } = cli(["start", card.id], { revision: card.revision }).task;
+    const previous = randomUUID();
+    cli(["update", id], { actor: "agent", codexThreadId: previous });
+    cli(["progress", id], { summary: "thread not loaded", nextStep: title });
+    const { revision } = show(id);
+    writeFileSync(join(git.worktree, markerName), title);
+    runtimeTransaction(project, entries => {
+      entries.push({
+        id: randomUUID(), owner: 0, kind: "queue", task: id, revision,
+        newThread: "missing", automaticContinuation: true, quotaPaused: true,
+        continuation: { afterDisconnect: true },
+      });
+    });
+    return { success: { id, title, cwd: git.worktree, previous, revision } };
+  }
   if (reviewReturn) {
     return {
       snapshot: sourceSnapshot(),
@@ -166,7 +185,7 @@ const state = restart ? JSON.parse(readFileSync(statePath, "utf8")) : seed();
 const starts = [];
 const executorSlots = new Set();
 const { success, stopped, failure, restored } = state;
-const cases = new Map((state.returned ?? [success, failure, restored]).map(testCase => [testCase.id, testCase]));
+const cases = new Map((state.returned ?? [success, failure, restored]).filter(Boolean).map(testCase => [testCase.id, testCase]));
 
 function fixtureHistory(testCase, phase, signal) {
   return async (method, params) => {
@@ -267,16 +286,19 @@ globalThis.retryFixtureProvider = async (_client, board, cwd, task, _activity, _
   const pending = await beforeTurn(threadId, !task.codexThreadId);
   assert.ok(pending, "The deferred launch has a persisted turn request");
   if (reviewReturn) return launchReturned(expected, task, pending, onTurnRequest, signal);
-  pending.accepted(randomUUID());
+  const turn = { threadId, clientId: pending.clientId };
+  onTurnRequest(turn);
+  onTurnRequest({ ...turn, turnId: randomUUID() });
   starts.push(task.id);
-  if (task.id === failure.id) {
+  if (task.id === failure?.id) {
     return {
       threadId, interrupt() {},
       completion: Promise.resolve({ reason: stableFailure, routingDiscoveryFailure: true }),
     };
   }
   rmSync(change);
-  submit(task.id);
+  const result = submit(task.id);
+  assert.equal(result.status, "review");
   return { threadId, interrupt() {}, completion: Promise.resolve() };
 };
 
@@ -289,7 +311,7 @@ const sourceUrl = new URL("../src/desktop/main.ts", import.meta.url);
 const source = readFileSync(sourceUrl, "utf8")
   .replace("codexStatus, configuredCodex,", "codexStatus,")
   .replace("providerLimitSource, readCodexLimits,", "providerLimitSource,")
-  .replace("missingCodexThread, startCodexRun,", "missingCodexThread,")
+  .replace("missingCodexThread, preflightTimeoutCode, startCodexRun,", "missingCodexThread, preflightTimeoutCode,")
   .replace("readDraftDiscussion, readExecutorRecovery, readLastTaskTurn", "readDraftDiscussion, readLastTaskTurn")
   .replace('from "markdown-it"', "from " + JSON.stringify(import.meta.resolve("markdown-it")))
   .replaceAll("import.meta.url", JSON.stringify(sourceUrl.href))
@@ -297,10 +319,15 @@ const source = readFileSync(sourceUrl, "utf8")
 const entry = join(scratch, "queued-executor-retry-main.mjs");
 writeFileSync(entry, transformSync(source + `
 const configuredCodex = async () => ({});
-const readCodexLimits = async () => ({ provider: "Codex", state: "unknown", windows: [] });
+async function readCodexLimits() {
+  return {
+    provider: "Codex", state: "ready", observedAt: Date.now(),
+    windows: [{ name: "Codex", remaining: globalThis.executorLimit ? 0 : 80, resetsAt: globalThis.executorLimit }],
+  };
+}
 const startCodexRun = globalThis.retryFixtureProvider;
 const readExecutorRecovery = globalThis.retryFixtureRecovery;
-globalThis.retryFixture = { createWindow, reserveAgent };
+globalThis.retryFixture = { createWindow, reserveAgent, refreshQuota, readProviderLimits };
 `, { loader: "ts", format: "esm" }).code);
 
 async function bounded(action, description, timeout = 40_000) {
@@ -451,7 +478,11 @@ async function checkQueue(first) {
   hold();
   await waitStatus(first, success.id, "review");
   console.log("QUEUE successful retry submitted");
-  await waitStatus(first, failure.id, "blocked");
+  await waitStatus(first, failure.id, "blocked", 90000).catch(async error => {
+    const current = await frame(first);
+    console.error(show(failure.id), requests(failure.id), starts, current.routingRetries);
+    throw error;
+  });
   console.log("QUEUE repeated failure blocked");
   const failed = cli(["show", failure.id], { historyLimit: 30 });
   assert.match(failed.blocked.reason, /Repeated fixture error/);
@@ -476,7 +507,11 @@ async function checkQueue(first) {
 
 async function checkRestart(window) {
   console.log("RESTART waiting for the retained request to submit");
-  await waitStatus(window, restored.id, "review");
+  await waitStatus(window, restored.id, "review", 90000).catch(async error => {
+    const current = await frame(window);
+    console.error(show(restored.id), requests(restored.id), starts, current.routingRetries);
+    throw error;
+  });
   await assertExecutorsReleased();
   await delay(2_000);
   assert.deepEqual(starts, [restored.id]);
@@ -511,6 +546,9 @@ async function checkRestart(window) {
 }
 
 async function run() {
+  if (quotaScenario) {
+    globalThis.executorLimit = Date.now() + 3600000;
+  }
   require(entry);
   const window = await until(async () => {
     const [first] = BrowserWindow.getAllWindows();
@@ -519,13 +557,46 @@ async function run() {
   window.setContentSize(1440, 900);
   window.webContents.setZoomFactor(1);
   window.webContents.setBackgroundThrottling(false);
-  if (reviewReturn) {
+  if (quotaScenario) {
+    await checkQuota(window);
+  } else if (reviewReturn) {
     await checkReviewReturn(window);
   } else if (restart) {
     await checkRestart(window);
   } else {
     await checkQueue(window);
   }
+}
+
+async function checkQuota(window) {
+  await waiting(window, success.id);
+  await until(() => evaluate(window, `(() => {
+    const pause = document.querySelector(".task-card .task-budget-pause");
+    return pause?.checkVisibility() && pause.title.includes(shortDate(${globalThis.executorLimit})) &&
+      !pause.title.includes("thread not loaded") && pause.getAttribute("aria-label") === pause.title;
+  })()`), "pause with reset time");
+  assert.deepEqual(await evaluate(window, "[innerWidth, innerHeight]"), [1440, 900]);
+  assert.equal(show(success.id).revision, success.revision);
+  assert.equal(requests(success.id)[0].newThread, "missing");
+  assert.deepEqual(starts, []);
+  await window.webContents.capturePage();
+  await delay(200);
+  const image = await window.webContents.capturePage();
+  assert.ok(!image.isEmpty());
+  writeFileSync(join(artifacts, "executor-quota.png"), image.toPNG());
+  globalThis.executorLimit = undefined;
+  globalThis.retryFixture.readProviderLimits.invalidate();
+  await globalThis.retryFixture.refreshQuota();
+  await waitStatus(window, success.id, "review", 90000).catch(error => {
+    console.error(show(success.id).blocked, requests(success.id), starts);
+    throw error;
+  });
+  await assertExecutorsReleased();
+  assert.deepEqual(starts, [success.id]);
+  const result = show(success.id);
+  assert.equal(result.git.worktree, success.cwd);
+  assert.ok(result.codexThreadId && result.codexThreadId !== success.previous);
+  console.log("PASS executor quota and fresh session in original worktree", image.getSize());
 }
 
 function savedReturn(testCase) {

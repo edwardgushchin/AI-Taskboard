@@ -77,7 +77,13 @@ const frameProperties = frameReturn.expression.properties;
 function frameValue(name: string) {
   const property = frameProperties.find(node => ts.isPropertyAssignment(node) && node.name.getText(parsed) === name);
   assert.ok(property && ts.isPropertyAssignment(property));
-  return stripTypeScriptTypes(`(state, sharedRuns, t) => ${property.initializer.getText(parsed)}`);
+  return stripTypeScriptTypes(`(state, sharedRuns, t) => {
+    const watch = subscriptions.get(state.project);
+    const queuePauses = {};
+    const queuePause = () => quotaWait;
+    const now = Date.now();
+    return ${property.initializer.getText(parsed)};
+  }`);
 }
 const renderer = readFileSync(new URL("../src/desktop/renderer.js", import.meta.url), "utf8");
 const renderStatusSource = renderer.slice(renderer.indexOf("function boardPausedByLimit("), renderer.indexOf("\nfunction taskIndicator("));
@@ -87,11 +93,18 @@ function visibleRunStatus(frame: object, task: Task, compactQueue: boolean) {
   const render = runInNewContext(renderStatusSource + "\nrenderAgentRunStatus", {
     frame,
     t: russian,
+    element: (_tag: string, textContent: string) => ({ textContent }),
+    button: () => ({ dataset: {} }),
   });
   const target = {
     textContent: "",
     get childNodes() { return this.textContent ? [this.textContent] : []; },
     firstElementChild: null,
+    querySelector: () => null,
+    replaceChildren(label: { textContent: string }, retry: { dataset: object }) {
+      assert.ok(retry.dataset);
+      this.textContent = label.textContent;
+    },
     hidden: true,
   };
   render(target, task, { compactQueue });
@@ -106,7 +119,7 @@ test("quota pause supersedes stale executor and review errors", () => {
     routingRetries: { [task.id]: { reason: "thread not loaded", exhausted: true } },
   }, inProgress, false), russian("ui.waiting_to_resume"));
   assert.equal(visibleRunStatus({
-    quotaWait: {}, waitingReviewTasks: [task.id],
+    queuePauses: { [task.id]: {} }, waitingReviewTasks: [task.id],
     routingRetries: { [task.id]: { reason: "Codex did not respond in time.", exhausted: true } },
   }, { ...task, status: "review" }, false), russian("task_chat.waiting_for_limit"));
 });
