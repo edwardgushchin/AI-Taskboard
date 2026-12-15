@@ -11,7 +11,7 @@ import { createRequire, syncBuiltinESMExports } from "node:module";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
-import { rm } from "node:fs/promises";
+import fsPromises, { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, parse } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -52,11 +52,12 @@ test("executor temporary space reports the destination volume and only warns abo
   assert.equal((await checkExecutorSpace(path, 1)).requestedBytes, 1);
 });
 
-test("executor temp retries a failed launcher read and keeps the successful script", async t => {
+test("executor temp shares one build after missing source and compiler ENOSPC", async t => {
   const root = mkdtempSync(join(tmpdir(), "taskboard-launcher-read-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const desktop = join(root, "desktop");
-  const cli = join(root, "cli");
+  const desktop = join(root, "src", "desktop");
+  const cli = join(root, "src", "cli");
+  mkdirSync(join(root, "src"));
   const runs = join(root, "runs");
   for (const directory of [desktop, cli, runs]) mkdirSync(directory);
   copyFileSync(new URL("../src/desktop/executor-temp.ts", import.meta.url), join(desktop, "executor-temp.ts"));
@@ -66,13 +67,84 @@ test("executor temp retries a failed launcher read and keeps the successful scri
 
   await assert.rejects(isolated.createExecutorTemp(runs), { code: "ENOENT" });
   assert.deepEqual(readdirSync(runs), []);
-  const script = join(desktop, "executor-temp-job.ps1");
-  copyFileSync(new URL("../src/desktop/executor-temp-job.ps1", import.meta.url), script);
-  const parallel = await Promise.all([isolated.createExecutorTemp(runs), isolated.createExecutorTemp(runs)]);
-  await Promise.all(parallel.map(temp => temp.cleanup()));
+  const script = join(desktop, "executor-temp-job.cs");
+  copyFileSync(new URL("../src/desktop/executor-temp-job.cs", import.meta.url), script);
+  const originalSpawn = childProcess.spawn;
+  let builds = 0;
+  const compiler = t.mock.method(childProcess, "spawn", ((file: string, args: string[], options: SpawnOptions) => {
+    if (file.endsWith("\\csc.exe")) {
+      builds++;
+      if (builds === 1) {
+        const failure = [
+          "console.error('CS2012: There is not enough space on the disk.');",
+          "process.exitCode = 1;",
+        ].join("\n");
+        return originalSpawn(process.execPath, ["-e", failure], options);
+      }
+    }
+    return originalSpawn(file, args, options);
+  }) as typeof childProcess.spawn);
+  syncBuiltinESMExports();
+  try {
+    if (process.platform === "win32") {
+      await assert.rejects(isolated.createExecutorTemp(runs), {
+        code: "ENOSPC",
+        message: "ENOSPC on volume " + parse(root).root + " while writing " + join(root, "dist", "executor"),
+      });
+      assert.deepEqual(readdirSync(join(root, "dist", "executor")), []);
+      assert.deepEqual(readdirSync(runs), []);
+    }
+    const parallel = await Promise.all([isolated.createExecutorTemp(runs), isolated.createExecutorTemp(runs)]);
+    await Promise.all(parallel.map(temp => temp.cleanup()));
+    if (process.platform === "win32") {
+      assert.equal(builds, 2);
+      assert.equal(readdirSync(join(root, "dist", "executor")).length, 1);
+    }
+  } finally {
+    compiler.mock.restore();
+    syncBuiltinESMExports();
+  }
   rmSync(script);
   await (await isolated.createExecutorTemp(runs)).cleanup();
   assert.deepEqual(readdirSync(runs), []);
+});
+
+test("Windows job rejects malformed owner identities before starting a provider", {
+  skip: process.platform !== "win32", timeout: 30_000,
+}, async t => {
+  const root = mkdtempSync(join(tmpdir(), "taskboard-owner-format-"));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5 }));
+  const marker = join(root, "started");
+  const originalSpawn = childProcess.spawn;
+  let suffix = "";
+  const intercepted = t.mock.method(childProcess, "spawn", ((file: string, args: string[], options: SpawnOptions) => {
+    const env = options.env;
+    if (env?.TASKBOARD_RUN_OWNER) {
+      env.TASKBOARD_RUN_OWNER += suffix;
+    }
+    return originalSpawn(file, args, options);
+  }) as typeof childProcess.spawn);
+  syncBuiltinESMExports();
+  try {
+    for (suffix of ["x", " ", "e0", ""]) {
+      const temp = await createExecutorTemp(root);
+      const provider = "require('node:fs').writeFileSync('started', 'ok')";
+      const child = await temp.start(process.execPath, ["-e", provider], root, process.env);
+      child.stdout.resume();
+      child.stderr.resume();
+      assert.equal((await once(child, "close"))[0], suffix ? 1 : 0);
+      assert.equal(existsSync(marker), !suffix);
+      if (suffix) {
+        assert.equal(readFileSync(temp.path + ".owner")[512], 0);
+      } else {
+        await temp.cleanup();
+        assert.equal(existsSync(temp.path), false);
+      }
+    }
+  } finally {
+    intercepted.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
 
 test("Windows executor temp cleans a proven early CreateProcess failure normally and after restart", {
@@ -184,73 +256,6 @@ test("Windows startup recovers verified executor scratch from the previous TEMP 
   }
 });
 
-test("Windows executor temp diagnoses compiler ENOSPC on the host TEMP volume", {
-  skip: process.platform !== "win32", timeout: 90_000,
-}, async t => {
-  const work = realpathSync(mkdtempSync(join(tmpdir(), "taskboard-executor-compile-failure-")));
-  const host = realpathSync(mkdtempSync(join(process.env.TASKBOARD_TEST_LEGACY_TEMP ?? tmpdir(), "taskboard-compiler-temp-")));
-  t.after(async () => {
-    await rm(work, { recursive: true, force: true, maxRetries: 5 });
-    await rm(host, { recursive: true, force: true, maxRetries: 5 });
-  });
-  const launcher = fileURLToPath(new URL("../src/desktop/executor-temp-job.ps1", import.meta.url));
-  const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-  const cases = [
-    { script: "throw [IO.IOException]::new('compiler could not reserve temporary space', -2147024784)", detail: "compiler could not reserve temporary space" },
-    { script: "throw 'CS2012: There is not enough space on the disk.'", detail: "CS2012: There is not enough space on the disk." },
-    { script: "exit 1", detail: null },
-  ];
-  for (const { script, detail } of cases) {
-    const temp = mkdtempSync(join(work, "ai-taskboard-executor-temp-"));
-    const identity = statSync(temp, { bigint: true });
-    const launched = ((BigInt(Date.now()) + 11644473600000n) * 10000n).toString();
-    const token = randomUUID();
-    const record = Buffer.alloc(1024);
-    record.write(JSON.stringify({
-      version: 1, token, ownerPid: process.pid, launched,
-      birth: identity.birthtimeNs.toString(), fileId: identity.ino.toString(), volumeId: identity.dev.toString(),
-    }));
-    writeFileSync(temp + ".owner", record);
-    writeFileSync(temp + ".stop", Buffer.alloc(1));
-    writeFileSync(join(temp, "sentinel"), "untouched");
-    const providerMarker = join(work, "unexpected-provider");
-    // Substitute an isolated compiler failure where the launcher normally calls Add-Type.
-    const command = `
-      function Add-Type { ${script} }
-      & ([scriptblock]::Create([IO.File]::ReadAllText($env:TASKBOARD_TEST_LAUNCHER)))
-      exit $LASTEXITCODE
-    `;
-    const child = spawn(powershell, ["-NoProfile", "-NonInteractive", "-EncodedCommand",
-      Buffer.from(command, "utf16le").toString("base64")], {
-      windowsHide: true,
-      env: { ...process.env, TEMP: host, TMP: host, TASKBOARD_TEST_LAUNCHER: launcher,
-        TASKBOARD_RUN_TEMP: temp, TASKBOARD_RUN_OWNER: String(process.pid), TASKBOARD_RUN_LAUNCHED: launched,
-        TASKBOARD_RUN_TOKEN: token, TASKBOARD_RUN_EXE: process.execPath, TASKBOARD_EXECUTOR_JOB_PROBE: "0",
-        TASKBOARD_RUN_COMMAND: '"'+ process.execPath + '" -e "require(\'fs\').writeFileSync(process.env.TASKBOARD_TEST_PROVIDER, \'started\')"',
-        TASKBOARD_TEST_PROVIDER: providerMarker },
-    });
-    child.stdout.resume();
-    let stderr = "";
-    child.stderr.setEncoding("utf8").on("data", data => { stderr += data; });
-    assert.equal((await once(child, "close"))[0], 1);
-    assert.equal(existsSync(providerMarker), false);
-    const outcome = await recoverExecutorTemps([work]);
-    if (detail) {
-      assert.ok(stderr.includes("ENOSPC on volume " + parse(host).root + " while compiling"));
-      assert.ok(stderr.includes(detail));
-      assert.deepEqual(outcome.removed, [temp]);
-      assert.deepEqual(readdirSync(work), []);
-    } else {
-      assert.deepEqual(outcome.removed, []);
-      assert.deepEqual(outcome.inventory, [temp]);
-      assert.deepEqual(readFileSync(temp + ".owner"), record);
-      assert.equal(existsSync(temp + ".stop"), true);
-      assert.equal(readFileSync(join(temp, "sentinel"), "utf8"), "untouched");
-    }
-  }
-  t.diagnostic(JSON.stringify({ compilerVolume: parse(host).root, executorVolume: parse(work).root }));
-});
-
 test("Windows executor startup observes cancellation during the job launcher spawn", {
   skip: process.platform !== "win32", timeout: 90_000,
 }, async t => {
@@ -317,14 +322,12 @@ test("Windows executor startup observes cancellation during the job launcher spa
   }
 });
 
-test("Windows executor temp reports Add-Type ENOSPC through the production entry points", {
+test("Windows executor temp reports ENOSPC through the production entry points", {
   skip: process.platform !== "win32", timeout: 120_000,
 }, async t => {
   const work = realpathSync(mkdtempSync(join(tmpdir(), "taskboard-executor-entry-failure-")));
-  const host = realpathSync(mkdtempSync(join(process.env.TASKBOARD_TEST_LEGACY_TEMP ?? tmpdir(), "taskboard-executor-host-")));
   t.after(async () => {
     await rm(work, { recursive: true, force: true, maxRetries: 5 });
-    await rm(host, { recursive: true, force: true, maxRetries: 5 });
   });
   const tempRoot = join(work, "executor");
   mkdirSync(tempRoot);
@@ -341,44 +344,44 @@ test("Windows executor temp reports Add-Type ENOSPC through the production entry
   receipt.write(activated, 512);
   writeFileSync(receiptPath, receipt);
   const originalSpawn = childProcess.spawn;
-  const message = "compiler could not allocate temporary files";
-  const reached: string[] = [];
   const intercepted = t.mock.method(childProcess, "spawn", ((file: string, args: string[], options: SpawnOptions) => {
-    const marker = options?.env?.TASKBOARD_EXECUTOR_JOB_PROBE;
-    if ((marker === "0" || marker === "1") && file.endsWith("\\powershell.exe") && args.includes("-EncodedCommand")) {
-      reached.push(marker);
-      const preload = "function Add-Type { throw [IO.IOException]::new('" + message + "', -2147024784) }\n";
-      const argsWithFailure = [...args];
-      const index = argsWithFailure.indexOf("-EncodedCommand") + 1;
-      const bootstrap = Buffer.from(argsWithFailure[index], "base64").toString("utf16le");
-      argsWithFailure[index] = Buffer.from(preload + bootstrap, "utf16le").toString("base64");
-      return originalSpawn(file, argsWithFailure, { ...options, env: { ...options.env, TEMP: host, TMP: host } });
+    if (options?.env?.TASKBOARD_EXECUTOR_JOB_PROBE === "1") {
+      throw Object.assign(new Error("Job query unavailable"), { code: "EACCES" });
     }
     return originalSpawn(file, args, options);
   }) as typeof childProcess.spawn);
-  const expected = "ENOSPC on volume " + parse(host).root + " while compiling the Windows executor helper: " + message;
+  const originalOpen = fsPromises.open;
+  const reserve = t.mock.method(fsPromises, "open", ((...args: Parameters<typeof originalOpen>) => {
+    if (String(args[0]).endsWith(".stop") && args[1] === "wx") {
+      throw Object.assign(new Error("Disk full"), { code: "ENOSPC", path: args[0] });
+    }
+    return originalOpen(...args);
+  }) as typeof originalOpen);
   syncBuiltinESMExports();
   try {
-    await t.test("recovery logs the actual compiler volume and retains the pending directory", async t => {
+    await t.test("recovery logs the failed probe and retains the pending directory", async t => {
       const warn = t.mock.method(console, "warn", (..._args: unknown[]) => {});
       const failed = await recoverExecutorTemps([tempRoot]);
       assert.deepEqual(failed.inventory, [pending.path]);
       assert.deepEqual(failed.removed, []);
-      assert.equal(failed.jobQueryError, expected);
-      assert.ok(warn.mock.calls.some(call => call.arguments.includes(expected)));
+      assert.equal(failed.jobQueryError, "EACCES");
+      assert.ok(warn.mock.calls.some(call => call.arguments.includes("EACCES")));
       assert.ok(readFileSync(receiptPath).equals(receipt));
     });
-    await t.test("startCodexRun surfaces the compiler volume before the provider starts", async () => {
+    await t.test("startCodexRun surfaces the receipt volume before the provider starts", async () => {
       const saved = process.env.TEMP;
       process.env.TEMP = tempRoot;
       const marker = join(work, "unexpected-provider");
-      const task = { ...createTask("T-0001", { actor: "user", title: "Compiler failure", description: "" }),
+      const task = { ...createTask("T-0001", { actor: "user", title: "Receipt failure", description: "" }),
         workingDirectory: work, fullAccess: true };
       try {
         await assert.rejects(startCodexRun({
           path: process.execPath, args: ["-e", "require('node:fs').writeFileSync(process.env.PROVIDER_MARKER, 'started')"],
           version: "test", env: { ...process.env, PROVIDER_MARKER: marker },
-        }, work, work, task), { message: expected });
+        }, work, work, task), (error: Error) => {
+          assert.ok(error.message.includes("ENOSPC on volume " + parse(tempRoot).root), error.message);
+          return error.message.endsWith(".stop");
+        });
       } finally {
         if (saved === undefined) delete process.env.TEMP;
         else process.env.TEMP = saved;
@@ -387,13 +390,12 @@ test("Windows executor temp reports Add-Type ENOSPC through the production entry
       assert.equal(readdirSync(tempRoot).length, 3);
     });
   } finally {
+    reserve.mock.restore();
     intercepted.mock.restore();
     syncBuiltinESMExports();
   }
-  assert.deepEqual(reached, ["1", "0"]);
   assert.deepEqual((await recoverExecutorTemps([tempRoot])).removed, [pending.path]);
   assert.deepEqual(readdirSync(tempRoot), []);
-  t.diagnostic(JSON.stringify({ compilerVolume: parse(host).root, executorVolume: parse(tempRoot).root }));
 });
 
 async function waitForFixture(check: () => boolean, detail = () => "") {

@@ -15,7 +15,14 @@ const platformName = { win32: "windows", linux: "linux", darwin: "macos" }[proce
 if (ci || release) {
   config.artifactName = `ai-taskboard-\${version}-${platformName}-${process.arch}.\${ext}`;
 }
-if (ci && process.platform === "win32") config.win = { signExecutable: false };
+if (process.platform === "win32") {
+  const { buildExecutorJob } = await import("../src/desktop/executor-temp.ts");
+  const helper = await buildExecutorJob(join(root, "dist", "installer", "executor-temp-job.exe"));
+  config.win = {
+    ...(ci ? { signExecutable: false } : {}),
+    extraResources: [{ from: helper, to: "executor-temp-job.exe" }],
+  };
+}
 if (ci && process.platform === "darwin") {
   config.mac = { identity: "-", hardenedRuntime: false, notarize: false };
 }
