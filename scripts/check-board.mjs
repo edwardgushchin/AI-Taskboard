@@ -87,7 +87,7 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
         const jobs = savedQueue.get(project) ?? new Map();
         savedQueue.set(project, jobs);
         if (action === 'list') return { ok: true, data: [...jobs.values()] };
-        if (action === 'add') {
+        if (action === 'add' || action === 'add-direct') {
           id = 'message-' + (jobs.size + 1) + '-' + Math.random();
           jobs.set(id, { id, draft, goal, files });
         } else if (action === 'edit') jobs.get(id).draft = draft;
@@ -2152,15 +2152,50 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
       const activeGoal = { objective: 'Проверить карточки', status: 'active' };
       fixture.managerWork = { id: 'goal-run', phase: 'running', lane: 'work', startedAt: Date.now(),
         item: { type: 'mcpToolCall', title: 'ai_taskboard / task_wait', text: '', status: 'inProgress' } };
+      const coordination = (sequence, at, actor, text, fields) => ({
+        id: 'coordination:T-0036/' + sequence, type: 'mcpToolCall', title: '', text: '',
+        status: 'completed', at, messagesOnly: true,
+        messages: [{ id: 'T-0036', sequence, at, actor, text, ...fields }],
+      });
+      const question117 = coordination(117, '2026-12-08T12:57:39Z', 'agent',
+        'Можно ли выделить тихое окно до 300 с на вход?', { kind: 'question' });
+      const reply118 = coordination(118, '2026-12-08T12:58:31Z', 'manager',
+        'Да, выделяю до 300 с.', { replyTo: 117 });
+      const savedWork = [{ messages: [], items: [question117] }];
+      const liveWork = [];
       window.taskboard.boardHistory = async (_project, _cursor, view) => ({ ok: true, data: view === 'live'
-        ? { work: [], chat: [] } : { turns: [], goal: activeGoal, goalRunning: true } });
+        ? { work: liveWork, chat: [] } : { turns: view === 'work' ? savedWork : [], goal: activeGoal, goalRunning: true } });
       push();
     `);
-    await clickManagerField();
-    await evaluate(`waitFor(() => !document.querySelector('.board-goal').hidden)`);
-    await click(".board-work-toggle");
     await evaluate(`
       const workForm = document.querySelector('#board-draft');
+      workForm.style.setProperty('--board-chat-height', '660px');
+      workForm.querySelector('.draft-input textarea').click();
+      window.pushChat({ project: fixture.project, type: 'orchestrator-goal', goal: activeGoal, goalRunning: true });
+      waitFor(() => !workForm.querySelector('.board-work-toggle').parentElement.hidden);
+    `);
+    await evaluate(`
+      workForm.querySelector('.board-work-toggle').click();
+      const row = sequence => workForm.querySelector('.board-work [data-coordination-key="T-0036/' + sequence + '"]');
+      waitFor(() => row(117));
+    `);
+    await check(`row(117).textContent.includes('Исполнитель → Менеджер') &&
+      row(117).textContent.includes('Служебный вопрос №117 · Ваш ответ не требуется') &&
+      row(117).textContent.includes(question117.messages[0].text) &&
+      workForm.querySelector('.manager-question-trigger').hidden && !document.querySelector('.manager-question[open]')`,
+      "a restored executor question is informational for the owner");
+    await evaluate(`Promise.all(workForm.querySelector('.board-chat').getAnimations().map(animation => animation.finished))`);
+    await evaluate(`
+      liveWork.push(reply118);
+      window.pushChat({ project: fixture.project, type: 'orchestrator-work-activity' });
+      waitFor(() => row(118));
+    `);
+    await check(`row(118).textContent.includes('Менеджер → Исполнитель') &&
+      row(118).textContent.includes('В ответ на №117') && row(118).textContent.includes(reply118.messages[0].text) &&
+      workForm.querySelector('.manager-question-trigger').hidden`,
+      "the live manager reply identifies its original message");
+    await capture("goal-coordination.png");
+    await evaluate(`
       const workSends = [];
       window.taskboard.boardRequest = async (text, _files, project, goal, immediate, id) => {
         workSends.push({ text, goal, immediate, id });
@@ -2189,6 +2224,16 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
     `);
     await check(`document.querySelector('.manager-question[open]')?.textContent.includes(goalQuestion.text)`,
       "a goal question opens an answer form over Work Activity");
+    await evaluate(`
+      document.querySelector('.manager-question[open]').close();
+      settle();
+    `);
+    await click(".board-dialogue-toggle");
+    await click(".board-work-toggle");
+    await click(".manager-question-trigger");
+    await check(`document.querySelector('.manager-question[open]')?.textContent.includes(goalQuestion.text)`,
+      "the same owner question reopens after switching tabs");
+    await capture("goal-owner.png");
     await evaluate(`document.querySelector('.manager-question[open] .manager-question-options button').click(); settle()`);
     await check(`goalAnswer?.id === 'goal-question' && goalAnswer.answer === 'Да' &&
       document.querySelector('.board-work').checkVisibility()`,

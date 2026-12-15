@@ -994,7 +994,7 @@ export interface BoardSession {
 }
 
 type BoardMessage = { at?: string; id: string; sequence: number; actor: "manager" | "agent" | "reviewer"; text: string;
-  kind?: "request-changes" };
+  kind?: "request-changes" | "question"; replyTo?: number };
 export type BoardActivity = RunActivity & { taskChanges?: BoardChange[]; messages?: BoardMessage[]; messagesOnly?: boolean;
   completedAt?: string; statusTransition?: { task: string; status: string };
   reviewModeCardQuestion?: true;
@@ -1317,8 +1317,8 @@ function boardActivity(entries: Map<string, BoardActivity>, method: string, para
   if (item.tool === "manager_ack") {
     activity.messagesOnly = true;
   } else if (item.tool === "task_message") {
-    const args = item.arguments as { id?: unknown; text?: unknown } | undefined;
-    const messages = args?.id === data?.id ? coordinationMessage(data, "manager", args?.text) : [];
+    const args = item.arguments as { id?: unknown; text?: unknown; replyTo?: unknown } | undefined;
+    const messages = args?.id === data?.id ? coordinationMessage(data, "manager", args?.text, undefined, args?.replyTo) : [];
     if (messages.length) {
       activity.messages = messages;
       activity.messagesOnly = true;
@@ -1330,7 +1330,10 @@ function boardActivity(entries: Map<string, BoardActivity>, method: string, para
         if (entry?.actor === "reviewer" && ["review-approve", "request-changes"].includes(entry.kind)) {
           return coordinationMessage(entry, "reviewer", entry.text, entry.kind === "request-changes" ? entry.kind : undefined);
         }
-        return ["question", "update", "decision"].includes(entry?.kind) ? coordinationMessage(entry, "agent", entry.text) : [];
+        if (!["question", "update", "decision"].includes(entry?.kind)) {
+          return [];
+        }
+        return coordinationMessage(entry, "agent", entry.text, entry.kind === "question" ? "question" : undefined);
       });
       if (messages.length) activity.messages = messages;
       activity.messagesOnly = item.tool === "manager_inbox" && messages.length === inbox.length;
@@ -1346,11 +1349,21 @@ function boardActivity(entries: Map<string, BoardActivity>, method: string, para
 }
 
 function coordinationMessage(entry: { id?: unknown; sequence?: unknown; at?: unknown } | undefined,
-  actor: BoardMessage["actor"], text: unknown, kind?: BoardMessage["kind"]): BoardMessage[] {
+  actor: BoardMessage["actor"], text: unknown, kind?: BoardMessage["kind"], replyTo?: unknown): BoardMessage[] {
   const { id, sequence } = entry ?? {};
   if (typeof id !== "string" || !taskIdPattern.test(id) || typeof sequence !== "number" ||
       !Number.isSafeInteger(sequence) || sequence < 1 || typeof text !== "string" || !text.trim()) return [];
-  return [{ id, sequence, actor, text: text.trim(), ...(typeof entry?.at === "string" ? { at: entry.at } : {}), ...(kind ? { kind } : {}) }];
+  const message: BoardMessage = { id, sequence, actor, text: text.trim() };
+  if (typeof entry?.at === "string") {
+    message.at = entry.at;
+  }
+  if (kind) {
+    message.kind = kind;
+  }
+  if (typeof replyTo === "number" && Number.isSafeInteger(replyTo) && replyTo > 0 && replyTo < sequence) {
+    message.replyTo = replyTo;
+  }
+  return [message];
 }
 
 function boardToolResult(item: Record<string, unknown>) {
