@@ -39,7 +39,7 @@ import { boardActions } from "../src/desktop/board-actions.ts";
 const source = readFileSync(new URL("../src/desktop/main.ts", import.meta.url), "utf8");
 const parsed = ts.createSourceFile("main.ts", source, ts.ScriptTarget.Latest, true);
 const names = new Set(["launchTask", "launchManagerTask", "recordRunFailure", "publishRunActivity", "notifyRunChange", "saveTaskTokenUsage",
-  "beginOperation", "stopProjectOperations", "confirmProjectClose", "projectOperations", "closingProjects", "projectClosing", "restartQuiescing", "launchingTasks", "runningTasks", "runActivityByTask",
+  "beginOperation", "draftWrites", "stopProjectOperations", "confirmProjectClose", "projectOperations", "closingProjects", "projectClosing", "restartQuiescing", "launchingTasks", "runningTasks", "runActivityByTask",
   "activeAgents", "chatRuns", "windowStates", "executorBusy", "reserveAgent", "scheduleAgentWork", "scheduleRecurringTasks",
   "releaseMaintenance", "scheduleReleaseMaintenance",
   "queuedRecoveryDelay", "schedulingAgentWork", "taskRunLimit", "acceptanceWork", "continueAcceptance",
@@ -2322,6 +2322,89 @@ test("a saved unsent request stays bound to its original chat", async t => {
       await waitFor(() => f.slots.entries(project).every(entry => entry.kind !== "slot"), "executor slot released");
       assert.deepEqual(f.sentTurns, [previousThread]);
     });
+  }
+});
+
+test("legacy Codex recovery after Kimi distinguishes missing, unloaded and busy chats", async () => {
+  for (const scenario of ["missing", "unloaded", "busy", "unknown", "wrong ID", "active", "existing file"]) {
+    const f = fixture("started", undefined, true);
+    const project = "project";
+    const { task } = f;
+    task.status = "in_progress";
+    task.history.push({ at: new Date().toISOString(), actor: "agent", action: "progress", text: "Checkpoint from Kimi" });
+    f.openBoard({ autoMode: true });
+    runtimeTransaction(f.location(project), entries => {
+      entries.push({
+        id: "legacy", owner: 0, kind: "queue", task: task.id, revision: task.revision,
+        automaticContinuation: true, confirmPreviousTurn: true,
+        restart: { cwd: "worktree", threadId: previousThread },
+        turnRecovery: { attempts: 4, notBefore: 0, reason: "thread not loaded" },
+      });
+    });
+    const path = join(f.registry, "session.jsonl");
+    if (scenario === "existing file") {
+      writeFileSync(path, "existing");
+    }
+    f.recovery.request = async <R>(method: string) => {
+      if (method === "thread/read" && scenario === "active") {
+        return { thread: { id: previousThread, status: { type: "active" } } } as R;
+      }
+      if (scenario === "existing file" && method === "thread/read") {
+        return { thread: { id: previousThread, path } } as R;
+      }
+      if (method === "thread/read" || scenario === "existing file" && method === "thread/turns/list") {
+        throw new CodexRpcRejection("thread not loaded");
+      }
+      if (method === "thread/resume") {
+        if (scenario === "busy") {
+          throw new CodexRpcRejection("thread already has an active writer");
+        }
+        if (scenario === "unknown") {
+          throw new CodexRpcRejection("thread not loaded");
+        }
+        if (scenario !== "unloaded") {
+          const id = scenario === "wrong ID" ? nextThread : previousThread;
+          throw new CodexRpcRejection("no rollout found for thread id " + id);
+        }
+        return { thread: { id: previousThread, status: { type: "idle" } } } as R;
+      }
+      assert.equal(method, "thread/turns/list");
+      return { data: [{ id: "old", status: "completed", completedAt: 42 }] } as R;
+    };
+    const pending = () => f.slots.entries(project).find(entry => entry.kind === "queue");
+    f.runtime.scheduleAgentWork();
+    f.runtime.scheduleAgentWork();
+    if (scenario === "missing" || scenario === "unloaded") {
+      await waitFor(() => f.sentTurns.length > 0, scenario);
+      assert.deepEqual(f.sentTurns, [scenario === "missing" ? nextThread : previousThread]);
+      assert.equal(f.launched[0].cwd, "worktree");
+      if (scenario === "missing") {
+        assert.match(f.launched[0].universalHistory, /Checkpoint from Kimi/);
+        assert.equal(f.calls.find(call => call.args[0] === "update")?.input.previousCodexThreadId, previousThread);
+      }
+      task.status = "review";
+      f.completion.resolve(undefined);
+      await waitFor(() => !pending() && !f.runtime.activeAgents.size, "release executor");
+    } else {
+      await waitFor(() => f.recovery.reads > 0 && !f.slots.entries(project).some(entry => entry.kind === "slot"), scenario);
+      assert.equal(f.launched.length, 0);
+      assert.equal(pending()?.restart?.threadId, previousThread);
+      assert.ok(pending()?.turnRecovery?.reason);
+      assert.equal(turnRecoveryDue(pending()!, Infinity), false);
+      const frame = { board: f.subscriptions.get(project).board };
+      const retry = f.runtime.routingRetries(frame, f.slots.entries(project), russian)[task.id];
+      assert.equal(retry.reason, pending()?.turnRecovery?.reason);
+      assert.equal(retry.exhausted, true);
+      assert.equal(retry.executorRecovery, "legacy");
+      if (scenario === "unknown") {
+        const result = await f.runtime.launchTask(project, task.id, undefined, false, undefined, undefined,
+          false, false, false, false, { recovery: retry.executorRecovery });
+        assert.equal(result.error.code, "CODEX_START_UNCONFIRMED");
+        assert.equal(f.launched.length, 0);
+      }
+    }
+    assert.equal(f.recovery.reads, scenario === "unknown" ? 2 : 1);
+    assert.ok(f.slots.entries(project).every(entry => entry.kind !== "slot"));
   }
 });
 
