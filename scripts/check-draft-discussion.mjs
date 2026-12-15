@@ -130,6 +130,7 @@ const restartManagerAnswer = "Use the date already in the brief.";
 const restartHandoffTitle = "Restart manager handoff";
 const lateAnswers = new Map();
 const recoveryCalls = [];
+let heldHistory;
 const missingHistories = new Map();
 const verifiedEmpty = new Set();
 const unloadedResponses = new Map();
@@ -146,6 +147,9 @@ globalThis.draftFixtureHistory = async (_profile, _project, work, _notify, signa
     async request(method, { threadId }) {
       signal.throwIfAborted();
       recoveryCalls.push({ method, threadId });
+      if (heldHistory?.threadId === threadId) {
+        await heldHistory.promise;
+      }
       const response = unloadedResponses.get(threadId);
       if (response && method === "thread/turns/list" && !resumed.has(threadId)) {
         throw new CodexRpcRejection(response.message, -32600);
@@ -694,9 +698,20 @@ try {
         budget: boardBudgetFailure(project),
         checkingDrafts: checkingDraftDiscussions,
         draftCheckTimes: Array.from(subscriptions.get(project)?.draftDiscussionChecks ?? [], ([id, check]) => [id, check.due]),
-        drafts: subscriptions.get(project)?.board.tasks.map(card => [card.id, card.draftDiscussion?.phase, card.revision]),
+        drafts: subscriptions.get(project)?.board.tasks.map(card =>
+          [card.id, card.draftDiscussion?.phase, card.revision, card.draftDiscussion?.request?.clientId]),
         writers: agentSlots.entries(project).map(entry => [entry.kind, entry.task]),
       });
+      globalThis.draftFixtureResetHistory = (project, restart) => {
+        const checks = subscriptions.get(project).draftDiscussionChecks;
+        if (restart) {
+          checks?.clear();
+          return;
+        }
+        for (const check of checks.values()) {
+          check.missingHistory = false;
+        }
+      };
       globalThis.draftFixtureWakeRecovery = project => {
         subscriptions.get(project)?.draftDiscussionChecks?.clear();
         scheduleDraftDiscussionChecks();
@@ -837,7 +852,22 @@ try {
           assert.equal(active, i + 1, "at " + time + ": " + JSON.stringify(globalThis.draftFixtureState(project)));
         }
         assert.equal(globalThis.draftFixturePulseRecovery(), count, "admitted checks at " + time);
-      } finally { recoveryPulse = false; }
+      } finally {
+        recoveryPulse = false;
+      }
+      if (heldHistory) {
+        try {
+          await until(() => {
+            const state = globalThis.draftFixtureState(project);
+            const due = new Map(state.draftCheckTimes);
+            return state.checkingDrafts === 1 && due.get(first.id) === Infinity && due.get(second.id) === time + 10_000 &&
+              !state.writers.some(([, id]) => id === second.id);
+          }, "second draft releases its slot while the first is waiting");
+        } finally {
+          heldHistory.resolve();
+          heldHistory = undefined;
+        }
+      }
       await until(() => {
         const state = globalThis.draftFixtureState(project);
         return state.checkingDrafts === 0 && !state.writers.some(([, id]) => rows.some(row => row.id === id));
@@ -880,11 +910,30 @@ try {
       check("Both unloaded formats require empty history and start once after quota release");
       return;
     }
-    await pulse(100_000, 2);
-    await pulse(109_999, 0);
-    await pulse(110_000, 2);
-    await pulse(120_000, 0);
-    assert.equal(recoveryCalls.filter(call => call.method === "thread/resume").length, 4);
+    // Replay the old fixed cadence by forgetting the previous outcome between checks.
+    for (const fixed of [true, false]) {
+      recoveryCalls.length = 0;
+      const start = fixed ? 10_000 : 100_000;
+      for (let elapsed = 0; elapsed <= 65_000; elapsed += 5_000) {
+        if (fixed || elapsed === 0) {
+          globalThis.draftFixtureResetHistory(project, elapsed === 0);
+        }
+        if (elapsed === 10_000) {
+          await pulse(start + elapsed - 1, 0);
+        }
+        const due = elapsed % 10_000 === 0 && (fixed || elapsed <= 10_000);
+        if (elapsed === 0) {
+          heldHistory = { threadId: first.threadId, ...Promise.withResolvers() };
+        }
+        await pulse(start + elapsed, due ? 2 : 0);
+      }
+      const attempts = fixed ? 7 : 2;
+      for (const row of rows) {
+        const methods = recoveryCalls.filter(call => call.threadId === row.threadId).map(call => call.method);
+        assert.deepEqual(methods, Array(attempts).fill(["thread/turns/list", "thread/resume"]).flat());
+      }
+      check((fixed ? "Fixed" : "Adaptive") + " cadence over 65s: " + recoveryCalls.length / 2 + " list/resume pairs");
+    }
     for (const { id } of rows) {
       assert.equal(show(id).draftDiscussion?.phase, "recovering");
       assert.equal(calls.some(call => call.context.task.id === id), false);
@@ -898,13 +947,37 @@ try {
     missingHistories.set(second.threadId, first.threadId);
     await until(() => globalThis.draftFixtureState(project).drafts.some(([id, , revision]) =>
       id === second.id && revision === revised.revision), "new card revision in the scheduler");
-    await pulse(121_000, 1);
-    await pulse(131_000, 1);
+    await pulse(165_000, 1);
+    assert.equal(new Map(globalThis.draftFixtureState(project).draftCheckTimes).get(first.id), 170_000);
+    await pulse(169_999, 0);
+    missingHistories.delete(first.threadId);
+    timedRecoveryThreads.add(first.threadId);
+    await pulse(170_000, 1);
+    assert.deepEqual(timedRecoveryResults, [{ threadId: first.threadId, reason: "TimeoutError" }]);
+    timedRecoveryThreads.delete(first.threadId);
+    assert.equal(new Map(globalThis.draftFixtureState(project).draftCheckTimes).get(first.id), 180_000);
+    await pulse(175_000, 1);
     missingHistories.delete(second.threadId);
-    lateAnswers.set(second.threadId, { id: randomUUID(), status: "inProgress", itemsView: "full",
-      items: [{ type: "userMessage", clientId: second.clientId }] });
-    await pulse(141_000, 1);
-    await pulse(151_000, 1);
+    lateAnswers.set(second.threadId, {
+      id: randomUUID(),
+      status: "inProgress",
+      itemsView: "full",
+      items: [{ type: "userMessage", clientId: second.clientId }],
+    });
+    missingHistories.set(first.threadId, first.threadId);
+    await pulse(180_000, 1);
+    await pulse(185_000, 1);
+    await pulse(190_000, 1);
+    await pulse(195_000, 1);
+    // Replace just the saved request while its previous check is deferred until 250s.
+    const saved = show(first.id);
+    first.clientId = randomUUID();
+    saved.draftDiscussion.request.clientId = first.clientId;
+    onBoard(locateBoard(project), store => store.save(saved));
+    await until(() => globalThis.draftFixtureState(project).drafts.some(([id, , revision, clientId]) =>
+      id === first.id && revision === saved.revision && clientId === first.clientId), "new request at unchanged revision");
+    await pulse(196_000, 1);
+    assert.equal(new Map(globalThis.draftFixtureState(project).draftCheckTimes).get(first.id), 206_000);
     // A late original answer is saved once, without running the discussion again.
     for (const row of rows) {
       missingHistories.delete(row.threadId);
@@ -912,12 +985,18 @@ try {
         itemsView: "full", items: [{ type: "userMessage", clientId: row.clientId },
           { type: "agentMessage", phase: "final_answer", text: JSON.stringify({ questions: "", awaitingOwnerAnswer: false }) }] });
     }
-    await pulse(170_000, 2);
+    await pulse(206_000, 2);
+    await until(() => {
+      const phases = new Map(globalThis.draftFixtureState(project).drafts);
+      return phases.has(first.id) && !phases.get(first.id) && phases.get(second.id) === "queued";
+    }, "current answer applied and revised brief queued after a stale answer");
+    await pulse(266_000, 0);
     assert.equal(messages(show(first.id)).length, 1);
-    assert.equal(calls.some(call => call.context.task.id === first.id), false);
-    await until(() => !new Map(globalThis.draftFixtureState(project).drafts).get(first.id), "completed draft leaves recovery");
-    await pulse(171_000, 0);
-    assert.ok(!globalThis.draftFixtureState(project).draftCheckTimes.some(([id]) => id === first.id));
+    assert.equal(messages(show(second.id)).length, 0);
+    assert.equal(calls.length, 0);
+    assert.deepEqual(globalThis.draftFixtureState(project).draftCheckTimes, []);
+    await evaluate("window.taskboard.menuAction('close-tab')");
+    await until(() => !globalThis.draftFixtureState(project).drafts, "board subscription released");
     check("Two missing journals get one quick retry; repeated absence waits a minute, changed inputs and unrelated errors stay responsive, and a late reply is saved once");
     return;
   }
