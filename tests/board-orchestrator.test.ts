@@ -4616,6 +4616,35 @@ test("an interrupted manager request preserves the durable queue until Codex rec
   assert.equal(f.providerHistoryReads(), 0);
 });
 
+test("restart reports manager release failure without retaining the operation", async t => {
+  const f = fixture(t);
+  await f.cli(["init"]);
+  const claim = f.agentSlots.claim;
+  f.agentSlots.claim = (...args) => {
+    const writer = claim(...args);
+    assert.ok(writer);
+    return Object.assign(() => {
+      writer();
+      throw new Error("Manager release failed");
+    }, writer);
+  };
+  const waiting = Promise.withResolvers<void>();
+  const turn = f.run("Restart", async (_act, _prompt, _images, _id, _context, _waiting, signal) => {
+    assert.ok(signal);
+    waiting.resolve();
+    return new Promise<never>((_, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+  });
+  await waiting.promise;
+  const restart = f.interruptForRestart();
+  await turn;
+  assert.match(restart.failures.join("\n"), /Manager release failed/);
+  assert.equal(f.activeOperations(), 0);
+  f.agentSlots.claim = claim;
+  assert.equal((await f.run("Retry", async () => ({ text: "Delivered" }))).ok, true);
+});
+
 test("restart before provider turn starts leaves the manager message ready for delivery", async t => {
   const f = fixture(t);
   await f.cli(["init"]);

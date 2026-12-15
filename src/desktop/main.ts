@@ -1259,12 +1259,12 @@ function beginOperation(project: string, label?: string, agent = false, budgeted
   const controller = new AbortController();
   const completion = Promise.withResolvers<void>();
   const operation: ProjectOperation = { label, agent, budgeted, controller, done: completion.promise, finish: () => {
+    completion.resolve();
     projectOperations.get(project)?.delete(operation);
     if (!projectOperations.get(project)?.size) {
       projectOperations.delete(project);
       if (!subscriptions.has(project)) releaseBoardUsage(project);
     }
-    completion.resolve();
   } };
   const operations = projectOperations.get(project) ?? new Set();
   operations.add(operation);
@@ -1279,6 +1279,39 @@ async function stopProjectOperations(operations: ProjectOperation[], reason: Err
   await Promise.all(operations.map(operation => operation.done));
   // A finishing discussion can register its last writes before releasing the slot.
   await Promise.allSettled([...draftWrites.keys()].filter(write => !projects || projects.has(draftWrites.get(write)!)));
+}
+
+async function waitForProjectStop(settled: Promise<unknown>, projects?: Set<string>, timeoutMs = 30_000) {
+  const deadline = new AbortController();
+  try {
+    const stopped = await Promise.race([
+      settled.then(() => true),
+      wait(timeoutMs, false, { signal: deadline.signal, ref: false }),
+    ]);
+    if (stopped) return;
+  } finally {
+    deadline.abort();
+  }
+  const pending = new Set<string>();
+  for (const [project, operations] of projectOperations) {
+    if (projects && !projects.has(project)) continue;
+    for (const operation of operations) {
+      pending.add([project, operation.label].filter(Boolean).join(" · "));
+    }
+  }
+  for (const project of draftWrites.values()) {
+    if (!projects || projects.has(project)) {
+      pending.add(project + " · " + t("ui.task_discussion_97daf76e") + " · Worklog");
+    }
+  }
+  if (!projects) {
+    for (const [project, watch] of subscriptions) {
+      for (const id of watch.reviewerRuns.keys()) {
+        pending.add(project + " · " + t("ui.reviewer_50c42665") + " · " + id);
+      }
+    }
+  }
+  return [...pending].join("\n");
 }
 
 async function confirmProjectClose(state: WindowState | undefined, tabs: ProjectTab[], settleTimeoutMs?: number):
@@ -1317,8 +1350,24 @@ async function confirmProjectClose(state: WindowState | undefined, tabs: Project
     const active = [...projects].flatMap(project => [...(projectOperations.get(project) ?? [])]);
     const settled = stopProjectOperations(active, new ProjectClosed(t("ui.the_project_was_closed_ef8bc05a")),
       state ? projects : undefined);
-    if (settleTimeoutMs === undefined || !active.length) await settled;
-    else {
+    if (state) {
+      const pending = await waitForProjectStop(settled, projects, settleTimeoutMs);
+      if (pending !== undefined) {
+        const parent = state.inTray ? visibleWindow()?.window : state.window;
+        const options: MessageBoxOptions = {
+          type: "error", title: "AI Taskboard", message: t("ui.stop_timeout"), detail: pending,
+        };
+        if (parent) {
+          await dialog.showMessageBox(parent, options);
+        } else {
+          await dialog.showMessageBox(options);
+        }
+        release();
+        return;
+      }
+    } else if (settleTimeoutMs === undefined || !active.length) {
+      await settled;
+    } else {
       const deadline = new AbortController();
       try {
         await Promise.race([settled, wait(settleTimeoutMs, undefined, { signal: deadline.signal, ref: false })]);
@@ -2585,17 +2634,22 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
       for (const directory of directories) await removeAttachmentScratch(app.getPath("userData"), directory).catch(() => {});
       chatRuns.delete(key);
       taskOperations.delete(key);
-      writer?.();
     } else {
       if (scratch && directories.has(scratch)) {
         await removeAttachmentScratch(app.getPath("userData"), scratch).catch(() => {});
       }
-      writer?.();
       steering?.delete(operation);
       if (!steering?.size) steeringOperations.delete(key);
     }
-    operation.finish();
-    finishOwnerDiscussion?.resolve();
+    try {
+      writer?.();
+    } catch (error) {
+      if (!(signal.reason instanceof DesktopRestartInterruption)) throw error;
+      signal.reason.failures.push(project + " · " + operation.label + ": " + (error as Error).message);
+    } finally {
+      operation.finish();
+      finishOwnerDiscussion?.resolve();
+    }
     if (wasReplying || savedDiscussionRevision !== undefined) {
       publishDiscussionActivity(project, id, undefined, savedDiscussionRevision);
       notifyRunChange(project);
@@ -4921,8 +4975,11 @@ async function changeBoardGoal(project: string, key: string, action: BoardGoalAc
       operation.changingGoal = false;
       if (!running) boardWorkRequests.delete(key);
     }
-    writer?.();
-    activity?.finish();
+    try {
+      writer?.();
+    } finally {
+      activity?.finish();
+    }
   }
 }
 
@@ -5227,7 +5284,13 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       }
     }
   }
-  const release = Object.assign(() => { repairSlot?.(); writer(); }, {
+  const release = Object.assign(() => {
+    try {
+      repairSlot?.();
+    } finally {
+      writer();
+    }
+  }, {
     run: <T>(callback: () => T) => writer.run(() => repairSlot ? repairSlot.run(callback) : callback()),
   });
   const reviewThreadPath = managerReviewId
@@ -7285,13 +7348,19 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       }
     }
     requests.delete(projectKey);
-    agentSlots.discardUpdate(writer.id);
-    release?.();
     if (managerReviewKey) managerReviewOperations.delete(managerReviewKey);
-    if (running.goalRunning) publishGoal({ goalRunning: false });
-    running.managerRun = undefined;
-    broadcastRun();
-    operation.finish();
+    try {
+      agentSlots.discardUpdate(writer.id);
+      release();
+      if (running.goalRunning) publishGoal({ goalRunning: false });
+      running.managerRun = undefined;
+      broadcastRun();
+    } catch (error) {
+      if (!(signal.reason instanceof DesktopRestartInterruption)) throw error;
+      signal.reason.failures.push(project + " · " + operation.label + ": " + (error as Error).message);
+    } finally {
+      operation.finish();
+    }
     if (updateOwner === operation && applicationUpdates.prepared) {
       updateOwner = undefined;
       updateProject = undefined;
@@ -9756,8 +9825,8 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
           if (!(signal.reason instanceof DesktopRestartInterruption)) throw error;
           signal.reason.failures.push("Could not save executor recovery for " + id + ": " + (error as Error).message);
         } finally {
-          notifyRunChange(project);
           operation.finish();
+          notifyRunChange(project);
         }
       }
     });
@@ -10442,17 +10511,9 @@ async function shutDownDesktop(restart?: Attempt, shellExit = false) {
       const operations = [...projectOperations.values()].flatMap(set => [...set]);
       const reviewers = [...subscriptions.values()].flatMap(watch => [...watch.reviewerRuns.values()]);
       const reason = new DesktopRestartInterruption();
-      let stopTimer: NodeJS.Timeout | undefined;
-      try {
-        await Promise.race([
-          Promise.all([stopProjectOperations(operations, reason), ...reviewers]),
-          new Promise<never>((_, reject) => {
-            stopTimer = setTimeout(() => reject(new TaskboardError("DESKTOP_RESTART_REFUSED",
-              "The desktop could not confirm that all operations had stopped.")), 30_000);
-          }),
-        ]);
-      } finally {
-        clearTimeout(stopTimer);
+      const pending = await waitForProjectStop(Promise.all([stopProjectOperations(operations, reason), ...reviewers]));
+      if (pending !== undefined) {
+        return refuse([t("ui.stop_timeout"), pending, ...reason.failures].join("\n"));
       }
       if (reason.failures.length) return refuse([...new Set(reason.failures)].join("\n"));
     } else {
