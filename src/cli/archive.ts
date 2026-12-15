@@ -1,4 +1,5 @@
 import { beginBoardOperation } from "../desktop/board-worklog.ts";
+import { draftOwnerAnswers } from "./draft-owner-answer.ts";
 import { recoveringLegacyDraftTurn, resumeLegacyDraft } from "./legacy-draft-discussion.ts";
 import { captureFileLink, isFileLink, snapshotFileLink, verifyFileLink } from "./attachment-links.ts";
 import { createHash, randomUUID } from "node:crypto";
@@ -425,7 +426,10 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
   const awaitingAnswer = requiresChoice ? true : input.awaitingAnswer;
   const waitsForOwner = requiresChoice ? true : awaitingOwnerAnswer;
   const savedAudience = waitsForOwner ? "owner" : dialogueAudience;
-  const preserveOwnerQuestion = draftDiscussion && task.awaitingOwnerAnswer === true;
+  const waiting = draftDiscussion && task.awaitingOwnerAnswer === true;
+  const resolution = waiting && awaitingAnswer === false && pendingManagerReply === managerReply
+    ? draftOwnerAnswers(store.location.root, task) : undefined;
+  const preserveOwnerQuestion = waiting && !resolution?.complete;
   const draftReply = actor === "agent" && task.status === "draft" && typeof awaitingAnswer === "boolean";
   const confirmsDraft = awaitingAnswer === false && (draftDiscussion || input.confirmsDraft === true);
   const usage = actor === "agent" && input.usage !== undefined ? object(input.usage) : undefined;
@@ -486,10 +490,16 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
       }
     }
     if (preserveOwnerQuestion && managerReply === undefined && awaitingAnswer === false) {
-      return store.save(record(current, "draft-discussion-settled", actor));
+      const settled = record(current, "draft-discussion-settled", actor);
+      if (resolution?.answers.length) settled.history.at(-1)!.draftOwnerAnswers = resolution.answers;
+      return store.save(settled);
     }
     const updated = record(current, "chat", actor, task.status, message);
     const event = updated.history.at(-1)!;
+    if (draftReply && !staleDraftReply && task.awaitingOwnerAnswer && confirmsDraft && current.draftConfirmed) {
+      event.ownerQuestionsResolved = true;
+    }
+    if (resolution?.answers.length) event.draftOwnerAnswers = resolution.answers;
     if (waitsForOwner) {
       event.ownerQuestion = true;
     }
