@@ -6388,8 +6388,7 @@ test("automatic goal recovery consumes only a confirmed close or budget interrup
   f.recoverGoal(continueGoal);
   assert.equal(attempts, 0, "Provider quota is exhausted.");
   f.setQuotaPaused(false);
-  // The first local settings read fails before the provider receives a request.
-  f.busyDecisions.set("settings", 1);
+  const beforeRecovery = f.cliCalls.length;
   const runtime = registerRuntime(f.project, { kind: "task", task: "manager:context" });
   assert.ok(runtime);
   try {
@@ -6399,8 +6398,13 @@ test("automatic goal recovery consumes only a confirmed close or budget interrup
   } finally {
     runtime();
   }
+  // Keep the board busy across the next retry after releasing the context.
+  await onBoard(locateBoard(f.project), async () => {
+    await wait(250);
+    assert.equal(attempts, 0);
+  });
   for (let attempt = 0; attempt < 100 && attempts === 0; attempt++) await wait(20);
-  assert.equal(f.busyDecisions.get("settings"), 0);
+  assert.equal(f.cliCalls.slice(beforeRecovery).some(([command]) => command === "settings"), false);
   assert.equal(attempts, 1, "Recovery retries local contention before dispatching once.");
   for (let attempt = 0; attempt < 100 && runtimeEntries(f.project).length; attempt++) await wait(20);
   assert.equal(runtimeEntries(f.project).length, 0);

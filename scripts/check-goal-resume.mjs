@@ -55,6 +55,17 @@ let nextContinuation = false;
 let latestTurn = () => undefined;
 let trackProviderTurn = false;
 const navigationEvents = new WeakMap();
+let resumeStart;
+let stageStart;
+let stage;
+
+globalThis.resumeStage = next => {
+  if (resumeStart === undefined) return;
+  const now = performance.now();
+  console.log(`Manual resume +${Math.round(now - resumeStart)} ms: ${next}`);
+  stageStart = now;
+  stage = next;
+};
 
 function pass(result) {
   reports.push(result);
@@ -133,7 +144,7 @@ const pending = window => evaluate(window, "!!document.querySelector('.board-goa
 const history = (window, view = "chat") => api(window, "boardHistory", project, null, view);
 const resumes = () => requests.filter(request => request.resume).length;
 const clickResume = window => evaluate(window, "document.querySelector(" + JSON.stringify(button) + ").click()");
-const goalError = window => evaluate(window, "document.querySelector('.board-goal-error').textContent");
+const goalError = window => evaluate(window, "document.querySelector('.board-goal-error:not(.board-goal-conflict)').textContent");
 const observedGoalReplies = window => evaluate(window, "Number(document.documentElement.dataset.fixtureGoalReplies ?? 0)");
 const savedGoal = () => JSON.parse(readFileSync(binding));
 
@@ -276,7 +287,24 @@ function prepare() {
   const mainSource = readFileSync(sourceUrl, "utf8");
   const providerRead = 'readCodexProviderLimits()';
   assert.ok(mainSource.includes(providerRead), "The quota fixture must replace the provider reader");
-  const source = mainSource
+  let traced = mainSource;
+  for (const [marker, name] of [
+    ['ipcMain.handle("board:goal", async (event, kind: unknown, objective: unknown) => {', "board:goal"],
+    ['const managerRun: ManagerRun =', "manager context"],
+    ['const settings = goal === "resume"', "settings"],
+    ['const settingsNotices = settingsDelivery(', "settings notices"],
+    ['const attachments = await prepareBoardAttachments(', "attachments"],
+    ['const primaryManager = settings.data.manager;', "provider discovery"],
+    ['let managerAttempt = 0;', "model selection"],
+    ['return await release.run(async () => dispatch(', "dispatch"],
+  ]) {
+    assert.equal(traced.split(marker).length, 2, marker);
+    const mark = `\nglobalThis.resumeStage("${name}");\n`;
+    traced = traced.replace(marker, marker.endsWith("{") ? marker + mark : mark + marker);
+  }
+  const source = traced
+    .replace("boardGoalResumes.set(key, pending);", "$&\nglobalThis.claimFixtureWriter?.();")
+    .replace("readDialogueGoal,", "")
     .replace("readLastTaskTurn,", "")
     .replace("const goalRecoveryRetryMs = 60_000", "const goalRecoveryRetryMs = 250")
     .replace("readTaskRunHistory, replyToBoard, replyToTask, reviewWithCodex, updateBoardGoal",
@@ -285,16 +313,18 @@ function prepare() {
     .replace('preload: fileURLToPath(new URL("./preload.cjs", import.meta.url))', "preload: " + JSON.stringify(preloadPath))
     .replace("watchCodexQuotaExceeded(() => {", "watchCodexQuotaExceeded(globalThis.rejectQuota = () => {")
     .replace(providerRead, "readFixtureCodexLimits()")
+    .replace("readKimiProviderLimits()", "[]")
     .replaceAll("import.meta.url", JSON.stringify(sourceUrl.href))
     .replace(/from "(\.\.?\/[^"\n]+)"/g, (_, path) => "from " + JSON.stringify(new URL(path, sourceUrl).href));
   globalThis.fixtureSnapshot = codexLimitSnapshot;
   const fixture = [
+    "const readDialogueGoal = async () => undefined;",
     "const readLastTaskTurn = (...args) => globalThis.readFixtureGoalTurn(...args);",
     "const replyToBoard = (...args) => globalThis.goalFixture(...args);",
     "const updateBoardGoal = (...args) => globalThis.goalControl(...args);",
     "let fixtureQuotaBlocked = false;",
     `async function readFixtureCodexLimits() {
-      if (fixtureQuotaBlocked === "offline") return undefined;
+      if (fixtureQuotaBlocked === "offline") return [];
       const resetsAt = Math.floor(Date.now() / 1000) + 120;
       const snapshot = globalThis.fixtureSnapshot({
         rateLimits: {
@@ -316,17 +346,19 @@ function prepare() {
       "watch: subscriptions.has(project), resume: boardGoalResumes.has(projectIdentity(project)) });",
     `globalThis.disablePacing = () => {
       quotaPlanSettings().enabled = false;
-      publishQuotaPlan({ enabled: false });
+      publishQuotaPlan({ enabled: false }, "Codex");
     };
     globalThis.setPacing = async exhausted => {
+      await quotaRefresh;
       quotaPlanSettings().enabled = true;
       if (exhausted) {
         await globalThis.setFixtureQuota(false);
         fixtureUsed = 90;
       } else {
         for (const day of Object.values(quotaPlanSettings().accounts)) {
-          day.startedAt -= 86400000;
-          day.endsAt = Date.now() - 1;
+          // A schedule change inside the simulated day would recalculate its end.
+          day.endsAt = applicationQuotaSchedule().changedAt;
+          day.startedAt = day.endsAt - 86_400_000;
         }
       }
       await globalThis.setFixtureQuota(false);
@@ -352,6 +384,8 @@ globalThis.readFixtureGoalTurn = (_profile, cwd, id, signal) => {
 };
 
 globalThis.goalFixture = async (_profile, cwd, prompt, _images, _action, _tools, _instructions, signal, session) => {
+  globalThis.resumeStage("provider entry");
+  resumeStart = undefined;
   assert.equal(cwd, project);
   const entries = runtimeEntries(project);
   const goal = session.goal || session.resumeGoal;
@@ -409,6 +443,9 @@ globalThis.goalFixture = async (_profile, cwd, prompt, _images, _action, _tools,
       turn.running.resolve();
       try {
         const status = await turn.settled.promise;
+        if (trackProviderTurn && status === "interrupted") {
+          latestTurn = () => ({ id: turnId, status, completedAt: Date.now() / 1000 });
+        }
         if (status === "interrupted" && turn.confirmed) {
           session.onCloseInterrupted(turn.id, "interrupted");
           session.onTurnEnded({ id: turn.id, status: "interrupted" });
@@ -496,6 +533,11 @@ async function expectOneResume(window, initial, label) {
   try {
     await until(async () => resumes() === initial + 1 && !(await history(window)).data.goalResuming, label);
   } catch (error) {
+    if (resumeStart !== undefined) {
+      const now = performance.now();
+      const timing = `${stage} for ${Math.round(now - stageStart)} ms, total ${Math.round(now - resumeStart)} ms`;
+      throw new Error(`${label}: ${timing}, launches=${resumes() - initial}`, { cause: error });
+    }
     const { goalRunning, goalResuming, goalResumeWaiting } = (await history(window)).data;
     const { board, managerQuotaWaiting } = await api(window, "bootstrap");
     throw new Error(`Goal resume did not settle: ${JSON.stringify({
@@ -671,7 +713,7 @@ async function recoveryScenarios(initialWindow) {
 
   const sentinel = globalThis.openBlankWindow();
   let window = initialWindow;
-  for (const automatic of [true, false]) {
+  for (const automatic of [false, true]) {
     cli(["settings", "--stdin"], { autoMode: false });
     const interrupted = await holdGoal(window);
     await closeGoalWindow(window);
@@ -692,8 +734,13 @@ async function recoveryScenarios(initialWindow) {
       await delay(1_100);
       assert.equal(resumes(), before);
       assert.equal(savedGoal().interruptedTurnId, interrupted.id);
-      const writer = registerRuntime(project, { kind: "task", task: "manager:context" });
-      assert.ok(writer);
+      // An already busy context prevents automatic recovery from being scheduled.
+      // Compete after scheduling but before the actual writer claim.
+      let writer;
+      globalThis.claimFixtureWriter = () => {
+        writer = registerRuntime(project, { kind: "task", task: "manager:context" });
+        assert.ok(writer);
+      };
       const rejectedBefore = quotaRejectedResumes;
       try {
         await globalThis.setFixtureQuota(false);
@@ -703,7 +750,8 @@ async function recoveryScenarios(initialWindow) {
         assert.equal(resumes(), before);
         rejectNextResumeForQuota = true;
       } finally {
-        writer();
+        delete globalThis.claimFixtureWriter;
+        writer?.();
       }
       await until(() => quotaRejectedResumes === rejectedBefore + 1 &&
         !runtimeEntries(project).some(entry => entry.task === "manager:context"), "provider quota rejection and writer release");
@@ -721,8 +769,13 @@ async function recoveryScenarios(initialWindow) {
       await until(() => second.isDestroyed(), "second recovered window closed");
       pass("Reopening with auto mode off launches zero turns. Turning it on waits for quota and context. The provider then rejects one recovery request before launch. The saved interruption survives, and quota reset starts exactly one turn across two windows with history and instructions preserved.");
     } else {
+      const turnsBefore = startedTurns.length;
+      resumeStart = performance.now();
+      globalThis.resumeStage("click");
       await clickResume(window);
       await expectOneResume(window, before, "manual resume with auto mode off");
+      assert.equal(startedTurns.length, turnsBefore + 1);
+      assert.equal(startedTurns.at(-1).threadId, thread);
       assert.equal(cli(["settings"]).autoMode, false);
       pass("Closing and reopening a window with auto mode off launches zero turns. Clicking Resume launches one turn with history and instructions preserved.");
     }
@@ -735,6 +788,7 @@ async function recoveryScenarios(initialWindow) {
     assert.equal(savedGoal().id, thread);
     assert.equal(savedGoal().goalId, seed.goalId);
   };
+  trackProviderTurn = true;
   const boundary = await holdGoal(window);
   boundary.boundary = true;
   await globalThis.setPacing(true);
@@ -768,6 +822,8 @@ async function recoveryScenarios(initialWindow) {
   await expectDeferred("Ожидание квоты провайдера");
   await Promise.all([globalThis.setFixtureQuota(false), globalThis.setFixtureQuota(false)]);
   await expectOneResume(window, beforeQuota, "one launch after quota refusal");
+  trackProviderTurn = false;
+  latestTurn = () => undefined;
   await until(() => resumeEnabled(window), "quota wait cleared");
   pass("Quota interrupted a live goal. Offline and incomplete responses left it waiting. An explicit refusal preserved the wait. Concurrent fresh responses launched one turn.");
   await holdGoal(window, false);
