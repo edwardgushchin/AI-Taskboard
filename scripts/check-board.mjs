@@ -1007,17 +1007,28 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
   if (process.argv.includes("--auto-only")) {
     await evaluate(`
     const queueWrites = [];
+    let delayReply = false;
+    let finishWrite;
+    let failWrite = false;
     window.taskboard.command = async (action, id, input) => {
       if (action === 'settings') { Object.assign(fixture.board.settings, input); push(); return {ok:true,data:fixture.board.settings}; }
       if (action === 'auto-queue-pause') {
         queueWrites.push(input);
+        if (failWrite) {
+          return {ok:false, error:{code:'WRITE_FAILED', message:'Queue write failed'}};
+        }
         const queue = fixture.board.settings.autoQueue;
         if (input.project !== fixture.project || input.revision !== (queue?.revision ?? 0)) {
           return {ok:false,error:{code:'REVISION_CONFLICT',message:'Queue changed'}};
         }
         fixture.board.settings.autoQueue = {...queue,revision:input.revision + 1,paused:input.paused};
-        push();
-        return {ok:true,data:fixture.board.settings.autoQueue};
+        const saved = fixture.board.settings.autoQueue;
+        if (delayReply) {
+          await new Promise(resolve => {
+            finishWrite = resolve;
+          });
+        }
+        return {ok:true, data:saved};
       }
       if (action === 'show') return {ok:true,data:{...fixture.board.tasks.find(task => task.id === id), criteria:[]}};
       if (action === 'update') { Object.assign(fixture.board.tasks.find(task => task.id === id), input); push(); return {ok:true,data:fixture.board.tasks.find(task => task.id === id)}; }
@@ -1037,6 +1048,13 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
     await check(`!byId('auto-queue-pause-switch').checked && byId('status-auto-mode').querySelector('.codicon-sync') &&
       queueWrites[1].revision === 1 && queueWrites[1].paused === false`,
     "resuming uses the updated revision and restores the running glyph");
+    await evaluate(`
+      const stale = structuredClone(fixture);
+      stale.board.settings.autoQueue = {revision:1, paused:true};
+      window.pushBoard(stale);
+    `);
+    await check(`!byId('auto-queue-pause-switch').checked && Boolean(byId('status-auto-mode').querySelector('.codicon-sync'))`,
+      "a stale pause snapshot cannot undo resume");
     await capture('auto-mode-on.png');
     await evaluate(`push(); void 0`);
     await check(`byId('status-auto-mode').dataset.enabled === 'true'`, "a restored board snapshot retains the mode");
@@ -1059,6 +1077,80 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
       fixture.board.settings.autoQueue.paused === false && firstSettings.autoQueue.revision === 2`,
     "resuming the second board edits only its queue");
     await evaluate(`fixture.project = firstProject; fixture.board.settings = firstSettings; push(); void 0`);
+    await evaluate(`
+      fixture.tabs = [{path:firstProject, name:'First'}, {path:'another-board', name:'Second'}];
+      firstSettings.autoMode = true;
+      firstSettings.autoQueue = {revision:3, paused:true};
+      fixture.quotaWait = true;
+      push();
+      failWrite = true;
+      byId('auto-queue-pause-switch').click();
+    `);
+    await check(`queueWrites.at(-1).revision === 3 && byId('auto-queue-pause-switch').checked &&
+      !byId('auto-queue-pause-switch').disabled && byId('status-auto-mode').title === t('autoMode.queuePaused')`,
+      "a failed resume preserves the newer external pause");
+    await evaluate(`
+      failWrite = false;
+      byId('auto-queue-pause-switch').click();
+    `);
+    await check(`!byId('auto-queue-pause-switch').checked && byId('status-auto-mode').querySelector('.codicon-debug-pause') &&
+      byId('status-auto-mode').title === t('autoMode.quota')`, "quota still pauses the resumed queue");
+    await evaluate(`
+      fixture.quotaWait = false;
+      push();
+      delayReply = true;
+      byId('auto-queue-pause-switch').click();
+    `);
+    await check(`typeof finishWrite === 'function' && byId('auto-queue-pause-switch').disabled`,
+      'the pause request is in flight before changing tabs');
+    await evaluate(`
+      fixture.project = 'another-board';
+      fixture.board.settings = secondSettings;
+      push();
+      finishWrite();
+    `);
+    await check(`!byId('auto-queue-pause-switch').checked && Boolean(byId('status-auto-mode').querySelector('.codicon-play'))`,
+      "a late confirmation leaves the selected board alone");
+    await evaluate(`
+      fixture.project = firstProject;
+      fixture.board.settings = firstSettings;
+      const beforePause = structuredClone(fixture);
+      beforePause.board.settings.autoQueue = {revision:4, paused:false};
+      window.pushBoard(beforePause);
+    `);
+    await check(`byId('auto-queue-pause-switch').checked && Boolean(byId('status-auto-mode').querySelector('.codicon-debug-pause'))`,
+      "returning to the original board uses its confirmed pause");
+    await evaluate(`
+      finishWrite = undefined;
+      byId('auto-queue-pause-switch').click();
+    `);
+    await check(`typeof finishWrite === 'function' && queueWrites.at(-1).revision === 5`,
+      "resume uses the confirmation received on another tab");
+    await evaluate(`
+      firstSettings.autoQueue = {revision:7, paused:true};
+      push();
+      finishWrite();
+    `);
+    await check(`!byId('auto-queue-pause-switch').disabled && byId('auto-queue-pause-switch').checked &&
+      byId('status-auto-mode').title === t('autoMode.queuePaused')`,
+      "a newer external pause takes priority over a delayed resume response");
+    await evaluate(`
+      for (let cycle = 0; cycle < 3; cycle++) {
+        push();
+        fixture.tabs.pop();
+        push();
+        if (queuePauses.has('another-board')) {
+          throw new Error('Closed queue retained');
+        }
+        fixture.tabs.push({path:'another-board', name:'Second'});
+        fixture.project = 'another-board';
+        fixture.board.settings = secondSettings;
+        push();
+        fixture.project = firstProject;
+        fixture.board.settings = firstSettings;
+      }
+      push();
+    `);
     await evaluate("byId('auto-mode-panel').hidePopover()");
     await evaluate(`fixture.board.tasks[1].unfinishedDependencies = ['T-0001']; push(); void 0`);
     await check(`lane('ready').contains(findCard('T-0002')) && findCard('T-0002').querySelector('.task-dependency-message').textContent.includes('T-0001')`, "dependency waiting retains the ready column and explanation");
