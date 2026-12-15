@@ -279,9 +279,10 @@ export async function acpSetConfigOption(rpc: AcpRpc, sessionId: string, configI
 
 export type AcpStopReason = "end_turn" | "max_tokens" | "refusal" | "cancelled" | string;
 
-export async function acpPrompt(rpc: AcpRpc, sessionId: string, text: string | AcpContentBlock[]): Promise<{ stopReason?: AcpStopReason }> {
+export async function acpPrompt(rpc: AcpRpc, sessionId: string, text: string | AcpContentBlock[],
+  timeoutMs = 0): Promise<{ stopReason?: AcpStopReason }> {
   const contentBlocks = typeof text === "string" ? [{ type: "text" as const, text }] : text;
-  return await rpc.request<{ stopReason?: AcpStopReason }>("session/prompt", { sessionId, prompt: contentBlocks }, 0);
+  return await rpc.request<{ stopReason?: AcpStopReason }>("session/prompt", { sessionId, prompt: contentBlocks }, timeoutMs);
 }
 
 export async function acpCancel(rpc: AcpRpc, sessionId: string): Promise<void> {

@@ -2919,17 +2919,21 @@ test("the first writer refusal queues the same chat and only resumes after histo
   assert.equal(f.runtime.activeAgents.size, 0);
 });
 
-test("missing Kimi board tools block a restarted executor with retry", async () => {
-  const f = fixture("started", undefined, true);
-  f.task.status = "in_progress";
-  const reason = "Kimi did not load ai_taskboard tools";
-  f.startupFailures.push(new TaskboardError("KIMI_MCP_UNAVAILABLE", reason));
-  await f.runtime.launchTask("project", f.task.id, undefined, false, undefined, {}, false, false, false, true);
-  assert.equal(f.task.status, "blocked");
-  assert.equal(f.task.blocked?.reason, reason);
-  assert.equal(f.task.blocked?.retryExecutor, true);
-  assert.equal(f.task.codexThreadId, previousThread);
-});
+for (const reason of [
+  "Kimi did not load ai_taskboard tools",
+  "Kimi connected 18 of 19 ai_taskboard tools. Check /mcp and retry.",
+]) {
+  test("Kimi startup blocks with retry and keeps the previous chat: " + reason, async () => {
+    const f = fixture("started", undefined, true);
+    f.task.status = "in_progress";
+    f.startupFailures.push(new TaskboardError("KIMI_MCP_UNAVAILABLE", reason));
+    await f.runtime.launchTask("project", f.task.id, undefined, false, undefined, {}, false, false, false, true);
+    assert.equal(f.task.status, "blocked");
+    assert.equal(f.task.blocked?.reason, reason);
+    assert.equal(f.task.blocked?.retryExecutor, true);
+    assert.equal(f.task.codexThreadId, previousThread);
+  });
+}
 
 test("saved review feedback survives a pending or failed follow-up launch", async () => {
   for (const outcome of ["busy", "failed"] as const) {

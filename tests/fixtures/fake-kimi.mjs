@@ -135,6 +135,18 @@ const handlers = {
   },
   "session/prompt": (params, id) => {
     received.prompt = params.prompt?.map(block => block.text).join("\n");
+    if (received.prompt === "/mcp") {
+      const tools = received.toolNames.filter(name => scenario !== "missing-submit" || name !== "task_record_result");
+      const text = `MCP servers (2):\n- other (http): connected, 1 tools\n- ai_taskboard (http): connected, ${tools.length} tools`;
+      send({
+        method: "session/update",
+        params: {
+          sessionId: params.sessionId,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
+        },
+      });
+      return { stopReason: "end_turn" };
+    }
     pendingPrompts.push(id);
     void finishPrompt(id, params);
     return undefined;
