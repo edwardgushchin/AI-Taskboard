@@ -198,7 +198,7 @@ export interface TaskEvent {
   attachment?: string;
   from?: TaskState;
   to?: TaskState;
-  chat?: ChatSettings & {
+  chat?: BoardAgentSettings & {
     files?: string[]; usage?: ChatUsage; commentary?: string[]; requestId?: string; dialogueAudience?: "owner" | "manager";
   };
   previousCodexThreadId?: string;

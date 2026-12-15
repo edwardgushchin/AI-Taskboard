@@ -263,9 +263,12 @@ async function withServer<T>(
 }
 
 function requireChatModel(settings: ChatSettings, model?: ModelEntry) {
-  if (!model || (!model.supportedReasoningEfforts.some(option => option.reasoningEffort === settings.effort) &&
-      model.defaultReasoningEffort !== settings.effort)) {
-    throw new CodexModelUnavailable("The model or reasoning effort is unavailable in Codex.");
+  if (!model) {
+    throw new CodexModelUnavailable(`Codex model ${settings.model} is unavailable.`);
+  }
+  if (!model.supportedReasoningEfforts.some(option => option.reasoningEffort === settings.effort) &&
+      model.defaultReasoningEffort !== settings.effort) {
+    throw new CodexModelUnavailable(`Codex reasoning effort ${settings.effort} is unavailable for ${settings.model}.`);
   }
 }
 
@@ -606,7 +609,7 @@ export function boardTurnNeedsInterruptionNotice(turnStatus: string, goalStatus?
 }
 
 export function replyToTask(
-  profile: string, project: string, settings: ChatSettings, prompt: string, images: string[],
+  profile: string, project: string, settings: BoardAgentSettings, prompt: string, images: string[],
   onCommentary: (text: string) => void,
   runAction: RunAction,
   imageDirectory: string | (() => Promise<string>), imageLimit: number,
@@ -620,7 +623,11 @@ export function replyToTask(
   closedCard = false,
   draft = false,
   beforeStart?: (threadId: string) => void,
-  discussionThread?: { id?: string; accepted: (threadId: string) => void },
+  discussionThread?: {
+    id?: string;
+    accepted: (threadId: string) => void;
+    kimiClient?: () => Promise<import("./kimi.ts").KimiClient | undefined>;
+  },
   draftTurn?: DraftDiscussionTurn,
   readOnlyReplay = false,
 ) {
@@ -745,7 +752,7 @@ export function replyToTask(
   const boardTools = readOnlyReplay
     ? [githubReadTool, ...specialistTools.filter(tool => tool.name === "team_inbox")]
     : [worklogTool, githubReadTool, ...specialistTools];
-  return withBoardMcp(boardTools, async (name, args) => {
+  const boardAction: RunAction = async (name, args) => {
     if (!boardTools.some(tool => tool.name === name)) throw new Error("This discussion tool is unavailable.");
     if (Object.hasOwn(expertCommands, name)) {
       const mail = args as { to?: string; kind?: string } | undefined;
@@ -757,7 +764,37 @@ export function replyToTask(
       return worklog.remind(saved);
     }
     return name === githubReadTool.name ? worklog.remind(await readBoardGitHub(project, args)) : worklog.submit(args);
-  }, async (config, env) => {
+  };
+  if (settings.provider === "kimi") {
+    return runKimiDiscussion();
+  }
+  async function runKimiDiscussion() {
+    const client = await discussionThread?.kimiClient?.();
+    if (!client) {
+      throw new TaskboardError("KIMI_UNAVAILABLE", "Choose the Kimi executable in AI Taskboard settings.");
+    }
+    const instructions = options.instructions + "\nReturn only JSON matching " + JSON.stringify(options.finalAnswerSchema);
+    const result = await replyToBoardWithKimi(project, prompt, images,
+      (name, args, toolSignal) => options.tools.some(tool => tool.name === name)
+        ? runAction(name, args, toolSignal)
+        : boardAction(name, args, toolSignal),
+      options.tools, instructions, signal ?? new AbortController().signal, {
+        taskDiscussion: { taskId }, settings, title: taskId ?? "", separateTurn: true,
+        save() {}, onWaiting() {},
+        onActivity: discussionActivity,
+        onControl: control => onControl?.(control),
+        mcpTools: [...boardTools, ...options.tools],
+      }, client);
+    if (result.interrupted) {
+      return { interrupted: true } as const;
+    }
+    try {
+      return parseTaskDiscussion(result.text, mode, tracksExpertPlan, draftDialogue, replyAt, sentManagerQuestion);
+    } catch (error) {
+      throw new Error("Kimi returned an invalid task discussion result.", { cause: error });
+    }
+  }
+  return withBoardMcp(boardTools, boardAction, async (config, env) => {
     const result = await reply(profile, project, prompt, images, runAction, { ...options, worklog, mcp: { config, env } });
     if ("interrupted" in result) {
       return result;
@@ -947,6 +984,7 @@ export function replyToSharedBoard(
 }
 
 export interface BoardSession {
+  taskDiscussion?: { taskId?: string };
   id?: string;
   universalHistory?: string;
   maintenance?: boolean;

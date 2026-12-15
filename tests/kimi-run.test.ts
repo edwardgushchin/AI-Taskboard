@@ -19,7 +19,7 @@ import { startKimiRun } from "../src/desktop/kimi-run.ts";
 import { replyToBoardWithKimi } from "../src/desktop/kimi-chat.ts";
 import { listKimiModels } from "../src/desktop/kimi-models.ts";
 import { universalConversationHistory, universalSessionHistory, withUniversalHistory } from "../src/desktop/universal-session.ts";
-import { reviewWithCodex } from "../src/desktop/codex-chat.ts";
+import { replyToTask, reviewWithCodex } from "../src/desktop/codex-chat.ts";
 import type { BoardSession } from "../src/desktop/codex-chat.ts";
 import type { ExecutorTask } from "../src/desktop/codex-run.ts";
 import type { RunActivity } from "../src/cli/model.ts";
@@ -178,6 +178,36 @@ function board(t: TestContext) {
 function kimiClient(env: NodeJS.ProcessEnv = {}) {
   return { path: process.execPath, args: [fixture], version: "1.2.3", env: { ...process.env, ...env } };
 }
+
+test("task discussion starts independent Kimi turns and reports unavailable settings", async t => {
+  const { root, work } = board(t);
+  const dump = join(work, "discussion.json");
+  const client = kimiClient({ FAKE_KIMI_DUMP: dump, FAKE_KIMI_SCENARIO: "discussion" });
+  const send = (model: string, effort: string, available = true) => replyToTask(
+    work, root, { provider: "kimi", model, effort }, "Вопрос владельца", [], () => {},
+    async () => assert.fail("Unexpected card mutation"), work, 1024, undefined, undefined,
+    new AbortController().signal, "T-0001", undefined, undefined, true, false, false,
+    () => assert.fail("Unexpected Codex session"), {
+      accepted: () => assert.fail("Unexpected Codex continuation"),
+      kimiClient: async () => available ? client : undefined,
+    });
+  const model = "kimi-code/k3.1-pro";
+  await assert.rejects(send(model, "high", false), /Kimi executable/);
+  await Promise.all([
+    assert.rejects(send("missing-model", "high"), /Kimi model missing-model/),
+    assert.rejects(send(model, "missing-effort"), /Kimi thinking missing-effort/),
+  ]);
+  for (const effort of ["high", "low"]) {
+    const answer = await send(model, effort);
+    assert.equal("text" in answer && answer.text, "Ответ");
+    const received = JSON.parse(await readFile(dump, "utf8"));
+    assert.deepEqual(received.sessionLoads, []);
+    assert.equal(received.model, model);
+    assert.equal(received.effort, effort);
+    assert.match(received.prompt, /Вопрос владельца/);
+    assert.ok(received.toolNames.includes("task_request_changes"));
+  }
+});
 
 function launchTask(work: string) {
   return { ...createTask("T-0001", { actor: "user", title: "Kimi run", description: "" }), workingDirectory: work } as unknown as ExecutorTask;

@@ -2406,8 +2406,10 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
   async function discussionSettings() {
     const configured = task.agents?.executor ?? task.execution ?? frame.board?.settings?.executor;
     if (configured?.effort) return configured;
-    if (chatCatalog?.project !== project) {
-      chatCatalog = { project, request: api.chatModels() };
+    const provider = configured?.provider ?? "codex";
+    if (chatCatalog?.project !== project || chatCatalog.provider !== provider) {
+      const request = provider === "kimi" ? api.kimiModels(project) : api.chatModels();
+      chatCatalog = { project, provider, request };
     }
     const catalog = chatCatalog;
     try {
@@ -2417,7 +2419,7 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
         (result.data.find(entry => entry.default) ?? result.data[0]);
       if (configured && !model) throw new Error(t("ui.the_task_model_is_unavailable_cc563f3b"));
       if (!model?.id || !model.effort) throw new Error(t("ui.no_models_available_f15531d2"));
-      return { model: model.id, effort: model.effort };
+      return { provider, model: model.id, effort: model.effort };
     } catch (error) {
       if (chatCatalog === catalog) chatCatalog = undefined;
       throw error;
@@ -2482,11 +2484,11 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
     try {
       const replaceSettings = retrying && task.unavailableChat === retryAt;
       if (replaceSettings) chatCatalog = undefined;
-      const { model, effort } = retrying && !replaceSettings ? lastMessage.chat : await discussionSettings();
+      const { provider, model, effort } = retrying && !replaceSettings ? lastMessage.chat : await discussionSettings();
       const files = retrying ? [] : await Promise.all(message.files.map(file => api.filePayload(file)));
       if (frame.project !== project) throw new Error(t("task_chat.project_changed"));
       const { saved, result, waitForLimit } = await api.chatSend(task.id, {
-        model, effort, text: retrying ? "" : message.text, files,
+        provider, model, effort, text: retrying ? "" : message.text, files,
         ...(retrying ? { retryAt, replaceSettings } : { requestId: message.id }),
       });
       if (saved && message) confirmTaskChatMessage(draft, message);

@@ -1699,6 +1699,7 @@ ipcMain.handle("chat:models", async event => {
 });
 
 interface ChatRequest {
+  provider?: "kimi" | "codex";
   model: string;
   effort: string;
   text: string;
@@ -2226,7 +2227,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
       signal.throwIfAborted();
       const waitForLimit = persistOnly || Boolean(quotaWait || boardBudgetFailure(project) || active?.ownerDiscussion?.ended);
       reply = await callCli<Task>(project, ["chat", id], {
-        text, model, effort, attachmentSources: sources, waitForLimit, requestId: request.requestId,
+        text, model, effort, provider: request.provider, attachmentSources: sources, waitForLimit, requestId: request.requestId,
       });
       saved = reply.ok;
       if (saved) notify({ type: "saved", requestId: request.requestId });
@@ -2427,7 +2428,12 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
         steering.resolve();
       };
     } });
-    const answer = await writer!.run(() => replyToTask(app.getPath("userData"), project, { model, effort }, prompt, images,
+    const executor = task.agents?.executor ?? task.execution ?? readBoardSettings(runtimeLocation(project)).executor;
+    const savedProvider = task.limitChatSettings?.index === last ? undefined : message?.chat?.provider;
+    const boundProvider = executor?.model === model ? executor.provider : undefined;
+    const inferredProvider = /^kimi(?:[-/]|$)/i.test(model) ? "kimi" : boundProvider;
+    const provider = automatic ? "codex" : savedProvider ?? inferredProvider ?? "codex";
+    const answer = await writer!.run(() => replyToTask(app.getPath("userData"), project, { model, effort, provider }, prompt, images,
       text => notify({ type: "commentary", text }),
       (name, args) => runAction(name, args),
       scratchDirectory, maxAttachmentBytes - task.attachments.reduce((sum, file) => sum + (file.link ? 0 : file.bytes), 0),
@@ -2442,6 +2448,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
           preparedDiscussionId = undefined;
         } else if (quotaWait || boardBudgetFailure(project)) throw deferReply;
       }, automatic ? undefined : {
+        kimiClient: () => configuredKimiProfile(app.getPath("userData")),
         id: continuation?.threadId,
         accepted: threadId => { discussionThreadId = threadId; },
       }, automatic ? {
@@ -2507,7 +2514,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
       ...answer,
       ...(replyTarget.reviewConfirmation ? { dialogueAudience: "owner" } : {}),
       text: replyText,
-      actor: "agent", model, effort, replyTo: replyTarget.index, durationMs: Math.round(performance.now() - replyStarted),
+      actor: "agent", model, effort, provider, replyTo: replyTarget.index, durationMs: Math.round(performance.now() - replyStarted),
       ...(ownerDiscussion ? { queueUnsteered: true } : {}),
       ...(inspectDraft ? { revision: replyTarget.revision } : {}),
       ...(automatic ? { draftDiscussion: true, managerReply } : {}),
@@ -2602,6 +2609,7 @@ ipcMain.handle("chat:send", async (event, id: unknown, request: unknown) => {
   const project = stateOf(event).board?.project;
   const input = request as Partial<ChatRequest> | undefined;
   if (!project || typeof id !== "string" || !/^T-\d{4,}$/.test(id) || !input ||
+      (input.provider !== undefined && !isAgentProvider(input.provider)) ||
       typeof input.model !== "string" || !input.model.trim() || typeof input.effort !== "string" || !input.effort.trim() ||
       typeof input.text !== "string" || !Array.isArray(input.files) || !input.files.every(isPastedFile) ||
       (input.requestId !== undefined && (typeof input.requestId !== "string" ||

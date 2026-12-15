@@ -47,8 +47,16 @@ async function finishPrompt(id, params) {
     update: { sessionUpdate: "tool_call", toolCall: { id: "call-1", title: "npm test", kind: "command", status: "in_progress" } } } });
   send({ method: "session/update", params: { sessionId: params.sessionId,
     update: { sessionUpdate: "tool_call_update", toolCall: { id: "call-1", title: "npm test", kind: "command", status: "completed", content: "tests passed" } } } });
-  send({ method: "session/update", params: { sessionId: params.sessionId,
-    update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Готово: " + (received.toolNames?.join(",") ?? "no-tools") } } } });
+  const text = scenario === "discussion"
+    ? JSON.stringify({ text: "Ответ", awaitingAnswer: false, awaitingOwnerAnswer: false, dialogueAudience: "owner" })
+    : "Готово: " + (received.toolNames?.join(",") ?? "no-tools");
+  send({
+    method: "session/update",
+    params: {
+      sessionId: params.sessionId,
+      update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
+    },
+  });
   send({ id, result: { stopReason: "end_turn" } });
   if (dumpPath) {
     const { writeFileSync } = await import("node:fs");
@@ -82,8 +90,15 @@ const handlers = {
     return { sessionId: SESSION_ID, configOptions: catalogOptions(), modes: [{ modeId: "auto", name: "Auto" }, { modeId: "yolo", name: "YOLO" }] };
   },
   "session/set_mode": () => ({}),
-  "session/set_config_option": () => ({}),
+  "session/set_config_option": params => {
+    received.effort = params.value;
+    if (params.value === "missing-effort") {
+      return { error: { code: -32602, message: "unsupported thinking level" } };
+    }
+    return {};
+  },
   "session/set_model": params => {
+    received.model = params.modelId;
     if (params.modelId === "missing-model") return { error: { code: -32602, message: "unknown model alias", data: { code: "unknownModel" } } };
     send({ method: "session/update", params: { sessionId: SESSION_ID, update: { sessionUpdate: "config_option_update", configOptions: catalogOptions() } } });
     return {};

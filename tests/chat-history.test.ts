@@ -80,7 +80,7 @@ function cardAttachments(task: Task) {
   return { controls: body.querySelectorAll("button"), previews };
 }
 
-function render(task: Task): Element[] {
+function dialogue(chatSend?: (id: string, input: unknown) => Promise<unknown>) {
   const taskChat = runInNewContext(source + "\ntaskChat", {
     IntersectionObserver: class { observe() {} },
     ResizeObserver: class {
@@ -96,7 +96,8 @@ function render(task: Task): Element[] {
     Option: Element,
     frame: { project: "fixture", russian: true }, lanes: [],
     element: (tag: string, text?: string, className?: string) => new Element(tag, text, className),
-    button: (text: string, _action: unknown, className: string) => new Element("button", text, className),
+    button: (text: string, click: Element["click"], className: string) =>
+      Object.assign(new Element("button", text, className), { click }),
     icon: () => new Element("svg"),
     controlLabelForIcon: () => {},
     isImageAttachment: (file: { name: string }) => /\.(png|jpe?g|webp|gif)$/i.test(file.name),
@@ -105,9 +106,15 @@ function render(task: Task): Element[] {
     shortDate: (value: string) => value,
     chatText: (text: string) => new Element("div", text, "chat-text"),
     renderRunActivity: () => {}, renderChatTurn: () => {}, requestAnimationFrame: () => {},
-    api: { chatModels: async () => ({ ok: true, data: [] }) },
+    sheet: { open: false },
+    boardError: (error: Error) => error.message,
+    api: { chatSend, chatModels: async () => ({ ok: true, data: [] }) },
   }) as (task: Task) => Element;
-  return taskChat(task).children.find(child => child.className === "chat-log task-dialogue")!.children;
+  return taskChat;
+}
+
+function render(task: Task): Element[] {
+  return dialogue()(task).children.find(child => child.className === "chat-log task-dialogue")!.children;
 }
 
 function messages(task: Task) {
@@ -171,6 +178,37 @@ test("saved dialogue uses the addressee of a list item or continued request", t 
   const reopened = readTask(new BoardStore(store.location), task.id);
   const shown = messages(reopened).filter(message => message.actor === "agent").map(message => message.text);
   assert.deepEqual(shown, examples.filter(example => example.visible).map(example => example.text));
+});
+
+test("retry shows the provider error and keeps the saved message available", async t => {
+  const store = historyFixture(t);
+  for (const [provider, model, effort] of [
+    ["kimi", "kimi-code/k3.1-pro", "high"],
+    ["codex", "gpt-6.1-sol", "low"],
+  ]) {
+    const id = provider === "kimi" ? "T-0001" : "T-0002";
+    const task = store.create(createTask(id, { actor: "user", title: "Discussion" }));
+    addChatMessage(store, task, { provider, model, effort, text: request });
+    const reopened = readTask(new BoardStore(store.location), id);
+    const index = reopened.history.length - 1;
+    assert.equal(reopened.history[index].chat?.provider, provider);
+    const reason = provider + " unavailable";
+    const attempts: unknown[] = [];
+    const panel = dialogue(async (_, input) => {
+      attempts.push(structuredClone(input));
+      return { saved: true, result: { ok: false, error: { message: reason } } };
+    });
+    const retry = (view: Element) => view.querySelectorAll("button").find(button => button.text === "Повторить ответ")!;
+    retry(panel(reopened)).click!();
+    await new Promise(resolve => setImmediate(resolve));
+    const view = panel(reopened);
+    const feedback = view.querySelector(".chat-status") as Element & { textContent: string };
+    assert.equal(feedback.hidden, false);
+    assert.equal(feedback.textContent, reason);
+    assert.equal(retry(view).hidden, false);
+    assert.deepEqual(attempts, [{ provider, model, effort, text: "", files: [], retryAt: index, replaceSettings: false }]);
+    assert.deepEqual(messages(reopened), [{ actor: "user", text: request }]);
+  }
 });
 
 test("one request stays one message through an update, reply, and reopening", t => {
