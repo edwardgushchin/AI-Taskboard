@@ -1,3 +1,4 @@
+import { editingTask, checkEditingPrompt } from "./fixtures/editing-skills.ts";
 import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
 import { activeRunSummary } from "../src/desktop/active-runs.ts";
 import { BoardCodexUsage } from "../src/desktop/codex-daily-budget.ts";
@@ -3195,4 +3196,14 @@ test("assigned rg command can recover verification and submit in the same turn",
   const submitted = await callCli<Task>(folder, ["show", id]);
   assert.ok(submitted.ok);
   assert.equal(submitted.data.history.filter(event => event.action === "submit").length, 1);
+});
+
+test("Codex loads project editing skills from the work plan", async t => {
+  const { folder, worktree, capture, client, task } = await codexLaunchFixture(t);
+  const card = editingTask(t, folder, worktree);
+  const run = await startCodexRun(client("completed"), folder, worktree, { ...task, ...card, git: task.git });
+  await run.completion;
+  const { requests } = JSON.parse(readFileSync(capture, "utf8"));
+  const start = requests.find((entry: { method: string }) => entry.method === "thread/start");
+  checkEditingPrompt(start.params.developerInstructions, worktree);
 });
