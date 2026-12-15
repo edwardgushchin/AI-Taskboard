@@ -2438,6 +2438,10 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
         rememberTaskCodexThread(project, id, threadId);
         if (automatic) {
           signal.throwIfAborted();
+          if (quotaPlanPaused()) {
+            operation.controller.abort(quotaInterruption);
+            signal.throwIfAborted();
+          }
           discussionPending = true;
           preparedDiscussionId = undefined;
         } else if (quotaWait || boardBudgetFailure(project)) throw deferReply;
@@ -6339,10 +6343,13 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
           : managerChain[managerAttempt];
         managerAttempt = managerChain.indexOf(selected, managerAttempt);
         const provider = selected?.provider === "kimi" ? "Kimi" : "Codex";
-        if (quotaPlanPaused(Date.now(), provider, automatic)) {
-          deferredRecovery = true;
-          throw new TaskboardError("BOARD_CODEX_BUDGET", quotaPlanFailure(provider).error.message);
-        }
+        const checkTurnQuota = () => {
+          if (quotaPlanPaused(Date.now(), provider, automatic)) {
+            deferredRecovery = true;
+            throw new TaskboardError("BOARD_CODEX_BUDGET", quotaPlanFailure(provider).error.message);
+          }
+        };
+        checkTurnQuota();
         const selectedProvider = selected?.provider ?? "codex";
         try {
           return await release.run(async () => dispatch(app.getPath("userData"), board.project,
@@ -6609,6 +6616,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
             return true;
           }
           : undefined,
+        checkTurnQuota: automatic ? checkTurnQuota : undefined,
         onTurnStarting: iteration && iterationReceipt ? () => {
           const { before, questions } = iterationReceipt;
           onBoard(runtimeLocation(project), store => {
@@ -7610,6 +7618,9 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
               turn: correct ? undefined : checkpoint.turn,
               retryInterrupted: checkpoint.restart,
               saveTurn: (turn?: typeof checkpoint.turn) => {
+                if (turn && !turn.turnId && quotaPlanPaused(Date.now(), provider)) {
+                  throw new TaskboardError("BOARD_CODEX_BUDGET", quotaPlanFailure(provider).error.message);
+                }
                 checkpoint.turn = turn;
                 try {
                   writeJson(path, checkpoint);
@@ -9064,7 +9075,8 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       return cliFailure("PROVIDER_UNSUPPORTED", "Kimi does not support merge or conflict repair yet. Choose Codex for this repair.");
     }
     const quotaProvider = kimiLaunch ? "Kimi" : "Codex";
-    if (quotaPlanPaused(Date.now(), quotaProvider, !manual)) {
+    const automatic = actor !== "user";
+    if (quotaPlanPaused(Date.now(), quotaProvider, automatic)) {
       return revisionRequest ? current : quotaPlanFailure(quotaProvider);
     }
     if (manual === "manager" && current.data.status === "blocked" && !current.data.blocked?.retryExecutor) {
@@ -9437,6 +9449,11 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       rememberExecutorTurn(project, id, turnRequest);
       if (writeProbeRetry && !returnTask) {
         recoveringThreadId = turnRequest.threadId;
+      }
+    }, () => {
+      if (automatic && quotaPlanPaused()) {
+        operation.controller.abort(quotaInterruption);
+        signal.throwIfAborted();
       }
     }));
     const { threadId: codexThreadId, completion } = run;
@@ -10009,7 +10026,7 @@ function quotaPlanPaused(now = Date.now(), provider: QuotaProvider = "Codex", au
 
 function quotaPlanFailure(provider: QuotaProvider = "Codex") {
   const reason = quotaViewState(quotaPlanStatus[provider], Date.now());
-  if (reason === "available") {
+  if (!quotaPlanSettings(provider).enabled || reason === "available") {
     return quotaFailure();
   }
   const key = provider === "Kimi" ? "limits.pacing.kimi." + reason : "limits.pacing." + reason;

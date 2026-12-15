@@ -1,4 +1,5 @@
 import localization from "../src/desktop/localization.cjs";
+import { confirmedQuota, type ProviderLimits } from "../src/desktop/provider-limits.ts";
 import { isManual } from "../src/cli/manual-board.ts";
 import { autoQueuePaused } from "../src/cli/auto-queue.ts";
 import assert from "node:assert/strict";
@@ -46,7 +47,7 @@ const names = new Set(["launchTask", "launchManagerTask", "recordRunFailure", "p
   "quotaPlanStatus", "deferredExecutorGate", "taskQuotaProvider", "nextDeferredExecutor", "restoreMissingExecutorContinuations", "launchDeferredExecutor", "stopChat",
   "discussionActivityByTask", "managerNoticeKey", "publishDiscussionActivity",
   "returnTaskToDraft", "returningDrafts", "reviewOperations", "managerReviewOperations", "taskOperations", "steeringOperations",
-  "releaseBoardUsage", "boardUsage", "budgetPublications", "interruptedForLimit", "dailyBudgetFailure"]);
+  "releaseBoardUsage", "boardUsage", "budgetPublications", "interruptedForLimit", "dailyBudgetFailure", "quotaPlanPaused", "quotaPlanFailure", "quotaFailure"]);
 const lifecycle = parsed.statements.filter(node => {
   if (ts.isFunctionDeclaration(node)) return node.name && names.has(node.name.text);
   return ts.isVariableStatement(node) && node.declarationList.declarations.some(declaration =>
@@ -139,6 +140,12 @@ function fixture(outcome: "busy" | "missing" | "missing-rollout" | "failed" | "s
   const boardChatEvents: string[] = [];
   const planningRequests: string[] = [];
   const access = { full: false };
+  const quota = {
+    snapshots: [] as ProviderLimits[],
+    now: undefined as number | undefined,
+    firstRead: undefined as Promise<void> | undefined,
+    afterLink: undefined as (() => Promise<void>) | undefined,
+  };
   const faults = {
     start: "", attempts: 0, block: "",
     logWait: undefined as Promise<void> | undefined,
@@ -199,9 +206,20 @@ function fixture(outcome: "busy" | "missing" | "missing-rollout" | "failed" | "s
       installRuntimePoll: ${installRuntimePoll},
       waitingTasks: ${frameValue("waitingTasks")}, routingRetries: ${frameValue("routingRetries")}})`, {
     applicationUpdates: { installing: false },
-    quotaWait: undefined, quotaPlanPaused: () => false, quotaInterruption: new Error("Fixture quota pause"), refreshQuota: async () => [], quotaPlanSettings: () => ({ enabled: false }),
-    quotaPlanStatus: {}, quotaPlanFor: () => undefined, roleModelChain: () => [], latestProviderLimits: [], availableRoleModel: (chain: unknown[]) => chain[0],
-    preferredRoleModel: async (_role: string, settings: unknown) => settings,
+    quotaWait: undefined,
+    get codexApiMode() {
+      return quota.now === undefined;
+    },
+    confirmedQuota,
+    quotaViewState: () => "waiting",
+    quotaInterruption: new Error("Fixture quota pause"), refreshQuota: async () => [], quotaPlanSettings: () => ({ enabled: false }),
+    quotaPlanStatus: {}, quotaPlanFor: () => undefined, roleModelChain: () => [], latestProviderLimits: quota.snapshots, availableRoleModel: (chain: unknown[]) => chain[0],
+    preferredRoleModel: async (_role: string, settings: unknown) => {
+      if (quota.firstRead) {
+        await quota.firstRead;
+      }
+      return settings;
+    },
     configuredKimiProfile: async () => undefined, isKimiQuotaError: () => false,
     threadAgentProvider, kimiSessionPattern, universalSessionHistory,
     CodexRpcRejection, TaskboardError, ProjectClosed, dailyBudgetInterruption, DesktopRestartInterruption, routingRetryDelayMs, preflightTimeoutCode, writeProbeTimeoutCode,
@@ -209,7 +227,12 @@ function fixture(outcome: "busy" | "missing" | "missing-rollout" | "failed" | "s
     boardBudgetFailure: () => undefined, commonCodexBalance: () => undefined, saveDailyUsage: () => {},
     usageWriter: (_project: string, write: unknown) => write,
     AbortController, AbortSignal, wait, performance, setTimeout, clearTimeout, setImmediate, subscriptions, agentSlots: slots,
-    Date, setInterval, statSync, join,
+    Date: class extends Date {
+      static now() {
+        return quota.now ?? Date.now();
+      }
+    },
+    setInterval, statSync, join,
     updateCommonBudget: () => {}, retryBudgetImport: () => {}, publishBudget: () => {},
     resumeWaitingBoardGoal: () => {}, recoverBoardUsage: () => {}, publishManagerUnread: () => {},
     boardThreadPath: (project: string) => join(location(project), ".tasks", "manager-thread.json"),
@@ -412,7 +435,8 @@ function fixture(outcome: "busy" | "missing" | "missing-rollout" | "failed" | "s
     startCodexRun: async (_client: unknown, _project: string, cwd: string, snapshot: ExecutorTask,
       onActivity: (item: RunActivity) => void, _usage: unknown, signal: AbortSignal,
       beforeTurn?: (threadId: string) => Promise<void | (typeof preparedTurns)[number]>,
-      _desktopProfile?: string, _recoveringThreadId?: string, requireSavedThread?: boolean) => {
+      _desktopProfile?: string, _recoveringThreadId?: string, requireSavedThread?: boolean,
+      _steer?: unknown, _early?: boolean, _recover?: boolean, _record?: unknown, checkTurnQuota?: () => void) => {
       launched.push({ ...snapshot, cwd, startedAt: performance.now() });
       const launchNumber = launched.length;
       const failure = startupFailures.shift();
@@ -432,7 +456,13 @@ function fixture(outcome: "busy" | "missing" | "missing-rollout" | "failed" | "s
       const pending = await beforeTurn?.(threadId);
       if (pending) preparedTurns.push(pending);
       if (failure) throw failure;
-      if (outcome !== "recovered") sentTurns.push(threadId);
+      if (outcome !== "recovered") {
+        if (quota.afterLink) {
+          await quota.afterLink();
+        }
+        checkTurnQuota?.();
+        sentTurns.push(threadId);
+      }
       if (activity && (!snapshot.fullAccess || activity.type !== "autoApprovalReview")) onActivity(activity);
       return { threadId, recovered: outcome === "recovered",
         completion: completions[launchNumber - 1]!.promise,
@@ -449,7 +479,7 @@ function fixture(outcome: "busy" | "missing" | "missing-rollout" | "failed" | "s
       store.saveIndex();
     });
   };
-  return { runtime, task: primaryTask, registry, calls, launched, preparedTurns, previousTurn, recovery, location, completion, retryCompletion, finalCompletion,
+  return { runtime, quota, task: primaryTask, registry, calls, launched, preparedTurns, previousTurn, recovery, location, completion, retryCompletion, finalCompletion,
     subscriptions, slots, savedSettings, access, closeDialogs, openBoard, setSlotLimits, faults, startupFailures,
     automationErrors, boardChatEvents, planningRequests, sentTurns };
 }
@@ -988,6 +1018,60 @@ test("queued user starts and resumes run despite pause and hold", async t => {
       assert.ok(f.slots.entries(project).every(entry => entry.kind !== "queue" && entry.kind !== "slot"));
     });
   }
+});
+
+test("manager task_start waits for the first subscription reading and requeues a launch that expires during preparation", async () => {
+  const f = fixture("started", undefined, true);
+  const project = "project";
+  const { task, quota } = f;
+  task.status = "in_progress";
+  f.openBoard({ autoMode: true });
+  quota.now = Date.now();
+  const signal = new AbortController().signal;
+  const directory = f.location(project);
+  execFileSync("git", ["init", "-q", directory], { windowsHide: true });
+  const act = boardActions(directory, [], [], signal,
+    (id, revision) => f.runtime.launchManagerTask(project, id, revision),
+    () => undefined, () => false, () => () => {}, async () => false, undefined, () => signal);
+  const start = () => act("task_start", { id: task.id, revision: task.revision });
+  const reading = Promise.withResolvers<void>();
+  quota.firstRead = reading.promise;
+  const waiting = start();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.launched.length, 0);
+  reading.resolve();
+  const first = await waiting;
+  assert.ok(!first.ok);
+  assert.equal(first.error.code, "PROVIDER_QUOTA");
+  assert.equal(f.launched.length, 0);
+  const snapshot: ProviderLimits = {
+    provider: "Codex",
+    state: "ready",
+    windows: [{ name: "weekly", remaining: 40 }],
+    observedAt: quota.now - 59_000,
+  };
+  quota.snapshots.push(snapshot);
+  quota.afterLink = async () => {
+    await new Promise(resolve => setImmediate(resolve));
+    quota.now = snapshot.observedAt! + 60_000;
+  };
+  const delayed = await start();
+  assert.ok(!delayed.ok);
+  assert.equal(delayed.error.code, "PROVIDER_QUOTA");
+  assert.equal(f.launched.length, 1);
+  assert.deepEqual(f.sentTurns, []);
+  const pending = f.slots.entries(project).filter(entry => matchesQueuedExecutor(entry, task));
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].quotaPaused, true);
+  assert.equal(pending[0].turnRequest, undefined);
+  quota.afterLink = undefined;
+  snapshot.observedAt = quota.now;
+  f.runtime.scheduleAgentWork();
+  await waitFor(() => f.sentTurns.length === 1, "fresh quota resumes the queued launch");
+  assert.deepEqual(f.sentTurns, [previousThread]);
+  task.status = "review";
+  f.retryCompletion.resolve(undefined);
+  await waitFor(() => f.runtime.projectOperations.size === 0, "resumed operation released");
 });
 
 test("manager task_start saves and dispatches one request through an occupied executor slot", async t => {
