@@ -1,5 +1,6 @@
 import localization from "../src/desktop/localization.cjs";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -209,6 +210,51 @@ test("retry shows the provider error and keeps the saved message available", asy
     assert.deepEqual(attempts, [{ provider, model, effort, text: "", files: [], retryAt: index, replaceSettings: false }]);
     assert.deepEqual(messages(reopened), [{ actor: "user", text: request }]);
   }
+});
+
+test("queued failure survives reopening and retry consumes only the first saved message", async t => {
+  const store = historyFixture(t);
+  let task = store.create(createTask("T-0001", { actor: "user", title: "Queue" }));
+  const original = { provider: "kimi", model: "kimi-code/k3.1-pro", effort: "high" };
+  task = addChatMessage(store, task, { ...original, text: request, waitForLimit: true });
+  const index = task.history.length - 1;
+  task = addChatMessage(store, task, { ...original, text: "Next" });
+  const history = structuredClone(task.history);
+  const chat = (input: object) => {
+    const result = execFileSync(process.execPath, [
+      "--disable-warning=ExperimentalWarning", "src/cli/main.ts", "--project", store.location.root,
+      "--json", "chat", task.id, "--stdin",
+    ], { input: JSON.stringify(input), encoding: "utf8", windowsHide: true });
+    assert.equal(JSON.parse(result).ok, true);
+  };
+  const reason = "Kimi thinking high: unsupported thinking level";
+  chat({ unavailableAt: index, reason });
+  const reopened = readTask(new BoardStore(store.location), task.id);
+  const selected = { provider: "kimi", model: "custom-alias", effort: "low" } as const;
+  reopened.agents = { executor: selected };
+  const attempts: unknown[] = [];
+  const panel = dialogue(async (_, input) => {
+    attempts.push(structuredClone(input));
+    return { saved: true, result: { ok: true } };
+  })(reopened);
+  assert.equal(panel.querySelector(".chat-status")?.text, reason);
+  const retry = panel.querySelectorAll("button").find(button => button.text === "Повторить ответ")!;
+  assert.equal(retry.hidden, false);
+  retry.click!();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(attempts, [{ ...selected, text: "", files: [], retryAt: index, replaceSettings: true }]);
+  assert.throws(() => chat({ ...selected, provider: "kimi1", retryAt: index }));
+  assert.equal(readTask(new BoardStore(store.location), task.id).unavailableChatReason, reason);
+  chat({ ...selected, retryAt: index });
+  const current = new BoardStore(store.location);
+  task = readTask(current, task.id);
+  assert.equal(task.unavailableChatReason, undefined);
+  assert.deepEqual(task.limitChatSettings, { index, ...selected });
+  assert.deepEqual(task.history, history);
+  task = addChatMessage(current, task, { ...selected, actor: "agent", text: "Recovered", replyTo: index });
+  assert.deepEqual(task.pendingLimitChat, [index + 1]);
+  assert.equal(task.limitChatSettings, undefined);
+  assert.deepEqual(task.history.slice(0, -1), history);
 });
 
 test("one request stays one message through an update, reply, and reopening", t => {

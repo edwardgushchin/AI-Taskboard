@@ -1823,7 +1823,7 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
     if (coordination) entry.classList.add("chat-coordination");
     entry.append(element("span", author, "chat-author"));
     if (task.unavailableChat === index) {
-      entry.append(element("span", () => t("task_chat.unavailable_settings"), "chat-status"));
+      entry.append(element("span", () => task.unavailableChatReason || t("task_chat.unavailable_settings"), "chat-status"));
     } else if (task.pendingLimitChat?.includes(index)) {
       entry.append(element("span", () => t("task_chat.waiting_for_limit"), "chat-status"));
     }

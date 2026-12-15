@@ -46,7 +46,7 @@ const activitySource = parsed.statements.filter(node => {
 }).map(node => node.getText(parsed)).join("\n");
 
 function fixture(options: {
-  discussion?: (settings: object) => Promise<{ text: string }>;
+  discussion?: (settings: object, onControl: Function) => Promise<{ text: string }>;
   upload?: boolean;
   writeFailure?: boolean;
   attachmentFailure?: boolean;
@@ -165,12 +165,14 @@ function fixture(options: {
       }
       if (args[0] === "chat" && input.unavailableAt !== undefined) {
         task.unavailableChat = input.unavailableAt;
+        task.unavailableChatReason = input.reason;
         return { ok: true, data: task };
       }
       if (args[0] === "chat" && input.retryAt !== undefined) {
         if (input.model && input.effort) {
           task.unavailableChat = undefined;
-          task.limitChatSettings = { index: input.retryAt, model: input.model, effort: input.effort };
+          task.unavailableChatReason = undefined;
+          task.limitChatSettings = { index: input.retryAt, provider: input.provider, model: input.model, effort: input.effort };
         }
         return { ok: true, data: task };
       }
@@ -204,7 +206,7 @@ function fixture(options: {
     replyToTask: async (...args: unknown[]) => {
       const settings = args[2] as { model: string };
       if (options.discussion) {
-        return options.discussion(structuredClone(settings));
+        return options.discussion(structuredClone(settings), args[10] as Function);
       }
       if (settings.model === "obsolete") {
         throw new CodexModelUnavailable("Unavailable model");
@@ -681,6 +683,53 @@ test("discussion ignores status and unfinished dependencies and never starts exe
     f.response.resolve({ text: "Reply" });
     assert.equal((await pending).result.ok, true);
     assert.equal(f.task.status, status);
+    assert.equal(f.runtime.chatRuns.size, 0);
+  }
+});
+
+test("queued Kimi startup failures stop polling and allow manual retry of the original message", async () => {
+  const original = { provider: "kimi", model: "kimi-code/k3.1-pro", effort: "high" } as const;
+  const replacement = { provider: "kimi", model: "custom-alias", effort: "low" } as const;
+  const apiFailure = "Kimi API model rejected";
+  for (const reason of ["Choose the Kimi executable", "Kimi model unavailable", "Kimi thinking high unavailable", apiFailure]) {
+    const attempts: object[] = [];
+    const f = fixture({
+      controlled: true,
+      async discussion(settings, onControl) {
+        attempts.push(settings);
+        if (attempts.length === 1) {
+          if (reason === apiFailure) {
+            onControl({});
+          }
+          throw new Error(reason);
+        }
+        return { text: "Recovered" };
+      },
+    });
+    const index = f.task.history.length - 1;
+    const message = f.task.history[index];
+    message.action = "chat";
+    Object.assign(message.chat!, original);
+    f.task.pendingLimitChat = [index];
+    const history = structuredClone(f.task.history);
+    const board = { project: "project-a", settings: {}, tasks: [f.task] };
+    f.runtime.scheduleLimitChat({ board });
+    await wait(0);
+    assert.equal(f.task.unavailableChat, index);
+    assert.ok(f.task.unavailableChatReason?.endsWith(reason));
+    assert.deepEqual(f.task.history, history);
+    f.runtime.limitChatRetries.clear();
+    f.runtime.scheduleLimitChat({ board });
+    assert.equal(f.runtime.limitChatRetries.size, 0);
+    const retry = await f.runtime.sendChat(board.project, f.task.id, {
+      ...f.request, ...replacement, retryAt: index, replaceSettings: true, text: "",
+    }, () => {});
+    assert.equal(retry.result.ok, true);
+    assert.deepEqual(attempts, [original, replacement]);
+    assert.equal(f.task.unavailableChatReason, undefined);
+    assert.deepEqual(f.task.history.slice(0, -1), history);
+    assert.equal(f.writes.length, 1);
+    assert.equal(f.writes[0].replyTo, index);
     assert.equal(f.runtime.chatRuns.size, 0);
   }
 });

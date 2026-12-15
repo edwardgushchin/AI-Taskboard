@@ -310,7 +310,8 @@ export interface Task {
   draftDiscussion?: DraftDiscussion;
   pendingLimitChat?: number[];
   unavailableChat?: number;
-  limitChatSettings?: ChatSettings & { index: number };
+  unavailableChatReason?: string;
+  limitChatSettings?: BoardAgentSettings & { index: number };
   limitChatContinuation?: { index: number; threadId: string };
   draftManagerReplyThrough?: number;
   expertId?: string;

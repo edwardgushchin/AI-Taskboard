@@ -353,6 +353,7 @@ export function changeTask(task: Task, action: string, input: Record<string, unk
         limitChatContinuation: undefined,
         limitChatSettings: undefined,
         unavailableChat: undefined,
+        unavailableChatReason: undefined,
       }, action, boardActor(input, "user"), "cancelled", text(input.reason, "reason", true));
     case "comment":
       return record(task, action, boardActor(input), task.status, text(input.text, "text", true));
