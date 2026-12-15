@@ -548,7 +548,8 @@ export function waitingForWriter(entry: RuntimeEntry) {
 }
 
 export function turnRecoveryExhausted(entry: RuntimeEntry) {
-  return (entry.turnRecovery?.attempts ?? 0) > recoveryDelays.length && !waitingForWriter(entry);
+  return (entry.turnRecovery?.attempts ?? 0) > recoveryDelays.length &&
+    (!waitingForWriter(entry) || legacyAutomaticContinuation(entry));
 }
 
 function rolloutChanged(evidence: RolloutEvidence | undefined) {
@@ -564,7 +565,9 @@ function rolloutChanged(evidence: RolloutEvidence | undefined) {
 export function turnRecoveryDue(entry: RuntimeEntry, now: number) {
   if (!entry.turnRecovery) return true;
   if (queuedTurnNotDispatched(entry) || legacyMissingRequest(entry) || legacyRecoveryPlanRefusal(entry)) return true;
-  if (waitingForWriter(entry)) return entry.turnRecovery.notBefore <= now;
+  if (waitingForWriter(entry)) {
+    return !turnRecoveryExhausted(entry) && entry.turnRecovery.notBefore <= now;
+  }
   if (needsLegacyCrashCheck(entry)) return entry.turnRecovery.notBefore <= now;
   return (!turnRecoveryExhausted(entry) && entry.turnRecovery.notBefore <= now) || rolloutChanged(entry.turnRecovery.rollout);
 }
@@ -584,9 +587,13 @@ function legacyMissingRequest(entry: RuntimeEntry) {
     entry.turnRecovery?.reason === "The queued request was not found in the Codex turn history.";
 }
 
+function legacyAutomaticContinuation(entry: RuntimeEntry) {
+  return Boolean(entry.automaticContinuation && entry.restart && entry.confirmPreviousTurn && !entry.turnRequest &&
+    !entry.reviewReturn && !entry.writeProbeRetry && entry.routingRetryAt === undefined);
+}
+
 function needsLegacyCrashCheck(entry: RuntimeEntry) {
-  return entry.automaticContinuation && entry.restart && entry.confirmPreviousTurn && !entry.turnRequest &&
-    !entry.reviewReturn && !entry.writeProbeRetry && entry.routingRetryAt === undefined &&
+  return legacyAutomaticContinuation(entry) &&
     entry.turnRecovery?.reason === lastTurnUnconfirmed && !entry.turnRecovery.legacyCrashChecked;
 }
 
