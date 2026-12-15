@@ -895,6 +895,10 @@ async function command(action, id, input) {
   const generation = projectGeneration;
   const project = frame.project;
   const result = await api.command(action, id, input);
+  if (action === "auto-queue-pause" && result.ok &&
+      (frame.project === project || frame.tabs?.some(tab => tab.path === project))) {
+    rememberQueuePause(project, result.data);
+  }
   if (action === "expert-save" && result.ok) taskExpertCatalog.delete(project);
   if (generation !== projectGeneration) return undefined;
   if (!result.ok) {
@@ -2000,23 +2004,7 @@ function render({ affectedLanes = [], added = [], moves = [] } = {}) {
   renderAppUpdate();
   const board = frame.board;
   const noBoard = !board;
-  const autoMode = byId("status-auto-mode");
-  autoMode.hidden = noBoard || manualBoard();
-  const enabled = board?.settings.autoMode === true;
-  const queuePaused = board?.settings.autoQueue?.paused === true;
-  const limitPaused = enabled && boardPausedByLimit();
-  const pauseLabel = queuePaused ? t("autoMode.queuePaused") :
-    limitPaused ? (frame.quotaWait ? t("autoMode.quota") : quotaPlanPauseLabel() || t("task_chat.waiting_for_limit")) : "";
-  autoMode.title = pauseLabel;
-  if (pauseLabel) {
-    autoMode.setAttribute("aria-description", pauseLabel);
-  } else {
-    autoMode.removeAttribute("aria-description");
-  }
-  autoMode.dataset.enabled = String(enabled);
   renderAutoMode();
-  const glyph = pauseLabel ? "debug-pause" : enabled ? "sync" : "play";
-  autoMode.querySelector("i").className = `icon codicon codicon-${glyph}`;
   const loading = Boolean(frame.loading || frame.restoring);
   byId("welcome").hidden = !noBoard || loading;
   byId("app-content").setAttribute("aria-busy", String(noBoard && loading));
@@ -7735,6 +7723,7 @@ function update(next) {
   if (next.localization) localization.install(next.localization);
   if (referenceNamesChanged) rememberBoardReferenceNames(next.boardReferenceNames ?? []);
   const quotaChanged = frame.managerQuotaWaiting !== next.managerQuotaWaiting;
+  rememberQueuePause(next.project, next.board?.settings.autoQueue);
   frame = next;
   window.renderProviderLimits?.(frame.dailyBudget, frame.project, frame.commonBudget, frame.quotaWait, frame.quotaPlan, frame.kimiQuotaPlan);
   const languageSelect = byId("language-select");
@@ -7767,6 +7756,11 @@ function update(next) {
   }
   if (Array.isArray(next.tabs)) {
     const openProjects = new Map(next.tabs.map(tab => [tab.path, tab.expertCatalogVersion]));
+    for (const project of queuePauses.keys()) {
+      if (!openProjects.has(project) && project !== next.project) {
+        queuePauses.delete(project);
+      }
+    }
     const dialogueBusyByProject = new Map(next.activeAgents?.details?.map(board => [board.path, board.managerBusy]));
     for (const [project, view] of boardViews) {
       const composer = view.composer[0];
@@ -7881,6 +7875,14 @@ let savingAutoMode = false;
 const autoModeSwitch = byId("auto-mode-switch");
 const autoQueuePauseSwitch = byId("auto-queue-pause-switch");
 const savingQueuePauses = new Set();
+const queuePauses = new Map();
+
+function rememberQueuePause(project, queue) {
+  if (project && queue && queue.revision > (queuePauses.get(project)?.revision ?? -1)) {
+    queuePauses.set(project, { revision: queue.revision, paused: queue.paused });
+  }
+}
+
 const goalHint = byId("iterative-goal-hint");
 const goalRule = byId("iterative-goal-rule");
 const goalEvents = byId("iterative-goal-events");
@@ -7889,9 +7891,26 @@ const goalLastRun = byId("iterative-goal-last-run");
 function renderAutoMode() {
   const settings = frame.board?.settings;
   const goal = frame.goalIteration;
+  const queue = queuePauses.get(frame.project);
+  const autoMode = byId("status-auto-mode");
+  autoMode.hidden = !frame.board || manualBoard();
+  const enabled = settings?.autoMode === true;
+  const queuePaused = queue?.paused === true;
+  const limitPaused = enabled && boardPausedByLimit();
+  const pauseLabel = queuePaused ? t("autoMode.queuePaused") :
+    limitPaused ? (frame.quotaWait ? t("autoMode.quota") : quotaPlanPauseLabel() || t("task_chat.waiting_for_limit")) : "";
+  autoMode.title = pauseLabel;
+  if (pauseLabel) {
+    autoMode.setAttribute("aria-description", pauseLabel);
+  } else {
+    autoMode.removeAttribute("aria-description");
+  }
+  autoMode.dataset.enabled = String(enabled);
+  const glyph = pauseLabel ? "debug-pause" : enabled ? "sync" : "play";
+  autoMode.querySelector("i").className = `icon codicon codicon-${glyph}`;
   autoModeSwitch.checked = settings?.autoMode === true;
   autoModeSwitch.disabled = savingAutoMode;
-  autoQueuePauseSwitch.checked = settings?.autoQueue?.paused === true;
+  autoQueuePauseSwitch.checked = queuePaused;
   autoQueuePauseSwitch.disabled = !frame.project || savingQueuePauses.has(frame.project);
   let rule = "";
   let hint;
@@ -7999,7 +8018,7 @@ autoQueuePauseSwitch.addEventListener("change", protect(async () => {
   const project = frame.project;
   if (!project || savingQueuePauses.has(project)) return;
   const paused = autoQueuePauseSwitch.checked;
-  const revision = frame.board?.settings.autoQueue?.revision ?? 0;
+  const revision = queuePauses.get(project)?.revision ?? 0;
   savingQueuePauses.add(project);
   renderAutoMode();
   try {
