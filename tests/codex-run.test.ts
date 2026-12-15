@@ -1,4 +1,6 @@
+import { editingTask, checkEditingProof } from "./fixtures/editing-skills.ts";
 import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
+import { confirmedQuota, type ProviderLimits } from "../src/desktop/provider-limits.ts";
 import { activeRunSummary } from "../src/desktop/active-runs.ts";
 import { BoardCodexUsage } from "../src/desktop/codex-daily-budget.ts";
 import { CodexTokenUsage } from "../src/desktop/codex-token-usage.ts";
@@ -1660,7 +1662,8 @@ async function codexLaunchFixture(t: TestContext) {
     '  let result = {};',
     '  if (method === "command/exec" && params.command.at(-1).includes("TaskboardWindowStation")) {',
     '    result = { exitCode: 0, stdout: params.permissionProfile === ":danger-full-access" ? "0" : "5" };',
-    '  } else if (method === "command/exec" && params.command.at(-1) === skillCommand) {',
+    '  } else if (method === "command/exec" && (params.command.at(-1) === skillCommand ||',
+    '      (outcome === "editing" && params.command.at(-1).startsWith("node -e ")))) {',
     '    result = runSkill(params);',
     '  } else if (method === "command/exec") {',
     '    if (outcome === "spawn-error") {',
@@ -1911,6 +1914,23 @@ async function codexLaunchFixture(t: TestContext) {
     '    }',
     '    const turnId = result.turn.id;',
     '    const itemEvent = (method, params) => send({ method: "item/" + method, params: { threadId: thread, ...params } });',
+    '    if (outcome === "editing") {',
+    '      const { editDocument } = await import(' + JSON.stringify(new URL("./fixtures/editing-session.mjs", import.meta.url).href) + ');',
+    '      const { cwd, developerInstructions } = requests.find(request => request.method === "thread/start").params;',
+    '      const url = flags.find(flag => flag.startsWith("mcp_servers.ai_taskboard=")).match(/http[^"]+/)[0];',
+    '      const headers = { authorization: "Bearer " + process.env.AI_TASKBOARD_MCP_TOKEN };',
+    '      await editDocument(developerInstructions, cwd, { url, headers }, async (method, item) => {',
+    '        itemEvent(method, { turnId, item });',
+    '        if (method !== "completed") return;',
+    '        const id = "observed-" + item.id;',
+    '        itemEvent("completed", { turnId, item: { id, type: "agentMessage", text: "Event delivered" } });',
+    '        const deadline = Date.now() + 5000;',
+    '        while (!fs.existsSync(capture + "." + id)) {',
+    '          if (Date.now() > deadline) throw Error("Missing " + id);',
+    '          await new Promise(resolve => setTimeout(resolve, 10));',
+    '        }',
+    '      });',
+    '    }',
     '    if (outcome === "assigned-command") {',
     '      try {',
     '        const assert = require("node:assert/strict");',
@@ -2029,6 +2049,51 @@ async function codexLaunchFixture(t: TestContext) {
   });
   return { folder, worktree, git, capture, thread, task, client, skillCommand };
 }
+
+test("executor checks subscription quota after thread preparation before sending turn/start", async t => {
+  const { folder, worktree, capture, thread, task, client } = await codexLaunchFixture(t);
+  let now = 59_000;
+  const snapshot: ProviderLimits = {
+    provider: "Codex",
+    state: "ready",
+    windows: [{ name: "weekly", remaining: 40 }],
+    observedAt: 0,
+  };
+  const sent: string[] = [];
+  const interruption = new Error("Quota expired");
+  const launch = (resume: boolean) => {
+    const controller = new AbortController();
+    assert.equal(confirmedQuota(snapshot, now), "available");
+    return startCodexRun(client(resume ? "resumed" : "completed"), folder, worktree, {
+      ...task,
+      codexThreadId: resume ? thread : undefined,
+    }, undefined, undefined, controller.signal, async id => {
+      assert.equal(id, thread);
+      await new Promise(resolve => setImmediate(resolve));
+      now = 60_000;
+    }, undefined, undefined, false, undefined, false, false, request => {
+      sent.push(request.threadId);
+    }, () => {
+      if (confirmedQuota(snapshot, now) !== "available") {
+        controller.abort(interruption);
+        controller.signal.throwIfAborted();
+      }
+    });
+  };
+  const methods = () => JSON.parse(readFileSync(capture, "utf8")).requests.map(
+    (request: { method: string }) => request.method,
+  ) as string[];
+  await assert.rejects(launch(false), interruption);
+  assert.ok(methods().includes("thread/start"));
+  assert.ok(!methods().includes("turn/start"));
+  assert.deepEqual(sent, []);
+
+  snapshot.observedAt = now;
+  const run = await launch(true);
+  await run.completion;
+  assert.equal(methods().filter(method => method === "turn/start").length, 1);
+  assert.equal(sent[0], thread);
+});
 
 test("executor card reference follows the board and revision across turns", async t => {
   const { folder, worktree, capture, thread, task, client } = await codexLaunchFixture(t);
@@ -3195,4 +3260,18 @@ test("assigned rg command can recover verification and submit in the same turn",
   const submitted = await callCli<Task>(folder, ["show", id]);
   assert.ok(submitted.ok);
   assert.equal(submitted.data.history.filter(event => event.action === "submit").length, 1);
+});
+
+test("Codex loads project editing skills from the work plan", async t => {
+  const { folder, worktree, capture, client, task } = await codexLaunchFixture(t);
+  const card = editingTask(t, folder, worktree);
+  const provider = client("editing");
+  const env = { ...provider.env, EDITING_REVISION: String(card.revision) };
+  const run = await startCodexRun({ ...provider, env }, folder, worktree, { ...task, ...card, git: task.git }, item => {
+    if (item.id.startsWith("observed-")) {
+      writeFileSync(capture + "." + item.id, "");
+    }
+  });
+  assert.equal(await run.completion, undefined);
+  checkEditingProof(folder, worktree, card.id, run.threadId);
 });

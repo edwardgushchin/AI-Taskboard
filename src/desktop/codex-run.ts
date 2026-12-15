@@ -262,7 +262,8 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   beforeTurn?: (threadId: string, created: boolean) => Promise<void | QueuedTurn>, desktopProfile?: string,
   recoveringThreadId?: string, requireSavedThread = false, onUserMessage?: (clientId: string) => void,
   linkBeforeTools = false, recoverTurnWithoutProbe = false,
-  onTurnRequest?: (request: { threadId: string; clientId: string; turnId?: string }) => void): Promise<Run> {
+  onTurnRequest?: (request: { threadId: string; clientId: string; turnId?: string }) => void,
+  checkTurnQuota?: () => void): Promise<Run> {
   signal?.throwIfAborted();
   const fullAccess = task.fullAccess === true;
   const profile = fullAccess ? ":danger-full-access" : taskProfile;
@@ -876,6 +877,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
         ...(projectRules ? { ai_taskboard_project_rules: { value: projectRules, kind: "application" } } : {}),
       },
     }, () => {
+      checkTurnQuota?.();
       if (clientId) {
         onTurnRequest?.({ threadId, clientId });
         startingTurn = { clientId, accept };

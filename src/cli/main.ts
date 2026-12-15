@@ -51,7 +51,7 @@ import packageInfo from "../../package.json" with { type: "json" };
 import { grantTaskTool, requestTaskTool } from "./task-tools.ts";
 import { recoverTestData } from "./test-recovery.ts";
 import { assignedExpertSkills, expertContext, expertSkill, expertSkillReadEvent, listExperts, migrateExperts, readExpert, saveExpert } from "./experts.ts";
-import { finishTeamMailNotification, claimTeamMailNotification, createExpertPlan, expertStagesStatus, planNewTask, reassessExpertPlan, requireApprovalPlan, requireCurrentExpertPlan, requireExpertPlan, requireExpertResults, requireIndependentReviewResults, requireReviewSkillActions, reviewDecisionSequence, sendTeamMessage, submissionReviewSkillActionIssue, taskExpertPhase, teamInbox, updateExpertStage } from "./expert-team.ts";
+import { finishTeamMailNotification, claimTeamMailNotification, createExpertPlan, expertStagesStatus, planNewTask, reassessExpertPlan, requireApprovalPlan, requireCurrentExpertPlan, requireExpertPlan, requireExpertResults, requireIndependentReviewResults, requireReviewSkillActions, reviewDecisionSequence, reviewSkillActionIssue, sendTeamMessage, submissionReviewSkillActionIssue, taskExpertPhase, teamInbox, updateExpertStage } from "./expert-team.ts";
 import { syncTaskStatusNotices } from "../desktop/manager-history.ts";
 import { reconcileSettingsDefaults, syncSettingsNotices } from "../desktop/settings-notices.ts";
 import { cachedTaskLimits, createAgentSlots, defaultDesktopProfile, readProfileTaskLimits, savedDefaults } from "../desktop/agent-limits.ts";
@@ -204,7 +204,7 @@ function taskReceipt({ id, status, revision, git, result, acceptanceWait }: Task
 
 function taskLaunchState(task: Task) {
   const { id, title, status, revision, createdAt, codexThreadId, blocked, summary, nextStep } = task;
-  return { expertId: task.expertId, expertTeam: task.expertTeam, expertStage: task.expertStage, expertStages: task.expertStages, acceptanceRepair: task.acceptanceRepair, discussionReturn: task.discussionReturn, id, title, status, revision, createdAt, codexThreadId, codexServiceThreads: task.codexServiceThreads, blocked, summary, nextStep,
+  return { questionAudience: taskQuestionAudience(task), expertId: task.expertId, expertTeam: task.expertTeam, expertStage: task.expertStage, expertStages: task.expertStages, acceptanceRepair: task.acceptanceRepair, discussionReturn: task.discussionReturn, id, title, status, revision, createdAt, codexThreadId, codexServiceThreads: task.codexServiceThreads, blocked, summary, nextStep,
     reviewReturn: task.reviewReturn, expertPlanPending: task.expertPlanReview ? true as const : undefined,
     ...(isMergeRepair(task) ? { mergeRepair: true as const } : {}) };
 }
@@ -240,7 +240,7 @@ function reviewWithSettings(store: BoardStore, task: Task, review: ReturnType<ty
   const details = { ...review, ...(currentNote?.missingStages
     ? { reviewStagePause: { targetHead: currentNote.targetHead, missingStages: currentNote.missingStages } } : {}) };
   if (input.includeReviewerSettings !== true) return details;
-  return { ...details, ...(currentNote && !currentNote.missingStages ? { reviewNoted: true } : {}), reviewTeam: task.expertTeam?.review,
+  return { ...details, questionAudience: taskQuestionAudience(task), ...(currentNote && !currentNote.missingStages ? { reviewNoted: true } : {}), reviewTeam: task.expertTeam?.review,
     reviewDecision: reviewDecision || undefined, settings: {
     reviewMode: review.reviewMode,
     reviewModeVersion: review.reviewModeVersion,
@@ -339,7 +339,17 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
       const ownerAcceptanceReady = review && !reviewPending && !task.acceptanceRepair &&
         (mode === "human" || mode === "reviewer-human" && task.reviewApproved) && reviewSubmissionIsCurrent(store, review);
       const skillActionIssue = review && submissionReviewSkillActionIssue(store, { ...task, ...review });
+      const result = review?.result;
+      const plan = task.expertTeam?.review;
+      const diffOnly = skillActionIssue && result?.noChanges && plan?.lead &&
+        !reviewSkillActionIssue(task, header.settings) &&
+        [plan, ...plan.stages].every(scope => Object.values(scope.skillChecks ?? {}).every(check =>
+          "tool" in check && check.tool === "task_review_diff"));
+      const repairReviewDiff = diffOnly && review &&
+        !(result.reviewArtifacts ?? result.artifactEvidence)?.length && !result.qaArtifacts?.length &&
+        !reviewArtifactFiles(store, review).length;
       return { ...task, reviewTargetHead, reviewPending, reviewStagePause, reviewApprovalTargetHead: approval?.targetHead,
+        ...(repairReviewDiff ? { repairReviewDiff: true as const } : {}),
         ...(skillActionIssue ? { reviewSkillActionIssue: skillActionIssue } : {}),
         acceptanceWaitUnchanged: waitUnchanged,
         ...(ownerAcceptanceReady ? { ownerAcceptanceReady: true as const } : {}),

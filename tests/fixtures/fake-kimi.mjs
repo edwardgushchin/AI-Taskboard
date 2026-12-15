@@ -43,6 +43,10 @@ async function finishPrompt(id, params) {
     return;
   }
   if (received.toolNames === undefined) await probeBoardTools(received.mcpServers?.[0]);
+  if (scenario === "editing") {
+    const { editDocument } = await import("./editing-session.mjs");
+    await editDocument(received.prompt, process.cwd(), received.mcpServers[0]);
+  }
   send({ method: "session/update", params: { sessionId: params.sessionId,
     update: { sessionUpdate: "tool_call", toolCall: { id: "call-1", title: "npm test", kind: "command", status: "in_progress" } } } });
   send({ method: "session/update", params: { sessionId: params.sessionId,

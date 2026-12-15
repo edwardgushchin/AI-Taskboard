@@ -1,3 +1,4 @@
+import { editingTask, checkEditingProof } from "./fixtures/editing-skills.ts";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import type { ChildProcess } from "node:child_process";
@@ -180,25 +181,18 @@ function kimiClient(env: NodeJS.ProcessEnv = {}) {
 }
 
 test("task discussion starts independent Kimi turns and reports unavailable settings", async t => {
-  const { root, work } = board(t);
-  const dump = join(work, "discussion.json");
-  const client = kimiClient({ FAKE_KIMI_DUMP: dump, FAKE_KIMI_SCENARIO: "discussion" });
-  const send = (model: string, effort: string, available = true) => replyToTask(
-    work, root, { provider: "kimi", model, effort }, "Вопрос владельца", [], () => {},
-    async () => assert.fail("Unexpected card mutation"), work, 1024, undefined, undefined,
-    new AbortController().signal, "T-0001", undefined, undefined, true, false, false,
-    () => assert.fail("Unexpected Codex session"), {
-      accepted: () => assert.fail("Unexpected Codex continuation"),
-      kimiClient: async () => available ? client : undefined,
-    });
-  const model = "kimi-code/k3.1-pro";
-  await assert.rejects(send(model, "high", false), /Kimi executable/);
-  await Promise.all([
-    assert.rejects(send("missing-model", "high"), /Kimi model missing-model/),
-    assert.rejects(send(model, "missing-effort"), /Kimi thinking missing-effort/),
-  ]);
-  for (const effort of ["high", "low"]) {
-    const answer = await send(model, effort);
+  async function send(model: string, effort: string, available = true) {
+    const { root, work } = board(t);
+    const dump = join(work, "discussion.json");
+    const client = kimiClient({ FAKE_KIMI_DUMP: dump, FAKE_KIMI_SCENARIO: "discussion" });
+    const answer = await replyToTask(
+      work, root, { provider: "kimi", model, effort }, "Вопрос владельца", [], () => {},
+      async () => assert.fail("Unexpected card mutation"), work, 1024, undefined, undefined,
+      new AbortController().signal, "T-0001", undefined, undefined, true, false, false,
+      () => assert.fail("Unexpected Codex session"), {
+        accepted: () => assert.fail("Unexpected Codex continuation"),
+        kimiClient: async () => available ? client : undefined,
+      });
     assert.equal("text" in answer && answer.text, "Ответ");
     const received = JSON.parse(await readFile(dump, "utf8"));
     assert.deepEqual(received.sessionLoads, []);
@@ -207,6 +201,14 @@ test("task discussion starts independent Kimi turns and reports unavailable sett
     assert.match(received.prompt, /Вопрос владельца/);
     assert.ok(received.toolNames.includes("task_request_changes"));
   }
+  const model = "kimi-code/k3.1-pro";
+  await Promise.all([
+    assert.rejects(send(model, "high", false), /Kimi executable/),
+    assert.rejects(send("missing-model", "high"), /Kimi model missing-model/),
+    assert.rejects(send(model, "missing-effort"), /Kimi thinking missing-effort/),
+    send(model, "high"),
+    send(model, "low"),
+  ]);
 });
 
 function launchTask(work: string) {
@@ -353,4 +355,13 @@ test("kimi executor run cancellation interrupts the turn", async t => {
   assert.ok(outcome);
   assert.match(outcome.reason, /cancelled/i);
   assert.equal(outcome.interrupted, true);
+});
+
+test("Kimi loads project editing skills from the work plan", async t => {
+  const { root, work } = board(t);
+  const card = editingTask(t, root, work);
+  const client = kimiClient({ FAKE_KIMI_SCENARIO: "editing", EDITING_REVISION: String(card.revision) });
+  const run = await startKimiRun(client, root, work, card);
+  assert.equal(await run.completion, undefined);
+  checkEditingProof(root, work, card.id, run.threadId);
 });

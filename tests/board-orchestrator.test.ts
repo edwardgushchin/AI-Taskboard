@@ -497,6 +497,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
         ...(!reviewTurn && !manualTurn && !cleanupTurn && !session.goal && !session.resumeGoal &&
           !instructions.includes("This turn repairs") && session.role === "manager" && !prompt.startsWith("AI Taskboard queue:") ?
           ["task_set_review_mode"] : []),
+        ...(!manualTurn && !reviewTurn && ownerDialogueUnblocks(prompt).length ? ["task_unblock"] : []),
         ...(reviewTurn && mode === "reviewer" ? ["manager_ack", "task_cancel", "task_start"] : [])].sort());
       }
       if (reviewTurn && !session.recovery) {
@@ -1477,6 +1478,113 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
   state = JSON.parse(JSON.stringify(state));
   await tick();
   assert.equal(turns.length, 7, "reading the saved receipt suppresses repeat delivery");
+});
+
+test("noChanges diff recovery requires independent evidence and accepts only once", { timeout: 240_000 }, async t => {
+  const f = fixture(t);
+  const cli = async (args: string[], input?: unknown) => {
+    const result = await f.cli(args, input);
+    assert.ok(result.ok, JSON.stringify(result.error));
+    return result.data;
+  };
+  const git = (...args: string[]) => {
+    const result = spawnSync("git", ["-C", f.project, ...args], { encoding: "utf8", windowsHide: true });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  git("init", "-b", "main");
+  git("config", "user.name", "Taskboard");
+  git("config", "user.email", "taskboard@example.invalid");
+  git("commit", "--allow-empty", "-m", "Initial commit");
+  const head = git("rev-parse", "HEAD");
+  await cli(["init"]);
+  await cli(["settings"], { autoMode: true, reviewMode: "reviewer", reviewer: { model: "fixture", effort: "low" } });
+  const project = f.project;
+  const watch = { board: await cli(["list", "--compact"]), tabs: new Set(), reviewerRuns: new Map() };
+  const errors: string[] = [];
+  const runtime = runInNewContext(dispatcherSource + "\n({ scheduleAutoBoard, autoBoards })", {
+    ...dispatcherRecovery,
+    applicationUpdates: { installing: false }, quotaWait: undefined, quotaPlanPaused: () => false,
+    boardBudgetFailure: () => undefined, chatRuns: new Set(),
+    closingProjects: new Set(), subscriptions: new Map([[project, watch]]),
+    isManual, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer, reviewsAcceptanceRepair,
+    launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
+    agentSlots: f.agentSlots, projectIdentity: (key: string) => key,
+    currentActiveGoal: () => undefined, executorBusy: () => false,
+    boardRequests: new Map(), boardWorkRequests: new Map(),
+    broadcastBoardChat: (_project: string, _event: string, { error }: { error: string }) => errors.push(error),
+    callCli: (_project: string, args: string[], input: unknown) => f.cli(args, input),
+  });
+  const tick = async () => {
+    watch.board = await cli(["list", "--compact"]);
+    runtime.scheduleAutoBoard(watch);
+    while (runtime.autoBoards.get(watch)?.running) {
+      await wait(5);
+    }
+    assert.deepEqual(errors, []);
+  };
+  for (const enough of [true, false]) {
+    const draft = plannedDraft({ title: "Verify Windows", criteria: ["Windows checks passed"] });
+    const { id } = await cli(["create"], {
+      ...draft,
+      expertTeam: {
+        ...draft.expertTeam,
+        review: {
+          lead: "independent-reviewer", reason: "Inspect submitted changes", stages: [],
+          skills: ["workflow"], skillChecks: { workflow: { tool: "task_review_diff" } },
+        },
+      },
+    });
+    await cli(["approve", id]);
+    await cli(["start", id]);
+    const { token } = await cli(["preview", id]);
+    await cli(["submit", id], {
+      token, noChanges: true, summary: "Already in main", checks: [enough ? "Windows passed" : "Linux passed"],
+    });
+    assert.match((await cli(["review", id, "--compact"])).reviewSkillActionIssue, /no submitted Git diff/);
+    await tick();
+    const repaired = await cli(["review", id, "--compact"]);
+    assert.equal(repaired.reviewSkillActionIssue, undefined);
+    assert.equal(repaired.reviewerApproval, undefined);
+    const premature = await f.cli(["accept", id], {
+      actor: "manager", autoMode: true, reviewMode: "reviewer", reviewModeVersion: repaired.reviewModeVersion,
+      revision: repaired.revision, targetHead: null,
+    });
+    assert.equal(premature.error?.code, "REVIEW_REQUIRED");
+    let calls = 0;
+    f.setReviewer(async ({ id: reviewedId }) => {
+      calls++;
+      assert.equal(reviewedId, id);
+      const { result } = await cli(["show", reviewedId]);
+      const verified = result.checks.includes("Windows passed");
+      return {
+        summary: verified ? "Verified" : "Missing Windows results",
+        needsHuman: !verified,
+        findings: [],
+        evidence: result.checks,
+      };
+    });
+    const queue = f.schedule(await cli(["list", "--compact"]), async () => assert.fail("Unexpected manager review"));
+    for (let pass = 0; pass < 2; pass++) {
+      await queue.refresh();
+      queue.tick();
+      await queue.done();
+      if (pass === 0) {
+        const decision = await cli(["review", id, "--compact"]);
+        assert.equal(Boolean(decision.reviewerApproval), enough);
+      }
+      await tick();
+    }
+    assert.equal(calls, 1, JSON.stringify(f.reviewNotices));
+    const card = await cli(["show", id]);
+    assert.equal(card.status, enough ? "done" : "review");
+    assert.equal(card.history.filter((event: { action: string }) => event.action === "accept").length, enough ? 1 : 0);
+    if (!enough) {
+      assert.equal((await cli(["review", id, "--compact"])).reviewerApproval, undefined);
+      assert.match(JSON.stringify(card.history), /Missing Windows results/);
+    }
+    assert.equal(git("rev-parse", "HEAD"), head);
+  }
 });
 
 test("BOARD_BUSY reading or writing auto-acceptance defers only the affected card", async () => {
@@ -5861,14 +5969,24 @@ test("the project manager can revise an approved task and resolve its blocker fr
     const revised = await act("task_update", update);
     assert.equal(revised.ok, true, JSON.stringify(revised.error));
     assert.equal(revised.data.status, "blocked");
-    const unblocked = await act("task_unblock", {
+    const denied = await act("task_unblock", {
       id: task.id, revision: revised.data.revision, reason: "The task no longer requires the unavailable integration",
     });
-    assert.equal(unblocked.ok, true, JSON.stringify(unblocked));
-    return { text: "Уточнил критерии и снял блокировку." };
+    assert.equal(denied.error.code, "USER_DIRECTION_REQUIRED");
+    return { text: "Уточнил критерии." };
   });
   assert.equal(result.ok, true, JSON.stringify(result.error));
-  assert.deepEqual(Array.from(result.data.changes, (change: { action: string }) => change.action), ["update", "unblock"], JSON.stringify(result));
+  assert.deepEqual(Array.from(result.data.changes, (change: { action: string }) => change.action), ["update"]);
+  const resolved = await f.run(`Разблокируй ${task.id}`, async act => {
+    const { data: current } = await act("task_show", { id: task.id });
+    const unblocked = await act("task_unblock", {
+      id: task.id, revision: current.revision, reason: "The task no longer requires the unavailable integration",
+    });
+    assert.equal(unblocked.ok, true, JSON.stringify(unblocked));
+    return { text: "Снял блокировку." };
+  });
+  assert.equal(resolved.ok, true, JSON.stringify(resolved.error));
+  assert.deepEqual(Array.from(resolved.data.changes, (change: { action: string }) => change.action), ["unblock"]);
   const board = (await f.cli(["list"])).data;
   assert.equal(board.tasks.length, 1);
   const updated = board.tasks[0];

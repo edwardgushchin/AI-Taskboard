@@ -101,6 +101,11 @@ export function matchesOwnerAnswer(history: TaskEvent[], question: number, sourc
   const answer = history[source - 1];
   if (answer?.action !== "chat" || answer.actor !== "user" || !answer.chat || !answer.text) return false;
 
+  if (answer.expertMessage) {
+    return answer.expertMessage.from === "owner" && answer.expertMessage.replyTo === question &&
+      answer.expertMessage.to === history[question - 1]?.expertMessage?.from;
+  }
+
   // The dialogue stores selected text and its optional comment in separate fenced blocks.
   const text = answer.text.replaceAll("\r\n", "\n");
   const blocks = /^Quote [1-9]\d*:\n(`{3,})\n([\s\S]*?)\n\1$(?:\nUser comment:\n(`{3,})\n([\s\S]*?)\n\3$)?/gm;
@@ -136,6 +141,22 @@ export function acceptedOwnerAnswer(history: TaskEvent[], question: number, deli
   return accepted;
 }
 
+// Legacy decisions can attest to an answer without a chat sequence.
+const ownerConfirmation = /^(?:владелец подтвердил(?:а)?(?: ответ)?|ответ владельца подтвержд[её]н|the owner confirmed)(?: через форму ответа AI Taskboard)?[.:]\s+\S/iu;
+
+export function confirmedOwnerRelay(history: TaskEvent[], event: TaskEvent, index: number) {
+  const mail = event.expertMessage;
+  if (event.action !== "coordination" || event.actor !== "manager" || mail?.from !== "manager" ||
+      event.messageKind === "question") return false;
+  const question = ownerRelayQuestion(history, mail.replyTo, mail.to);
+  if (question === undefined || question > index) return false;
+  if (mail.ownerAnswerSequence !== undefined) {
+    return matchesOwnerAnswer(history, question, mail.ownerAnswerSequence, index + 1);
+  }
+  return event.messageKind === "decision" && (ownerConfirmation.test(event.text?.trim() ?? "") ||
+    acceptedOwnerAnswer(history, question, index + 1) !== undefined);
+}
+
 export function taskQuestionState(task: Task): {
   questionAudience?: "owner" | "manager";
   openOwnerQuestionSequences: number[];
@@ -147,6 +168,13 @@ export function taskQuestionState(task: Task): {
   for (let index = task.history.length - 1; index >= 0; index--) {
     const event = task.history[index];
     const mail = event.expertMessage;
+    if (event.action === "chat" && event.actor === "user" && mail?.from === "owner" &&
+        mail.replyTo !== undefined && event.text?.trim()) {
+      const question = task.history[mail.replyTo - 1];
+      if (ownerTeamQuestion(question) && question.expertMessage?.from === mail.to) {
+        answered.add(mail.replyTo);
+      }
+    }
     if (event.action !== "coordination") continue;
     // Executor messages cannot be answered through the task inbox while the card is a draft.
     if (!mail && task.status === "draft") continue;
@@ -167,13 +195,7 @@ export function taskQuestionState(task: Task): {
           (mail.from !== "manager" || !deferredDependencyReply(task, mail.replyTo, event))) {
         answered.add(mail.replyTo);
       } else if (mail.from === "manager" && event.actor === "manager" && !answered.has(mail.replyTo)) {
-        const relayQuestion = ownerRelayQuestion(task.history, mail.replyTo, mail.to);
-        if (relayQuestion === undefined) continue;
-        const source = mail.ownerAnswerSequence;
-        const confirmed = source === undefined
-          ? event.messageKind === "decision" && acceptedOwnerAnswer(task.history, relayQuestion, index + 1) !== undefined
-          : matchesOwnerAnswer(task.history, relayQuestion, source, index + 1);
-        if (confirmed) answered.add(relayQuestion);
+        if (confirmedOwnerRelay(task.history, event, index)) answered.add(mail.replyTo);
       }
     }
   }
