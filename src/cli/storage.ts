@@ -487,6 +487,7 @@ export function validateCard(value: unknown, id: string): Task {
     const chat = event?.chat;
     if (chat === undefined) continue;
     if (!isRecord(chat) || event.action !== "chat" || !["agent", "user"].includes(event.actor) ||
+        (chat.provider !== undefined && !isAgentProvider(chat.provider)) ||
         typeof chat.model !== "string" || typeof chat.effort !== "string" ||
         (chat.files !== undefined && (!Array.isArray(chat.files) || chat.files.some(file => !files.has(file)))) ||
         (chat.commentary !== undefined && (event.actor !== "agent" || !Array.isArray(chat.commentary) ||

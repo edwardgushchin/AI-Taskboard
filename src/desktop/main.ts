@@ -1750,6 +1750,7 @@ ipcMain.handle("chat:models", async event => {
 });
 
 interface ChatRequest {
+  provider?: "kimi" | "codex";
   model: string;
   effort: string;
   text: string;
@@ -2142,6 +2143,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
   let managerReply: number | undefined;
   let deferredIndex: number | undefined;
   let queuedRetry = false;
+  let awaitingKimiReply = false;
   let discussionThreadId: string | undefined;
   let settledReplyIndex: (() => Promise<number>) | undefined;
   const finishOwnerDiscussion = !automatic && !active && !persistOnly ? Promise.withResolvers<void>() : undefined;
@@ -2278,7 +2280,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
       signal.throwIfAborted();
       const waitForLimit = persistOnly || Boolean(quotaWait || boardBudgetFailure(project) || active?.ownerDiscussion?.ended);
       reply = await callCli<Task>(project, ["chat", id], {
-        text, model, effort, attachmentSources: sources, waitForLimit, requestId: request.requestId,
+        text, model, effort, provider: request.provider, attachmentSources: sources, waitForLimit, requestId: request.requestId,
         ownerQuestionSequence: request.ownerQuestionSequence,
       });
       saved = reply.ok;
@@ -2294,7 +2296,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
     } else {
       reply = await callCli<Task>(project, ["chat", id], {
         retryAt,
-        ...(request.replaceSettings ? { model, effort } : {}),
+        ...(request.replaceSettings ? { model, effort, provider: request.provider } : {}),
       });
     }
     if (!reply.ok) return { saved, result: reply };
@@ -2480,7 +2482,13 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
         steering.resolve();
       };
     } });
-    const answer = await writer!.run(() => replyToTask(app.getPath("userData"), project, { model, effort }, prompt, images,
+    const executor = task.agents?.executor ?? task.execution ?? readBoardSettings(runtimeLocation(project)).executor;
+    const savedProvider = task.limitChatSettings?.index === last ? task.limitChatSettings.provider : message?.chat?.provider;
+    const boundProvider = executor?.model === model ? executor.provider : undefined;
+    const inferredProvider = /^kimi(?:[-/]|$)/i.test(model) ? "kimi" : boundProvider;
+    const provider = automatic ? "codex" : savedProvider ?? inferredProvider ?? "codex";
+    awaitingKimiReply = provider === "kimi";
+    const answer = await writer!.run(() => replyToTask(app.getPath("userData"), project, { model, effort, provider }, prompt, images,
       text => notify({ type: "commentary", text }),
       (name, args) => runAction(name, args),
       scratchDirectory, maxAttachmentBytes - task.attachments.reduce((sum, file) => sum + (file.link ? 0 : file.bytes), 0),
@@ -2499,6 +2507,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
           preparedDiscussionId = undefined;
         } else if (quotaWait || boardBudgetFailure(project)) throw deferReply;
       }, automatic ? undefined : {
+        kimiClient: () => configuredKimiProfile(app.getPath("userData")),
         id: continuation?.threadId,
         accepted: threadId => { discussionThreadId = threadId; },
       }, automatic ? {
@@ -2529,6 +2538,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
         settled() { discussionPending = false; },
       } : undefined, task.draftDiscussion?.readOnlyReplay === true || task.draftDiscussion?.timeoutReplay === true))
       .finally(() => ready.reject(new Error("The agent session ended.")));
+    awaitingKimiReply = false;
     signal.throwIfAborted();
     if ("interrupted" in answer) {
       discussionFailure = t("draft_discussion.stopped");
@@ -2564,7 +2574,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
       ...answer,
       ...(replyTarget.reviewConfirmation ? { dialogueAudience: "owner" } : {}),
       text: replyText,
-      actor: "agent", model, effort, replyTo: replyTarget.index, durationMs: Math.round(performance.now() - replyStarted),
+      actor: "agent", model, effort, provider, replyTo: replyTarget.index, durationMs: Math.round(performance.now() - replyStarted),
       ...(ownerDiscussion ? { queueUnsteered: true } : {}),
       ...(inspectDraft ? { revision: replyTarget.revision } : {}),
       ...(automatic ? { draftDiscussion: true, managerReply } : {}),
@@ -2579,8 +2589,13 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
   } catch (error) {
     const deferredForBudget = signal.reason === dailyBudgetInterruption && !automatic;
     const restarting = signal.reason instanceof DesktopRestartInterruption;
-    if (queuedRetry && !signal.aborted && error instanceof CodexModelUnavailable) {
-      const result = await callCli<Task>(project, ["chat", id], { unavailableAt: request.retryAt });
+    const message = error instanceof Error ? error.message : String(error);
+    // API credentials and model availability can also be rejected on the first prompt.
+    if (queuedRetry && !signal.aborted && (awaitingKimiReply || error instanceof CodexModelUnavailable)) {
+      const result = await callCli<Task>(project, ["chat", id], {
+        unavailableAt: request.retryAt,
+        reason: message.trim() || undefined,
+      });
       if (result.ok) savedDiscussionRevision = result.data.revision;
     }
     if (deferredIndex !== undefined &&
@@ -2599,7 +2614,6 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
       return { saved, result: dailyBudgetFailure(operation.commonBudgetPaused) };
     }
     if (signal.reason === quotaInterruption) return { saved, result: quotaFailure() };
-    const message = error instanceof Error ? error.message : String(error);
     discussionFailure = message;
     return { saved, result: cliFailure("CHAT_FAILED", message.slice(0, 1500)) };
   } finally {
@@ -2664,6 +2678,7 @@ ipcMain.handle("chat:send", async (event, id: unknown, request: unknown) => {
   const project = stateOf(event).board?.project;
   const input = request as Partial<ChatRequest> | undefined;
   if (!project || typeof id !== "string" || !/^T-\d{4,}$/.test(id) || !input ||
+      (input.provider !== undefined && !isAgentProvider(input.provider)) ||
       typeof input.model !== "string" || !input.model.trim() || typeof input.effort !== "string" || !input.effort.trim() ||
       typeof input.text !== "string" || !Array.isArray(input.files) || !input.files.every(isPastedFile) ||
       (input.requestId !== undefined && (typeof input.requestId !== "string" ||

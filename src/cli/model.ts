@@ -198,7 +198,7 @@ export interface TaskEvent {
   attachment?: string;
   from?: TaskState;
   to?: TaskState;
-  chat?: ChatSettings & {
+  chat?: BoardAgentSettings & {
     files?: string[]; usage?: ChatUsage; commentary?: string[]; requestId?: string; dialogueAudience?: "owner" | "manager";
   };
   previousCodexThreadId?: string;
@@ -310,7 +310,8 @@ export interface Task {
   draftDiscussion?: DraftDiscussion;
   pendingLimitChat?: number[];
   unavailableChat?: number;
-  limitChatSettings?: ChatSettings & { index: number };
+  unavailableChatReason?: string;
+  limitChatSettings?: BoardAgentSettings & { index: number };
   limitChatContinuation?: { index: number; threadId: string };
   draftManagerReplyThrough?: number;
   expertId?: string;

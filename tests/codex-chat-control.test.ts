@@ -1030,7 +1030,7 @@ test("board chat keeps a goal streaming across turns and times out only after in
 
   await assert.rejects(runtime("profile", directory, "Unsupported effort", [], () => {}, [], "", controller.signal, {
     ...session, settings: { model: "manager-model", effort: "max" },
-  }), /model or reasoning effort is unavailable/);
+  }), /Codex reasoning effort max is unavailable for manager-model/);
 
   providerMode = "";
   const goalControls = Promise.withResolvers<(action: BoardGoalAction) => Promise<BoardGoal | null>>();
