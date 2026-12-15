@@ -614,7 +614,7 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
   let nextGitRefresh = 0;
   let gitChanged = false;
   let gitWatched = false;
-  let gitInfo: Awaited<ReturnType<typeof boardGitInfo>> = {};
+  let gitInfo: Awaited<ReturnType<typeof boardGitInfo>> & { loading?: boolean } = {};
   const gitWork = new AbortController();
   let gitPending = false;
   let nextWorklogMigration = nextCleanup;
@@ -674,7 +674,12 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
   async function refreshGitInfo() {
     gitPending = true;
     gitChanged = false;
-    gitInfo = await boardGitInfo(location, gitWork.signal, runGit);
+    gitInfo = await boardGitInfo(location, gitWork.signal, runGit, ({ branch, head }) => {
+      if (!("branch" in gitInfo) || branch !== gitInfo.branch || head !== gitInfo.head) {
+        gitInfo = { branch, head, loading: true };
+        refresh(false);
+      }
+    });
     // Reconcile inputs outside the watched directories, such as included Git config files.
     nextGitRefresh = Date.now() + (gitWatched && !gitInfo.gitError ? 10_000 : 4000);
     gitPending = false;
@@ -747,13 +752,11 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
         if (!refreshRuntime || !(error instanceof TaskboardError && error.code === "BOARD_BUSY")) throw error;
       }
     }
-    await refreshGitInfo();
     observe(location.directory, name => name === "board.json" || Boolean(refreshRuntime && name === "runtime.json"));
     observe(join(location.directory, "tasks"), name => /^T-[0-9]{4,}\.json$/.test(name));
     interval = setInterval(refresh, 1500, true);
-    // The first snapshot is also the successor's readiness signal. Catch up on
-    // writes made while Git was starting after installing the file watchers.
-    refresh(false);
+    // Install subscriptions before the early revision can signal readiness.
+    void refreshGitInfo().then(() => refresh(false));
     if (preparing) {
       nextCleanup = Date.now() + boardWatchHandoffMs;
       nextWorklogMigration = nextCleanup;

@@ -4202,6 +4202,53 @@ test("Git publication state and safe push are independent of tracking counts", a
   assert.equal((await info()).pushTarget, undefined);
 });
 
+test("Git summary follows the current branch and HEAD and distinguishes late failures", async t => {
+  const { boardGitInfo } = await import("../src/cli/repository.ts");
+  const { invokeGit } = await import("../src/cli/git.ts");
+  const root = fixture(t, true);
+  cli(root, ["init"]);
+  const location = locateBoard(root);
+  const head = git(root, "rev-parse", "HEAD");
+  git(root, "remote", "add", "origin", ".");
+  git(root, "update-ref", "refs/remotes/origin/main", head);
+  git(root, "branch", "--set-upstream-to", "origin/main");
+  const revisions: unknown[] = [];
+  const info = await boardGitInfo(location, undefined, async (cwd, args) => {
+    const result = invokeGit(cwd, args);
+    if (args[0] === "rev-list" && revisions.length === 1) {
+      git(root, "switch", "-c", "side", "--track", "origin/main");
+    } else if (args[0] === "rev-list" && revisions.length === 2) {
+      git(root, "commit", "--allow-empty", "-m", "Advance HEAD");
+    }
+    return result;
+  }, revision => revisions.push(revision));
+  const tip = git(root, "rev-parse", "HEAD");
+  assert.deepEqual(revisions, [
+    { branch: "main", head },
+    { branch: "side", head },
+    { branch: "side", head: tip },
+  ]);
+  assert.ok("tracking" in info);
+  assert.deepEqual(info.tracking, { ahead: 1, behind: 0 });
+  assert.deepEqual(info.pushTarget, { remote: "origin", remoteRef: "refs/heads/main" });
+  const fail = (command: string) => boardGitInfo(location, undefined, async (cwd, args) => {
+    if (args[0] === command) {
+      throw new Error("Git unavailable");
+    }
+    return invokeGit(cwd, args);
+  });
+  assert.deepEqual(await fail("symbolic-ref"), { gitError: true });
+  assert.deepEqual(await fail("remote"), { branch: "side", head: tip, gitError: true });
+  assert.deepEqual(await boardGitInfo(location), info);
+  git(root, "switch", "--detach");
+  const detached = await boardGitInfo(location);
+  assert.ok("head" in detached);
+  assert.equal(detached.head, tip);
+  assert.equal(detached.branch, undefined);
+  assert.equal(detached.pushTarget, undefined);
+  assert.deepEqual(await boardGitInfo({ ...location, repository: null }), {});
+});
+
 test("watch reports Git tracking counts when only the upstream reference moves", { timeout: 20000 }, async t => {
   const root = fixture(t, true);
   cli(root, ["init"]);
@@ -4231,6 +4278,7 @@ test("watch reports Git tracking counts when only the upstream reference moves",
     return result.data.gitInfo;
   };
   try {
+    assert.deepEqual(await gitInfo(), { branch: "main", head, loading: true });
     assert.deepEqual((await gitInfo()).tracking, { ahead: 1, behind: 2 });
     git(root, "update-ref", upstream, head);
     assert.deepEqual((await gitInfo()).tracking, { ahead: 0, behind: 0 });

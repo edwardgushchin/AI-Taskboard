@@ -7223,8 +7223,10 @@ async function gitCommand(action, input, project) {
     return;
   }
   notice();
-  if (result.data?.gitInfo && frame.board) {
-    frame.board.gitInfo = result.data.gitInfo;
+  const summary = result.data?.gitInfo;
+  const current = frame.board?.gitInfo;
+  if (summary && frame.board && summary.branch === current?.branch && summary.head === current?.head) {
+    frame.board.gitInfo = summary;
     renderStatusBar(false);
   }
   return result.data;
@@ -7232,11 +7234,9 @@ async function gitCommand(action, input, project) {
 
 function updateGitRevision(data) {
   const git = frame.board.gitInfo;
-  const tracking = git?.branch === data.branch && git?.head === data.head ? git?.tracking : undefined;
-  const sameBranch = git?.branch === data.branch;
-  frame.board.gitInfo = { ...git, branch: data.branch, head: data.head, tracking,
-    pushTarget: sameBranch ? git?.pushTarget : undefined,
-    pushError: sameBranch ? git?.pushError : "destination" };
+  if (git?.branch !== data.branch || git?.head !== data.head) {
+    frame.board.gitInfo = { branch: data.branch, head: data.head, loading: true };
+  }
   renderStatusBar(false);
 }
 
@@ -7542,7 +7542,7 @@ function renderActiveAgents() {
 
 function renderStatusBar(projectChanged) {
   renderActiveAgents();
-  const { branch, head, tracking, remotes, pushTarget, pushError, trackingError, gitError } = frame.board?.gitInfo ?? {};
+  const { branch, head, tracking, remotes, pushTarget, pushError, trackingError, gitError, loading } = frame.board?.gitInfo ?? {};
   const revision = head ? branch ?? head.slice(0, 8) : branch && t("ui.before_the_first_commit_7e00a15b");
   const item = byId("status-branch");
   const branchLabel = head && branch ? t("ui.git_branch_5fc2f4ee") : "Git";
@@ -7550,17 +7550,18 @@ function renderStatusBar(projectChanged) {
   item.title = revision ? branchLabel + " · " + revision : "";
   item.querySelector("span").textContent = revision ?? "";
   const status = byId("status-tracking");
-  status.hidden = !gitError && (!branch || !head || !remotes?.length);
+  status.hidden = !gitError && !loading && (!branch || !head || !remotes?.length);
   const pushingBranch = gitPushes.get(frame.project);
-  status.disabled = pushingBranch !== undefined || !pushTarget;
-  const pushing = !status.hidden && pushingBranch === branch;
-  status.setAttribute("aria-busy", String(pushing));
+  status.disabled = Boolean(loading || gitError) || pushingBranch !== undefined || !pushTarget;
+  const pushing = pushingBranch !== undefined && pushingBranch === branch;
+  status.setAttribute("aria-busy", String(Boolean(loading || pushing)));
   if (!status.hidden) {
     const { behind, ahead } = tracking ?? {};
-    status.querySelector("span").textContent = tracking ? behind + "↓ " + ahead + "↑" : "?↓ ?↑";
+    const message = loading ? t("ui.loading_2ad65fd8") : gitError ? t("ui.git_state_unavailable") : undefined;
+    status.querySelector("span").textContent = message ?? (tracking ? behind + "↓ " + ahead + "↑" : "?↓ ?↑");
     bindLocalized(status, "title", () => {
-      const reason = gitError ? t("ui.git_state_unavailable") :
-        pushError ? t("ui.configure_git_upstream") :
+      if (message) return message;
+      const reason = pushError ? t("ui.configure_git_upstream") :
         trackingError ? t("ui.git_counts_unavailable") : t("ui.git_upstream_missing");
       if (!tracking || !pushTarget) return reason + (pushTarget ? " · " +
         t("ui.push_branch_destination") + pushTarget.remote + "/" + pushTarget.remoteRef.slice(11) : "");

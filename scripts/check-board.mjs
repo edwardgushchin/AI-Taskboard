@@ -1868,7 +1868,25 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
       "naming the first branch does not present the pending name as a source reference");
     await evaluate(`body.querySelector('form input').value = 'main'; body.querySelector('form').requestSubmit(); waitFor(() => !sheet.open)`);
     await check(`byId('status-branch').textContent === 'До первого коммита'`, "renaming the unborn HEAD keeps the empty state");
-    await evaluate(`fixture.board.gitInfo = { branch: 'main', head: '0123456789abcdef' }; push(); void 0`);
+    await evaluate(`
+      fixture.board.gitInfo = { branch: 'main', head: '0123456789abcdef', loading: true };
+      push();
+    `);
+    await check(`byId('status-branch').textContent === 'main' && byId('status-publish').hidden &&
+      byId('status-tracking').disabled && byId('status-tracking').textContent === 'Загрузка…'`,
+      "the branch appears before publication and push are available");
+    await evaluate(`
+      fixture.board.gitInfo = { branch: 'main', head: '0123456789abcdef', gitError: true };
+      push();
+    `);
+    await check(`byId('status-branch').textContent === 'main' && byId('status-publish').hidden &&
+      byId('status-tracking').disabled && byId('status-tracking').textContent === 'Состояние Git недоступно' &&
+      byId('status-tracking').getAttribute('aria-busy') === 'false'`,
+      "a late failure keeps the known branch and stops loading");
+    await evaluate(`
+      fixture.board.gitInfo = { branch: 'main', head: '0123456789abcdef', remotes: [] };
+      push();
+    `);
     await check(`byId('status-branch').textContent === 'main' && !byId('status-publish').hidden && byId('status-tracking').hidden`,
       "a branch without tracking shows the publication control");
     await evaluate(`
@@ -1886,7 +1904,12 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
     await check(`publicationCalls.length === 1 && publicationCalls[0].action === 'git-publish' &&
       publicationCalls[0].input.branch === 'main' && !byId('status-publish').disabled`,
       "publication submits the branch and restores its button without a user element");
-    await evaluate(`fixture.board.gitInfo.tracking = { behind: 0, ahead: 19 }; push(); void 0`);
+    await evaluate(`
+      fixture.board.gitInfo.remotes = ['origin'];
+      fixture.board.gitInfo.pushTarget = { remote: 'origin', remoteRef: 'refs/heads/main' };
+      fixture.board.gitInfo.tracking = { behind: 0, ahead: 19 };
+      push();
+    `);
     await check(`!byId('status-tracking').hidden && byId('status-publish').hidden &&
       byId('status-tracking').textContent === '0↓ 19↑' &&
       byId('status-tracking').getAttribute('aria-label').includes('Опережение 19') &&
@@ -1951,7 +1974,8 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
       byId('notice').textContent.includes('Отправка коммитов')`,
       "a rejected push restores the button and preserves the counts with a contextual error");
     await evaluate(`updateGitRevision({ branch: 'side', head: fixture.board.gitInfo.head }); void 0`);
-    await check(`byId('status-tracking').hidden && byId('status-branch').textContent === 'side'`,
+    await check(`pushButton.disabled && pushButton.getAttribute('aria-busy') === 'true' &&
+      pushButton.textContent === 'Загрузка…' && byId('status-branch').textContent === 'side'`,
       "switching branches clears the previous counts until the watcher refreshes");
     await evaluate(`delete fixture.board.gitInfo.branch; push(); void 0`);
     await check(`byId('status-branch').textContent === '01234567' && byId('status-publish').hidden && byId('status-tracking').hidden`,
@@ -1961,9 +1985,11 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
         window.setContentSize(width, 760);
         await evaluate(`fixture.theme = '${theme}'; void 0`);
         for (const git of [undefined, { branch: 'main' },
-          { branch: 'main', head: '0123456789abcdef' },
+          { branch: 'main', head: '0123456789abcdef', loading: true },
+          { branch: 'main', head: '0123456789abcdef', gitError: true },
+          { branch: 'main', head: '0123456789abcdef', remotes: [] },
           { head: '0123456789abcdef' },
-          { branch: 'main', head: '0123456789abcdef', tracking: { behind: 1, ahead: 2 } }]) {
+          { branch: 'main', head: '0123456789abcdef', remotes: ['origin'], tracking: { behind: 1, ahead: 2 } }]) {
           await evaluate(`
             fixture.board.gitInfo = ${JSON.stringify(git)};
             if (fixture.board.gitInfo) fixture.board.gitInfo.user = 'Developer';
@@ -1974,7 +2000,7 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
           await check(`document.documentElement.dataset.theme === '${theme}' &&
             !byId('status-user') && !document.querySelector('.status-bar .codicon-account') &&
             !document.querySelector('.status-bar').textContent.includes('Developer') &&
-            document.querySelector('.status-activity').previousElementSibling.id === 'git-branches' &&
+            document.querySelector('.status-activity').previousElementSibling.id === 'provider-limits' &&
             (() => {
               const bar = document.querySelector('.status-bar').getBoundingClientRect();
               const group = document.querySelector('.status-repository').getBoundingClientRect();
