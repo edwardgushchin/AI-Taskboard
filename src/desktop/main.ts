@@ -8339,7 +8339,8 @@ ipcMain.handle("appearance:language", (event, value: unknown) => {
   localization.select(value, app.getPreferredSystemLanguages());
   if (tray) syncTrayMenu();
   for (const state of windowStates.values()) if (!state.window.isDestroyed()) send(state.active);
-  return { ok: true, data: localization.state() };
+  const { locale, preference } = localization.state();
+  return { ok: true, data: { locale, preference } };
 });
 ipcMain.handle("app:closeToTray", (event, value: unknown) => {
   stateOf(event);
