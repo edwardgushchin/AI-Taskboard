@@ -284,6 +284,11 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
     });
     sessionId = session.sessionId;
     if (!kimiSessionPattern.test(sessionId)) throw new Error("Kimi returned an unexpected session ID.");
+    signal?.throwIfAborted();
+    if (!mcp.toolsListed()) {
+      throw new TaskboardError("KIMI_MCP_UNAVAILABLE",
+        "Kimi did not load ai_taskboard tools (tools/list). Check the local MCP connection and retry.");
+    }
     stages.bind(undefined, sessionId);
     await acpSetMode(rpc, sessionId, "auto").catch(() => {});
     if (model && client.authMode !== "api") await acpSetModel(rpc, sessionId, model);

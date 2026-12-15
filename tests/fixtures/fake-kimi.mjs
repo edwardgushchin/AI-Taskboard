@@ -105,15 +105,18 @@ const handlers = {
     }
     return {};
   },
-  "session/new": params => {
+  "session/new": async params => {
     received.api = {
       model: process.env.KIMI_MODEL_NAME,
       providerType: process.env.KIMI_MODEL_PROVIDER_TYPE,
       baseUrl: process.env.KIMI_MODEL_BASE_URL,
       hasKey: Boolean(process.env.KIMI_MODEL_API_KEY),
     };
-    received.mcpServers = params.mcpServers ?? [];
-    void probeBoardTools(received.mcpServers[0]);
+    received.mcpServers = (params.mcpServers ?? []).map(server => ({
+      ...server,
+      headers: Object.fromEntries(server.headers.map(({ name, value }) => [name, value])),
+    }));
+    if (scenario !== "missing-mcp") await probeBoardTools(received.mcpServers[0]);
     return { sessionId: SESSION_ID, configOptions: catalogOptions(), modes: [{ modeId: "auto", name: "Auto" }, { modeId: "yolo", name: "YOLO" }] };
   },
   "session/set_mode": () => ({}),
@@ -167,9 +170,10 @@ process.stdin.on("data", chunk => {
       send({ id: message.id, error: { code: -32601, message: "Method not found." } });
       continue;
     }
-    const result = handled(message.params ?? {}, message.id);
-    if (result?.error) send({ id: message.id, error: result.error });
-    else if (result !== undefined) send({ id: message.id, result });
+    Promise.resolve(handled(message.params ?? {}, message.id)).then(result => {
+      if (result?.error) send({ id: message.id, error: result.error });
+      else if (result !== undefined) send({ id: message.id, result });
+    });
   }
 });
 process.stdin.on("end", () => process.exit(0));

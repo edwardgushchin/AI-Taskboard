@@ -364,6 +364,16 @@ describe("isolated Kimi sessions", { concurrency: 3 }, () => {
     });
   });
 
+  test("Kimi stops before linking or prompting when the session skips board discovery", async t => {
+    const { root, work } = board(t);
+    const client = kimiClient({ FAKE_KIMI_SCENARIO: "missing-mcp" });
+    await assert.rejects(startKimiRun(client, root, work, launchTask(work), undefined, undefined,
+      async () => assert.fail("Unexpected session link")), {
+      code: "KIMI_MCP_UNAVAILABLE",
+      message: /ai_taskboard.*retry/,
+    });
+  });
+
   test("kimi executor run asks to sign in when Kimi reports authRequired", async t => {
     const { root, work } = board(t);
     await assert.rejects(startKimiRun(kimiClient({ FAKE_KIMI_SCENARIO: "auth-required" }), root, work, launchTask(work)),

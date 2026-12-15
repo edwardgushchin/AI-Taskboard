@@ -9977,8 +9977,9 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     const errorMessage = (error as Error).message;
     const reason = busy ? t("ui.this_codex_chat_is_already_open_in_another_proce_9d6a0201") + "\n\n" + errorMessage
       : recoveryFailed ? t("ui.codex_malformed_message") + "\n\n" + errorMessage : errorMessage;
-    const canRetry = recoveryFailed || retrySavedChat;
+    const canRetry = recoveryFailed || retrySavedChat || code === "KIMI_MCP_UNAVAILABLE";
     const condition = busy ? t("ui.continue_in_the_existing_chat_or_stop_work_there_635dd251")
+      : code === "KIMI_MCP_UNAVAILABLE" ? t("ui.resolve_the_reported_issue_and_resume_the_task_2b49bf6d")
       : canRetry ? t("ui.codex_malformed_message_retry") : undefined;
     if (returnTask && !signal.aborted) {
       const failure = { reason, providerDiscovery,
