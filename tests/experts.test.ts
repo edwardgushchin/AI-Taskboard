@@ -1,3 +1,4 @@
+import { editingTask } from "./fixtures/editing-skills.ts";
 import { confirmFixtureDraft } from "./fixtures/planned-draft.ts";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -2179,3 +2180,27 @@ for (const mode of ["reviewer", "manager"] as const) {
     ]);
   });
 }
+
+test("project editing skills require both sources and checks before launch", t => {
+  const f = fixture(t);
+  const task = editingTask(t, f.root, f.root);
+  f.run(store => {
+    const work = task.expertTeam!.work!;
+    assert.deepEqual(work.skills, ["humanizer", "humanizer-ru"]);
+    assert.deepEqual(skillProofScope(store, task, "work")?.skillChecks, work.skillChecks);
+    assert.ok(listExperts(store).find(item => item.id === work.lead)?.skills.some(skill => skill.id === "humanizer-ru"));
+    const plan = (patch: object) => planNewTask(store, { ...task }, { ...task.expertTeam, work: { ...work, ...patch } });
+    assert.throws(() => plan({ skills: [], skillChecks: {} }), /humanizer: read/);
+    assert.throws(() => plan({ skillChecks: { humanizer: work.skillChecks!.humanizer } }), /humanizer-ru/);
+    assert.throws(() => plan({ skillChecks: { ...work.skillChecks, humanizer: { command: "" } } }), /humanizer/);
+    const ru = expertSkill(store, work.lead!, "humanizer-ru");
+    renameSync(join(ru.directory, "SKILL.md"), join(ru.directory, "removed.md"));
+    assert.throws(() => skillProofScope(store, task, "work"), /humanizer-ru: no SKILL.md/);
+    assert.throws(() => plan({}), /humanizer-ru: no SKILL.md/);
+    renameSync(join(ru.directory, "removed.md"), join(ru.directory, "SKILL.md"));
+    assert.deepEqual(skillProofScope(store, task, "work")?.skillChecks, work.skillChecks);
+    planNewTask(store, { ...task, title: "Исправить окно" }, {
+      ...task.expertTeam, work: { ...work, skills: [], skillChecks: undefined },
+    });
+  });
+});

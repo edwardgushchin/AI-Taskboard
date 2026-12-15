@@ -8,7 +8,7 @@ import { git, invokeGit, resolveCommit } from "./git.ts";
 import { readReviewPatch } from "./review-diff.ts";
 import type { ReviewDiffFilter, ReviewDiffSnapshot } from "./review-diff.ts";
 import { isManual } from "./manual-board.ts";
-import { assignedExpertSkills, expertSkillReadEvent, readExpert } from "./experts.ts";
+import { assignedExpertSkills, expertSkill, projectEditingSkills, expertSkillReadEvent, readExpert } from "./experts.ts";
 import { readTask } from "./archive.ts";
 import { artifactSource, canReadReviewArtifact, reviewArtifactFiles } from "./artifacts.ts";
 import type { ReviewArtifactTask } from "./artifacts.ts";
@@ -99,11 +99,11 @@ function parseSkillChecks(value: unknown, skills: string[] | undefined): Record<
     if (!skills?.includes(id)) throw new TaskboardError("INVALID_INPUT", "Checks must refer to assigned skill IDs.");
     const check = object(entry);
     if (check.command !== undefined && Object.keys(check).length === 1) {
-      const command = text(check.command, "skill command", true);
+      const command = text(check.command, "skill command for " + id, true);
       if (command.length <= 1000 && !/[\r\n\0]/.test(command)) return [id, { command }];
     }
     if (Object.keys(check).every(key => ["tool", "server", "arguments"].includes(key))) {
-      const tool = text(check.tool, "skill tool", true);
+      const tool = text(check.tool, "skill tool for " + id, true);
       const server = check.server === undefined ? undefined : text(check.server, "skill server", true);
       const args = check.arguments === undefined ? undefined : object(check.arguments);
       if (/^[a-zA-Z0-9_-]{1,128}$/.test(tool) && !/^(?:expert_|team_|worklog_|task_record_result$)/.test(tool) &&
@@ -279,7 +279,22 @@ function checkSkillSelection(expert: ReturnType<typeof readExpert> | undefined, 
   }
 }
 
-function parseExpertPlan(store: BoardStore, task: ReviewSkillTask, phase: Phase, input: Record<string, unknown>,
+function checkProjectSkills(store: BoardStore, task: Task, lead: string | null | undefined,
+  skills: string[] = []) {
+  const required = projectEditingSkills(store, task, skills);
+  for (const id of required) {
+    if (!lead) {
+      throw new TaskboardError("EXPERT_PLAN_REQUIRED", id + ": assign a work lead.");
+    }
+    expertSkill(store, lead, id);
+    if (!skills.includes(id)) {
+      throw new TaskboardError("SKILL_CHECK_REQUIRED", id + ": read with expert_skill and assign in work.skills with a skillChecks action.");
+    }
+  }
+  return required;
+}
+
+function parseExpertPlan(store: BoardStore, task: Task, phase: Phase, input: Record<string, unknown>,
   previous?: ExpertPhase, skillReads?: unknown): ExpertPhase {
   const lead = input.lead === undefined ? previous?.lead : input.lead === null ? null : text(input.lead, "lead specialization", true);
   const expert = lead ? readExpert(store, lead) : undefined;
@@ -287,8 +302,11 @@ function parseExpertPlan(store: BoardStore, task: ReviewSkillTask, phase: Phase,
   if (reason.length > 2000) throw new TaskboardError("INVALID_INPUT", "Team rationale is limited to 2000 characters.");
   const previousSkills = previous?.lead === lead ? previous?.skills : undefined;
   const skills = input.skills === undefined ? previousSkills : strings(input.skills, "lead skills");
-  if (skills && (new Set(skills).size !== skills.length || skills.some(id => !expert?.skills.some(skill => skill.id === id))))
+  const required = phase === "work" ? checkProjectSkills(store, task, lead, skills) : [];
+  const unknown = skills?.some(id => !required.includes(id) && !expert?.skills.some(skill => skill.id === id));
+  if (skills && (new Set(skills).size !== skills.length || unknown)) {
     throw new TaskboardError("INVALID_INPUT", "Select distinct skills from the lead specialization.");
+  }
   const skillChecks = parseSkillChecks(input.skillChecks ?? (input.skills === undefined && previous?.lead === lead ? previous?.skillChecks : undefined), skills);
   checkSkillAssignments({ skills, skillChecks }, phase + " lead");
   const sameLeadSelection = previousSkills !== undefined && previous?.skillExpertRevision === (skillChecks ? expert?.revision : undefined) &&
@@ -576,6 +594,9 @@ export function skillProofScope(store: BoardStore, task: Task, phase: Phase, key
   const stage = key ? plan?.stages.find(stage => stage.key === key) : undefined;
   if (key && !stage) throw new TaskboardError("INVALID_INPUT", "Unknown specialist stage.");
   const scope = stage ?? plan;
+  if (phase === "work" && !key && plan) {
+    checkProjectSkills(store, task, plan.lead, plan.skills);
+  }
   if (!scope?.skills?.length) return;
   checkSkillAssignments(scope, key ? phase + ":" + key : phase + " lead");
   const expert = readExpert(store, stage?.expertId ?? plan!.lead!);

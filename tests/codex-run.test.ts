@@ -1,3 +1,4 @@
+import { editingTask, checkEditingProof } from "./fixtures/editing-skills.ts";
 import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
 import { confirmedQuota, type ProviderLimits } from "../src/desktop/provider-limits.ts";
 import { activeRunSummary } from "../src/desktop/active-runs.ts";
@@ -1661,7 +1662,8 @@ async function codexLaunchFixture(t: TestContext) {
     '  let result = {};',
     '  if (method === "command/exec" && params.command.at(-1).includes("TaskboardWindowStation")) {',
     '    result = { exitCode: 0, stdout: params.permissionProfile === ":danger-full-access" ? "0" : "5" };',
-    '  } else if (method === "command/exec" && params.command.at(-1) === skillCommand) {',
+    '  } else if (method === "command/exec" && (params.command.at(-1) === skillCommand ||',
+    '      (outcome === "editing" && params.command.at(-1).startsWith("node -e ")))) {',
     '    result = runSkill(params);',
     '  } else if (method === "command/exec") {',
     '    if (outcome === "spawn-error") {',
@@ -1912,6 +1914,23 @@ async function codexLaunchFixture(t: TestContext) {
     '    }',
     '    const turnId = result.turn.id;',
     '    const itemEvent = (method, params) => send({ method: "item/" + method, params: { threadId: thread, ...params } });',
+    '    if (outcome === "editing") {',
+    '      const { editDocument } = await import(' + JSON.stringify(new URL("./fixtures/editing-session.mjs", import.meta.url).href) + ');',
+    '      const { cwd, developerInstructions } = requests.find(request => request.method === "thread/start").params;',
+    '      const url = flags.find(flag => flag.startsWith("mcp_servers.ai_taskboard=")).match(/http[^"]+/)[0];',
+    '      const headers = { authorization: "Bearer " + process.env.AI_TASKBOARD_MCP_TOKEN };',
+    '      await editDocument(developerInstructions, cwd, { url, headers }, async (method, item) => {',
+    '        itemEvent(method, { turnId, item });',
+    '        if (method !== "completed") return;',
+    '        const id = "observed-" + item.id;',
+    '        itemEvent("completed", { turnId, item: { id, type: "agentMessage", text: "Event delivered" } });',
+    '        const deadline = Date.now() + 5000;',
+    '        while (!fs.existsSync(capture + "." + id)) {',
+    '          if (Date.now() > deadline) throw Error("Missing " + id);',
+    '          await new Promise(resolve => setTimeout(resolve, 10));',
+    '        }',
+    '      });',
+    '    }',
     '    if (outcome === "assigned-command") {',
     '      try {',
     '        const assert = require("node:assert/strict");',
@@ -3241,4 +3260,18 @@ test("assigned rg command can recover verification and submit in the same turn",
   const submitted = await callCli<Task>(folder, ["show", id]);
   assert.ok(submitted.ok);
   assert.equal(submitted.data.history.filter(event => event.action === "submit").length, 1);
+});
+
+test("Codex loads project editing skills from the work plan", async t => {
+  const { folder, worktree, capture, client, task } = await codexLaunchFixture(t);
+  const card = editingTask(t, folder, worktree);
+  const provider = client("editing");
+  const env = { ...provider.env, EDITING_REVISION: String(card.revision) };
+  const run = await startCodexRun({ ...provider, env }, folder, worktree, { ...task, ...card, git: task.git }, item => {
+    if (item.id.startsWith("observed-")) {
+      writeFileSync(capture + "." + item.id, "");
+    }
+  });
+  assert.equal(await run.completion, undefined);
+  checkEditingProof(folder, worktree, card.id, run.threadId);
 });
