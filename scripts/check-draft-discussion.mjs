@@ -242,6 +242,7 @@ let releaseLegacyNeutral;
 const handoffTurns = new Map();
 let dialogueWrite;
 const historyGates = new Map();
+const interruptedPlan = "StellarDown T-0115";
 const planGates = new Map();
 const planWait = "Жду, пока менеджер пересмотрит экспертный план.";
 const planQuestion = "Можешь пересмотреть экспертный план после правки постановки?";
@@ -387,6 +388,14 @@ globalThis.draftFixtureReply = async (_profile, cwd, configured, prompt, images,
     return { text: JSON.stringify({ text: readyText, awaitingAnswer: false, awaitingOwnerAnswer: false }) };
   }
   if (planOnly) {
+    if (context.task.title === interruptedPlan) {
+      assert.equal(mode, "handoff");
+      assert.deepEqual(context.managerReplies.map(reply => reply.replyTo), [report.interrupted.question]);
+      const gate = Promise.withResolvers();
+      planGates.set(id, gate);
+      await gate.promise;
+      return { text: JSON.stringify({ text: readyText, awaitingAnswer: false }) };
+    }
     assert.equal(mode, "initial");
     const { task } = context;
     const revised = task.description === planRevisedBrief;
@@ -627,6 +636,62 @@ try {
     assert.ok(cli(["list", "--compact"]).tasks.some(card => card.id === source.id));
     writeFileSync(evidence, JSON.stringify(report, null, 2));
   }
+  if (process.argv.includes("--plan-only") && restart) {
+    const { id } = cli(["create"], plannedDraft({ title: interruptedPlan, execution: settings }));
+    const command = ["draft-discussion", id];
+    const start = () => cli(command, { revision: show(id).revision, phase: "running", checkpoints: true });
+    const oldQuestion = cli(["expert-message", id], {
+      actor: "agent", to: "manager", kind: "question", text: "Which engine?",
+    }).sequence;
+    const oldReply = { actor: "manager", to: id, replyTo: oldQuestion, text: "Electron2D." };
+    const previous = cli(["expert-message", id], oldReply).sequence;
+    const ready = cli(["chat", id], {
+      ...settings, actor: "agent", revision: start().revision, draftDiscussion: true,
+      text: readyText, awaitingAnswer: false, managerReply: previous,
+    });
+    assert.equal(ready.draftConfirmed, true);
+    const edited = cli(["update", id], {
+      revision: ready.revision, description: "Keep Electron2D/C# separate from Rust.",
+    });
+    assert.equal(edited.draftConfirmed, false);
+    cli(["approve", id], { revision: edited.revision }, project, "DRAFT_DISCUSSION_REQUIRED");
+    const threadId = randomUUID();
+    const clientId = randomUUID();
+    const turnId = randomUUID();
+    const running = start();
+    cli(command, {
+      revision: running.revision, request: { ...settings, threadId, clientId },
+      snapshot: { prompt: JSON.stringify(edited), files: [], images: [] },
+    });
+    cli(command, { clientId, turnId });
+    const question = cli(["expert-message", id], {
+      actor: "agent", to: "manager", kind: "question", text: planQuestion, expertPlanQuestion: true,
+    }).sequence;
+    assert.equal(cli(["expert-message", id], oldReply).sequence, previous);
+    const pending = show(id);
+    assert.equal(pending.draftManagerReplyThrough, previous);
+    assert.equal(pending.draftDiscussion.managerReply, undefined);
+    assert.equal(pending.expertPlanReview.question, question);
+    check(id + " r" + pending.revision + " stale #" + previous + " ignored for #" + question);
+    const reviewed = cli(["expert-reassess", id], {
+      revision: show(id).revision, outcome: "editorial", reason: "Both phases cover this boundary.",
+    });
+    const answer = reviewed.history.length;
+    assert.equal(reviewed.history.at(-1).expertMessage.replyTo, question);
+    const duplicate = cli(["expert-message", id], {
+      actor: "manager", to: id, replyTo: question, text: "Already reviewed.",
+    });
+    assert.equal(duplicate.sequence, answer);
+    const path = join(scratch, threadId + ".jsonl");
+    writeFileSync(path, [
+      { type: "session_meta", payload: { id: threadId } },
+      { type: "event_msg", payload: { type: "task_started", turn_id: turnId } },
+    ].map(row => JSON.stringify(row)).join("\n"));
+    crashedDrafts.set(threadId, { path, turnId });
+    report.interrupted = { id, question, answer, revision: reviewed.revision };
+    check(id + " ready r" + ready.revision + " -> edit r" + edited.revision + " -> running r" + running.revision +
+      " -> question #" + question + " -> reviewed r" + reviewed.revision + " decision #" + answer);
+  }
   const sourceUrl = new URL("../src/desktop/main.ts", import.meta.url);
   const readSource = url => readFileSync(url, "utf8").replaceAll("\r\n", "\n").replaceAll("import.meta.url", JSON.stringify(url.href))
     .replace(/from "(\.\.?\/[^"\n]+)"/g, (_, path) => "from " + JSON.stringify(new URL(path, url).href));
@@ -638,7 +703,7 @@ try {
     const providerCall = "reply(profile, project, prompt, images, runAction, { ...options, worklog, mcp: { config, env } })";
     let chat = readSource(chatUrl);
     assert.equal(chat.split(providerCall).length, 2);
-    if (defaultRun || preflightLimit) {
+    if (defaultRun || preflightLimit || planOnly) {
       const recoveryCall = "const turn = await withServer(profile, project, async ({ request }) => {";
       assert.equal(chat.split(recoveryCall).length, 2);
       chat = chat.replace(recoveryCall, recoveryCall.replace("withServer", "globalThis.draftFixtureHistory"));
@@ -1230,6 +1295,10 @@ try {
       .find(button => button.textContent.trim() === ${JSON.stringify(approvedLabel)} &&
         !button.disabled && button.checkVisibility())`;
     const available = (run = evaluate) => run(`Boolean(${approvalButton})`);
+    const waitingForManager = (run = evaluate) => {
+      const label = localization.text("task_question.approval_waiting_for_manager", {}, "ru");
+      return run(`document.querySelector('#sheet[open]')?.innerText.includes(${JSON.stringify(label)})`);
+    };
     const visibleReply = (text, run = evaluate) => run(`[...document.querySelectorAll('#sheet[open] .chat-entry')]
       .some(entry => entry.checkVisibility() && entry.textContent.includes(${JSON.stringify(text)}))`);
     const attempts = id => calls.filter(call => call.context.task.id === id);
@@ -1313,7 +1382,7 @@ try {
       writeFileSync(join(artifacts, "plan-resumption-check.txt"), [
         "Пересмотр экспертного плана и подтверждение черновика",
         "Команда: node scripts/check-draft-discussion.mjs --plan-only" +
-          (planPrimaryOnly ? " --plan-primary-only" : "") + " --artifacts .tasks/qa/T-0424",
+          (planPrimaryOnly ? " --plan-primary-only" : "") + " --artifacts .tasks/qa/T-0641",
         ...environment, ...testedSources(),
         ...report.checks.map(line => "PASS " + line),
         "Снимок plan-resumption-ready.png сделан в первом окне до закрытия карточки.",
@@ -1324,6 +1393,28 @@ try {
       ].join("\n"));
     };
     if (restart) {
+      const { id, answer, revision: reviewedAt } = report.interrupted;
+      await until(() => planGates.has(id), "resume after plan decision");
+      await display(id);
+      await until(() => visibleReply(readyText), "historical readiness");
+      assert.equal(await available(), false);
+      await until(waitingForManager, "current wait beside historical readiness");
+      await capture("plan-recovery-wait.png");
+      planGates.get(id).resolve();
+      await waitPlanReply(id, 0);
+      const recovered = show(id);
+      assert.equal(recovered.draftManagerReplyThrough, answer);
+      assert.equal(recovered.draftConfirmed, true);
+      assert.equal(messages(recovered).length, 2);
+      await until(available, "approval after interrupted review");
+      const transitions = recovered.history.slice(answer).map(event => event.action);
+      assert.deepEqual(transitions, [
+        "draft-discussion-recovering", "draft-discussion-queued", "draft-discussion-running", "chat",
+      ]);
+      assert.equal(recovered.revision, reviewedAt + transitions.length);
+      check(id + " " + transitions.map((action, index) => action + " r" + (reviewedAt + index + 1)).join(" -> ") +
+        " consumed #" + answer + " once, approval available");
+      await capture("plan-recovery-ready.png");
       const { id: pending, revision } = report.planPending;
       await confirm(pending, revision, 1);
       assert.deepEqual(messages(show(report.planConfirmed)), report.planConfirmedMessages);
@@ -1337,12 +1428,13 @@ try {
       await evaluate(`(${approvalButton}).click()`);
       await until(() => show(pending).status === "ready", "separate approval action");
       check("Нажатие кнопки после подтверждения перевело ту же карточку в «Готово к запуску».");
+      assert.equal(attempts(id).length, 1);
       writePlanReport();
       return;
     }
     const waiting = await awaiting(planTitle);
     await display(waiting.id);
-    await until(() => visibleReply(planWait), "visible waiting for plan");
+    await until(waitingForManager, "visible waiting for plan");
     assert.equal(await available(), false);
     cli(["approve", waiting.id], { revision: waiting.revision }, project, "TASK_AWAITING_ANSWER");
     if (planBaseline) {
@@ -1390,7 +1482,7 @@ try {
     await until(() => other("Boolean(window.taskboard && typeof showTask === 'function')"), "second renderer");
     await open(project, other);
     await other(`showTask(${JSON.stringify(waiting.id)})`);
-    await until(() => visibleReply(planWait, other), "plan wait in both windows");
+    await until(() => waitingForManager(other), "plan wait in both windows");
     assert.equal(await available(other), false);
 
     const saved = reassess(waiting);
@@ -1399,6 +1491,8 @@ try {
     assert.deepEqual(managerAnswers(saved).map(event => event.expertMessage.replyTo), [planSequence]);
     reassess(waiting, waiting.revision, "REVISION_CONFLICT");
     const confirmed = await confirm(waiting.id, saved.revision, 2);
+    check(waiting.id + " completed r" + waiting.revision + " reviewed r" + saved.revision +
+      " confirmed r" + confirmed.revision);
     reassess(waiting, confirmed.revision, "INVALID_TRANSITION");
     assert.equal(audience(waiting.id), undefined);
     for (const run of [evaluate, other]) {
@@ -1430,10 +1524,12 @@ try {
     assert.equal(messages(waitingSeparate).length, 2);
     assert.equal(attempts(separate.id).length, 2);
     assert.equal(audience(separate.id), "manager");
+    check(separate.id + " r" + waitingSeparate.revision + " open #" + separateSequence +
+      " after decision for #" + questionSequence(separate, planQuestion));
     assert.equal(waitingSeparate.awaitingAnswer, true);
     cli(["approve", separate.id], { revision: waitingSeparate.revision }, project, "TASK_AWAITING_ANSWER");
     await display(separate.id);
-    await until(() => visibleReply(planOtherQuestion), "separate manager question remains visible");
+    await until(waitingForManager, "separate manager question still blocks approval");
     assert.equal(await available(), false);
     check("Второй вопрос менеджеру остался открытым после сохранения плана и повторного разбора, поэтому утверждение блокируется.");
 
@@ -1443,6 +1539,7 @@ try {
     reassess(owner);
     const ownerAfter = show(owner.id);
     assert.equal(ownerAfter.awaitingOwnerAnswer, true);
+    check(owner.id + " r" + owner.revision + " -> r" + ownerAfter.revision + " awaitingOwnerAnswer=true");
     assert.equal(ownerAfter.awaitingAnswer, true);
     assert.equal(ownerAfter.draftDiscussion, undefined);
     cli(["approve", owner.id], { revision: ownerAfter.revision }, project, "TASK_AWAITING_ANSWER");
@@ -1461,7 +1558,8 @@ try {
     cli(["approve", race.id], { revision: changed.revision }, project, "TASK_AWAITING_ANSWER");
     await evaluate("document.querySelector('#close-sheet').click()");
     planGates.get(race.id).resolve();
-    await confirm(race.id, changed.revision, 3);
+    const latest = await confirm(race.id, changed.revision, 3);
+    check(race.id + " edit r" + changed.revision + " -> confirmed r" + latest.revision);
     assert.equal(planGates.size, 1);
     assert.equal(attempts(race.id).at(-1).context.task.priority, "high");
     second.destroy();
