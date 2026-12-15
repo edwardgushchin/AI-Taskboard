@@ -5860,7 +5860,10 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         return cliFailure("INVALID_INPUT", t("ui.there_is_no_saved_goal_67c98597"));
       }
     }
-    const settings = await callCli<BoardSettings>(board.project, ["settings"]);
+    // Resume already retries BOARD_BUSY. Don't start a CLI writer to read the index.
+    const settings = goal === "resume"
+      ? { ok: true as const, data: onBoard(runtimeLocation(project), store => store.index.settings, 0) }
+      : await callCli<BoardSettings>(board.project, ["settings"]);
     if (!settings.ok) return settings;
     type ApprovalSnapshot = { revision: number; targetHead: string | null; reviewModeVersion?: number };
     const checkedApprovals = new Map<string, ApprovalSnapshot>();
