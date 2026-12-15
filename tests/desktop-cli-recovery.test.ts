@@ -365,6 +365,62 @@ test("ordered batches survive a lost acknowledgement and isolate an invalid repo
   }
 });
 
+test("active and archived cards preserve sequential usage across a batch boundary", async t => {
+  const root = mkdtempSync(join(tmpdir(), "taskboard-usage-boundary-"));
+  t.after(() => rmSync(root, { recursive: true }));
+  const project = join(root, "board");
+  const pending = join(root, "pending-token-usage");
+  mkdirSync(project);
+  mkdirSync(pending);
+  const location = locateBoard(project, true);
+  const cards = initializeBoard(location, store => {
+    const active = store.create(createTask(store.allocateId(), { actor: "user", title: "Active" }));
+    const other = store.create(createTask(store.allocateId(), { actor: "user", title: "Archive" }));
+    const closed = store.save(changeTask(other, "cancel", { reason: "Fixture" }));
+    assert.deepEqual(archiveCancelled(store).archived, [closed.id]);
+    return [active, closed];
+  });
+  const snapshot = (id: string, sequence: number, totalTokens: number | null) => ({
+    id, sequence, role: "executor",
+    records: [{
+      ...emptyTokenCounts(), threadId: "thread", turnId: "work", model: "one", incomplete: true, totalTokens,
+    }],
+  });
+  const review = {
+    id: "review", sequence: 1, role: "reviewer",
+    records: [{
+      ...emptyTokenCounts(), threadId: "thread", turnId: "check", model: "two", incomplete: true, totalTokens: 7,
+    }],
+  };
+  const reports = [
+    snapshot("A", 1, null), snapshot("A", 2, 10),
+    ...Array(maxTokenUsageBatch - 3).fill(review),
+    snapshot("B", 1, 20),
+    snapshot("A", 3, 30), snapshot("A", 2, 10), review,
+    { ...review, sequence: 2, records: [{ ...review.records[0], dailyTerminal: true, completedAt: 1000 }] },
+  ];
+  for (const card of cards) {
+    reports.forEach((report, index) => {
+      const name = "t-" + String(index).padStart(16, "0") + "-" + card.id + ".json";
+      writeFileSync(join(pending, name), JSON.stringify({ project, task: card.id, report }));
+    });
+  }
+  const launches = t.mock.method(childProcess, "spawn");
+  syncBuiltinESMExports();
+  t.after(() => {
+    launches.mock.restore();
+    syncBuiltinESMExports();
+  });
+  new TokenUsageQueue(root).restore();
+  await until(() => readdirSync(pending).length === 0);
+  assert.equal(launches.mock.callCount(), 4);
+  for (const card of cards) {
+    const expected = reports.reduce((task, report) => recordTokenUsage(task, report), card);
+    const saved = onBoard(location, store => readTask(store, card.id));
+    assert.deepEqual(saved.tokenUsage, expected.tokenUsage);
+  }
+});
+
 test("a locked board does not hold the token delivery queue", async t => {
   const scratch = mkdtempSync(join(tmpdir(), "taskboard-token-lock-"));
   t.after(() => rmSync(scratch, { recursive: true }));
