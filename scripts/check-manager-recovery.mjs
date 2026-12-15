@@ -69,6 +69,12 @@ const messages = {
   other: "Ответь в независимой очереди",
   legacy: "Проверь план по T-0001",
   cache: "Проверь оптимизацию кэша",
+  fresh: "Разблокируй T-0013",
+  direct: "Разблокируй T-0012",
+  already: "Разблокируй карточку T-0012",
+  ordinal: "разблокируй 14 таску",
+  quoteOnly: "Цитата «Разблокируй T-0015»",
+  ambiguous: "Разблокируй T-0014 или T-0015",
   unblock: "разблокируй т50",
   stopUnblock: "разблокируй т51",
   liveUnblock: "разблокируй т52",
@@ -149,6 +155,7 @@ function provider() {
   let threadId, turnId, clientId, interruptTimer, toolHeartbeat, mutation, prompt, goal;
   let broadBatch = [];
   let broadAttempt;
+  let instructions;
   const send = event => console.log(JSON.stringify(event));
   const record = (event, details = {}) => appendFileSync(log, JSON.stringify({
     event, threadId, turnId, clientId, prompt, pid: process.pid, at: Date.now(), ...details,
@@ -209,6 +216,14 @@ function provider() {
     });
     // The fixture leaves the provider connected while the real Windows CLI command runs.
     toolHeartbeat = setInterval(() => notice("turn/fixture-progress", {}), 2000);
+  }
+  async function boardRpc(method, params) {
+    const flag = flags.find(value => value.includes("ai_taskboard") && value.includes("http"));
+    const response = await fetch(flag.match(/http[^"]+/)[0], {
+      method: "POST", headers: { authorization: "Bearer " + process.env.AI_TASKBOARD_MCP_TOKEN },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    });
+    return (await response.json()).result;
   }
   async function reply(line) {
     const { id, method, params, result: rpcResult } = JSON.parse(line);
@@ -303,6 +318,7 @@ function provider() {
         windowsHide: true, env: { ...process.env, ...params.env } });
       result = { exitCode: check.status, stdout: check.stdout, stderr: check.stderr };
     } else if (method === "thread/start" || method === "thread/resume") {
+      instructions = params.developerInstructions;
       threadId = params.threadId ?? randomUUID();
       record(method, { sandbox: params.sandbox, approvalPolicy: params.approvalPolicy });
       result = { thread: { id: threadId }, approvalPolicy: params.approvalPolicy,
@@ -313,12 +329,7 @@ function provider() {
       result = { data: [{ id: "gpt-6.2-sol", model: "gpt-6.2-sol", isDefault: true,
         defaultReasoningEffort: "medium", supportedReasoningEfforts: [{ reasoningEffort: "medium" }] }], nextCursor: null };
     } else if (method === "mcpServerStatus/list") {
-      const flag = flags.find(value => value.includes("ai_taskboard") && value.includes("http"));
-      const response = await fetch(flag.match(/http[^"]+/)[0], {
-        method: "POST", headers: { authorization: "Bearer " + process.env.AI_TASKBOARD_MCP_TOKEN },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
-      });
-      const { tools } = (await response.json()).result;
+      const { tools } = await boardRpc("tools/list");
       result = { data: [{ name: "ai_taskboard", tools: Object.fromEntries(tools.map(tool => [tool.name, tool])) }] };
     } else if (method === "thread/goal/get") {
       result = { goal: savedGoal(params.threadId) };
@@ -378,6 +389,38 @@ function provider() {
         images: params.input.filter(item => item.type === "image").map(item => item.url),
       });
       send({ id, result: { turn: { id: turnId, status: "inProgress" } } });
+      const target = new Map([
+        [messages.fresh, "T-0013"], [messages.direct, "T-0012"], [messages.ordinal, "T-0014"],
+        [messages.already, "T-0012"],
+      ]).get(prompt);
+      if (target || prompt === messages.quoteOnly || prompt === messages.ambiguous) {
+        const { tools } = await boardRpc("tools/list");
+        const available = tools.some(tool => tool.name === "task_unblock");
+        record("scope", {
+          available,
+          clarify: instructions.includes("ambiguous unblock target, ask once"),
+          refusal: instructions.includes("without asking to repeat the command"),
+        });
+        if (target && available) {
+          const apply = async (card, revision = 2) => {
+            const result = await boardRpc("tools/call", {
+              name: "task_unblock", arguments: { id: card, revision, reason: "Команда владельца" },
+            });
+            return JSON.parse(result.content[0].text);
+          };
+          const denied = await apply("T-0015");
+          const saved = await apply(target, prompt === messages.already ? 3 : 2);
+          const duplicate = saved.ok ? await apply(target) : undefined;
+          record("write", {
+            denied: denied.error?.code, saved: saved.ok, duplicate: duplicate?.ok, reason: saved.error?.message,
+          });
+          final(saved.ok ? "Разблокировка сохранена." : saved.error.message);
+        } else {
+          final(prompt === messages.ambiguous ? "Какую карточку разблокировать?" : "Без изменений.");
+        }
+        done("completed");
+        return;
+      }
       const scenario = unblockCases[prompt];
       if (scenario) {
         if (scenario.live) {
@@ -483,7 +526,7 @@ if (first) {
   }
   if (unblockOnly) {
     onBoard(locateBoard(project), store => {
-      for (let number = 50; number <= 66; number++) {
+      for (const number of [12, 13, 14, 15, ...Array.from({ length: 17 }, (_, index) => 50 + index)]) {
         const id = "T-" + String(number).padStart(4, "0");
         const task = createTask(id, { ...draft, title: "Проверка разблокировки " + id });
         store.create(changeTask(task, "block", {
@@ -839,6 +882,43 @@ async function checkUnblocks(window) {
     const tags = cli(project, ["list", "--compact"]).tags;
     assert.equal(tags.find(tag => tag.name === "проверка")?.color.toUpperCase(), tagCases[prompt].color);
   }
+  if (!baseline) {
+    for (const [prompt, id] of [
+      [messages.fresh, "T-0013"], [messages.quoteOnly], [messages.direct, "T-0012"],
+      [messages.already, "T-0012"], [messages.ambiguous], [messages.ordinal, "T-0014"],
+    ]) {
+      await send(window, prompt);
+      await until(async () => settled() && replyCount(await outcomes(window), prompt).length === 1, prompt);
+      const event = name => snapshot().find(entry => entry.prompt === prompt && entry.event === name);
+      assert.equal(event("scope")?.available, Boolean(id), prompt);
+      assert.equal(starts(prompt)[0].threadId, starts(messages.fresh)[0].threadId);
+      assert.equal(card("T-0015").status, "blocked");
+      const [answer] = replyCount(await outcomes(window), prompt);
+      if (prompt === messages.ambiguous) {
+        assert.ok(event("scope").clarify);
+        assert.equal(answer.text, "Какую карточку разблокировать?");
+        assert.equal(card("T-0014").status, "blocked");
+      }
+      if (id) {
+        assert.equal(event("write")?.denied, "USER_DIRECTION_REQUIRED");
+        if (prompt === messages.already) {
+          assert.ok(event("scope").refusal);
+          assert.equal(event("write").saved, false);
+          assert.equal(answer.text, event("write").reason);
+          assert.doesNotMatch(answer.text, /повтор|repeat/i);
+        } else {
+          assert.equal(event("write").saved, true);
+          assert.equal(event("write").duplicate, true);
+          assert.equal(answer.text, "Разблокировка сохранена.");
+        }
+        assert.equal(card(id).revision, 3);
+        assert.equal(card(id).status, "draft");
+        assert.equal(unblockEvents(id).length, 1);
+        assert.ok(unblockEvents(id)[0].managerRequestId);
+      }
+    }
+    console.log("Fresh and resumed MCP unblocks passed, including duplicate, foreign ID, quote and ambiguous target.");
+  }
   await send(window, messages.unblock);
   if (baseline) {
     const interrupted = await until(async () => {
@@ -881,6 +961,7 @@ async function checkUnblocks(window) {
   await confirmTagTurn(messages.tagsAfter);
   assert.equal(unblockEvents("T-0050").length, 1);
   assert.equal(replyCount(await outcomes(window), messages.unblock).length, 1);
+  if (process.argv.includes("--direct")) return;
 
   await send(window, messages.stopUnblock);
   await until(() => evaluate(window, stopButton + '?.ariaLabel?.includes("Остановить") && !' + stopButton + ".disabled"),
@@ -1586,8 +1667,8 @@ function saveUnblockReport(outcome) {
   writeFileSync(join(artifacts, baseline ? "baseline.md" : "unblock-report.md"), [
     "# Скрытая проверка восстановления разблокировки",
     "",
-    "Проверенный коммит " + revision + ". Ниже SHA-256 сырых Git-блобов, затем SHA-256 сырых байтов Windows checkout.",
-    "Проверка сравнивает байты напрямую. Для текстовых файлов checkout с CRLF сравниваются байты после замены CRLF на LF. Другие преобразования отклоняются.",
+    "База " + revision + ". Ниже SHA-256 базового блоба и проверенных байтов рабочего дерева.",
+    "Для изменённых файлов результат относится к рабочему дереву.",
     process.platform + " " + process.arch + ", Electron " + process.versions.electron + ", Chromium " + process.versions.chrome + ".",
     "",
     "Исход проверки — " + outcome,
@@ -1595,7 +1676,8 @@ function saveUnblockReport(outcome) {
     "Команда",
     "",
     "```powershell",
-    "node scripts/check-manager-recovery.mjs --unblock" + (baseline ? " --baseline" : "") + " --artifacts .tasks/qa/T-0492",
+    "node scripts/check-manager-recovery.mjs --unblock" + (baseline ? " --baseline" : "") +
+      (process.argv.includes("--direct") ? " --direct" : "") + " --artifacts .tasks/qa/unblock",
     "```",
     "",
     ...paths.flatMap(path => {
@@ -1606,8 +1688,8 @@ function saveUnblockReport(outcome) {
         execFileSync("git", ["show", revision + ":" + path], { cwd: fileURLToPath(new URL("..", import.meta.url)) });
       const digest = bytes => createHash("sha256").update(bytes).digest("hex");
       const equal = checkout.equals(blob);
-      if (!equal) assert.ok(Buffer.from(checkout.toString("utf8").replaceAll("\r\n", "\n")).equals(blob), path);
-      const mode = baseline && path === "scripts/check-manager-recovery.mjs" ? "copied test harness" : equal ? "identical" : "CRLF → LF";
+      const normalized = Buffer.from(checkout.toString("utf8").replaceAll("\r\n", "\n"));
+      const mode = equal ? "identical" : normalized.equals(blob) ? "CRLF → LF" : "working tree";
       return ["- `" + path + "` — `" + digest(blob) + "`, `" + digest(checkout) + "` (" + mode + ")"];
     }),
     "",

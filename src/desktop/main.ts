@@ -5907,7 +5907,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       settings: settings.data, reviewMode, hasMode, goal, reviewIds, draftNotice, approvalNotices,
       cleanupJob, repairTask, autoNotice, background, recovery: Boolean(recovery), recoveryUnblock: recoveryUnblock?.id,
       recoveryEditTool: recoveryEdit && savedEditTool(recoveryEdit),
-      allowDialogueUnblock: lane !== "chat" || dialogueUnblocks.length > 0,
+      allowDialogueUnblock: lane === "chat" ? dialogueUnblocks.length > 0 : undefined,
     });
     const stages = hasMode("manager") ? phaseStageReporter(project, "review") : undefined;
     const attachments = await prepareBoardAttachments(queued ? queuedFiles(queued) : files, scratch);
