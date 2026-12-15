@@ -5431,6 +5431,9 @@ async function showTask(id, dialogue = false, source, retryStale = true) {
         phase === "recovering" ? "draft_discussion.recovering_" + task.draftDiscussion.reason :
         phase ? "draft_discussion." + phase : "draft_discussion.confirmation_required";
       body.append(element("p", () => t(label, { reason: task.draftDiscussion?.reason }), "muted"));
+      if (task.questionAudience === "manager" && task.draftManagerQuestionText) {
+        body.append(element("p", task.draftManagerQuestionText));
+      }
       if (task.questionAudience !== "manager") {
         actions.append(button(() => t("task_question.open_dialogue_button"), () => showTask(task.id, true)));
       }

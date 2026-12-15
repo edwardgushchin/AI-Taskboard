@@ -418,6 +418,86 @@ test("draft dependency cancellation recognises the original title after an ID ha
   }
 });
 
+test("a draft chat question survives comments and restart and queues only one current review", t => {
+  const root = mkdtempSync(join(tmpdir(), "draft-chat-mail-"));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const location = { root, directory: join(root, ".tasks"), repository: null };
+  const store = initializeBoard(location, store => store);
+  const id = "T-0001";
+  const read = () => readTask(new BoardStore(location), id);
+  const card = createTask(id, { actor: "user", title: "Replay", criteria: ["Replay nine snapshots"] });
+  const at = card.createdAt;
+  const text = "Where are the nine original snapshots?";
+  card.history.push(
+    { at, action: "draft-discussion-running", actor: "agent" },
+    { at, action: "chat", actor: "agent", text, chat: { model: "fixture", effort: "low", dialogueAudience: "manager" } },
+    { at, action: "comment", actor: "manager", text: "Checking." },
+    { at, action: "comment", actor: "manager", text: "Looks good." },
+  );
+  const replyTo = card.history.length - 2;
+  store.create({
+    ...card,
+    revision: 13,
+    awaitingAnswer: true,
+    awaitingOwnerAnswer: false,
+    draftConfirmed: false,
+    managerReadThrough: card.history.length,
+  });
+  const state = taskQuestionState(read());
+  assert.equal(state.questionAudience, "manager");
+  assert.equal(state.draftManagerQuestionText, text);
+  const renderer = readFileSync(new URL("../src/desktop/renderer.js", import.meta.url), "utf8");
+  const start = renderer.indexOf("    if (task.questionAudience ||");
+  const end = renderer.indexOf('  if (["ready", "in_progress"', start);
+  const visible: string[] = [];
+  runInNewContext("{" + renderer.slice(start, end), {
+    task: { ...read(), ...state },
+    body: { append: (value: string) => visible.push(value) },
+    element: (_tag: string, value: string | (() => string)) => typeof value === "function" ? value() : value,
+    t: (key: string) => key,
+  });
+  assert.deepEqual(visible, ["task_question.approval_waiting_for_manager", text]);
+  assert.throws(() => changeTask(read(), "approve", { actor: "user" }), { code: "TASK_AWAITING_ANSWER" });
+  const inbox = () => managerInbox([read()]).filter(mail => mail.draftQuestion);
+  assert.deepEqual(inbox().map(mail => mail.sequence), [replyTo]);
+  assert.equal(teamInbox(store, id, "manager").messages.at(-1)?.text, text);
+  assert.equal(read().history.length, card.history.length);
+  assert.equal(read().draftDiscussion, undefined);
+  const mailed = read();
+  mailed.history.splice(replyTo - 1, 0, {
+    at, action: "coordination", actor: "agent", text, messageKind: "question",
+    expertMessage: { from: id, to: "manager" },
+  });
+  assert.deepEqual(managerInbox([mailed]).map(mail => mail.sequence), [replyTo]);
+  assert.deepEqual(managerInbox([{ ...read(), awaitingOwnerAnswer: true }]), []);
+  assert.deepEqual(managerInbox([{ ...read(), awaitingAnswer: false }]), []);
+  const answer = { to: id, replyTo, kind: "decision", text: "Use the fixture." };
+  const send = () => sendTeamMessage(new BoardStore(location), id, "manager", answer);
+  const saved = send();
+  assert.deepEqual(send(), saved);
+  assert.deepEqual(inbox(), []);
+  assert.deepEqual(read().draftDiscussion, { phase: "queued", managerReply: saved.sequence });
+  assert.equal(read().draftConfirmed, false);
+  const startReview = () => store.save({
+    ...read(),
+    draftDiscussion: { phase: "running", managerReply: saved.sequence },
+  });
+  const running = startReview();
+  store.save(changeTask(running, "update", {
+    actor: "manager", revision: running.revision, description: "Replay from the fixture.",
+  }));
+  const finish = (revision: number) => addChatMessage(store, read(), {
+    actor: "agent", model: "fixture", effort: "low", draftDiscussion: true,
+    revision, managerReply: saved.sequence, text: "Verified.", awaitingAnswer: false,
+  });
+  assert.equal(finish(running.revision).draftDiscussion?.phase, "queued");
+  assert.equal(read().draftConfirmed, false);
+  assert.equal(finish(startReview().revision).draftConfirmed, true);
+  assert.deepEqual(send(), saved);
+  assert.equal(read().draftDiscussion, undefined);
+  assert.deepEqual(read().criteria, card.criteria);
+});
+
 test("draft manager replies are linked, persisted once, and survive a concurrent discussion", t => {
   const root = mkdtempSync(join(tmpdir(), "draft-manager-reply-"));
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));

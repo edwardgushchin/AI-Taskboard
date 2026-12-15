@@ -51,9 +51,36 @@ export function currentReviewApproval(task: Task, settings?: Pick<BoardSettings,
     (!settings || event.reviewApproval.reviewModeVersion === taskReviewModeVersion(task, settings)));
 }
 
+// A draft turn can finish without access to team_message. Use its chat sequence
+// as the mail ID so reading either inbox never appends a second question.
+export function withDraftQuestionMail(task: Task): Task {
+  if (task.status !== "draft" || !task.awaitingAnswer || task.awaitingOwnerAnswer !== false ||
+      task.draftConfirmed || task.draftDiscussion) return task;
+  let candidate = -1;
+  for (let index = task.history.length - 1; index >= 0; index--) {
+    const event = task.history[index];
+    if (event.to || event.action === "draft-discussion-running" ||
+        (event.action === "chat" && event.actor === "user")) break;
+    if (event.expertMessage?.to === "manager" && event.messageKind === "question") return task;
+    if (candidate < 0 && event.action === "chat" && event.actor === "agent") {
+      if (event.chat?.dialogueAudience !== "manager" || !event.text?.trim() || event.expertMessage) return task;
+      candidate = index;
+    }
+  }
+  if (candidate < 0) return task;
+  const history = task.history.slice();
+  history[candidate] = {
+    ...history[candidate],
+    messageKind: "question",
+    expertMessage: { from: task.id, to: "manager" },
+  };
+  return { ...task, history };
+}
+
 export function draftManagerQuestion(task: Task, sequence: number | undefined) {
   const event = sequence === undefined ? undefined : task.history[sequence - 1];
-  return task.status === "draft" && event?.action === "coordination" && event.actor === "agent" && event.messageKind === "question" &&
+  return task.status === "draft" && (event?.action === "coordination" || event?.action === "chat") &&
+    event.actor === "agent" && event.messageKind === "question" &&
     event.expertMessage?.to === "manager" ? event.expertMessage : undefined;
 }
 
@@ -158,11 +185,14 @@ export function confirmedOwnerRelay(history: TaskEvent[], event: TaskEvent, inde
 }
 
 export function taskQuestionState(task: Task): {
+  draftManagerQuestionText?: string;
   questionAudience?: "owner" | "manager";
   openOwnerQuestionSequences: number[];
 } {
   const openOwnerQuestionSequences: number[] = [];
   if (task.status === "cancelled") return { openOwnerQuestionSequences };
+  task = withDraftQuestionMail(task);
+  let draftManagerQuestionText: string | undefined;
   let waitingForManager = task.status === "draft" && task.draftDiscussion?.managerReply !== undefined;
   const answered = new Set<number>();
   for (let index = task.history.length - 1; index >= 0; index--) {
@@ -175,7 +205,7 @@ export function taskQuestionState(task: Task): {
         answered.add(mail.replyTo);
       }
     }
-    if (event.action !== "coordination") continue;
+    if (event.action !== "coordination" && !draftManagerQuestion(task, index + 1)) continue;
     // Executor messages cannot be answered through the task inbox while the card is a draft.
     if (!mail && task.status === "draft") continue;
     if (event.messageKind === "question") {
@@ -186,6 +216,7 @@ export function taskQuestionState(task: Task): {
       if ((!mail && event.actor === "agent") ||
           mail?.to === "manager" && (event.actor === "agent" || event.actor === "reviewer")) {
         waitingForManager = true;
+        if (task.status === "draft") draftManagerQuestionText ??= event.text;
       }
     } else if (event.actor === "manager" && !mail && event.replyToMessage !== undefined) {
       if (!task.history[event.replyToMessage - 1]?.expertMessage) answered.add(event.replyToMessage);
@@ -204,7 +235,8 @@ export function taskQuestionState(task: Task): {
   }
   if (waitingForManager || (task.status === "draft" && task.awaitingAnswer === true &&
       task.expertPlanReview?.awaitingDraftDiscussion)) {
-    return { questionAudience: "manager", openOwnerQuestionSequences };
+    return { questionAudience: "manager", openOwnerQuestionSequences,
+      ...(draftManagerQuestionText ? { draftManagerQuestionText } : {}) };
   }
   // Older replies recorded one flag for both audiences.
   if (task.awaitingAnswer === true && task.awaitingOwnerAnswer === undefined) {
@@ -581,6 +613,7 @@ export function draftDependencyDecision(task: Task, subject: string, legacy = fa
 }
 
 export function taskMessages(task: Task, recipient: "manager" | "agent") {
+  if (recipient === "manager") task = withDraftQuestionMail(task);
   const lifecycle = task.history.findLastIndex(event => event.to !== undefined || executorOutcome(event));
   const approval = recipient === "manager" ? currentReviewApproval(task) : undefined;
   const latestSubmissionEvent = recipient === "manager" && !["done", "cancelled"].includes(task.status)
@@ -588,13 +621,14 @@ export function taskMessages(task: Task, recipient: "manager" | "agent") {
   return task.history.flatMap((event, index) => {
     if (event.expertMessage && (recipient !== "manager" || event.expertMessage.from === "manager" ||
         event.expertMessage.from !== "owner" && !["manager", "owner", "team"].includes(event.expertMessage.to))) return [];
-    const message = event.action === "coordination" && (event.expertMessage ? recipient === "manager" : event.actor === (recipient === "manager" ? "agent" : "manager"));
+    const question = recipient === "manager" ? draftManagerQuestion(task, index + 1) : undefined;
+    const message = question || (event.action === "coordination" &&
+      (event.expertMessage ? recipient === "manager" : event.actor === (recipient === "manager" ? "agent" : "manager")));
     const outcome = recipient === "manager" && index === lifecycle && executorOutcome(event);
     const accepted = recipient === "manager" && index === lifecycle && reviewerAcceptance(event);
     const returned = index === latestSubmissionEvent && reviewerReturn(event);
     if (!message && !outcome && !accepted && !returned && event !== approval) return [];
     if (outcome && event.action === "submit" && approval) return [];
-    const question = message && recipient === "manager" ? draftManagerQuestion(task, index + 1) : undefined;
     if (question && draftManagerReply(task, index + 1, question.from)) return [];
     return [{
       id: task.id, title: task.title, sequence: index + 1, at: event.at, status: task.status,

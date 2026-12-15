@@ -12,7 +12,7 @@ import { assignedExpertSkills, expertSkill, projectEditingSkills, expertSkillRea
 import { readTask } from "./archive.ts";
 import { artifactSource, canReadReviewArtifact, reviewArtifactFiles } from "./artifacts.ts";
 import type { ReviewArtifactTask } from "./artifacts.ts";
-import { acceptedOwnerAnswer, confirmedOwnerRelay, activeManagerQuestion, currentReviewApproval, draftDependencyDecision, draftDependencySubject, draftManagerQuestion, draftManagerReply, matchesOwnerAnswer, ownerRelayQuestion, pendingDraftDependency, taskQuestionAudience } from "./task-messages.ts";
+import { withDraftQuestionMail, acceptedOwnerAnswer, confirmedOwnerRelay, activeManagerQuestion, currentReviewApproval, draftDependencyDecision, draftDependencySubject, draftManagerQuestion, draftManagerReply, matchesOwnerAnswer, ownerRelayQuestion, pendingDraftDependency, taskQuestionAudience } from "./task-messages.ts";
 import { runtimeEntries } from "../desktop/board-runtime.ts";
 import { changeTask } from "./tasks.ts";
 import { isDeepStrictEqual } from "node:util";
@@ -736,6 +736,7 @@ export function teamInbox(store: BoardStore, taskId: string, recipient: string, 
 }
 
 function teamMessages(parent: Task, recipient: string, after: number) {
+  parent = withDraftQuestionMail(parent);
   return parent.history.flatMap((event, index) => event.expertMessage && index + 1 > after &&
     (event.expertMessage.to === recipient || event.expertMessage.to === "team" || event.expertMessage.from === recipient ||
       (recipient === parent.id && [event.expertMessage.to, event.expertMessage.from].some(address => address.startsWith("work:"))) ||
@@ -795,7 +796,10 @@ export function finishTeamMailNotification(store: BoardStore, taskId: string, ro
 
 export function sendTeamMessage(store: BoardStore, taskId: string, sender: string, input: Record<string, unknown>,
   dependency?: { parent: Task; id?: string; requiresChoice?: true }) {
-  const parent = dependency?.parent ?? teamRoot(store, taskId);
+  let parent = dependency?.parent ?? teamRoot(store, taskId);
+  if (sender === "manager" && input.replyTo !== undefined) {
+    parent = withDraftQuestionMail(parent);
+  }
   requireState(parent, ["draft", "ready", "in_progress", "blocked", "review"]);
   const members = [parent.id, ...(parent.expertStages ?? []).map(s => s.taskId), "manager", "owner", "reviewer",
     ...expertStagesStatus(parent, "work").map(stage => stage.address), ...expertStagesStatus(parent, "review").map(stage => stage.address)];
