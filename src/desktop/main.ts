@@ -130,7 +130,7 @@ interface Board {
   expertCatalogVersion?: string;
   settings: BoardSettings;
   tags: BoardTag[];
-  tasks: (Task & { activity?: ReturnType<typeof taskActivity>; historyLength?: number; reviewApproved?: boolean; reviewApprovalTargetHead?: string | null; acceptanceWaitUnchanged?: boolean; reviewNoted?: true;
+  tasks: (Task & { questionAudience?: "owner" | "manager"; activity?: ReturnType<typeof taskActivity>; historyLength?: number; reviewApproved?: boolean; reviewApprovalTargetHead?: string | null; acceptanceWaitUnchanged?: boolean; reviewNoted?: true;
     reviewStagePause?: { targetHead: string | null; missingStages: { key: string; title: string }[] };
     reviewHasCommit?: true; reviewPending?: true; reviewSubmissionSequence?: number; reviewDecision?: number; mergeRepair?: true; unfinishedDependencies?: string[];
     reviewSkillActionIssue?: string;
@@ -1707,6 +1707,7 @@ interface ChatRequest {
   retryAt?: number;
   replaceSettings?: boolean;
   requestId?: string;
+  ownerQuestionSequence?: number;
 }
 
 type ChatUpdate = { type: "saved"; requestId?: string } | { type: "changed" } | { type: "commentary"; text: string };
@@ -2228,6 +2229,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
       const waitForLimit = persistOnly || Boolean(quotaWait || boardBudgetFailure(project) || active?.ownerDiscussion?.ended);
       reply = await callCli<Task>(project, ["chat", id], {
         text, model, effort, attachmentSources: sources, waitForLimit, requestId: request.requestId,
+        ownerQuestionSequence: request.ownerQuestionSequence,
       });
       saved = reply.ok;
       if (saved) notify({ type: "saved", requestId: request.requestId });
@@ -2611,6 +2613,8 @@ ipcMain.handle("chat:send", async (event, id: unknown, request: unknown) => {
       typeof input.text !== "string" || !Array.isArray(input.files) || !input.files.every(isPastedFile) ||
       (input.requestId !== undefined && (typeof input.requestId !== "string" ||
         !/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/.test(input.requestId))) ||
+      (input.ownerQuestionSequence !== undefined && (!Number.isSafeInteger(input.ownerQuestionSequence) ||
+        input.ownerQuestionSequence < 1 || input.retryAt !== undefined || !input.text.trim())) ||
       (input.replaceSettings !== undefined && (typeof input.replaceSettings !== "boolean" || input.retryAt === undefined)) ||
       (input.retryAt !== undefined && (!Number.isSafeInteger(input.retryAt) || input.retryAt < 0)) ||
       (input.retryAt === undefined && !input.text.trim() && !input.files.length)) {
@@ -3385,6 +3389,7 @@ function nextDeferredExecutor(board: Board, watch: BoardWatch, available: { exec
       notifyRunChange(project);
       continue;
     }
+    if (task.questionAudience === "owner") continue;
     if (entry.reviewReturnFailure && !executorBusy(project, id)) {
       candidates.push({ task, entry });
       continue;
@@ -3402,6 +3407,7 @@ function nextDeferredExecutor(board: Board, watch: BoardWatch, available: { exec
   if (available.executor) {
     for (const task of tasks) {
       const requested = task.expertLaunchRequested && ["ready", "in_progress"].includes(task.status);
+      if (task.questionAudience === "owner") continue;
       if (paced(task) || (!requested && (task.status !== "in_progress" || task.discussionReturn === undefined)) || task.expertPlanPending || attempted.has(task.id) ||
           queued.some(entry => matchesQueuedExecutor(entry, task)) || executorBusy(project, task.id) ||
           (watch.failedDiscussionStarts?.get(task.id) ?? -1) >= task.revision) continue;
@@ -7378,7 +7384,7 @@ function readyReviews(watch: BoardWatch) {
   const entries = agentSlots.entries(project);
   const now = Date.now();
   return tasks.filter(task => {
-    if (task.status !== "review" || task.expertPlanPending) return false;
+    if (task.status !== "review" || task.expertPlanPending || task.questionAudience === "owner") return false;
     const mode = taskReviewMode(task, settings);
     const independent = usesIndependentReviewer(mode);
     const pending = independent ? watch.reviewReports.get(task.id)?.pendingDecision : undefined;
@@ -7599,6 +7605,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
         const verifyCurrentSubmission = async () => {
           const current = await callCli<{
             stale: boolean; revision: number; targetHead: string | null; submitted?: string; submissionSequence: number;
+            questionAudience?: "owner" | "manager";
             reviewDecision?: number; reviewNoted?: boolean; reviewStagePause?: unknown; reviewerApproval?: { targetHead: string | null };
             settings: { reviewMode: ReviewMode; reviewModeVersion?: number };
           }>(project, ["review", id, "--compact"], { includeReviewerSettings: true });
@@ -7607,7 +7614,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
             throw new TaskboardError(current.error.code, current.error.message);
           }
           const { data } = current;
-          if (data.stale || data.reviewNoted || (data.reviewStagePause && !resumeStagePause) ||
+          if (data.stale || data.questionAudience === "owner" || data.reviewNoted || (data.reviewStagePause && !resumeStagePause) ||
               data.reviewerApproval?.targetHead === data.targetHead ||
               data.revision !== evidence.revision || data.targetHead !== evidence.targetHead ||
               data.submitted !== evidence.submitted || data.submissionSequence !== submissionSequence ||
@@ -8836,7 +8843,7 @@ async function recordRunFailure(project: string, id: string, reason: string, con
   if (!result.ok && result.error.code !== "INVALID_TRANSITION" && result.error.code !== "REVISION_CONFLICT") return result.error.message;
 }
 
-type LaunchState = Pick<Task, "acceptanceRepair" | "discussionReturn" | "reviewReturn" | "execution" | "agents" | "id" | "title" | "status" | "revision" | "createdAt" | "codexThreadId" | "blocked" | "summary" | "nextStep"> & { mergeRepair?: true; expertPlanPending?: true };
+type LaunchState = Pick<Task, "acceptanceRepair" | "discussionReturn" | "reviewReturn" | "execution" | "agents" | "id" | "title" | "status" | "revision" | "createdAt" | "codexThreadId" | "blocked" | "summary" | "nextStep"> & { questionAudience?: "owner" | "manager"; mergeRepair?: true; expertPlanPending?: true };
 
 function launchManagerTask(project: string, id: string, revision: number, newThread = false, resolveConflicts = false) {
   return launchTask(project, id, undefined, newThread ? "manager" : false, revision, undefined, false, resolveConflicts,
@@ -8989,6 +8996,9 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       : known ? { ok: true, data: known }
         : await callCli<LaunchState>(project, ["show", id, "--compact"], { launchDetails: true });
     if (!current.ok) return current;
+    if (current.data.questionAudience === "owner") {
+      return cliFailure("PENDING_OPERATION", t("task_question.needs_answer"));
+    }
     if (manual === "manager" && revision !== undefined && revision !== current.data.revision) {
       return cliFailure("REVISION_CONFLICT", t("ui.the_task_changed_read_the_current_revision_befor_1dce8f11"));
     }
