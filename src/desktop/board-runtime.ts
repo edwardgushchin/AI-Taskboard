@@ -7,7 +7,7 @@ import type { BoardLocation } from "../cli/storage.ts";
 import type { AgentLimits, RunActivity, Task } from "../cli/model.ts";
 import type { PendingLimitChange } from "../cli/settings-notices.ts";
 import type { BoardActivity } from "./codex-chat.ts";
-import { lastTurnUnconfirmed, rolloutStamp } from "./codex-queued-turn.ts";
+import { lastTurnUnconfirmed, missingCodexThread, rolloutStamp } from "./codex-queued-turn.ts";
 import type { RolloutEvidence, TurnReference } from "./codex-queued-turn.ts";
 
 const context = new AsyncLocalStorage<string>();
@@ -76,7 +76,7 @@ export interface RuntimeEntry {
   budgetPaused?: true;
   reviewReturn?: true;
   reviewReturnFailure?: { reason: string; condition: string; retryExecutor?: true; providerDiscovery?: unknown };
-  newThread?: "user" | "manager";
+  newThread?: "user" | "manager" | "missing";
   queuedMessageId?: string;
   steeringMessageId?: string;
   state?: {
@@ -593,8 +593,11 @@ function legacyAutomaticContinuation(entry: RuntimeEntry) {
 }
 
 function needsLegacyCrashCheck(entry: RuntimeEntry) {
-  return legacyAutomaticContinuation(entry) &&
-    entry.turnRecovery?.reason === lastTurnUnconfirmed && !entry.turnRecovery.legacyCrashChecked;
+  const reason = entry.turnRecovery?.reason;
+  return legacyAutomaticContinuation(entry) && !entry.turnRecovery?.legacyCrashChecked &&
+    (reason === lastTurnUnconfirmed || reason === "thread not loaded" ||
+      reason === "thread not loaded: " + entry.restart?.threadId ||
+      missingCodexThread(reason, entry.restart?.threadId));
 }
 
 export function legacyRecoveryPlanRefusal(entry: RuntimeEntry) {
@@ -672,12 +675,19 @@ export function waitForRecoveryPlan(project: string, slotId: string | undefined,
 }
 
 export function settleCrashedExecutorTurn(project: string, slotId: string | undefined, task: QueuedTask,
-  reference: TurnReference | undefined, withoutExecution = false) {
+  reference: TurnReference | undefined, verdict?: "crashed" | "terminal" | "active" | "without-execution" | "missing") {
   // The caller has verified the turn in Codex, possibly using only the saved client ID.
   return runtimeTransaction(project, entries => {
     const entry = recoveryEntry(entries, slotId, task, reference);
-    if (!entry) return false;
-    if (withoutExecution) {
+    if (!entry || verdict === "active") return false;
+    if (verdict === "missing") {
+      if (!legacyAutomaticContinuation(entry) || waitingForWriter(entry)) {
+        return false;
+      }
+      entry.newThread = "missing";
+      entry.revision = task.revision;
+      delete entry.restart;
+    } else if (verdict === "without-execution") {
       if (!entry.reviewReturn || !reference || reference.threadId !== task.codexThreadId) return false;
       if (entry.writeProbeRetry) delete entry.writeProbeRetry.failure;
     } else if (!entry.restart || (reference

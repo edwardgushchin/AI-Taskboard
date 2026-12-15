@@ -8861,7 +8861,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     queuedRevision = agentSlots.entries(project).find(entry => entry.kind === "queue" && entry.task === id && entry.quotaPaused)?.revision;
   }
   let queued = queuedRevision !== undefined;
-  let threadChoice = newThread;
+  let threadChoice: false | RuntimeEntry["newThread"] = newThread;
   let recoveryNewThread = false;
   if (isManual(boardSettings)) return cliFailure("MANUAL_BOARD", "На обычной доске исполнители недоступны.");
   const key = project + "\0" + id;
@@ -9166,6 +9166,12 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       earlyThreadId = pending.earlyLaunch
         ? current.data.codexThreadId ?? pending.linkedThread?.codexThreadId : undefined;
       threadChoice = pending.newThread ?? newThread;
+      if (threadChoice === "missing") {
+        providerHistory ??= await readProviderHistory();
+        if (pending.linkedThread?.codexThreadId === task.codexThreadId) {
+          threadChoice = false;
+        }
+      }
       writeProbeRetry = pending.writeProbeRetry;
       routingRetryAt = pending.routingRetryAt;
       writerRetryAt = pending.writerRetryAt;
@@ -9204,7 +9210,9 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
             if (!bound) throw new Error("The queued turn changed during confirmation.");
             checkpoint.reference = reference = bound;
           } : undefined)).catch(async error => {
-          if (!manualRecovery || !turnRecoveryExhausted(pending)) throw error;
+          if (!reference || !manualRecovery || !turnRecoveryExhausted(pending)) {
+            throw error;
+          }
           threadChoice = "user";
           recoveryNewThread = true;
           providerHistory ??= await readProviderHistory();
@@ -9217,7 +9225,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         signal.throwIfAborted();
         observedActiveReturn = Boolean(returnTask && verdict === "active");
         if (verdict === "crashed" || verdict === "without-execution" || !reference) {
-          if (!settleCrashedExecutorTurn(project, releaseSlot.id, task, reference, verdict === "without-execution")) {
+          if (!settleCrashedExecutorTurn(project, releaseSlot.id, task, reference, verdict)) {
             return cliFailure("CHAT_BUSY", "The queued turn changed during confirmation.");
           }
           // Release the recovery slot before the normal queue starts a fresh turn.
@@ -9350,7 +9358,8 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     const waitForReturnedChat = Boolean(returnTask && !confirmPreviousTurn);
     const task = { ...started.data.task, execution: execution ?? started.data.task.execution, universalHistory: providerHistory,
       fullAccess: writeProbeRetry?.fullAccess ?? fullAccess,
-      requireIdleSavedChat: unsentThreadId || terminalRestart?.requireFreshTurn || continuation.afterMalformedMessage || automaticContinuation ||
+      requireIdleSavedChat: unsentThreadId || terminalRestart?.requireFreshTurn || continuation.afterMalformedMessage ||
+        (automaticContinuation && threadChoice !== "missing") ||
         (waitForReturnedChat && writerRetryAt !== undefined) ? "confirmed" as const : retrySavedChat || waitForReturnedChat,
       confirmLatestTurn: !unsentThreadId && writerRetryAt !== undefined && !waitForReturnedChat,
       confirmQueuedTurn: terminalRestart?.requireFreshTurn ? terminalRestart.reference : undefined,
@@ -9410,7 +9419,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         codexThreadId: startedThreadId, actor: replacing ? "user" : "agent", launchDetails: true,
         ...(queued ? { queuedExecutor: true, revision: linked.revision, preserveStatus: true } : {}),
         ...(replacing ? { previousCodexThreadId,
-          note: (threadChoice ? t("ui.continued_in_a_new_chat_previous_chat_6e40fb2d") :
+          note: (threadChoice && threadChoice !== "missing" ? t("ui.continued_in_a_new_chat_previous_chat_6e40fb2d") :
             t("ui.codex_could_not_find_the_previous_chat_continued_726501de")) +
             "`" + previousCodexThreadId + "`" } : {}),
       });
