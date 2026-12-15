@@ -15,6 +15,7 @@ import { initializeBoard, locateBoard, onBoard } from "../src/cli/storage.ts";
 import { changeTask, createTask } from "../src/cli/tasks.ts";
 import { emptyTokenCounts, maxTokenUsageBatch, recordTokenUsage } from "../src/cli/token-usage.ts";
 import { callCli } from "../src/desktop/cli.ts";
+import { ApplicationUsage } from "../src/desktop/application-usage.ts";
 import { TokenUsageQueue } from "../src/desktop/token-usage-queue.ts";
 import { plannedDraft } from "./fixtures/planned-draft.ts";
 
@@ -242,6 +243,109 @@ test("task token usage survives temporary failures writing and removing its jour
   const card = await successful<Task>(board, ["show", task.id]);
   assert.equal(card.tokenUsage?.reports.length, 1);
   assert.equal(card.tokenUsage?.byModel[0].totalTokens, 17);
+});
+
+test("queued duplicates reuse current totals across open and closed boards", async t => {
+  const root = mkdtempSync(join(tmpdir(), "taskboard-usage-replay-"));
+  t.after(() => rmSync(root, { recursive: true }));
+  const profile = join(root, "profile");
+  const journal = join(profile, "pending-token-usage");
+  mkdirSync(journal, { recursive: true });
+  const boards = ["open", "open-archive", "closed", "closed-archive"].map(name => {
+    const project = join(root, name);
+    mkdirSync(project);
+    const task = initializeBoard(locateBoard(project, true), store => {
+      const card = store.create(createTask(store.allocateId(), { actor: "user", title: name }));
+      if (name.endsWith("-archive")) {
+        store.save(changeTask(card, "cancel", { reason: "Fixture" }));
+        assert.deepEqual(archiveCancelled(store).archived, [card.id]);
+      }
+      return card.id;
+    });
+    return { project, task };
+  });
+  const open = boards.slice(0, 2).map(board => board.project);
+  const report = (sequence: number) => ({
+    id: "sample",
+    sequence,
+    records: [{
+      ...emptyTokenCounts(), totalTokens: 15 + sequence, threadId: "thread", turnId: "turn",
+      model: "fixture", incomplete: true,
+    }],
+  });
+  const spawn = t.mock.method(childProcess, "spawn");
+  syncBuiltinESMExports();
+  t.after(() => {
+    spawn.mock.restore();
+    syncBuiltinESMExports();
+  });
+  const count = (command: string) => spawn.mock.calls.filter(call => {
+    const args = call.arguments[1];
+    return Array.isArray(args) && args.includes(command);
+  }).length;
+  const deliver = async ({ project, task }: typeof boards[number], sequence: number, restore = false) => {
+    const usage = new ApplicationUsage(profile);
+    const ready = Promise.withResolvers<void>();
+    const queue = new TokenUsageQueue(profile, [], undefined, undefined, (path, changed) => {
+      ready.resolve(usage.refresh(path, open.includes(path) ? null : undefined, changed ? true : "if-stale"));
+    });
+    if (restore) {
+      queue.restore();
+    } else {
+      await queue.enqueue(project, task, report(sequence));
+    }
+    await ready.promise;
+    assert.deepEqual(readdirSync(journal), []);
+  };
+  const checkTotals = (expected: number[]) => {
+    const summary = new ApplicationUsage(profile).summary(open);
+    assert.equal(summary.total, expected.reduce((sum, value) => sum + value, 0));
+    for (const [index, board] of boards.entries()) {
+      const entry = summary.projects.find(item => item.path === board.project);
+      assert.equal(entry?.open, open.includes(board.project));
+      assert.equal(entry?.total, expected[index]);
+    }
+  };
+  for (const board of boards) {
+    await deliver(board, 2);
+  }
+  checkTotals([17, 17, 17, 17]);
+  assert.equal(count("project-usage"), 4);
+  spawn.mock.resetCalls();
+  const durations = [];
+  for (const sequence of [2, 1, 2]) {
+    for (const board of boards) {
+      const start = performance.now();
+      await deliver(board, sequence);
+      durations.push(Math.round(performance.now() - start));
+    }
+    checkTotals([17, 17, 17, 17]);
+  }
+  t.diagnostic(JSON.stringify({ durations, writes: count("token-usage"), scans: count("project-usage") }));
+  assert.equal(count("token-usage"), 12);
+  assert.equal(count("project-usage"), 0);
+
+  await deliver(boards[1], 3);
+  checkTotals([17, 18, 17, 17]);
+  assert.equal(count("project-usage"), 1);
+  // Simulate a committed write whose receipt never reached the queue.
+  const { project, task } = boards[2];
+  writeFileSync(join(journal, "lost.json"), JSON.stringify({ project, task, report: report(4) }));
+  await successful(project, ["token-usage", task, "--compact"], report(4));
+  await deliver(boards[2], 4, true);
+  checkTotals([17, 18, 19, 17]);
+  assert.equal(count("project-usage"), 2);
+
+  rmSync(join(profile, "application-usage.json"));
+  const archived = boards[3];
+  writeFileSync(join(journal, "lost.json"), JSON.stringify({ ...archived, report: report(5) }));
+  await successful(archived.project, ["token-usage", archived.task, "--compact"], report(5));
+  await deliver(archived, 5, true);
+  const recovered = new ApplicationUsage(profile).summary(open);
+  assert.equal(recovered.projects.length, 1);
+  assert.equal(recovered.projects[0].path, archived.project);
+  assert.equal(recovered.total, 20);
+  assert.equal(count("project-usage"), 3);
 });
 
 test("deferred usage survives archiving, duplicate delivery, failed publication and reopening", async t => {
