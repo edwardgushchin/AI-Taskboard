@@ -1586,7 +1586,7 @@
   "ui.schedule_paused": "Расписание приостановлено",
   "ui.pause_schedule": "Приостановить расписание",
   "ui.resume_schedule": "Возобновить расписание",
-  "ui.git_state_unavailable": "Не удалось определить состояние Git",
+  "ui.git_state_unavailable": "Состояние Git недоступно",
   "ui.configure_git_upstream": "Настройте удалённую ветку и её отслеживание",
   "ui.git_counts_unavailable": "Счётчики отслеживаемой ветки недоступны",
   "ui.git_upstream_missing": "Отслеживаемая ветка не настроена",
