@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ChildProcess } from "node:child_process";
-import { ensureCliSnapshot } from "./cli-snapshot.ts";
+import { ensureCliSnapshot, snapshotFailure } from "./cli-snapshot.ts";
 
 export const entry = fileURLToPath(new URL("../cli/main.ts", import.meta.url));
 export const bundled = join(process.resourcesPath ?? dirname(process.execPath), "bin", process.platform === "win32" ? "ai-taskboard.exe" : "ai-taskboard");
@@ -66,8 +66,7 @@ async function callCliOnce<T>(project: string, args: string[], input?: unknown):
     const check = ensureCliSnapshot();
     if (check) await check;
   } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error);
-    return cliFailure("CLI_UNAVAILABLE", "Cannot verify the running CLI version. " + reason);
+    return cliFailure("CLI_UNAVAILABLE", snapshotFailure(error));
   }
   return new Promise(resolve => {
     let child: ChildProcess;

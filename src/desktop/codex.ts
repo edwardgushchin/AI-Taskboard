@@ -9,6 +9,7 @@ import type { Task } from "../cli/model.ts";
 import { taskIdPattern } from "../cli/model.ts";
 import { directory, readJson, writeJson } from "../cli/storage.ts";
 import { callCli, cliFailure } from "./cli.ts";
+import { snapshotEndpoint } from "./cli-snapshot.ts";
 import { codexRpc } from "./codex-rpc.ts";
 import { projectIdentity } from "./project-tabs.ts";
 
@@ -386,5 +387,12 @@ export function taskboardCliLaunch(native: string, entry: string): string[] {
   const node = process.platform === "win32" ? "node.exe" : "node";
   const developerNode = [process.env.npm_node_execpath, ...pathEntries().map(root => join(root, node))]
     .find((path): path is string => Boolean(path && isAbsolute(path) && isFile(path)));
-  return developerNode ? [developerNode, "--disable-warning=ExperimentalWarning", entry] : [];
+  if (!developerNode) return [];
+  const launch = [developerNode, "--disable-warning=ExperimentalWarning"];
+  if (snapshotEndpoint) {
+    const preload = new URL("./cli-preflight.ts", import.meta.url);
+    preload.searchParams.set("snapshot", snapshotEndpoint);
+    launch.push("--import", preload.href);
+  }
+  return [...launch, entry];
 }

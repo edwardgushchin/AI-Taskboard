@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { lstatSync, readFileSync, readdirSync } from "node:fs";
 import { lstat, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
+import { once } from "node:events";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { deflateRawSync, inflateRawSync } from "node:zlib";
@@ -10,6 +12,7 @@ const directories = ["", "src", "src/cli", "src/desktop", "src/desktop/locales"]
 const files = new Map<string, { bytes: Buffer; stamp: string }>();
 let pending: Promise<void> | undefined;
 let previous = Promise.resolve();
+export let snapshotEndpoint: string | undefined;
 
 function stamp(stat: import("node:fs").BigIntStats) {
   return [stat.dev, stat.ino, stat.size, stat.ctimeNs, stat.mtimeNs].join(":");
@@ -17,7 +20,7 @@ function stamp(stat: import("node:fs").BigIntStats) {
 
 // Only bootstrap calls this, inside the private copy and before importing main.
 // CLI imports desktop modules and locale catalogs as well as src/cli.
-export function captureCliSnapshot() {
+export async function captureCliSnapshot() {
   if (files.size) throw new Error("CLI snapshot already captured");
   const paths = [join(root, "package.json")];
   for (const dir of directories.slice(2)) {
@@ -31,6 +34,33 @@ export function captureCliSnapshot() {
     const bytes = deflateRawSync(readFileSync(path), { level: 1 });
     files.set(path, { bytes, stamp: stamp(stat) });
   }
+
+  // Only the owner can repair the snapshot. Other processes may have read-only
+  // access. A connection requests one check, with no command or path input.
+  const endpoint = process.platform === "win32"
+    ? "\\\\.\\pipe\\ai-taskboard-" + randomUUID()
+    : join(root, "cli.sock");
+  const server = createServer(socket => {
+    socket.on("error", () => socket.destroy());
+    socket.setTimeout(30_000, () => socket.destroy());
+    void ensureCliSnapshot()!.then(
+      () => socket.end("OK"),
+      error => socket.end(snapshotFailure(error)),
+    );
+  });
+  server.listen(endpoint);
+  await once(server, "listening");
+  server.unref();
+  snapshotEndpoint = endpoint;
+  return () => {
+    server.close();
+    files.clear();
+  };
+}
+
+export function snapshotFailure(error: unknown) {
+  const reason = error instanceof Error ? error.message : String(error);
+  return "Cannot verify the running CLI version. " + reason;
 }
 
 async function verify() {
