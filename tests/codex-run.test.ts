@@ -25,7 +25,7 @@ import { startCodexRun, writeProbeTimeoutCode } from "../src/desktop/codex-run.t
 import { checkExecutorSpace, createExecutorTemp, executorSpaceError, executorTempRoots, inspectExecutorTemps, recoverExecutorTemps, recoverExecutorTempsOnStartup } from "../src/desktop/executor-temp.ts";
 import { confirmExecutorTurn, confirmResumedExecutorTurn, lastTurnUnconfirmed } from "../src/desktop/codex-queued-turn.ts";
 import { readDraftDiscussion, readExecutorRecovery, readLegacyDraftDiscussion } from "../src/desktop/codex-chat.ts";
-import { executorFullAccess, setCodexExecutable } from "../src/desktop/codex.ts";
+import { executorFullAccess, setCodexExecutable, taskboardCliLaunch } from "../src/desktop/codex.ts";
 import {
   beginTurnRecovery, prepareQueuedTurn, recordTurnRecoveryFailure, registerRuntime, runtimeEntries,
   runtimeTransaction, settleCrashedExecutorTurn, turnRecoveryDue, turnRecoveryExhausted, waitingForWriter,
@@ -39,6 +39,12 @@ import { readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-
 import { readProjectWorklog } from "../src/cli/worklog-migration.ts";
 import type { RunActivity, Task } from "../src/cli/model.ts";
 import type { TokenUsageReport } from "../src/cli/token-usage.ts";
+
+test("executor prefers the installed CLI and rejects missing source entries", () => {
+  const missing = join(process.execPath, "missing main.ts");
+  assert.deepEqual(taskboardCliLaunch(process.execPath, missing), [process.execPath]);
+  assert.deepEqual(taskboardCliLaunch(missing, missing), []);
+});
 
 test("executor temporary space reports the destination volume and only warns above available bytes", async () => {
   const path = join(realpathSync(tmpdir()), "future-output", "result.txt");
@@ -1602,7 +1608,8 @@ test("Codex quota rejection keeps the server error when the quota listener abort
 
 async function codexLaunchFixture(t: TestContext) {
   const folder = realpathSync(mkdtempSync(join(tmpdir(), "ai-taskboard-codex-run-")));
-  t.after(() => rm(folder, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  // On Windows the last CLI process can still hold its working directory during teardown.
+  t.after(() => rm(folder, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
   const worktree = join(folder, ".worktrees", "T-0001");
   mkdirSync(join(folder, ".worktrees"), { recursive: true });
   const git = (...args: string[]) => execFileSync("git", args, { cwd: folder, encoding: "utf8", windowsHide: true }).trim();
@@ -3052,6 +3059,13 @@ test("the Codex launch applies settings, and monitors the turn", async t => {
   assert.match(resumedCalls[5].params.input[0].text, /После возврата проверь другие затронутые сценарии того же критерия/);
   assert.match(resumedCalls[5].params.input[0].text, /mcp__ai_taskboard__worklog_record.*подключён к текущему ходу.*из истории относятся к прошлым ходам/);
   assert.equal(resumedCalls[5].params.additionalContext.ai_taskboard_worklog.kind, "application");
+  for (const request of [turn, resumedCalls[5]]) {
+    const context = request.params.additionalContext.ai_taskboard_cli;
+    assert.equal(context.kind, "application");
+    const launch = JSON.parse(context.value.split("\n").at(-1));
+    assert.ok(launch.length);
+    assert.ok(started.params.developerInstructions.includes(JSON.stringify(launch)));
+  }
 
   const skippedLog = await startCodexRun(client("legacy-worklog"), folder, worktree, { ...task, codexThreadId: thread });
   assert.equal(await skippedLog.completion, undefined);

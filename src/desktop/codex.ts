@@ -383,6 +383,7 @@ export async function codexStatus(dataDirectory: string): Promise<CodexStatus> {
 
 export function taskboardCliLaunch(native: string, entry: string): string[] {
   if (isFile(native)) return [native];
+  if (!isFile(entry)) return [];
   const node = process.platform === "win32" ? "node.exe" : "node";
   const developerNode = [process.env.npm_node_execpath, ...pathEntries().map(root => join(root, node))]
     .find((path): path is string => Boolean(path && isAbsolute(path) && isFile(path)));
