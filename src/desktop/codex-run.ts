@@ -276,6 +276,10 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   }
   const boardData = realpathSync(join(project, ".tasks"));
   const paths = [...new Set([runDirectory, boardData, ...(task.git ? gitAccessPaths(cwd, task.git.branch) : [])])];
+  const cliLaunch = taskboardCliLaunch(bundled, entry);
+  if (!cliLaunch.length) {
+    throw new TaskboardError("CLI_UNAVAILABLE", "Не удалось найти CLI AI Taskboard для исполнителя. Проверьте установку приложения или наличие Node.js и src/cli/main.ts.");
+  }
   const settings = await callCli<BoardSettings>(project, ["settings"], undefined, { retryBusy: false });
   if (!settings.ok) throw new TaskboardError(settings.error.code, settings.error.message, settings.error.details);
   const plan = task.expertTeam?.work;
@@ -290,7 +294,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   }
   const skills = specialization?.ok
     ? await leadSkillInstructions(project, task.id, specialization.data[0], plan, "agent") : [];
-  const developerInstructions = executorInstructions() + (specialization?.ok ? "\nAssigned expert package for this run:\n" + JSON.stringify(specialization.data) : "") +
+  const developerInstructions = executorInstructions(cliLaunch) + (specialization?.ok ? "\nAssigned expert package for this run:\n" + JSON.stringify(specialization.data) : "") +
     (skills.length ? "\n" + skills.join("\n\n") : "") +
     (plan ? "\n" + leadInstructions + "\nAssigned work plan: " + JSON.stringify(plan) : "") +
     (hasSkillCommand ? "\nFor a command in skillChecks, call expert_run_skill_command with its exact text and the current revision. For a stage, bind the specialist first and have that agent call the tool with the stage key. This route produces a verifiable board tool event even when a provider shell wrapper does not expose a command execution event. If verification rejects the proof, retry only the assigned check and verify again before submitting." : "") +
@@ -882,6 +886,11 @@ export async function startCodexRun(client: Client, project: string, cwd: string
       input: [{ type: "text", text: prompt, text_elements: [] }],
       ...(clientId ? { clientUserMessageId: clientId } : {}),
       additionalContext: {
+        ai_taskboard_cli: {
+          kind: "application",
+          value: "Use only this AI Taskboard CLI launch array for this turn. Ignore older paths in history and never search Temp.\n" +
+            JSON.stringify(cliLaunch),
+        },
         ai_taskboard_worklog: { value: worklogReminder, kind: "application" },
         ...(projectRules ? { ai_taskboard_project_rules: { value: projectRules, kind: "application" } } : {}),
       },
