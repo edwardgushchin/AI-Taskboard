@@ -89,6 +89,7 @@ function fixture(options: {
     reviewModeConfirmation, reviewModeQuestion,
     CodexQuotaExceeded, CodexRpcRejection, dailyBudgetInterruption, DesktopRestartInterruption, ProjectClosed, serialize, isDeepStrictEqual,
     taskQuotaProvider: () => "Codex",
+    codexApiMode: true,
     quotaWait: undefined,
     quotaPlanStatus: { Codex: undefined, Kimi: undefined },
     quotaPlanPaused: () => false,

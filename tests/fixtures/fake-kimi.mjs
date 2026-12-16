@@ -21,6 +21,13 @@ let nextId = 1;
 
 const send = message => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n");
 
+function readMcpServers(params) {
+  return (params.mcpServers ?? []).map(server => ({
+    ...server,
+    headers: Object.fromEntries(server.headers.map(({ name, value }) => [name, value])),
+  }));
+}
+
 async function probeBoardTools(server) {
   if (!server?.url) return;
   try {
@@ -112,10 +119,7 @@ const handlers = {
       baseUrl: process.env.KIMI_MODEL_BASE_URL,
       hasKey: Boolean(process.env.KIMI_MODEL_API_KEY),
     };
-    received.mcpServers = (params.mcpServers ?? []).map(server => ({
-      ...server,
-      headers: Object.fromEntries(server.headers.map(({ name, value }) => [name, value])),
-    }));
+    received.mcpServers = readMcpServers(params);
     if (scenario !== "missing-mcp") await probeBoardTools(received.mcpServers[0]);
     return { sessionId: SESSION_ID, configOptions: catalogOptions(), modes: [{ modeId: "auto", name: "Auto" }, { modeId: "yolo", name: "YOLO" }] };
   },
@@ -158,7 +162,8 @@ const handlers = {
   "session/close": () => ({}),
   "session/delete": () => ({}),
   "session/load": params => {
-    received.sessionLoads.push(params.sessionId);
+    received.sessionLoads.push({ sessionId: params.sessionId, cwd: params.cwd });
+    received.mcpServers = readMcpServers(params);
     return {};
   },
   "session/resume": () => ({}),

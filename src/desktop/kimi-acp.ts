@@ -251,10 +251,13 @@ export async function acpNewSession(rpc: AcpRpc, cwd: string,
   return result;
 }
 
-export async function acpLoadSession(rpc: AcpRpc, sessionId: string,
+export async function acpLoadSession(rpc: AcpRpc, sessionId: string, cwd: string,
   mcpServers: Record<string, AcpMcpServerConfig> = {}): Promise<void> {
-  await rpc.request("session/load", { sessionId,
-    mcpServers: acpServers(mcpServers) });
+  await rpc.request("session/load", {
+    sessionId,
+    cwd,
+    mcpServers: acpServers(mcpServers),
+  });
 }
 
 export async function acpResumeSession(rpc: AcpRpc, sessionId: string): Promise<void> {
