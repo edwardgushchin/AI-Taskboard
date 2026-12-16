@@ -170,7 +170,8 @@ test("kimi detection uses the selected executable and reports status", async t =
 
 function board(t: TestContext) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "taskboard-kimi-run-")));
-  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5 }));
+  // On Windows a finishing team-mail CLI process can briefly hold the board directory.
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: process.platform === "win32" ? 12 : 5 }));
   initializeBoard({ root, directory: join(root, ".tasks"), repository: null }, () => {});
   const work = join(root, "work");
   mkdirSync(work);
@@ -342,6 +343,7 @@ describe("isolated Kimi sessions", { concurrency: 3 }, () => {
     assert.match(String(await review(saved[0])), /Готово/);
     const resumed = JSON.parse(await readFile(dump, "utf8"));
     assert.deepEqual(resumed.sessionLoads, [{ sessionId: saved[0], cwd: root }]);
+    assert.ok(resumed.toolNames.includes("worklog_record"));
   });
 
   test("kimi API run uses temporary model credentials without OAuth", async t => {
@@ -364,6 +366,26 @@ describe("isolated Kimi sessions", { concurrency: 3 }, () => {
       providerType: "kimi",
       baseUrl: "https://api.moonshot.ai/v1",
       hasKey: true,
+    });
+  });
+
+  test("Kimi stops before linking or prompting when the session skips board discovery", async t => {
+    const { root, work } = board(t);
+    const client = kimiClient({ FAKE_KIMI_SCENARIO: "missing-mcp" });
+    await assert.rejects(startKimiRun(client, root, work, launchTask(work), undefined, undefined,
+      async () => assert.fail("Unexpected session link")), {
+      code: "KIMI_MCP_UNAVAILABLE",
+      message: /ai_taskboard.*retry/,
+    });
+  });
+
+  test("Kimi stops when it lists the catalog but drops task_record_result", async t => {
+    const { root, work } = board(t);
+    const client = kimiClient({ FAKE_KIMI_SCENARIO: "missing-submit" });
+    await assert.rejects(startKimiRun(client, root, work, launchTask(work), undefined, undefined,
+      async () => assert.fail("Unexpected session link")), {
+      code: "KIMI_MCP_UNAVAILABLE",
+      message: /connected \d+ of \d+ ai_taskboard tools.*retry/,
     });
   });
 

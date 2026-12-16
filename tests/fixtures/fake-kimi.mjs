@@ -21,6 +21,13 @@ let nextId = 1;
 
 const send = message => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n");
 
+function readMcpServers(params) {
+  return (params.mcpServers ?? []).map(server => ({
+    ...server,
+    headers: Object.fromEntries(server.headers.map(({ name, value }) => [name, value])),
+  }));
+}
+
 async function probeBoardTools(server) {
   if (!server?.url) return;
   try {
@@ -105,15 +112,15 @@ const handlers = {
     }
     return {};
   },
-  "session/new": params => {
+  "session/new": async params => {
     received.api = {
       model: process.env.KIMI_MODEL_NAME,
       providerType: process.env.KIMI_MODEL_PROVIDER_TYPE,
       baseUrl: process.env.KIMI_MODEL_BASE_URL,
       hasKey: Boolean(process.env.KIMI_MODEL_API_KEY),
     };
-    received.mcpServers = params.mcpServers ?? [];
-    void probeBoardTools(received.mcpServers[0]);
+    received.mcpServers = readMcpServers(params);
+    if (scenario !== "missing-mcp") await probeBoardTools(received.mcpServers[0]);
     return { sessionId: SESSION_ID, configOptions: catalogOptions(), modes: [{ modeId: "auto", name: "Auto" }, { modeId: "yolo", name: "YOLO" }] };
   },
   "session/set_mode": () => ({}),
@@ -132,6 +139,18 @@ const handlers = {
   },
   "session/prompt": (params, id) => {
     received.prompt = params.prompt?.map(block => block.text).join("\n");
+    if (received.prompt === "/mcp") {
+      const tools = received.toolNames.filter(name => scenario !== "missing-submit" || name !== "task_record_result");
+      const text = `MCP servers (2):\n- other (http): connected, 1 tools\n- ai_taskboard (http): connected, ${tools.length} tools`;
+      send({
+        method: "session/update",
+        params: {
+          sessionId: params.sessionId,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
+        },
+      });
+      return { stopReason: "end_turn" };
+    }
     pendingPrompts.push(id);
     void finishPrompt(id, params);
     return undefined;
@@ -144,7 +163,7 @@ const handlers = {
   "session/delete": () => ({}),
   "session/load": params => {
     received.sessionLoads.push({ sessionId: params.sessionId, cwd: params.cwd });
-    received.mcpServers = params.mcpServers ?? [];
+    received.mcpServers = readMcpServers(params);
     return {};
   },
   "session/resume": () => ({}),
@@ -168,9 +187,10 @@ process.stdin.on("data", chunk => {
       send({ id: message.id, error: { code: -32601, message: "Method not found." } });
       continue;
     }
-    const result = handled(message.params ?? {}, message.id);
-    if (result?.error) send({ id: message.id, error: result.error });
-    else if (result !== undefined) send({ id: message.id, result });
+    Promise.resolve(handled(message.params ?? {}, message.id)).then(result => {
+      if (result?.error) send({ id: message.id, error: result.error });
+      else if (result !== undefined) send({ id: message.id, result });
+    });
   }
 });
 process.stdin.on("end", () => process.exit(0));

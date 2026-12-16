@@ -225,6 +225,14 @@ export interface AcpMcpServerConfig {
   headers?: Record<string, string>;
 }
 
+function acpServers(servers: Record<string, AcpMcpServerConfig>) {
+  return Object.entries(servers).map(([name, { headers, ...config }]) => ({
+    name,
+    ...config,
+    ...(headers && { headers: Object.entries(headers).map(([name, value]) => ({ name, value })) }),
+  }));
+}
+
 export interface AcpNewSessionResult {
   sessionId: string;
   configOptions?: { id: string; currentValue?: unknown; options?: { value: unknown; name?: unknown }[] }[];
@@ -235,7 +243,7 @@ export async function acpNewSession(rpc: AcpRpc, cwd: string,
   mcpServers: Record<string, AcpMcpServerConfig> = {}): Promise<AcpNewSessionResult> {
   const result = await rpc.request<AcpNewSessionResult>("session/new", {
     cwd,
-    mcpServers: Object.entries(mcpServers).map(([name, config]) => ({ name, ...config })),
+    mcpServers: acpServers(mcpServers),
   });
   if (!result || typeof result.sessionId !== "string" || !result.sessionId) {
     throw new KimiRpcRejection("Kimi did not return a session ID for session/new.");
@@ -245,8 +253,11 @@ export async function acpNewSession(rpc: AcpRpc, cwd: string,
 
 export async function acpLoadSession(rpc: AcpRpc, sessionId: string, cwd: string,
   mcpServers: Record<string, AcpMcpServerConfig> = {}): Promise<void> {
-  await rpc.request("session/load", { sessionId, cwd,
-    mcpServers: Object.entries(mcpServers).map(([name, config]) => ({ name, ...config })) });
+  await rpc.request("session/load", {
+    sessionId,
+    cwd,
+    mcpServers: acpServers(mcpServers),
+  });
 }
 
 export async function acpResumeSession(rpc: AcpRpc, sessionId: string): Promise<void> {
@@ -271,9 +282,10 @@ export async function acpSetConfigOption(rpc: AcpRpc, sessionId: string, configI
 
 export type AcpStopReason = "end_turn" | "max_tokens" | "refusal" | "cancelled" | string;
 
-export async function acpPrompt(rpc: AcpRpc, sessionId: string, text: string | AcpContentBlock[]): Promise<{ stopReason?: AcpStopReason }> {
+export async function acpPrompt(rpc: AcpRpc, sessionId: string, text: string | AcpContentBlock[],
+  timeoutMs = 0): Promise<{ stopReason?: AcpStopReason }> {
   const contentBlocks = typeof text === "string" ? [{ type: "text" as const, text }] : text;
-  return await rpc.request<{ stopReason?: AcpStopReason }>("session/prompt", { sessionId, prompt: contentBlocks }, 0);
+  return await rpc.request<{ stopReason?: AcpStopReason }>("session/prompt", { sessionId, prompt: contentBlocks }, timeoutMs);
 }
 
 export async function acpCancel(rpc: AcpRpc, sessionId: string): Promise<void> {

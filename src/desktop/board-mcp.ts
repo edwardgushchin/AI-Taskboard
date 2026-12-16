@@ -40,6 +40,7 @@ export async function openBoardMcp(
   const token = randomBytes(32).toString("hex");
   const tokenVariable = name.toUpperCase() + "_MCP_TOKEN";
   const activeCalls = new Map<string | number, { lifetime: AbortController; settled: Promise<void> }>();
+  let listed: Set<string> | undefined;
   let closing: Promise<void> | undefined;
   const server = createServer((request, response) => {
     const end = (status: number) => { response.writeHead(status).end(); };
@@ -69,6 +70,7 @@ export async function openBoardMcp(
         result = { protocolVersion: ["2025-03-26", "2025-06-18", "2025-11-25"].includes(version) ? version : "2025-11-25",
           capabilities: { tools: {} }, serverInfo: { name, version: "0.1.0" } };
       } else if (message.method === "tools/list") {
+        listed = new Set(tools.map(tool => tool.name));
         result = { tools };
       } else if (message.method === "tools/call" && tools.some(tool => tool.name === message.params?.name)) {
         if (response.destroyed || closing) return;
@@ -112,6 +114,7 @@ export async function openBoardMcp(
   return {
     config: `mcp_servers.${name}={url="${url}",bearer_token_env_var="${tokenVariable}",required=true,tool_timeout_sec=${toolTimeoutSeconds},tools={${policies}}}`,
     url,
+    listedTools: () => listed,
     env: { [tokenVariable]: token },
     close() {
       if (closing) return closing;

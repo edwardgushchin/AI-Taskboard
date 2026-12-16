@@ -213,6 +213,7 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
     activity.set(item.id, item);
     onActivity?.(item, true);
   };
+  let mcpStatus: string | undefined;
   let replyText = "";
   let replySequence = 0;
   let turnFailure: KimiRunFailure | undefined;
@@ -228,6 +229,10 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
     if (update.sessionUpdate === "agent_message_chunk") {
       const chunk = (update.content as { text?: string } | undefined)?.text;
       if (!chunk) return;
+      if (mcpStatus !== undefined) {
+        mcpStatus = bounded(mcpStatus + chunk);
+        return;
+      }
       replyText = bounded(replyText + chunk);
       emit({ id: "kimi:reply:" + replySequence, type: "agentMessage", title: "", text: replyText, status: "inProgress", phase: "final_answer" });
     } else if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
@@ -284,6 +289,29 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
     });
     sessionId = session.sessionId;
     if (!kimiSessionPattern.test(sessionId)) throw new Error("Kimi returned an unexpected session ID.");
+    signal?.throwIfAborted();
+    const listed = mcp.listedTools();
+    if (!listed) {
+      throw new TaskboardError("KIMI_MCP_UNAVAILABLE",
+        "Kimi did not load ai_taskboard tools (tools/list). Check the local MCP connection and retry.");
+    }
+    const required = [executorResultTool.name, worklogTool.name, "expert_stage", "expert_verify_skills"];
+    if (hasSkillCommand) required.push(skillCommandTool.name);
+    const missing = required.filter(name => !listed.has(name));
+    if (missing.length) {
+      throw new TaskboardError("KIMI_MCP_UNAVAILABLE",
+        "Missing ai_taskboard tools: " + missing.join(", ") + ". Restore the tools and retry.");
+    }
+    // Kimi reports a per-server count, not the names it kept after discovery.
+    mcpStatus = "";
+    const status = await acpPrompt(rpc, sessionId, "/mcp", 10_000).catch(() => undefined);
+    signal?.throwIfAborted();
+    const count = /^- ai_taskboard \(http\): connected, (\d+) tools?\s*$/m.exec(mcpStatus)?.[1];
+    mcpStatus = undefined;
+    if (status?.stopReason !== "end_turn" || count !== String(listed.size)) {
+      throw new TaskboardError("KIMI_MCP_UNAVAILABLE",
+        `Kimi connected ${count ?? "an unknown number"} of ${listed.size} ai_taskboard tools. Check /mcp and retry.`);
+    }
     stages.bind(undefined, sessionId);
     await acpSetMode(rpc, sessionId, "auto").catch(() => {});
     if (model && client.authMode !== "api") await acpSetModel(rpc, sessionId, model);
