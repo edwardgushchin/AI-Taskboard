@@ -583,7 +583,7 @@ function frame(state: ProjectTab) {
   const now = Date.now();
   function queuePause(provider: QuotaProvider): QuotaWait | undefined {
     if (provider === "Codex") {
-      if (quotaWait) {
+      if (quotaWait && (quotaWait.resetsAt === undefined || quotaWait.resetsAt > now)) {
         return quotaWait;
       }
       if (commonBudget?.reason === "exhausted") {

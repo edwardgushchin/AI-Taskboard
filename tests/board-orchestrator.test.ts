@@ -76,7 +76,7 @@ import type { UsageWriter } from "../src/desktop/codex-token-usage.ts";
 import type { ManagerAccess } from "../src/desktop/codex.ts";
 import { rememberTaskCodexThread } from "../src/desktop/codex-task-archive.ts";
 import { registerReviewSkillAttempt } from "../src/desktop/skill-evidence.ts";
-import { confirmedQuota, type ProviderLimits } from "../src/desktop/provider-limits.ts";
+import { confirmedQuota, type ProviderLimits, type QuotaWait } from "../src/desktop/provider-limits.ts";
 import { quotaViewPaused, quotaViewState, type QuotaPlanView } from "../src/desktop/codex-quota-plan.ts";
 import { migrateBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-agents.ts";
 
@@ -260,7 +260,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
     confirm: async () => supportsUpdates,
     prepare: async () => ({ start: async () => {}, cancel: async () => {} }),
   });
-  let quotaPaused = false;
+  let quotaWait: QuotaWait | undefined;
   const providerLimits: ProviderLimits[] = [];
   const quotaPlanStatus: { Codex?: QuotaPlanView } = {};
   const quotaPlanSettings = (provider: string) => ({
@@ -288,7 +288,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
     readLastTaskTurn: async () => goalRecoveryTurn,
     dependsOn, hasUntrackedTurnEffects, ownerDialogueUnblocks, ownerUnblockSteps, readOnlyUnblockTool,
     allowsSavedEdit, ownerManagerEdit, remainingBoardTagEdits, savedEditTool,
-    get quotaWait() { return quotaPaused ? {} : undefined; }, quotaPlanView: undefined,
+    get quotaWait() { return quotaWait; }, quotaPlanView: undefined,
     quotaPlanPaused: (now: number, provider: string) =>
       providerLimits.length ? admission.quotaPlanPaused(now, provider) : planWaiting,
     quotaPlanFailure: () => cliFailure("BOARD_CODEX_BUDGET", "Waiting"),
@@ -621,17 +621,21 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
       budgetExhausted = value;
     },
     budgetRefusals: () => budgetRefusals,
-    setQuotaPaused: (paused: boolean) => { quotaPaused = paused; },
+    setQuotaPaused: (paused: boolean) => {
+      quotaWait = paused ? {} : undefined;
+    },
     setProviderLimits: (limits: ProviderLimits[], daily: QuotaPlanView) => {
       quotaPlanStatus.Codex = daily;
       admission ??= createAdmission();
       providerLimits.splice(0, providerLimits.length, ...limits);
       const codex = confirmedQuota(limits.find(limit => limit.provider === "Codex"), clock ?? Date.now());
-      quotaPaused = Boolean(codex && codex !== "available");
+      if (codex !== undefined) {
+        quotaWait = codex === "available" ? undefined : codex;
+      }
     },
     setQuotaProvider: (provider: "Codex" | "Kimi") => { quotaProvider = provider; },
     interruptForQuota: () => {
-      quotaPaused = true;
+      quotaWait = {};
       for (const controller of operations) controller.abort(quotaInterruption);
     },
     cancelOperations: () => {
@@ -2771,7 +2775,7 @@ test("Codex quota does not pause an assigned Kimi reviewer", { timeout: 120_000 
 test("a Codex reviewer resumes once when its quota recovers while Kimi remains exhausted", { timeout: 120_000 }, async t => {
   const f = fixture(t);
   const task = await submitForAutoReview(f, "reviewer", false);
-  const now = Date.now();
+  let now = Date.now();
   f.setClock(now);
   const daily = (remaining: number): QuotaPlanView => ({
     enabled: true, allowance: 6, remaining, observedAt: now, nextAt: now + 60_000,
@@ -2807,8 +2811,19 @@ test("a Codex reviewer resumes once when its quota recovers while Kimi remains e
     await watch.done();
     assert.equal(calls, 0);
     assert.deepEqual(f.waitingReviews(), [task.id]);
-    assert.ok(f.pauses()[task.id]);
+    assert.equal(f.pauses()[task.id].resetsAt, now + (weekly === 0 ? 120_000 : 60_000));
   }
+
+  now += 120_000;
+  f.setClock(now);
+  const unavailable = limits(7);
+  unavailable[0] = { provider: "Codex", state: "error", windows: [] };
+  f.setProviderLimits(unavailable, daily(2));
+  watch.tick();
+  await watch.done();
+  assert.equal(calls, 0);
+  assert.equal(f.pauses()[task.id].label, "limits.pacing.waiting");
+  assert.equal(f.pauses()[task.id].resetsAt, undefined);
 
   f.agentSlots.configure({ executor: 1, manager: 1, reviewer: 1 });
   const release = f.agentSlots.acquire(f.project, "reviewer", { reviewer: 1 }, "review:other")!;
@@ -4196,6 +4211,18 @@ test("a saved report retries once in a fresh skill attempt after SKILL_USE_REQUI
   await watch.done();
   assert.equal(providerCalls, 1);
   assert.equal(readReviewReports(f.folder, f.project).get(task.id)?.pendingDecision, undefined);
+
+  f.agentSlots.configure({ executor: 1, manager: 1, reviewer: 1 });
+  const release = f.agentSlots.acquire(f.project, "reviewer", { reviewer: 1 }, "review:other")!;
+  try {
+    watch.tick();
+    await watch.done();
+    assert.equal(providerCalls, 1);
+    assert.deepEqual(f.waitingReviews(), [task.id]);
+    assert.equal(f.pauses()[task.id], undefined);
+  } finally {
+    release();
+  }
 
   watch.tick();
   await watch.done();

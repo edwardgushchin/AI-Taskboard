@@ -1218,7 +1218,7 @@ function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
         target.hidden = false;
         return;
       }
-    } else if (routingRetry) {
+    } else if (routingRetry && (!waitsForReview || routingRetry.exhausted)) {
       if (routingRetry.exhausted && !compactQueue) {
         const previous = target.querySelector("button");
         const label = budgetPaused || queuePause ? pauseLabel : routingRetry.reason;
