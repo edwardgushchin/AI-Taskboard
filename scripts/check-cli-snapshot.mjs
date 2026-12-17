@@ -169,6 +169,16 @@ Object.assign(globalThis.fixture, { callCli, subscriptions, boardWatchProcess, u
   const [command, ...prefix] = taskboardCliLaunch(bundled, entry);
   assert.ok(command && prefix.includes(entry));
   assert.ok(prefix.includes("--import") && prefix.indexOf("--import") < prefix.indexOf(entry));
+  const preflight = fileURLToPath(new URL("./cli-preflight.ts", url));
+  const savedPreflight = readFileSync(preflight);
+  assert.ok(savedPreflight.length > 0);
+  function damagePreflight(damage) {
+    if (damage === "deleted") {
+      unlinkSync(preflight);
+    } else {
+      writeFileSync(preflight, "");
+    }
+  }
   async function executorShow(board, id, expectedExit = 0) {
     const args = [...prefix, "--project", board, "--json", "show", id, "--compact"];
     try {
@@ -196,6 +206,7 @@ Object.assign(globalThis.fixture, { callCli, subscriptions, boardWatchProcess, u
     });
   });
   const original = readFileSync(file);
+  const damageCases = ["deleted", "empty"];
   async function removeBeforeLaunch() {
     // Inject damage before the next launch, outside an in-flight import.
     await until(() => launched === closed, "previous CLI children to close");
@@ -220,10 +231,14 @@ Object.assign(globalThis.fixture, { callCli, subscriptions, boardWatchProcess, u
     }
     for (const [index, board] of boards.entries()) {
       await removeBeforeLaunch();
+      const damage = damageCases[cycle - 1];
+      damagePreflight(damage);
       const reply = await executorShow(board, cards[index]);
       assert.ok(reply.ok, JSON.stringify(reply));
       assert.equal(reply.data.id, cards[index]);
       assert.deepEqual(readFileSync(file), original);
+      assert.deepEqual(readFileSync(preflight), savedPreflight);
+      console.log("executor restored both files", board, damage);
     }
     await removeBeforeLaunch();
     boardWatchProcess.child.send({ action: "fixture-disconnect" });
@@ -274,6 +289,16 @@ Object.assign(globalThis.fixture, { callCli, subscriptions, boardWatchProcess, u
     assert.equal(reply.error.code, "CLI_UNAVAILABLE");
     assert.match(reply.error.message, /legacy-draft-discussion\.ts/);
     console.log("executor refused", board, reply.error.message);
+  }
+  for (const damage of damageCases) {
+    damagePreflight(damage);
+    for (const board of boards) {
+      const reply = await executorShow(board, "T-0001", 1);
+      assert.equal(reply.ok, false);
+      assert.equal(reply.error.code, "CLI_UNAVAILABLE");
+      assert.match(reply.error.message, /legacy-draft-discussion\.ts/);
+      console.log("executor refused", board, damage, reply.error.message);
+    }
   }
   await until(() => launched === closed, "CLI processes after refusal", 60_000);
   const beforeRefusal = launched;

@@ -1,8 +1,7 @@
-import { connect } from "node:net";
-
-// Keep this preload independent of all CLI modules. Node runs it before
-// resolving the entry point, even when the launch array was issued hours ago.
+// The executor also runs this function as a standalone JavaScript module.
+// Keep its dependencies local and limited to Node built-ins.
 export async function checkRunningSnapshot(endpoint: string) {
+  const { connect } = await import("node:net");
   const socket = connect(endpoint);
   socket.setTimeout(30_000, () => socket.destroy(new Error("CLI snapshot check timed out.")));
   let reply = "";
@@ -22,8 +21,7 @@ export async function checkRunningSnapshot(endpoint: string) {
   }
 }
 
-const endpoint = new URL(import.meta.url).searchParams.get("snapshot");
-if (endpoint) {
+async function preflight(endpoint: string) {
   try {
     await checkRunningSnapshot(endpoint);
   } catch (cause) {
@@ -32,4 +30,15 @@ if (endpoint) {
     console.log(JSON.stringify({ ok: false, error }));
     process.exit(1);
   }
+}
+
+export function executorPreload(endpoint: string) {
+  // Use the functions already loaded by Electron. Never reopen the file
+  // being checked to construct or execute a previously issued command.
+  const source = [
+    checkRunningSnapshot.toString(),
+    preflight.toString(),
+    "await preflight(" + JSON.stringify(endpoint) + ");",
+  ].join("\n");
+  return "data:text/javascript;base64," + Buffer.from(source).toString("base64");
 }
