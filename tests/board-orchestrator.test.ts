@@ -75,6 +75,9 @@ import { boardIsVisible, OwnerNotifications, windowsOwnerToast } from "../src/de
 import type { UsageWriter } from "../src/desktop/codex-token-usage.ts";
 import type { ManagerAccess } from "../src/desktop/codex.ts";
 import { rememberTaskCodexThread } from "../src/desktop/codex-task-archive.ts";
+import { registerReviewSkillAttempt } from "../src/desktop/skill-evidence.ts";
+import { confirmedQuota, type ProviderLimits, type QuotaWait } from "../src/desktop/provider-limits.ts";
+import { quotaViewPaused, quotaViewState, type QuotaPlanView } from "../src/desktop/codex-quota-plan.ts";
 import { migrateBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-agents.ts";
 
 process.env.GIT_CEILING_DIRECTORIES = realpathSync(tmpdir());
@@ -100,6 +103,8 @@ const dispatcherRecovery = { onBoard, runtimeLocation, queueMissingExecutorConti
   readAutoBoardVersion: async () => undefined,
   availableRoleModel, roleModelChain, taskAgentSettings, taskQuotaProvider: () => "Codex",
   notifyRunChange: () => {}, t: (key: string, parameters = {}) => localization.text(key, parameters, "en") };
+const quotaAdmission = stripTypeScriptTypes(main.statements.map(node => node.getText(main)).filter(text =>
+  text.startsWith("function quotaPlanPaused(") || text.startsWith("function taskQuotaProvider(")).join("\n"));
 const handlerDependencies = [
   "const boardBusyReviewDelay =",
   "const managerNoticeKey =", "const managerRecoveryDelays =", "function nextQueuedDialogue(",
@@ -241,7 +246,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
   const windowStates = new Map();
   const stateOf = () => ({ project, board: subscriptions.get(project)?.board ?? { project, settings: {} } });
   let reviewSubmission = async (context: any, _call: RunAction, _settings?: BoardAgentSettings | null,
-    _checkpoint?: Parameters<typeof reviewWithCodex>[13]): Promise<unknown> => ({
+    _checkpoint?: Parameters<typeof reviewWithCodex>[13], onAttempt?: Parameters<typeof reviewWithCodex>[14]): Promise<unknown> => ({
     summary: "Reviewed submission.", findings: [], needsHuman: false,
     evidence: context.criteria.map(() => "Independently verified by the reviewer fixture."),
   });
@@ -255,7 +260,18 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
     confirm: async () => supportsUpdates,
     prepare: async () => ({ start: async () => {}, cancel: async () => {} }),
   });
-  let quotaPaused = false;
+  let quotaWait: QuotaWait | undefined;
+  const providerLimits: ProviderLimits[] = [];
+  const quotaPlanStatus: { Codex?: QuotaPlanView } = {};
+  const quotaPlanSettings = (provider: string) => ({
+    enabled: providerLimits.length ? provider === "Codex" && Boolean(quotaPlanStatus.Codex) : planWaiting,
+  });
+  const createAdmission = () => runInNewContext(quotaAdmission + "\n({ quotaPlanPaused, taskQuotaProvider })", {
+    latestProviderLimits: providerLimits, confirmedQuota, codexApiMode: false,
+    quotaPlanSettings, quotaPlanStatus, quotaViewPaused,
+    app: { getPath: () => folder }, taskAgentSettings, roleModelChain: () => [], availableRoleModel,
+  });
+  let admission: ReturnType<typeof createAdmission>;
   let budgetExhausted = false;
   let budgetRefusals = 0;
   let goalRecoveryWork: { runId: string; goalId: string; threadId: string; turnId: string } | undefined;
@@ -272,12 +288,16 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
     readLastTaskTurn: async () => goalRecoveryTurn,
     dependsOn, hasUntrackedTurnEffects, ownerDialogueUnblocks, ownerUnblockSteps, readOnlyUnblockTool,
     allowsSavedEdit, ownerManagerEdit, remainingBoardTagEdits, savedEditTool,
-    get quotaWait() { return quotaPaused ? {} : undefined; }, quotaPlanView: undefined,
-    quotaPlanPaused: () => planWaiting,
+    get quotaWait() { return quotaWait; }, quotaPlanView: undefined,
+    quotaPlanPaused: (now: number, provider: string) =>
+      providerLimits.length ? admission.quotaPlanPaused(now, provider) : planWaiting,
     quotaPlanFailure: () => cliFailure("BOARD_CODEX_BUDGET", "Waiting"),
-    taskQuotaProvider: () => quotaProvider, quotaPlanStatus: {},
-    latestProviderLimits: [], confirmedQuota: () => "available", codexApiMode: false,
-    quotaViewState: () => planWaiting ? "waiting" : "available",
+    taskQuotaProvider: (...args: unknown[]) =>
+      providerLimits.length ? admission.taskQuotaProvider(...args) : quotaProvider,
+    quotaPlanStatus,
+    latestProviderLimits: providerLimits, confirmedQuota, codexApiMode: false,
+    quotaViewState: (plan: QuotaPlanView | undefined, now: number) =>
+      providerLimits.length ? quotaViewState(plan, now) : planWaiting ? "waiting" : "available",
     boardBudgetFailure: () => {
       if (budgetExhausted) {
         budgetRefusals++;
@@ -289,7 +309,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
     CodexProviderOverload, CodexQuotaExceeded, CodexRpcRejection, CodexResponseTimeout, codexOverload, isCodexTransportClosed,
     dailyBudgetInterruption, DesktopRestartInterruption, isCodexQuotaError, ProjectClosed, routingRetryDelayMs,
     usageWriter: (_project: string, write: UsageWriter) => write,
-    quotaInterruption, refreshQuota: async () => [], quotaPlanSettings: () => ({ enabled: planWaiting }),
+    quotaInterruption, refreshQuota: async () => [], quotaPlanSettings,
     currentActiveGoal: activeManagerGoal, currentManagerGoal: managerGoalState, managerGoalBinding,
     acknowledgeInterval, intervalDeadline, iterativeEnabled, ownerIterationDirective, iterationDirectiveAfterEdit,
     normalizeGoalRules, readIterativeGoal, saveIterativeGoal,
@@ -369,12 +389,12 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
       tools: { name: string }[], call: RunAction, _signal: AbortSignal,
       onUsage: (report: import("../src/cli/token-usage.ts").TokenUsageReport) => Promise<void>,
       _taskId: unknown, _activity: unknown, _plan: unknown, _target: unknown, _sequence: unknown,
-      checkpoint: Parameters<typeof reviewWithCodex>[13]) => {
+      checkpoint: Parameters<typeof reviewWithCodex>[13], onAttempt: Parameters<typeof reviewWithCodex>[14]) => {
       assert.equal(cwd, project);
       assert.deepEqual(Array.from(tools, tool => tool.name), ["task_review_diff", "task_review_artifact", "project_git", "project_path", "project_sha256"]);
       const task = JSON.parse(context);
       if (checkpoint && !checkpoint.id) saveReviewThread?.(() => checkpoint.save(dialogueId));
-      const report = await reviewSubmission(task, call, settings, checkpoint);
+      const report = await reviewSubmission(task, call, settings, checkpoint, onAttempt);
       const confirmation = task.candidateReview || (report as { verifyRisk?: boolean })?.verifyRisk;
       if (task.title === "pass" || task.title === "fail" || confirmation) {
         const id = randomUUID();
@@ -550,6 +570,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
   return {
     folder, project, threadId, dialogueId, binding, chatBinding, idleGoalActions, cliCalls, boardListeners, executorNotifications, managerNotifications,
     reviewing, agentSlots,
+    pauses: () => runtime.frame({ project, board: subscriptions.get(project)?.board, window: { webContents: {} } }).queuePauses,
     waitingReviews: () => runtime.frame({ project, board: subscriptions.get(project)?.board, window: { webContents: {} } }).waitingReviewTasks,
     onPrepareProvider: (prepare: () => Promise<void>) => {
       prepareProvider = prepare;
@@ -600,10 +621,21 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
       budgetExhausted = value;
     },
     budgetRefusals: () => budgetRefusals,
-    setQuotaPaused: (paused: boolean) => { quotaPaused = paused; },
+    setQuotaPaused: (paused: boolean) => {
+      quotaWait = paused ? {} : undefined;
+    },
+    setProviderLimits: (limits: ProviderLimits[], daily: QuotaPlanView) => {
+      quotaPlanStatus.Codex = daily;
+      admission ??= createAdmission();
+      providerLimits.splice(0, providerLimits.length, ...limits);
+      const codex = confirmedQuota(limits.find(limit => limit.provider === "Codex"), clock ?? Date.now());
+      if (codex !== undefined) {
+        quotaWait = codex === "available" ? undefined : codex;
+      }
+    },
     setQuotaProvider: (provider: "Codex" | "Kimi") => { quotaProvider = provider; },
     interruptForQuota: () => {
-      quotaPaused = true;
+      quotaWait = {};
       for (const controller of operations) controller.abort(quotaInterruption);
     },
     cancelOperations: () => {
@@ -1482,7 +1514,7 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
   assert.equal(turns.length, 7, "reading the saved receipt suppresses repeat delivery");
 });
 
-test("noChanges diff recovery requires independent evidence and accepts only once", { timeout: 240_000 }, async t => {
+async function noChangesReviewFixture(t: TestContext) {
   const f = fixture(t);
   const cli = async (args: string[], input?: unknown) => {
     const result = await f.cli(args, input);
@@ -1525,6 +1557,11 @@ test("noChanges diff recovery requires independent evidence and accepts only onc
     }
     assert.deepEqual(errors, []);
   };
+  return { f, cli, git, head, tick };
+}
+
+test("noChanges diff recovery requires independent evidence and accepts only once", { timeout: 240_000 }, async t => {
+  const { f, cli, git, head, tick } = await noChangesReviewFixture(t);
   for (const enough of [true, false]) {
     const draft = plannedDraft({ title: "Verify Windows", criteria: ["Windows checks passed"] });
     const { id } = await cli(["create"], {
@@ -2733,6 +2770,82 @@ test("Codex quota does not pause an assigned Kimi reviewer", { timeout: 120_000 
   assert.deepEqual(f.waitingReviews(), []);
   const { data: review } = await f.cli(["review", task.id, "--compact"]);
   assert.ok(review.reviewerApproval);
+});
+
+test("a Codex reviewer resumes once when its quota recovers while Kimi remains exhausted", { timeout: 120_000 }, async t => {
+  const f = fixture(t);
+  const task = await submitForAutoReview(f, "reviewer", false);
+  let now = Date.now();
+  f.setClock(now);
+  const daily = (remaining: number): QuotaPlanView => ({
+    enabled: true, allowance: 6, remaining, observedAt: now, nextAt: now + 60_000,
+    reason: remaining === 0 ? "exhausted" : undefined,
+  });
+  const limits = (weekly: number): ProviderLimits[] => [{
+    provider: "Codex", state: "ready", observedAt: now,
+    windows: [
+      { name: "Weekly", remaining: weekly, resetsAt: now + 120_000 },
+    ],
+  }, {
+    provider: "Kimi", state: "ready", observedAt: now,
+    windows: [{ name: "Five-hour", remaining: 0, resetsAt: now + 60_000 }],
+  }];
+  let calls = 0;
+  f.setReviewer(async () => {
+    calls++;
+    return { summary: "Reviewed by Codex", findings: [], needsHuman: false, evidence: ["Checked"] };
+  });
+  const watch = f.schedule((await f.cli(["list", "--compact"])).data,
+    async () => assert.fail("Unexpected manager review"));
+  const stale = limits(7);
+  stale[0].observedAt = now - 60_000;
+  f.setProviderLimits(stale, daily(2));
+  watch.tick();
+  await watch.done();
+  assert.equal(calls, 0);
+  assert.equal(f.pauses()[task.id].label, "limits.pacing.waiting");
+
+  for (const [remaining, weekly] of [[0, 7], [2, 0], [0, 0]]) {
+    f.setProviderLimits(limits(weekly), daily(remaining));
+    watch.tick();
+    await watch.done();
+    assert.equal(calls, 0);
+    assert.deepEqual(f.waitingReviews(), [task.id]);
+    assert.equal(f.pauses()[task.id].resetsAt, now + (weekly === 0 ? 120_000 : 60_000));
+  }
+
+  now += 120_000;
+  f.setClock(now);
+  const unavailable = limits(7);
+  unavailable[0] = { provider: "Codex", state: "error", windows: [] };
+  f.setProviderLimits(unavailable, daily(2));
+  watch.tick();
+  await watch.done();
+  assert.equal(calls, 0);
+  assert.equal(f.pauses()[task.id].label, "limits.pacing.waiting");
+  assert.equal(f.pauses()[task.id].resetsAt, undefined);
+
+  f.agentSlots.configure({ executor: 1, manager: 1, reviewer: 1 });
+  const release = f.agentSlots.acquire(f.project, "reviewer", { reviewer: 1 }, "review:other")!;
+  f.setProviderLimits(limits(7), daily(2));
+  try {
+    watch.tick();
+    await watch.done();
+    assert.equal(calls, 0);
+    assert.deepEqual(f.waitingReviews(), [task.id]);
+    assert.equal(f.pauses()[task.id], undefined);
+  } finally {
+    release();
+  }
+  watch.tick();
+  await watch.done();
+  assert.equal(calls, 1, JSON.stringify(f.reviewNotices));
+  assert.deepEqual(f.waitingReviews(), []);
+  const { data: review } = await f.cli(["review", task.id, "--compact"]);
+  assert.ok(review.reviewerApproval);
+  watch.tick();
+  await watch.done();
+  assert.equal(calls, 1);
 });
 
 for (const reviewMode of ["reviewer", "reviewer-human"]) {
@@ -4005,6 +4118,126 @@ test("A busy decision write resumes from review history after restart", { timeou
   assert.equal(readReviewReports(f.folder, f.project).get(task.id)?.pendingDecision, undefined);
   assert.equal((await f.cli(["review", task.id, "--compact"])).data.reviewerApproval?.revision, original.revision);
   assert.deepEqual(f.reviewNotices.filter(notice => notice.error), []);
+});
+
+test("a second skill refusal stops automatic review until a manual retry", { timeout: 180_000 }, async t => {
+  const f = fixture(t);
+  const task = await submitForAutoReview(f, "reviewer", false);
+  const watch = f.schedule((await f.cli(["list", "--compact"])).data,
+    async () => assert.fail("Unexpected manager review"));
+  let calls = 0;
+  f.setReviewer(async () => {
+    calls++;
+    f.beforeReviewDecision(() => cliFailure("SKILL_USE_REQUIRED", "Missing proof"));
+    return { summary: "Reviewed", needsHuman: false, findings: [], evidence: ["Checked"] };
+  });
+  for (let tick = 0; tick < 3; tick++) {
+    watch.tick();
+    await watch.done();
+  }
+  assert.equal(calls, 2);
+  const retry = runtimeEntries(f.project).find(entry => entry.kind === "review-retry")?.reviewRetry;
+  assert.equal(retry?.exhausted, true);
+  assert.equal(retry?.reason, "Missing proof");
+  assert.equal((await f.cli(["review", task.id, "--compact"])).data.reviewerApproval, undefined);
+});
+
+test("a saved report retries once in a fresh skill attempt after SKILL_USE_REQUIRED", { timeout: 180_000 }, async t => {
+  const { f, git, head, tick } = await noChangesReviewFixture(t);
+  const draft = plannedDraft({ title: "Recover a saved review", criteria: ["Checked"] });
+  const source = ".tasks/qa/report.txt";
+  const { data: task } = await f.cli(["create"], {
+    ...draft,
+    expertTeam: {
+      ...draft.expertTeam,
+      review: {
+        lead: "independent-reviewer", reason: "Read the report", stages: [],
+        skills: ["workflow"], skillChecks: { workflow: { tool: "task_review_artifact", arguments: { source } } },
+      },
+    },
+  });
+  assert.equal((await f.cli(["approve", task.id])).ok, true);
+  const { data: started } = await f.cli(["start", task.id]);
+  mkdirSync(join(started.worktree, ".tasks/qa"), { recursive: true });
+  await writeFile(join(started.worktree, source), "Checked");
+  const { data: preview } = await f.cli(["preview", task.id]);
+  const submitted = await f.cli(["submit", task.id], {
+    token: preview.token, noChanges: true, summary: "Ready", checks: ["Verified"], artifacts: [source],
+  });
+  assert.equal(submitted.ok, true, JSON.stringify(submitted));
+
+  let providerCalls = 0;
+  f.setReviewer(async ({ id, revision, targetHead, artifacts }, call, _settings, _checkpoint, onAttempt) => {
+    providerCalls++;
+    const reporter = phaseStageReporter(f.project, "review", id, targetHead);
+    try {
+      const agentId = randomUUID();
+      const attempt = { agentId, sessionId: reporter.sessionId };
+      registerReviewSkillAttempt(f.project, id, revision, targetHead, attempt);
+      onAttempt!(attempt);
+      const args = { id, revision, source, sha256: artifacts[0].sha256, format: "text" };
+      const item = { id: randomUUID(), type: "dynamicToolCall", tool: "task_review_artifact", success: true, arguments: args };
+      reporter.observe({ method: "item/started", params: { threadId: agentId, item } }, agentId);
+      const read = await call(item.tool, args);
+      assert.equal(read.data.text, "Checked");
+      reporter.observe({ method: "item/completed", params: { threadId: agentId, item } }, agentId);
+      const proof = await reporter.verify({ revision, targetHead });
+      assert.ok(proof.ok, JSON.stringify(proof));
+      if (providerCalls === 1) {
+        // A new session returned a report without repeating the interrupted session's action.
+        const next = { agentId, sessionId: randomUUID() };
+        registerReviewSkillAttempt(f.project, id, revision, targetHead, next);
+        onAttempt!(next);
+      }
+    } finally {
+      reporter.close();
+    }
+    return { summary: "Verified in the current attempt", needsHuman: false, findings: [], evidence: ["Read the saved evidence"] };
+  });
+  const watch = f.schedule((await f.cli(["list", "--compact"])).data,
+    async () => assert.fail("Unexpected manager review"));
+  const now = Date.now();
+  f.setClock(now);
+  const decision = "review-approve " + task.id;
+  f.busyDecisions.set(decision, 1);
+  watch.tick();
+  await watch.done();
+  assert.equal(providerCalls, 1, JSON.stringify(f.reviewNotices));
+  const saved = readReviewReports(f.folder, f.project).get(task.id);
+  assert.ok(saved?.pendingDecision, JSON.stringify(f.reviewNotices));
+
+  f.setClock(saved.pendingDecision.retryAfter);
+  watch.tick();
+  await watch.done();
+  assert.equal(providerCalls, 1);
+  assert.equal(readReviewReports(f.folder, f.project).get(task.id)?.pendingDecision, undefined);
+
+  f.agentSlots.configure({ executor: 1, manager: 1, reviewer: 1 });
+  const release = f.agentSlots.acquire(f.project, "reviewer", { reviewer: 1 }, "review:other")!;
+  try {
+    watch.tick();
+    await watch.done();
+    assert.equal(providerCalls, 1);
+    assert.deepEqual(f.waitingReviews(), [task.id]);
+    assert.equal(f.pauses()[task.id], undefined);
+  } finally {
+    release();
+  }
+
+  watch.tick();
+  await watch.done();
+  assert.equal(providerCalls, 2, JSON.stringify(f.reviewNotices));
+  const { data: review } = await f.cli(["review", task.id, "--compact"]);
+  assert.equal(review.reviewerApproval?.revision, submitted.data.revision);
+  assert.equal(f.cliCalls.filter(args => args.slice(0, 2).join(" ") === decision).length, 3);
+
+  await tick();
+  await watch.refresh();
+  assert.equal((await f.cli(["show", task.id])).data.status, "done");
+  assert.equal(git("rev-parse", "HEAD"), head);
+  watch.tick();
+  await watch.done();
+  assert.equal(providerCalls, 2);
 });
 
 test("a busy reviewer decision survives a tag update", { timeout: 150_000 }, async t => {

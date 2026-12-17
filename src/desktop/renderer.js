@@ -1195,7 +1195,7 @@ function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
     const waitsForExecutor = frame.waitingTasks?.includes(task.id);
     const budgetPaused = frame.budgetPausedTasks?.includes(task.id);
     const queuePause = frame.queuePauses?.[task.id];
-    const pauseLabel = t(budgetPaused ? "ui.waiting_to_resume" : "task_chat.waiting_for_limit") +
+    const pauseLabel = t(budgetPaused ? "ui.waiting_to_resume" : queuePause?.label ?? "task_chat.waiting_for_limit") +
       (queuePause?.resetsAt ? " · " + shortDate(queuePause.resetsAt) : "");
     const reviewerSlotLabel = "ui.waiting_for_a_reviewer_slot_8918dd95";
     let status = "";
@@ -1218,7 +1218,7 @@ function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
         target.hidden = false;
         return;
       }
-    } else if (routingRetry) {
+    } else if (routingRetry && (!waitsForReview || routingRetry.exhausted)) {
       if (routingRetry.exhausted && !compactQueue) {
         const previous = target.querySelector("button");
         const label = budgetPaused || queuePause ? pauseLabel : routingRetry.reason;

@@ -112,9 +112,27 @@ function visibleRunStatus(frame: object, task: Task, compactQueue: boolean) {
   assert.equal(target.hidden, false);
   return target.textContent;
 }
+test("a ready skill retry shows the reviewer slot wait until capacity returns", () => {
+  const task = { ...createTask("T-0001", { actor: "user", title: "Review" }), status: "review" as const };
+  const routingRetries = { [task.id]: { reason: "Missing proof", exhausted: false } };
+  const waiting = { routingRetries, waitingReviewTasks: [task.id] };
+  assert.equal(visibleRunStatus({ routingRetries }, task, false), russian("ui.waiting_for_codex_retry"));
+  assert.equal(visibleRunStatus(waiting, task, false), russian("ui.waiting_for_a_reviewer_slot_8918dd95"));
+  assert.equal(visibleRunStatus({
+    ...waiting,
+    queuePauses: { [task.id]: { label: "limits.pacing.waiting" } },
+  }, task, false), russian("limits.pacing.waiting"));
+});
+
 test("quota pause supersedes stale executor and review errors", () => {
   const task = createTask("T-0001", { actor: "user", title: "Waiting task" });
   const inProgress = { ...task, status: "in_progress" as const };
+  assert.equal(visibleRunStatus({
+    queuePauses: { [task.id]: { label: "limits.pacing.waiting" } }, waitingReviewTasks: [task.id],
+  }, { ...task, status: "review" }, false), russian("limits.pacing.waiting"));
+  assert.equal(visibleRunStatus({
+    waitingReviewTasks: [task.id],
+  }, { ...task, status: "review" }, false), russian("ui.waiting_for_a_reviewer_slot_8918dd95"));
   assert.equal(visibleRunStatus({
     budgetPausedTasks: [task.id],
     routingRetries: { [task.id]: { reason: "thread not loaded", exhausted: true } },
