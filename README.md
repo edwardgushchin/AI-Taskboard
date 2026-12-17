@@ -5,8 +5,9 @@
 <p align="center">
   <a href="https://github.com/edwardgushchin/AI-Taskboard/blob/main/package.json"><img src="https://img.shields.io/badge/Node.js-%E2%89%A524.12.0-339933?logo=node.js&amp;logoColor=white" alt="Node.js for source builds: 24.12.0 or newer"></a>
   <a href="docs/how-to/setup.md#установка-и-подключение-codex">
-    <img src="https://img.shields.io/badge/Codex%20CLI-tested%200.170.0-2563eb" alt="Codex CLI: tested with version 0.170.0">
+    <img src="https://img.shields.io/badge/Codex-0.170.0-2563eb" alt="Codex: 0.170.0">
   </a>
+  <img src="https://img.shields.io/badge/Kimi-2.9.1-2563eb" alt="Kimi: 2.9.1">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue" alt="License: MIT"></a>
   <a href="https://github.com/edwardgushchin/AI-Taskboard/releases"><img src="https://img.shields.io/github/v/release/edwardgushchin/AI-Taskboard?include_prereleases&amp;label=alpha" alt="Latest published alpha release"></a>
 </p>
