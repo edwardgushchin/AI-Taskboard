@@ -84,6 +84,26 @@ test("CLI reports synchronous UNKNOWN and asynchronous launch failure, and maint
   assert.equal(failures, 3);
 });
 
+test("missing CLI import reports the filename without disclosing paths or replaying a write", async t => {
+  const scratch = mkdtempSync(join(tmpdir(), "taskboard-import-"));
+  t.after(() => rmSync(scratch, { recursive: true }));
+  const entry = join(scratch, "private-entry.mjs");
+  writeFileSync(entry, 'import "./legacy-draft-discussion.ts";');
+  const launch = t.mock.method(childProcess, "spawn", () =>
+    nativeSpawn(process.execPath, [entry], { windowsHide: true, stdio: "pipe" }));
+  syncBuiltinESMExports();
+  t.after(() => {
+    launch.mock.restore();
+    syncBuiltinESMExports();
+  });
+  const reply = await callCli(scratch, ["create"]);
+  assert.equal(launch.mock.callCount(), 1);
+  assert.ok(!reply.ok);
+  assert.equal(reply.error.code, "CLI_UNAVAILABLE");
+  assert.match(reply.error.message, /ERR_MODULE_NOT_FOUND.*legacy-draft-discussion\.ts/);
+  assert.doesNotMatch(JSON.stringify(reply), /taskboard-import-|private-entry/);
+});
+
 test("CLI handles EMFILE and ENFILE from a child without stdio", async t => {
   const mock = t.mock.method(childProcess, "spawn", () => {
     const child = new childProcess.ChildProcess();
