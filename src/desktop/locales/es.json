@@ -1344,6 +1344,7 @@
   "limits.available_resets": "Restablecimientos disponibles: {count}",
   "limits.auth": "Inicia sesión",
   "limits.error": "No se pudieron leer los límites",
+  "limits.codex.packageUnavailable": "La versión seleccionada de Codex no está disponible. AI Taskboard volverá a buscar una actualización en Windows.",
   "limits.stale": "Datos desactualizados; esperando actualización",
   "limits.low": "Cuota baja",
   "limits.summary": "{count} conectados; {unavailable} sin datos actuales",

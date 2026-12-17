@@ -1344,6 +1344,7 @@
   "limits.available_resets": "Beschikbare resets: {count}",
   "limits.auth": "Aanmelden vereist",
   "limits.error": "Limieten konden niet worden gelezen",
+  "limits.codex.packageUnavailable": "De gekozen versie van Codex is niet beschikbaar. AI Taskboard zoekt in Windows opnieuw naar een update.",
   "limits.stale": "Verouderde gegevens; wachten op update",
   "limits.low": "Quotum bijna op",
   "limits.summary": "{count} verbonden; {unavailable} zonder actuele gegevens",

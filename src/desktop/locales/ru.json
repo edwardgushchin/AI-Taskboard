@@ -1579,6 +1579,7 @@
   "limits.available_resets": "Доступно сбросов: {count}",
   "limits.auth": "Нужно войти в аккаунт",
   "limits.error": "Ошибка чтения лимитов",
+  "limits.codex.packageUnavailable": "Выбранная версия Codex недоступна. Доска повторит поиск обновления в Windows.",
   "limits.stale": "Данные устарели; ожидается обновление",
   "limits.low": "Лимит заканчивается",
   "limits.summary": "{count} подключено; {unavailable} без актуальных данных",

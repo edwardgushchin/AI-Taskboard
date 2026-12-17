@@ -1344,6 +1344,7 @@
   "limits.available_resets": "Verfügbare Zurücksetzungen: {count}",
   "limits.auth": "Anmeldung erforderlich",
   "limits.error": "Limits konnten nicht gelesen werden",
+  "limits.codex.packageUnavailable": "Die ausgewählte Codex-Version ist nicht verfügbar. AI Taskboard sucht unter Windows erneut nach einem Update.",
   "limits.stale": "Daten veraltet; Aktualisierung ausstehend",
   "limits.low": "Kontingent fast aufgebraucht",
   "limits.summary": "{count} verbunden; {unavailable} ohne aktuelle Daten",

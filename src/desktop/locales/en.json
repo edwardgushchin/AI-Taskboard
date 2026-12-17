@@ -1563,6 +1563,7 @@
   "limits.available_resets": "Available resets: {count}",
   "limits.auth": "Sign in required",
   "limits.error": "Could not read limits",
+  "limits.codex.packageUnavailable": "The selected Codex app is unavailable. AI Taskboard will check again for an updated Windows package.",
   "limits.stale": "Stale data; waiting for update",
   "limits.low": "Low quota",
   "limits.summary": "{count} connected; {unavailable} without current data",

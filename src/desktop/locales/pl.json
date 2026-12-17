@@ -1360,6 +1360,7 @@
   "limits.available_resets": "Dostępne resety: {count}",
   "limits.auth": "Wymagane logowanie",
   "limits.error": "Nie udało się odczytać limitów",
+  "limits.codex.packageUnavailable": "Wybrana wersja Codex jest niedostępna. AI Taskboard ponownie wyszuka aktualizację w systemie Windows.",
   "limits.stale": "Nieaktualne dane; oczekiwanie na aktualizację",
   "limits.low": "Limit bliski wyczerpania",
   "limits.summary": "Połączono: {count}; bez aktualnych danych: {unavailable}",

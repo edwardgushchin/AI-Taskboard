@@ -1344,6 +1344,7 @@
   "limits.available_resets": "Réinitialisations disponibles : {count}",
   "limits.auth": "Connexion requise",
   "limits.error": "Impossible de lire les limites",
+  "limits.codex.packageUnavailable": "La version sélectionnée de Codex est indisponible. AI Taskboard recherchera à nouveau une mise à jour sous Windows.",
   "limits.stale": "Données périmées ; mise à jour en attente",
   "limits.low": "Quota bientôt épuisé",
   "limits.summary": "{count} connectés ; {unavailable} sans données actuelles",

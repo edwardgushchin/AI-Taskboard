@@ -1344,6 +1344,7 @@
   "limits.available_resets": "Ripristini disponibili: {count}",
   "limits.auth": "Accesso richiesto",
   "limits.error": "Impossibile leggere i limiti",
+  "limits.codex.packageUnavailable": "La versione selezionata di Codex non è disponibile. AI Taskboard cercherà di nuovo un aggiornamento in Windows.",
   "limits.stale": "Dati obsoleti; in attesa di aggiornamento",
   "limits.low": "Quota quasi esaurita",
   "limits.summary": "{count} connessi; {unavailable} senza dati aggiornati",

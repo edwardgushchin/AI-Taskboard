@@ -276,8 +276,13 @@ if (typeof document !== "undefined") {
       if (!["ready", "no_windows"].includes(provider.state) && !(codex && provider.state === "unsupported") &&
           !(provider.provider === "Kimi" && provider.state === "error")) {
         const status = document.createElement("p");
-        status.textContent = provider.provider === "Kimi" && provider.state === "unsupported"
-          ? t("limits.kimi.unsupported") : t("limits." + provider.state);
+        if (codex && provider.packageUnavailable) {
+          status.textContent = t("limits.codex.packageUnavailable");
+        } else if (provider.provider === "Kimi" && provider.state === "unsupported") {
+          status.textContent = t("limits.kimi.unsupported");
+        } else {
+          status.textContent = t("limits." + provider.state);
+        }
         group.append(status);
       }
       const windows = provider.state === "ready" ? provider.windows : [];
