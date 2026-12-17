@@ -2735,7 +2735,7 @@ test("Codex quota does not pause an assigned Kimi reviewer", { timeout: 120_000 
 
 for (const reviewMode of ["reviewer", "reviewer-human"]) {
   for (const autoMode of [false, true]) {
-    test(`${reviewMode} uses the shared review queue (automatic mode: ${autoMode})`, { timeout: 120_000 }, async t => {
+    test(`${reviewMode} uses the shared review queue (automatic mode: ${autoMode})`, { timeout: 300_000 }, async t => {
       const f = fixture(t);
       const git = (...args: string[]) => {
         const result = spawnSync("git", ["-C", f.project, ...args], { encoding: "utf8", windowsHide: true });
@@ -2749,10 +2749,15 @@ for (const reviewMode of ["reviewer", "reviewer-human"]) {
       f.agentSlots.configure({ executor: 1, manager: 1, reviewer: 1 });
       assert.equal((await f.cli(["settings"], { reviewMode, autoMode, reviewer: { model: "fixture", effort: "low" } })).ok, true);
       const ids: string[] = [];
+      let worktree = "";
       const submit = async (id: string, commit = false) => {
         const { data: preview } = await f.cli(["preview", id]);
-        assert.equal((await f.cli(["submit", id], { token: preview.token, ...(commit ? { message: "test: add review evidence" } : { noChanges: true }),
-          summary: "External result", checks: ["Read the result"] })).ok, true);
+        const result = await f.cli(["submit", id], {
+          token: preview.token,
+          ...(commit ? { message: preview.commitMessage ?? "test: add review evidence" } : { noChanges: true }),
+          summary: "External result", checks: ["Read the result"],
+        });
+        assert.ok(result.ok, JSON.stringify(result));
       };
       for (const title of ["First", "Second"]) {
         const { data: task } = await f.cli(["create"], plannedDraft({ title, criteria: ["Check the result"] }));
@@ -2760,6 +2765,7 @@ for (const reviewMode of ["reviewer", "reviewer-human"]) {
         const started = await f.cli(["start", task.id]);
         assert.equal(started.ok, true, JSON.stringify(started));
         if (title === "First") {
+          worktree = started.data.worktree;
           await writeFile(join(started.data.worktree, "evidence.txt"), "Review evidence\n");
           await submit(task.id, true);
         }
@@ -2831,6 +2837,72 @@ for (const reviewMode of ["reviewer", "reviewer-human"]) {
         assert.equal(data.reviewerApproval?.targetHead, data.targetHead);
         t.diagnostic(JSON.stringify({ advancedTarget: calls[3] }));
       }
+      const id = ids[0];
+      const count = calls.length;
+      const approved = (await f.cli(["review", id, "--compact"])).data;
+      const chat = { model: "fixture", effort: "low" };
+      const question = await f.cli(["chat", id], { ...chat, actor: "user", text: "What did you check?" });
+      assert.ok(question.ok, JSON.stringify(question));
+      const reply = await f.cli(["chat", id], {
+        ...chat, actor: "agent", text: "I checked the result.", replyTo: question.data.history.length - 1,
+        revision: question.data.revision,
+      });
+      assert.ok(reply.ok, JSON.stringify(reply));
+      await restarted.refresh();
+      restarted.tick();
+      await restarted.done();
+      const discussed = (await f.cli(["review", id, "--compact"])).data;
+      assert.equal(discussed.revision, approved.revision + 2);
+      assert.deepEqual(discussed.reviewerApproval, approved.reviewerApproval);
+      assert.equal(calls.length, count);
+
+      const file = join(worktree, "evidence.txt");
+      const content = autoMode ? "Updated evidence\n" : "Review evidence  \n";
+      await writeFile(file, content);
+      if (autoMode && reviewMode === "reviewer") {
+        git("-C", worktree, "commit", "-am", "test: replace evidence", "-m", "Task: " + id);
+      }
+      const stale = (await f.cli(["review", id, "--compact"])).data;
+      assert.equal(stale.stale, true);
+      assert.equal(stale.awaitingHumanAcceptance, false);
+      const recovery = await schedule();
+      f.setRunning(id, true);
+      recovery.tick();
+      await recovery.done();
+      assert.equal(Object.keys(recovery.reviewing()).length, 0);
+      assert.equal(f.boardListeners.size, 0);
+      recovery.tick();
+      assert.equal(recovery.reviewDone(id), undefined);
+      f.setRunning(id, false);
+      f.busyDecisions.set("request-changes " + id, 1);
+      recovery.tick();
+      await recovery.done();
+      assert.equal((await f.cli(["show", id])).data.status, "review");
+      await wait(1100);
+      recovery.tick();
+      await recovery.done();
+      const returnedTask = (await f.cli(["show", id])).data;
+      assert.equal(returnedTask.status, "in_progress", JSON.stringify(f.reviewNotices));
+      const launches = runtimeEntries(f.project).filter(entry => entry.kind === "queue" && entry.task === id);
+      assert.equal(launches.length, 1);
+      assert.equal(launches[0].reviewReturn, true);
+      assert.equal(launches[0].revision, returnedTask.revision);
+      assert.equal(returnedTask.history.filter((event: Task["history"][number]) => event.action === "request-changes").length, 1);
+      assert.equal(readFileSync(file, "utf8"), content);
+      assert.equal(calls.length, count);
+      await submit(id, true);
+      await recovery.refresh();
+      recovery.tick();
+      await recovery.done();
+      await recovery.refresh();
+      recovery.tick();
+      await recovery.done();
+      const fresh = (await f.cli(["review", id, "--compact"])).data;
+      assert.equal(calls.length, count + 1);
+      assert.notEqual(fresh.submitted, approved.submitted);
+      assert.equal(fresh.reviewerApproval.revision, fresh.revision);
+      assert.equal(fresh.awaitingHumanAcceptance, reviewMode === "reviewer-human");
+      assert.equal((await f.cli(["show", id])).data.status, "review");
     });
   }
 }

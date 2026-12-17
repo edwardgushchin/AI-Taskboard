@@ -206,6 +206,18 @@ export function verifyReviewDecision(store: BoardStore, task: Task, expectedHead
   return head;
 }
 
+export function verifyStaleReviewReturn(store: BoardStore, task: Task, expectedHead: unknown, expectedSubmitted: unknown) {
+  requireState(task, ["review"]);
+  const noChanges = task.result?.noChanges;
+  const { stale, head, submitted } = noChanges
+    ? { stale: noChangesReviewIsStale(store, task, noChanges.head), head: null, submitted: undefined }
+    : reviewGitState(store, task);
+  if (!stale || expectedHead !== head || expectedSubmitted !== submitted) {
+    throw new TaskboardError("REVIEW_REQUIRED", "The stale submission changed before it could be returned. Review the current state.");
+  }
+  return head;
+}
+
 export function inspectReview(store: BoardStore, task: Task, snapshot: ReturnType<typeof reviewDetails>,
   compact: boolean, previousTargetHead?: unknown, previousSubmitted?: unknown) {
   const reviewMode = taskReviewMode(task, store.index.settings);

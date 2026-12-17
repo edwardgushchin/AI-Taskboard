@@ -7630,10 +7630,14 @@ for (const recover of [false, true]) test("reviewer-human repeats approval after
   assert.equal(compactReview().ownerAcceptanceReady, true);
   writeFileSync(join(worktree, "source.txt"), "local change after approval\n");
   assert.equal(cli(root, ["review", task.id, "--compact"]).stale, true);
-  assert.equal(compactReview().reviewApproved, true);
+  assert.equal(compactReview().reviewApproved, false);
   assert.equal(compactReview().ownerAcceptanceReady, undefined);
   writeFileSync(join(worktree, "source.txt"), "task version\n");
   assert.equal(compactReview().ownerAcceptanceReady, true);
+  cli(root, ["request-changes", task.id], {
+    ...acceptance, actor: "reviewer", staleSubmission: true, submitted: task.git!.submission!.sha,
+    reason: "Return only if still stale",
+  }, "REVIEW_REQUIRED");
   onBoard(locateBoard(root), store => {
     const saved = store.card(task.id);
     store.save({ ...saved, expertTeam: { work: saved.expertTeam?.work } });

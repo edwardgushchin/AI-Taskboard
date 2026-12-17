@@ -173,7 +173,7 @@ interface WindowState {
   lastBoard?: WeakRef<Board>;
 }
 
-type AutoReviewAttempt = { key: string; targetHead?: string | null; retryAfter?: number };
+type AutoReviewAttempt = { key: string; targetHead?: string | null; retryAfter?: number; waitForExecutor?: true };
 
 function reserveWait(text: string) {
   const waiting = /(?<!\p{L})(?:жд[её]м|жду|ожида[её]м|ожидаю|ожидани|дождаться|зависит от|заблокирован|waiting (?:for|on)|blocked by|awaiting)/giu;
@@ -7437,7 +7437,7 @@ function availableReviewSlots(watch: BoardWatch) {
 
 function reviewAttempt(task: Board["tasks"][number], settings: Board["settings"]) {
   return JSON.stringify([taskReviewMode(task, settings), taskReviewModeVersion(task, settings),
-    task.revision, task.reviewSubmissionSequence, task.reviewSubmitted, task.reviewDecision]);
+    task.revision, task.reviewSubmissionSequence, task.reviewSubmitted, task.reviewDecision, task.reviewApprovalTargetHead]);
 }
 
 function reviewRetryBinding(task: Task & { reviewSubmissionSequence?: number; reviewDecision?: number }, settings: Board["settings"]) {
@@ -7476,6 +7476,7 @@ function readyReviews(watch: BoardWatch) {
     const retry = reviewRetryFor(task, settings, entries);
     const previous = watch.reviewAttempts.get(task.id);
     const sameSubmission = previous?.key === reviewAttempt(task, settings);
+    if (sameSubmission && previous.waitForExecutor && executorBusy(project, task.id)) return false;
     const retryAfter = sameSubmission ? previous.retryAfter : 0;
     if (retryAfter !== undefined && retryAfter > now) return false;
     const attempt = retry ? !retry.exhausted && retry.notBefore <= now :
@@ -7513,7 +7514,7 @@ function scheduleAutoReview(watch: BoardWatch) {
   }
   if (watch.reviewReports.size !== reportCount) saveReviewReports(project, watch.reviewReports);
   const submissions = tasks.filter(task => task.status === "review");
-  const submittedIds = new Set(submissions.map(task => task.id));
+  const submittedIds = new Set(submissions.filter(task => !task.reviewApproved).map(task => task.id));
   for (const id of watch.reviewAttempts.keys()) {
     if (!submittedIds.has(id)) watch.reviewAttempts.delete(id);
   }
@@ -7855,7 +7856,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
     if (decision.ok && findings && !decision.data.reviewStagePause) notifyRunChange(project);
     return decision;
   };
-  const transientChange = ["TARGET_CHANGED", "REVIEW_MODE_CHANGED", "AUTO_REVIEW_DISABLED", "REVISION_CONFLICT", "INVALID_TRANSITION", "EXPERT_PLAN_STALE"];
+  const transientChange = ["TARGET_CHANGED", "STALE_SUBMISSION", "REVIEW_MODE_CHANGED", "AUTO_REVIEW_DISABLED", "REVISION_CONFLICT", "INVALID_TRANSITION", "EXPERT_PLAN_STALE"];
   const postpone = (saved: ReviewedSubmission, decision: PendingReviewDecision) => {
     const retryAfter = Date.now() + boardBusyReviewDelay;
     saved.pendingDecision = { ...decision, retryAfter };
@@ -7935,13 +7936,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
       signal.throwIfAborted();
       const previous = reports.get(id);
       skillAttempt = undefined;
-      const early = executorBusy(project, id);
-      let result = await review("task_review", { id });
-      if (early && result.ok && (result.data as { stale: boolean }).stale) {
-        // A running executor can still clean up its worktree after committing.
-        if (!(await waitForExecutor((result.data as { revision: number }).revision))) return;
-        result = await review("task_review", { id });
-      }
+      const result = await review("task_review", { id });
       if (!result.ok) {
         if (result.error.code === "BOARD_CODEX_BUDGET") {
           watch.reviewAttempts.delete(id);
@@ -8011,13 +8006,29 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
         if (!["INVALID_TRANSITION", "REVISION_CONFLICT", "REVIEW_MODE_CHANGED"].includes(result.error.code)) notify(result.error.message);
         return;
       }
-      const { reviewMode, reviewModeVersion, stale, revision, targetHead, reviewer, reviewDecision } = result.data as {
+      const { reviewMode, reviewModeVersion, stale, revision, targetHead, submitted, reviewer, reviewDecision } = result.data as {
         reviewMode: ReviewMode; reviewModeVersion?: number; stale: boolean; revision: number; targetHead: string | null;
-        reviewer?: ReviewReport; reviewDecision?: number;
+        submitted?: string; reviewer?: ReviewReport; reviewDecision?: number;
       };
       if (reviewMode !== expectedMode) return;
       if (stale) {
-        notify(t("ui.the_submission_changed_submit_it_again_38ed8598"));
+        if (executorBusy(project, id)) {
+          // Let the executor finish cleanup without holding a reviewer slot.
+          watch.reviewAttempts.set(id, { key: attemptKey, targetHead, retryAfter: 0, waitForExecutor: true });
+          return;
+        }
+        const returned = await callCli(project, ["request-changes", id, "--compact"], {
+          actor: "reviewer", staleSubmission: true, revision, targetHead, submitted,
+          reviewMode, reviewModeVersion: reviewModeVersion ?? null, reviewDecision: reviewDecision ?? 0,
+          reason: "The worktree or commit changed after submission. Preserve local edits, verify the current changes and resubmit.",
+        }, queueRetry);
+        if (returned.ok) {
+          notifyRunChange(project);
+        } else {
+          const retryAfter = Date.now() + boardBusyReviewDelay;
+          watch.reviewAttempts.set(id, { key: attemptKey, targetHead, retryAfter });
+          onBoardBusy?.(retryAfter);
+        }
         return;
       }
       if (!reviewer) return;
@@ -8062,7 +8073,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
         broadcastBoardChat(project, "orchestrator-review-error", { id });
         return;
       }
-      if (decided.error.code === "TARGET_CHANGED") {
+      if (decided.error.code === "TARGET_CHANGED" || decided.error.code === "STALE_SUBMISSION") {
         if (usage) await saveTaskTokenUsage(project, id, "reviewer", usage);
         usage = undefined;
         continue;
