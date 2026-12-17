@@ -49,6 +49,11 @@ export function currentReviewApproval(task: Task, settings?: Pick<BoardSettings,
   let revision = task.revision;
   for (let index = task.history.length - 1; index >= 0; index--) {
     const event = task.history[index];
+    // The reviewer can include a question in the same revision as the approval.
+    if (event.action === "coordination" && event.actor === "reviewer" && event.messageKind === "question" &&
+        event.expertMessage?.from === "reviewer" && event.expertMessage.to === "owner") {
+      continue;
+    }
     if (event.action === "chat" && !event.messageKind && !event.chat?.files?.length) {
       revision--;
       continue;

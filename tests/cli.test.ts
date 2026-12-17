@@ -2826,13 +2826,23 @@ test("the exact reset-list clarification updates the brief in draft, work and re
           ownerQuestion: "Счётчик соответствует постановке. Хотите вернуть список со сроками?",
         };
         cli(root, ["review-approve", id], approval);
+        assert.equal(review().awaitingHumanAcceptance, true);
+        const approved = show();
+        const questions = approved.history.filter(event => event.expertMessage?.to === "owner" &&
+          event.text === approval.ownerQuestion);
+        assert.equal(questions.length, 1);
+        assert.equal(approved.history.filter(event => event.reviewApproval?.revision === current.revision).length, 1);
         cli(root, ["review-approve", id], approval);
-        assert.equal(show().history.filter(event => event.expertMessage?.to === "owner" &&
-          event.text === approval.ownerQuestion).length, 1);
+        assert.deepEqual(show().history, approved.history);
         assert.equal(review().awaitingHumanAcceptance, true);
         cli(root, ["accept", id], {
           revision: current.revision, targetHead: null, reviewModeVersion: current.reviewModeVersion, actor: "user",
         }, "HUMAN_ACCEPTANCE_REQUIRED");
+        cli(root, ["chat", id], {
+          ...chat, text: "Да, верните список со сроками.",
+          ownerQuestionSequence: approved.history.indexOf(questions[0]) + 1,
+        });
+        assert.equal(review().awaitingHumanAcceptance, false);
       }
     });
   }
