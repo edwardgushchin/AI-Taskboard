@@ -18,7 +18,7 @@ import type { FSWatcher, Stats } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { isDeepStrictEqual, parseArgs } from "node:util";
 import { isMainThread, MessageChannel, parentPort, receiveMessageOnPort, workerData } from "node:worker_threads";
-import { acceptanceWaitUnchanged, applyAcceptance, cleanAcceptedTask, inspectReview, inspectReviewDiff, inspectReviewQueue, reopenConflictingReview, reviewDetails, reviewSubmissionIsCurrent, verifyReviewDecision } from "./acceptance.ts";
+import { acceptanceWaitUnchanged, applyAcceptance, cleanAcceptedTask, inspectReview, inspectReviewDiff, inspectReviewQueue, reopenConflictingReview, reviewDetails, reviewSubmissionIsCurrent, verifyReviewDecision, verifyStaleReviewReturn } from "./acceptance.ts";
 import { restoreSavedChanges } from "./saved-changes.ts";
 import {
   addAttachment, addChatMessage, archiveCancelled, archiveDiagnostics, createWithAttachments, isArchived, reactivateArchivedTask, readAttachment, readTask, restoreReplyImages, sweepArchives,
@@ -317,17 +317,14 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
         }
         waitUnchanged = acceptanceWaits.get(key);
       }
-      const checkReviewTarget = mode === "reviewer-human" ||
-        (mode === "reviewer" && (note || (approval && (!header.settings.autoMode || !task.expertReviewPlanned))));
       if (task.status === "review" && usesIndependentReviewer(mode)) {
         if (target && !targetHeads.has(target)) {
           targetHeads.set(target, store.location.repository && resolveCommit(store.location.repository.root, target) || undefined);
         }
         reviewTargetHead = target ? targetHeads.get(target) : null;
-      }
-      if (task.status === "review" && checkReviewTarget) {
         task = { ...task, reviewApproved: Boolean(approval &&
-          approval.reviewModeVersion === taskReviewModeVersion(task, header.settings) && approval.targetHead === reviewTargetHead) };
+          approval.reviewModeVersion === taskReviewModeVersion(task, header.settings) && approval.targetHead === reviewTargetHead &&
+          review && reviewSubmissionIsCurrent(store, review)) };
       } else if (approval && approval.reviewModeVersion !== taskReviewModeVersion(task, header.settings)) {
         task = { ...task, reviewApproved: false };
       }
@@ -337,7 +334,7 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
         ? { targetHead: currentNote.targetHead, missingStages: currentNote.missingStages } : undefined;
       const reviewNoted = currentNote && !currentNote.missingStages && currentNote.targetHead === reviewTargetHead;
       const ownerAcceptanceReady = review && !reviewPending && !task.acceptanceRepair &&
-        (mode === "human" || mode === "reviewer-human" && task.reviewApproved) && reviewSubmissionIsCurrent(store, review);
+        (mode === "human" && reviewSubmissionIsCurrent(store, review) || mode === "reviewer-human" && task.reviewApproved);
       const skillActionIssue = review && submissionReviewSkillActionIssue(store, { ...task, ...review });
       const result = review?.result;
       const plan = task.expertTeam?.review;
@@ -1162,6 +1159,7 @@ function run(
     return store.index.settings;
   }
   const reviewerReport = command === "review-note" || command === "review-approve";
+  const staleSubmissionReturn = command === "request-changes" && input.actor === "reviewer" && input.staleSubmission === true;
   if (command !== "cleanup" && command !== "cleanup-status" && command !== "submit" && command !== "review" && !reviewerReport && command !== "accept" && command !== "restore-changes" && command !== "chat" && command !== "draft-discussion" && command !== "run-log" && command !== "token-usage" && !taskActions.has(command)) {
     throw new TaskboardError("UNKNOWN_COMMAND", "Unknown command " + command + ".");
   }
@@ -1214,7 +1212,8 @@ function run(
     const actor = reviewerReport ? "reviewer" : input.actor;
     const decisionActor = command === "accept" || input.actor === "manager" ? "manager" :
       usesIndependentReviewer(mode) ? "reviewer" : mode;
-    if (actor !== decisionActor || (input.reviewMode !== undefined && input.reviewMode !== mode) ||
+    if (actor !== decisionActor || (staleSubmissionReturn && !usesIndependentReviewer(mode)) ||
+        (input.reviewMode !== undefined && input.reviewMode !== mode) ||
         (command !== "accept" && (input.reviewModeVersion !== undefined || (actor === "reviewer" && mode === "reviewer-human")) &&
           (input.reviewModeVersion === null ? undefined : input.reviewModeVersion) !==
             taskReviewModeVersion(task, store.index.settings))) {
@@ -1234,7 +1233,9 @@ function run(
         throw new TaskboardError("REVISION_CONFLICT", "The owner provided a decision. Review the submission again.");
       }
       const verificationStarted = performance.now();
-      const targetHead = verifyReviewDecision(store, task, input.targetHead);
+      const targetHead = staleSubmissionReturn
+        ? verifyStaleReviewReturn(store, task, input.targetHead, input.submitted)
+        : verifyReviewDecision(store, task, input.targetHead);
       decisionTiming = { lockWaitMs, verificationMs: Math.round(performance.now() - verificationStarted) };
       if (input.reviewArtifacts !== undefined && actor === "reviewer") {
         const artifacts = reviewArtifactFiles(store, task).map(({ source, sha256 }) => ({ source, sha256 }));
@@ -1271,7 +1272,8 @@ function run(
           return saveNote([error.message, summary, findings].filter(Boolean).join("\n\n"), missingStages);
         }
       };
-      if (command === "request-changes" && mode !== "human" && input.actor === (usesIndependentReviewer(mode) ? "reviewer" : mode)) {
+      if (!staleSubmissionReturn && command === "request-changes" && mode !== "human" &&
+          input.actor === (usesIndependentReviewer(mode) ? "reviewer" : mode)) {
         requireExpertPlan(task, "review");
         if (usesIndependentReviewer(mode)) {
           const paused = independentResult();

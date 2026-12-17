@@ -2826,13 +2826,23 @@ test("the exact reset-list clarification updates the brief in draft, work and re
           ownerQuestion: "Счётчик соответствует постановке. Хотите вернуть список со сроками?",
         };
         cli(root, ["review-approve", id], approval);
+        assert.equal(review().awaitingHumanAcceptance, true);
+        const approved = show();
+        const questions = approved.history.filter(event => event.expertMessage?.to === "owner" &&
+          event.text === approval.ownerQuestion);
+        assert.equal(questions.length, 1);
+        assert.equal(approved.history.filter(event => event.reviewApproval?.revision === current.revision).length, 1);
         cli(root, ["review-approve", id], approval);
-        assert.equal(show().history.filter(event => event.expertMessage?.to === "owner" &&
-          event.text === approval.ownerQuestion).length, 1);
+        assert.deepEqual(show().history, approved.history);
         assert.equal(review().awaitingHumanAcceptance, true);
         cli(root, ["accept", id], {
           revision: current.revision, targetHead: null, reviewModeVersion: current.reviewModeVersion, actor: "user",
         }, "HUMAN_ACCEPTANCE_REQUIRED");
+        cli(root, ["chat", id], {
+          ...chat, text: "Да, верните список со сроками.",
+          ownerQuestionSequence: approved.history.indexOf(questions[0]) + 1,
+        });
+        assert.equal(review().awaitingHumanAcceptance, false);
       }
     });
   }
@@ -7630,10 +7640,14 @@ for (const recover of [false, true]) test("reviewer-human repeats approval after
   assert.equal(compactReview().ownerAcceptanceReady, true);
   writeFileSync(join(worktree, "source.txt"), "local change after approval\n");
   assert.equal(cli(root, ["review", task.id, "--compact"]).stale, true);
-  assert.equal(compactReview().reviewApproved, true);
+  assert.equal(compactReview().reviewApproved, false);
   assert.equal(compactReview().ownerAcceptanceReady, undefined);
   writeFileSync(join(worktree, "source.txt"), "task version\n");
   assert.equal(compactReview().ownerAcceptanceReady, true);
+  cli(root, ["request-changes", task.id], {
+    ...acceptance, actor: "reviewer", staleSubmission: true, submitted: task.git!.submission!.sha,
+    reason: "Return only if still stale",
+  }, "REVIEW_REQUIRED");
   onBoard(locateBoard(root), store => {
     const saved = store.card(task.id);
     store.save({ ...saved, expertTeam: { work: saved.expertTeam?.work } });

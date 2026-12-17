@@ -46,9 +46,25 @@ function reviewerReturn(event: TaskEvent | undefined) {
 
 export function currentReviewApproval(task: Task, settings?: Pick<BoardSettings, "reviewModeVersion">) {
   if (task.status !== "review" || task.expertPlanReview) return;
-  return task.history.findLast(event => event.actor === "reviewer" && event.action === "review-approve" &&
-    event.reviewApproval?.revision === task.revision &&
-    (!settings || event.reviewApproval.reviewModeVersion === taskReviewModeVersion(task, settings)));
+  let revision = task.revision;
+  for (let index = task.history.length - 1; index >= 0; index--) {
+    const event = task.history[index];
+    // The reviewer can include a question in the same revision as the approval.
+    if (event.action === "coordination" && event.actor === "reviewer" && event.messageKind === "question" &&
+        event.expertMessage?.from === "reviewer" && event.expertMessage.to === "owner") {
+      continue;
+    }
+    if (event.action === "chat" && !event.messageKind && !event.chat?.files?.length) {
+      revision--;
+      continue;
+    }
+    if (event.actor === "reviewer" && event.action === "review-approve" &&
+        event.reviewApproval?.revision === revision &&
+        (!settings || event.reviewApproval.reviewModeVersion === taskReviewModeVersion(task, settings))) {
+      return event;
+    }
+    break;
+  }
 }
 
 // A draft turn can finish without access to team_message. Use its chat sequence
