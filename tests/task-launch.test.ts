@@ -116,6 +116,12 @@ test("quota pause supersedes stale executor and review errors", () => {
   const task = createTask("T-0001", { actor: "user", title: "Waiting task" });
   const inProgress = { ...task, status: "in_progress" as const };
   assert.equal(visibleRunStatus({
+    queuePauses: { [task.id]: { label: "limits.pacing.waiting" } }, waitingReviewTasks: [task.id],
+  }, { ...task, status: "review" }, false), russian("limits.pacing.waiting"));
+  assert.equal(visibleRunStatus({
+    waitingReviewTasks: [task.id],
+  }, { ...task, status: "review" }, false), russian("ui.waiting_for_a_reviewer_slot_8918dd95"));
+  assert.equal(visibleRunStatus({
     budgetPausedTasks: [task.id],
     routingRetries: { [task.id]: { reason: "thread not loaded", exhausted: true } },
   }, inProgress, false), russian("ui.waiting_to_resume"));

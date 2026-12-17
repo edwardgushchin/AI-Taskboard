@@ -579,7 +579,7 @@ function frame(state: ProjectTab) {
     return [];
   }) ?? []);
   const reviewCapacity = watch ? availableReviewSlots(watch) : 0;
-  const queuePauses: Record<string, QuotaWait> = {};
+  const queuePauses: Record<string, QuotaWait & { label?: string }> = {};
   const now = Date.now();
   function queuePause(provider: QuotaProvider): QuotaWait | undefined {
     if (provider === "Codex") {
@@ -611,7 +611,10 @@ function frame(state: ProjectTab) {
         return false;
       }
       const settings = watch.board.settings;
-      const pause = queuePause(reviewQuotaProvider(task, settings));
+      const provider = reviewQuotaProvider(task, settings);
+      const pause = queuePause(provider) ?? (quotaPlanPaused(now, provider)
+        ? { label: provider === "Kimi" ? "limits.pacing.kimi.waiting" : "limits.pacing.waiting" }
+        : undefined);
       if (pause) {
         queuePauses[task.id] = pause;
       }
@@ -7900,7 +7903,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
   const queueRetry = { retryBusy: false };
   const recordDecision = async (report: ReviewReport, pending: PendingReviewDecision,
     { reviewArtifacts, pauseForStages = true }: { reviewArtifacts?: ReviewedSubmission["artifacts"]; pauseForStages?: boolean } = {}) => {
-    const { retryAfter: _retryAfter, resumeStagePause: _resume, ...binding } = pending;
+    const { retryAfter: _retryAfter, resumeStagePause: _resume, skillRetry: _skillRetry, ...binding } = pending;
     const input = { ...binding, reviewModeVersion: binding.reviewModeVersion ?? null, actor: "reviewer",
       ownerQuestion: report.ownerQuestion ?? undefined, reviewArtifacts };
     const note = (summary: string) => callCli<{ reviewStagePause?: unknown }>(project, ["review-note", id, "--compact"], { ...input, summary }, queueRetry);
@@ -7922,6 +7925,22 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
     saved.pendingDecision = { ...decision, retryAfter };
     saveReviewReports(project, reports);
     onBoardBusy?.(retryAfter);
+  };
+  const retrySkill = (reviewed: ReviewedSubmission, decision: PendingReviewDecision, reason: string) => {
+    const exhausted = Boolean(decision.skillRetry);
+    delete reviewed.snapshot;
+    delete reviewed.reviewAttempt;
+    delete reviewed.pendingDecision;
+    saveReviewReports(project, reports);
+    setRetry({
+      binding, reason, notBefore: 0, skillRetry: true, providerAttempts: 0,
+      ...(exhausted ? { exhausted: true } : {}),
+      reportBinding: JSON.stringify([task.revision, task.reviewTargetHead, task.reviewSubmitted]),
+      ...(decision.resumeStagePause ? { pauseRevision: task.revision } : {}),
+    });
+    if (exhausted) {
+      notify(reason);
+    }
   };
   const saved = reports.get(id);
   try {
@@ -7960,6 +7979,11 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
         if (resumeSaved) setRetry();
         return;
       }
+      if (!reusingPause && !decided.ok && decided.error.code === "SKILL_USE_REQUIRED") {
+        usage = pending.reviewerUsage;
+        retrySkill(saved, pending, decided.error.message);
+        return;
+      }
       delete saved.pendingDecision;
       if (!reusingPause && matches && decided.ok && "reviewStagePause" in decided.data && decided.data.reviewStagePause) {
         saved.pausedDecision = pending;
@@ -7982,7 +8006,6 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
         broadcastBoardChat(project, "orchestrator-review-error", { id });
       } else if (!needsFreshReview) {
         usage = pending.reviewerUsage;
-        if (!decided.ok && decided.error.code === "SKILL_USE_REQUIRED") delete saved.snapshot;
         if (decided.ok || transientChange.includes(decided.error.code)) {
           // Let the next pass compare the cached report with the fresh evidence.
           watch.reviewAttempts.delete(id);
@@ -8031,6 +8054,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
             binding,
             reason: result.error.message,
             notBefore: Date.now() + routingRetryDelayMs,
+            skillRetry: retry?.skillRetry && !retry.manual,
             ...(exhausted ? { exhausted: true } : {}),
             ...(resumeStagePause ? { pauseRevision: task.revision } : {}),
           });
@@ -8047,6 +8071,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
             binding, reason,
             notBefore: Date.now() + (providerOverload?.retryAfterMs ?? fallback ?? 0),
             providerAttempts: attempts + 1,
+            skillRetry: retry?.skillRetry && !retry.manual,
             ...(reconcile ? { reconcile: true } : {}),
             ...(resumeStagePause ? { pauseRevision: task.revision } : {}),
             ...(fallback === undefined ? { exhausted: true } : {}),
@@ -8092,6 +8117,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
       const decision = {
         revision, targetHead, reviewMode, reviewModeVersion, reviewDecision: reviewDecision ?? 0,
         retryAfter: 0, reviewerUsage: usage, reviewAttempt: reviewed.reviewAttempt,
+        skillRetry: retry?.skillRetry && !retry.manual,
       };
       const pendingDecision: PendingReviewDecision = resumeStagePause
         ? { ...decision, resumeStagePause: "fresh-report" }
@@ -8108,6 +8134,10 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
       if (!decided.ok && decided.error.code === "BOARD_BUSY") {
         postpone(reviewed, pendingDecision);
         usage = undefined;
+        return;
+      }
+      if (!decided.ok && decided.error.code === "SKILL_USE_REQUIRED") {
+        retrySkill(reviewed, pendingDecision, decided.error.message);
         return;
       }
       if (retry) {
@@ -8128,7 +8158,6 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
         usage = undefined;
         continue;
       }
-      if (decided.error.code === "SKILL_USE_REQUIRED") delete reviewed.snapshot;
       if (!transientChange.includes(decided.error.code)) {
         notify(decided.error.message);
       }
@@ -8156,7 +8185,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
           runtimeTransaction(project, entries => {
             const index = entries.findIndex(entry => entry.kind === "review-retry" && entry.task === "review-retry:" + id &&
               entry.reviewRetry?.binding === binding && entry.reviewRetry.pauseRevision === task.revision &&
-              entry.reviewRetry.notBefore === 0 && !entry.reviewRetry.exhausted);
+              entry.reviewRetry.notBefore === 0 && !entry.reviewRetry.exhausted && !entry.reviewRetry.skillRetry);
             if (index >= 0) entries.splice(index, 1);
           });
         }

@@ -1195,7 +1195,7 @@ function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
     const waitsForExecutor = frame.waitingTasks?.includes(task.id);
     const budgetPaused = frame.budgetPausedTasks?.includes(task.id);
     const queuePause = frame.queuePauses?.[task.id];
-    const pauseLabel = t(budgetPaused ? "ui.waiting_to_resume" : "task_chat.waiting_for_limit") +
+    const pauseLabel = t(budgetPaused ? "ui.waiting_to_resume" : queuePause?.label ?? "task_chat.waiting_for_limit") +
       (queuePause?.resetsAt ? " · " + shortDate(queuePause.resetsAt) : "");
     const reviewerSlotLabel = "ui.waiting_for_a_reviewer_slot_8918dd95";
     let status = "";

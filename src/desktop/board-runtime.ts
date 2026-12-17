@@ -53,6 +53,7 @@ export interface RuntimeEntry {
     reportBinding?: string;
     invalidReports?: true;
     pauseRevision?: number;
+    skillRetry?: boolean;
     providerAttempts?: number;
     reconcile?: true;
   };
