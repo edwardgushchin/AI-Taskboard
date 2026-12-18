@@ -16,6 +16,7 @@ import { readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-
 import { initializeBoard } from "../src/cli/storage.ts";
 import { createTask } from "../src/cli/tasks.ts";
 import { configuredKimi, kimiCandidatePaths, kimiStatus, setKimiAuthMode, setKimiExecutable } from "../src/desktop/kimi.ts";
+import localization from "../src/desktop/localization.cjs";
 import { approvePermissionOptions, KimiAuthRequired, KimiMalformedMessage, kimiAcp } from "../src/desktop/kimi-acp.ts";
 import { startKimiRun } from "../src/desktop/kimi-run.ts";
 import { replyToBoardWithKimi } from "../src/desktop/kimi-chat.ts";
@@ -325,6 +326,28 @@ describe("isolated Kimi sessions", { concurrency: 3 }, () => {
     assert.match(received.prompt, /Reply to the owner/);
     assert.deepEqual(received.sessionLoads, []);
     assert.ok(received.toolNames.includes("worklog_record"));
+  });
+
+  test("Kimi five-hour refusals are localized for executor and reviewer and release both sessions", async t => {
+    const { root, work } = board(t);
+    const client = kimiClient({ FAKE_KIMI_SCENARIO: "quota" });
+    const previous = localization.state().preference;
+    t.after(() => localization.select(previous));
+    for (const language of ["ru", "en"]) {
+      localization.select(language);
+      const reason = localization.text("limits.kimi.five_hour");
+      assert.match(reason, language === "ru" ? /Пятичасовой лимит Kimi/ : /Kimi.*five-hour/);
+      const run = await startKimiRun(client, root, work, launchTask(work));
+      assert.deepEqual(await run.completion, { reason, kimiQuota: true });
+      const saved: string[] = [];
+      await assert.rejects(reviewWithCodex(root, root,
+        { provider: "kimi", model: "kimi-code/k3.1-pro", effort: "high" }, "{}", [], async () => ({ ok: true, data: {} }),
+        new AbortController().signal, async () => {}, undefined, undefined, undefined, undefined, undefined,
+        { save: id => saved.push(id) }, undefined, client), { code: "KIMI_QUOTA", message: reason });
+      assert.ok(sessionPattern.test(saved[0]));
+    }
+    const ordinary = await startKimiRun(kimiClient({ FAKE_KIMI_SCENARIO: "ordinary-error" }), root, work, launchTask(work));
+    assert.equal((await ordinary.completion)?.unconfirmed, true);
   });
 
   test("kimi reviewer uses ACP and saves the review session", async t => {

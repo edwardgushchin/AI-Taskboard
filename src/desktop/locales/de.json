@@ -1332,6 +1332,7 @@
   "limits.pacing.exhausted": "Der heutige Anteil am wöchentlichen Codex-Kontingent ist aufgebraucht. Automatische Starts pausieren.",
   "limits.pacing.unsupported": "Die Verteilung ist für Codex-Konten mit einem wöchentlichen Abonnementkontingent verfügbar.",
   "limits.pacing.save_failed": "Die Einstellung zur Kontingentverteilung konnte nicht gespeichert werden.",
+  "limits.kimi.five_hour": "Das Fünf-Stunden-Limit von Kimi ist erreicht.",
   "limits.pacing.kimi.waiting": "Automatische Kimi-Starts warten auf den aktuellen Stand des Restkontingents.",
   "limits.pacing.kimi.exhausted": "Das Kimi-Kontingent für heute ist aufgebraucht. Automatische Kimi-Starts sind ausgesetzt.",
   "limits.pacing.kimi.unsupported": "Für die Moonshot API ist keine zeitliche Verteilung des Abo-Kontingents verfügbar.",

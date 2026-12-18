@@ -1332,6 +1332,7 @@
   "limits.pacing.exhausted": "Het dagdeel van het wekelijkse Codex-quotum is op. Automatische starts zijn gepauzeerd.",
   "limits.pacing.unsupported": "Verdeling is beschikbaar voor Codex-accounts met een wekelijks abonnementsquotum.",
   "limits.pacing.save_failed": "De instelling voor quotumverdeling kon niet worden opgeslagen.",
+  "limits.kimi.five_hour": "De gebruikslimiet van Kimi voor vijf uur is bereikt.",
   "limits.pacing.kimi.waiting": "Kimi wordt pas weer automatisch gestart zodra het actuele resterende quotum bekend is.",
   "limits.pacing.kimi.exhausted": "Het Kimi-quotum voor vandaag is opgebruikt. Automatisch starten van Kimi is gepauzeerd.",
   "limits.pacing.kimi.unsupported": "Het abonnementsquotum kan voor de Moonshot API niet over de tijd worden gespreid.",

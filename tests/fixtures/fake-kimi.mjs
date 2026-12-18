@@ -151,6 +151,12 @@ const handlers = {
       });
       return { stopReason: "end_turn" };
     }
+    if (scenario === "quota" || scenario === "ordinary-error") {
+      const message = scenario === "quota"
+        ? "You've reached your 5-hour usage limit. Upgrade at https://kimi.com/billing"
+        : "Insufficient permissions for file 429.txt";
+      return { error: { code: -32603, message } };
+    }
     pendingPrompts.push(id);
     void finishPrompt(id, params);
     return undefined;
