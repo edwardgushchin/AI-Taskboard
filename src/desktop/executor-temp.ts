@@ -523,6 +523,23 @@ function windowsArgument(value: string) {
   return '"' + value.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1") + '"';
 }
 
+export async function withSkillCommandTemp<T>(
+  root: string | undefined,
+  execute: (env?: Record<string, string>) => Promise<T>,
+) {
+  if (!root) {
+    return execute();
+  }
+  const path = await mkdtemp(join(root, "cmd-"));
+  try {
+    return await execute({ TEMP: path, TMP: path, TMPDIR: path });
+  } finally {
+    // An external timeout can kill the entire tree, including Electron's cleanup supervisor.
+    await removeTree(path, { recursive: true, force: true, maxRetries: 10, retryDelay: 250 })
+      .catch(error => warn("skill command cleanup failed", path, error));
+  }
+}
+
 export async function createExecutorTemp(root = tmpdir()) {
   // Record the current root before any new run can leave files there.
   await startupRegistration;
