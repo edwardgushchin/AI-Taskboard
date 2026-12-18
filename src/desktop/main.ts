@@ -11,7 +11,7 @@ import { CodexProviderOverload, CodexModelUnavailable, CodexQuotaExceeded, Codex
   isCodexQuotaError, isCodexTransportClosed, ProjectClosed, watchCodexQuotaExceeded } from "./codex-rpc.ts";
 import { publishRestoreFailure, restartArguments, restartHandoff, serveDesktopRestart } from "./desktop-restart.ts";
 import type { Attempt } from "./desktop-restart.ts";
-import { archiveAcceptedCodexChats, createCodexArchiveScheduler, hasDueCodexArchives, rememberTaskCodexThread } from "./codex-task-archive.ts";
+import { archiveAcceptedCodexChats, createCodexArchiveScheduler, planCodexArchives, rememberTaskCodexThread } from "./codex-task-archive.ts";
 import { confirmedQuota, consumeCodexReset, providerLimitSource, readCodexLimits, type ProviderLimits, type QuotaWait } from "./provider-limits.ts";
 import { readKimiLimits } from "./kimi-limits.ts";
 import { providerLimits, registerLimitsWindow } from "./provider-limits-ipc.ts";
@@ -3955,13 +3955,12 @@ function scheduleCodexArchives() {
   for (const [project, watch] of subscriptions) {
     if (projectClosing(project)) continue;
     backgroundWorklogArchive(project);
-    const ids = [...watch.board.tasks, ...watch.board.archived]
-      .filter(task => hasDueCodexArchives(task, now) && !executorBusy(project, task.id) && !watch.reviewerRuns.has(task.id))
-      .map(task => task.id);
-    dispatchCodexArchives(project, ids, async id => {
+    const jobs = planCodexArchives([...watch.board.tasks, ...watch.board.archived], now,
+      id => !executorBusy(project, id) && !watch.reviewerRuns.has(id));
+    dispatchCodexArchives(project, jobs.keys(), async id => {
       if (subscriptions.get(project) !== watch || projectClosing(project) ||
           executorBusy(project, id) || watch.reviewerRuns.has(id)) return;
-      await archiveAcceptedCodexChats(app.getPath("userData"), project, id);
+      await archiveAcceptedCodexChats(app.getPath("userData"), project, id, undefined, Date.now, jobs.get(id));
     });
   }
 }
