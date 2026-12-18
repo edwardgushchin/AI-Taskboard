@@ -3121,7 +3121,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           if (!review.ok) {
             if (review.error.code === "BOARD_BUSY") {
               postponeBusy(Math.max(now, Date.now()) + boardBusyReviewDelay);
-              return;
+              continue;
             }
             // The card may have left review after the queue snapshot.
             const details = review.error.details as { id?: string; status?: string } | undefined;
