@@ -727,7 +727,7 @@ test("desktop skill updates replace stock copies and preserve custom profiles an
         stages: [brief("qa", ids[1])],
       };
       const card = f.run(store => store.create({
-        ...createTask(store.allocateId(), { title: "Existing desktop assignment" }),
+        ...createTask(store.allocateId(), { actor: "user", title: "Existing desktop assignment" }),
         status: "in_progress",
         expertTeam: { work: plan },
       }));
