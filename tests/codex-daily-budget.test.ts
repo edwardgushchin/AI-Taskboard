@@ -420,6 +420,54 @@ test("budget usage is available while its delivered journal awaits removal", asy
   assert.deepEqual(readdirSync(pending), []);
 });
 
+test("delivered budget usage stops retrying a locked journal until restart", async t => {
+  const directory = mkdtempSync(join(tmpdir(), "codex-budget-locked-cleanup-"));
+  const project = join(directory, "board");
+  const profile = join(directory, "profile");
+  const pending = join(profile, "pending-token-usage");
+  mkdirSync(join(project, ".tasks"), { recursive: true });
+  const unlink = fs.unlinkSync;
+  let blocked = true;
+  let removals = 0;
+  const mock = t.mock.method(fs, "unlinkSync", (path: string) => {
+    if (blocked && path.startsWith(pending) && path.endsWith(".json")) {
+      removals++;
+      throw Object.assign(new Error("Persistent removal failure"), { code: "EBUSY" });
+    }
+    unlink(path);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  let notifications = 0;
+  const queue = new TokenUsageQueue(profile, [10, 20], () => notifications++);
+  const now = Date.now();
+  const midnight = new Date(now).setHours(0, 0, 0, 0);
+  queue.enqueueBudget(project, "manager", report("turn", now, 100));
+  assert.equal(queue.hasPendingBudget(project, midnight, now), false);
+  assert.equal(codexDailyBudget(project, 200, now).spent, 100);
+  assert.equal(notifications, 1);
+  assert.equal(readdirSync(pending).length, 1);
+  await wait(100);
+  assert.equal(removals, 3);
+  assert.equal(readdirSync(pending).length, 1);
+  assert.equal(notifications, 1);
+  assert.equal(queue.hasPendingBudget(project, midnight, now), false);
+  assert.equal(codexDailyBudget(project, 200, now).spent, 100);
+
+  blocked = false;
+  let restoredNotifications = 0;
+  const restored = new TokenUsageQueue(profile, [], () => restoredNotifications++);
+  restored.restore();
+  assert.equal(restored.hasPendingBudget(project, midnight, now), false);
+  assert.equal(codexDailyBudget(project, 200, now).spent, 100);
+  assert.equal(restoredNotifications, 0);
+  assert.deepEqual(readdirSync(pending), []);
+});
+
 test("restart replays a budget report after a temporary storage failure", t => {
   const directory = mkdtempSync(join(tmpdir(), "codex-budget-replay-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
