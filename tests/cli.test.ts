@@ -2257,12 +2257,17 @@ test("acceptance conflicts queue one executor repair and preserve its original a
     const head = git(root, "rev-parse", "HEAD");
     const approval = { revision: task.revision, targetHead: head, summary: "Verified", evidence: ["Checked task result"] };
     if (reviewMode === "reviewer") cli(root, ["review-approve", task.id], approval);
-    const accept = { revision: task.revision, targetHead: head, message: "fix: integrate result",
-      ...(reviewMode === "reviewer" ? { actor: "manager", reviewMode, ...(autoMode ? { autoMode: true } : {}) } : { actor: "user" }) };
+    const accept = {
+      revision: task.revision,
+      targetHead: head,
+      ...(reviewMode === "reviewer" ? { actor: "manager", reviewMode, autoMode } : { actor: "user" }),
+      ...(autoMode ? { message: "fix: integrate result" } : {}),
+    };
     const queued = cli(root, ["accept", task.id], accept);
     assert.equal(queued.status, "review");
     assert.equal(queued.acceptanceRepair.phase, "queued");
     assert.equal(queued.acceptanceRepair.actor, reviewMode === "reviewer" ? "manager" : "user");
+    assert.equal(queued.acceptanceRepair.message, accept.message ?? task.git.submission.message);
     const repeated = cli(root, ["accept", task.id], { ...accept, revision: queued.revision });
     assert.equal(repeated.revision, queued.revision);
     assert.equal(repeated.history.filter((event: TaskEvent) => event.action === "acceptance-requested").length, 1);

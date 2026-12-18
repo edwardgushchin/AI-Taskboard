@@ -946,7 +946,8 @@ function executeAcceptance(store: BoardStore, task: Task, input: Record<string, 
         actor,
         phase: exhausted ? "failed" as const : "queued" as const, attempts: previous?.attempts ?? 0,
         reviewModeVersion: taskReviewMode(task, store.index.settings) === "reviewer-human" ? taskReviewModeVersion(task, store.index.settings) : undefined,
-        targetHead: review.targetHead!, message: text(input.message, "message", true),
+        targetHead: review.targetHead!,
+        message: text(input.message ?? reviewed(task).submission.message, "message", true),
         ...(exhausted ? { reason: "Merge conflict after two repairs. Which changes should take precedence?" } : {}),
       } }, "acceptance-requested", actor);
       return store.save(exhausted ? sendTaskMessage(requested, { kind: "question", text: requested.acceptanceRepair!.reason }, "agent") : requested);

@@ -7934,12 +7934,30 @@ for (const autoMode of [false, true]) test("acceptance conflict returns to the e
   await f.cli(["review-approve", card.id], { revision: submitted.revision, targetHead: head, summary: "Verified", evidence: ["Checked"] });
   const noManagerTurn = async () => assert.fail("Conflict repair must not start a manager turn");
   await writeFile(local, "unsaved local changes\n");
-  const queued = (await f.cli(["accept", card.id], { actor: "manager", autoMode, reviewMode: "reviewer",
-    revision: submitted.revision, targetHead: head, message: "fix: integrate repair" })).data;
+  if (autoMode) {
+    const result = await f.cli(["accept", card.id], {
+      actor: "manager", autoMode, reviewMode: "reviewer", revision: submitted.revision, targetHead: head,
+    });
+    assert.equal(result.ok, true, JSON.stringify(result));
+  } else {
+    const result = await f.run("Accept the approved submission", async act => {
+      const review = await act("task_review", { id: card.id });
+      const accepted = await act("task_accept", {
+        id: card.id, revision: review.data.revision, targetHead: review.data.targetHead,
+      });
+      assert.equal(accepted.ok, true, JSON.stringify(accepted));
+      assert.equal(accepted.data.status, "review");
+      return { text: "Waiting for repair" };
+    });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.data?.error, undefined, JSON.stringify(result));
+  }
+  const queued = (await f.cli(["show", card.id])).data;
   f.schedule((await f.cli(["list", "--compact"])).data, noManagerTurn);
   assert.equal(queued.status, "review");
   assert.equal(queued.acceptanceRepair?.phase, "queued", JSON.stringify(queued));
   assert.equal(queued.acceptanceRepair.actor, "manager");
+  assert.equal(queued.acceptanceRepair.message, submitted.git.submission.message);
   assert.equal(readFileSync(local, "utf8"), "unsaved local changes\n");
   assert.equal((await f.cli(["manager-inbox"])).data.filter((entry: any) => entry.kind === "question").length, 0);
   assert.deepEqual(f.reviewNotices.filter(notice => notice.error), []);
@@ -7978,6 +7996,7 @@ for (const autoMode of [false, true]) test("acceptance conflict returns to the e
   const accepted = (await f.cli(["show", card.id])).data;
   assert.equal(accepted.status, "done");
   assert.equal(accepted.history.findLast((event: any) => event.action === "accept").actor, "manager");
+  assert.equal(git("log", "-1", "--format=%s"), "fix: task");
   assert.equal(readFileSync(local, "utf8"), "unsaved local changes\n");
   assert.equal(readFileSync(join(f.project, "source.txt"), "utf8"), "target\ntask\n");
   assert.equal(f.cliCalls.filter(args => args[0] === "start" && args[1] === card.id).length, startsBeforeRepair + 1);
