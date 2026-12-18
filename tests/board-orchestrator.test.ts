@@ -8,6 +8,7 @@ import { hasPendingMaintenance } from "../src/cli/maintenance-state.ts";
 import { captureFileLink, isFileLink, verifyFileLink } from "../src/cli/attachment-links.ts";
 import localization from "../src/desktop/localization.cjs";
 import { activeRunSummary } from "../src/desktop/active-runs.ts";
+import { waitForBoard } from "../src/desktop/cli.ts";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash, hash, randomUUID } from "node:crypto";
@@ -449,6 +450,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
       operations.add(controller);
       return { controller, finish: () => operations.delete(controller) };
     },
+    waitForBoard,
     ipcMain: { handle: (name: string, callback: (...args: unknown[]) => Promise<any>) => { handlers.set(name, callback); } },
     replyToBoard: provider ?? (async (_profile: string, cwd: string, prompt: string, images: string[], action: RunAction,
       _tools: unknown, instructions: string, _signal: AbortSignal,

@@ -858,12 +858,12 @@ export async function applyDesktopAcceptance(location: BoardLocation, id: string
       }
       return executeAcceptance(store, task, decision, true);
     }, 0);
-    const deadline = performance.now() + 15_000;
-    for (;;) {
+    for (let delay = 150; ; delay = Math.min(delay * 2, 2000)) {
+      if (window.isDestroyed() || !stillCurrent()) throw cancel();
       try { data = accept(); break; }
       catch (error) {
-        if (!(error instanceof TaskboardError) || error.code !== "BOARD_BUSY" || performance.now() >= deadline) throw error;
-        await wait(100);
+        if (!(error instanceof TaskboardError) || error.code !== "BOARD_BUSY") throw error;
+        await wait(delay);
       }
     }
   } catch (error) {

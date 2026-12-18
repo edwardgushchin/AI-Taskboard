@@ -358,7 +358,20 @@ function boardError(error) {
 }
 
 function protect(callback) {
-  return (...args) => { Promise.resolve().then(() => callback(...args)).catch(error => notice(error.message)); };
+  let pending = false;
+  return async (...args) => {
+    const target = args[0]?.type === "click" ? args[0].currentTarget : undefined;
+    if (target && pending) return;
+    if (target) pending = true;
+    try {
+      await Promise.resolve();
+      await callback(...args);
+    } catch (error) {
+      notice(error.message);
+    } finally {
+      if (target) pending = false;
+    }
+  };
 }
 
 function button(label, click, kind = "") {
@@ -5455,13 +5468,7 @@ async function showTask(id, dialogue = false, source, retryStale = true) {
         actions.append(button(() => t("task_question.open_dialogue_button"), () => showTask(task.id, true)));
       }
     } else if (!task.approvalRequirements?.length) {
-      const approve = button(() => t("ui.approve_535c27a7"), async () => {
-        if (approve.disabled) return;
-        approve.disabled = true;
-        try { await act("approve"); }
-        finally { approve.disabled = false; }
-      }, "primary");
-      actions.append(approve);
+      actions.append(button(() => t("ui.approve_535c27a7"), () => act("approve"), "primary"));
     }
   }
   if (["ready", "in_progress", "blocked", "review", "cancelled"].includes(task.status) ||

@@ -1,4 +1,6 @@
 import { spawn } from "node:child_process";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { setTimeout as wait } from "node:timers/promises";
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -88,10 +90,47 @@ export async function callCli<T>(project: string, args: string[], input?: unknow
   return runCli<T>(project, args, input, retryBusy);
 }
 
+type BoardRequest = { active?: (project: string) => boolean };
+const boardRequest = new AsyncLocalStorage<BoardRequest>();
+
+export function withBoardRequest<T>(active: NonNullable<BoardRequest["active"]>, handle: () => T) {
+  const request: BoardRequest = { active };
+  return boardRequest.run(request, async () => {
+    try { return await handle(); }
+    finally {
+      // Detached work must neither retain the sender nor inherit interactive retries.
+      request.active = undefined;
+    }
+  });
+}
+
+// Only retry the lock-taking step, never the IPC handler or its earlier effects.
+export async function waitForBoard<T>(project: string, step: () => T | Promise<T>,
+  busy: (value: T) => boolean = () => false): Promise<T> {
+  const request = boardRequest.getStore();
+  for (let delay = 150; ; delay = Math.min(delay * 2, 2000)) {
+    let value: T;
+    try {
+      value = await step();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== "BOARD_BUSY" || !request?.active?.(project)) throw error;
+      await wait(delay);
+      if (!request.active?.(project)) throw error;
+      continue;
+    }
+    if (!busy(value) || !request?.active?.(project)) return value;
+    await wait(delay);
+    if (!request.active?.(project)) return value;
+  }
+}
+
 async function runCli<T>(project: string, args: string[], input: unknown, retryBusy: boolean): Promise<CliReply<T>> {
-  const result = await callCliOnce<T>(project, args, input);
-  // BOARD_BUSY is returned before the CLI starts the operation.
-  return retryBusy && !result.ok && result.error.code === "BOARD_BUSY" ? callCliOnce<T>(project, args, input) : result;
+  const run = () => callCliOnce<T>(project, args, input);
+  const busy = (result: CliReply<T>) => !result.ok && result.error.code === "BOARD_BUSY";
+  if (!retryBusy) return run();
+  if (boardRequest.getStore()?.active) return waitForBoard(project, run, busy);
+  const result = await run();
+  return busy(result) ? run() : result;
 }
 
 async function callCliOnce<T>(project: string, args: string[], input?: unknown): Promise<CliReply<T>> {

@@ -34,7 +34,7 @@ import { beginTurnRecovery, bindRecoveredExecutorTurn, exhaustExecutorRoutingRet
   waitForRecoveryPlan } from "./board-runtime.ts";
 import type { ExecutorFollowUp, ExecutorRequeueReason, RuntimeEntry } from "./board-runtime.ts";
 import { queuedRequestMissing, type RolloutEvidence, type TurnReference } from "./codex-queued-turn.ts";
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, Notification, protocol, session, shell, Tray } from "electron";
+import { app, BrowserWindow, dialog, ipcMain as electronIpc, Menu, nativeTheme, Notification, protocol, session, shell, Tray } from "electron";
 import { recordDesktopExits } from "./exit-diagnostics.ts";
 import type { IpcMainInvokeEvent, MessageBoxOptions } from "electron";
 import { showServerBoards } from "./server-boards.ts";
@@ -48,7 +48,7 @@ import { basename, dirname, extname, join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
-import { acceptanceActivity, callCli, cliFailure, duringAcceptance } from "./cli.ts";
+import { acceptanceActivity, callCli, cliFailure, duringAcceptance, waitForBoard, withBoardRequest } from "./cli.ts";
 import { BoardWatchProcess } from "./board-watch-process.ts";
 import { ApplicationUsage } from "./application-usage.ts";
 import { TokenUsageQueue } from "./token-usage-queue.ts";
@@ -263,6 +263,15 @@ interface BoardWatch {
   acceptingTasks?: Set<string>;
   reviewerRuns: Map<string, Promise<void>>;
 }
+
+const ipcMain: Pick<typeof electronIpc, "handle"> = {
+  handle(channel, handler) {
+    electronIpc.handle(channel, (event, ...args) => withBoardRequest(
+      project => !event.sender.isDestroyed() && !projectClosing(project),
+      () => handler(event, ...args),
+    ));
+  },
+};
 
 const html = new URL("./index.html", import.meta.url);
 const markdownAsset = "taskboard-assets://vendor/markdown-it.js";
@@ -8317,7 +8326,7 @@ function retryBoardReview(project: string, id: string) {
 ipcMain.handle("board:retryReview", (event, id: unknown) => {
   const { board } = stateOf(event);
   if (!board || typeof id !== "string" || !taskIdPattern.test(id)) return;
-  retryBoardReview(board.project, id);
+  return waitForBoard(board.project, () => retryBoardReview(board.project, id));
 });
 ipcMain.handle("board:retryExpertReassessment", async (event, id: unknown, revision: unknown) => {
   const state = stateOf(event);
@@ -8743,7 +8752,7 @@ async function confirmHumanAcceptance(state: ProjectTab, project: string, id: st
   try {
     const data = await duringAcceptance(project, id, () => applyDesktopAcceptance(locateBoard(project), id, {
       revision, targetHead, reviewModeVersion, actor: "user", message: input.message, commit: input.commit,
-    }, state.window, card.data.title, () => state.project === project));
+    }, state.window, card.data.title, () => state.project === project && !projectClosing(project)));
     return { ok: true as const, data };
   } catch (error) {
     const code = error instanceof TaskboardError ? error.code : "IO_ERROR";
@@ -8752,7 +8761,7 @@ async function confirmHumanAcceptance(state: ProjectTab, project: string, id: st
   }
 }
 
-ipcMain.handle("board:projectRules", (event, project: unknown, input?: Parameters<typeof writeBoardProjectRules>[1]) => {
+ipcMain.handle("board:projectRules", async (event, project: unknown, input?: Parameters<typeof writeBoardProjectRules>[1]) => {
   const state = stateOf(event);
   if (!state.board || !state.project || project !== state.project) {
     return cliFailure("INVALID_INPUT", t("errors.38d774058da8c2d9"));
@@ -8760,7 +8769,7 @@ ipcMain.handle("board:projectRules", (event, project: unknown, input?: Parameter
   try {
     const location = locateBoard(state.project);
     const data = input === undefined ? readBoardProjectRules(location.root) :
-      withProjectRulesLock(location, () => writeBoardProjectRules(location.root, input));
+      await waitForBoard(state.project, () => withProjectRulesLock(location, () => writeBoardProjectRules(location.root, input)));
     return { ok: true as const, data };
   } catch (error) {
     return {
@@ -8831,16 +8840,6 @@ ipcMain.handle("board:command", async (event, command: unknown, id: unknown, inp
     input = { ...(input as Record<string, unknown> ?? {}), actor: "user" };
   }
   const fields = input as Record<string, unknown>;
-  if (command === "approve" && typeof id === "string") {
-    // BOARD_BUSY precedes the write. Keep the clicked revision and project across tab switches.
-    const project = state.project;
-    for (let delay = 150; ; delay = Math.min(delay * 2, 2000)) {
-      const reply = await callCli(project, [...args, id], input, { retryBusy: false });
-      if (reply.ok || reply.error.code !== "BOARD_BUSY") return reply;
-      await wait(delay);
-      if (projectClosing(project) || state.window.isDestroyed()) return reply;
-    }
-  }
   if (command === "accept" && typeof id === "string" && fields.cancelPending !== true && fields.cancelRepair !== true) {
     return confirmHumanAcceptance(state, state.project, id, fields);
   }
@@ -8897,11 +8896,11 @@ ipcMain.handle("board:saveAttachment", async (event, id: unknown, file: unknown,
   return callCli(project, ["attachment", "read", id], { file, destination: result.filePath });
 });
 
-ipcMain.handle("board:artifactPreview", (event, path: unknown) => {
+ipcMain.handle("board:artifactPreview", async (event, path: unknown) => {
   const { project } = stateOf(event);
   if (!project || typeof path !== "string") return null;
   try {
-    const image = onBoard(runtimeLocation(project), store => readSavedPng(store, path), 0);
+    const image = await waitForBoard(project, () => onBoard(runtimeLocation(project), store => readSavedPng(store, path), 0));
     return image ? "data:image/png;base64," + image.base64 : null;
   } catch {
     return null;
