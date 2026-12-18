@@ -38,7 +38,7 @@ import { skillCommandTool } from "./skill-evidence.ts";
 import { insideProject } from "./project-files.ts";
 import { confirmResumedExecutorTurn, findQueuedTurn, missingCodexThread, type TurnReference } from "./codex-queued-turn.ts";
 import { isRoutingDiscoveryFailure } from "./codex-routing-retry.ts";
-import { checkExecutorSpace, createExecutorTemp } from "./executor-temp.ts";
+import { checkExecutorSpace, createExecutorTemp, withSkillCommandTemp } from "./executor-temp.ts";
 
 type Client = NonNullable<Awaited<ReturnType<typeof configuredCodex>>>;
 type Turn = { id: string; status: string; completedAt?: number | null; error?: { message?: string } | null };
@@ -317,13 +317,14 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     if (name === "expert_verify_skills") return worklog.remind(await stages.verify(args));
     if (name === skillCommandTool.name && hasSkillCommand) {
       return worklog.remind(await stages.runCommand(args as Record<string, unknown>, command =>
-        request<{ exitCode: number; stdout: string; stderr: string }>("command/exec", {
-          cwd: runDirectory, permissionProfile: profile, timeoutMs: 120_000,
-          command: process.platform === "win32"
-            ? [join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
-              "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command]
-            : ["/bin/bash", "-c", command],
-        })));
+        withSkillCommandTemp(runTemp?.path, env =>
+          request<{ exitCode: number; stdout: string; stderr: string }>("command/exec", {
+            cwd: runDirectory, permissionProfile: profile, timeoutMs: 120_000, env,
+            command: process.platform === "win32"
+              ? [join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+                "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command]
+              : ["/bin/bash", "-c", command],
+          }))));
     }
     if (Object.hasOwn(expertCommands, name)) {
       const input = args as Record<string, unknown>;

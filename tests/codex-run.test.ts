@@ -3373,7 +3373,13 @@ test("assigned rg command can recover verification and submit in the same turn",
     method === "command/exec" && params.command.at(-1) === skillCommand);
   assert.equal(routed.params.cwd, directory);
   assert.equal(routed.params.permissionProfile, "ai-taskboard");
-  if (process.platform === "win32") assert.equal(existsSync(temp), false);
+  if (process.platform === "win32") {
+    const { TEMP, TMP, TMPDIR } = routed.params.env;
+    assert.equal(parse(TEMP).dir, temp);
+    assert.equal(TMP, TEMP);
+    assert.equal(TMPDIR, TEMP);
+    assert.equal(existsSync(temp), false);
+  }
   const submitted = await callCli<Task>(folder, ["show", id]);
   assert.ok(submitted.ok);
   assert.equal(submitted.data.history.filter(event => event.action === "submit").length, 1);
