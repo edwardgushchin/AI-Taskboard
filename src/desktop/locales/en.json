@@ -1521,6 +1521,7 @@
   "limits.pacing.exhausted": "Today's share of the weekly Codex quota is exhausted. Automatic launches are paused.",
   "limits.pacing.unsupported": "Quota pacing is available for Codex accounts with a weekly subscription quota.",
   "limits.pacing.save_failed": "Could not save the quota pacing setting.",
+  "limits.kimi.five_hour": "Kimi’s five-hour usage limit has been reached.",
   "limits.pacing.kimi.waiting": "Automatic Kimi launches are waiting for a current quota balance.",
   "limits.pacing.kimi.exhausted": "Today's Kimi quota allowance is exhausted. Automatic Kimi launches are paused.",
   "limits.pacing.kimi.unsupported": "Membership quota pacing is unavailable for the Moonshot API.",

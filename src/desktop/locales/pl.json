@@ -1348,6 +1348,7 @@
   "limits.pacing.exhausted": "Dzisiejsza część tygodniowego limitu Codex została wykorzystana. Automatyczne uruchomienia są wstrzymane.",
   "limits.pacing.unsupported": "Rozkładanie limitu jest dostępne dla kont Codex z tygodniowym limitem subskrypcji.",
   "limits.pacing.save_failed": "Nie udało się zapisać ustawienia rozkładania limitu.",
+  "limits.kimi.five_hour": "Osiągnięto pięciogodzinny limit Kimi.",
   "limits.pacing.kimi.waiting": "Automatyczne uruchomienia Kimi czekają na aktualizację informacji o pozostałym limicie.",
   "limits.pacing.kimi.exhausted": "Wyczerpano limit Kimi na dziś. Automatyczne uruchomienia Kimi zostały wstrzymane.",
   "limits.pacing.kimi.unsupported": "Rozłożenie limitu subskrypcji w czasie jest niedostępne dla API Moonshot.",

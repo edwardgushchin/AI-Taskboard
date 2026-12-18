@@ -25,10 +25,13 @@ import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import { build, stop as stopEsbuild } from "esbuild";
 import MarkdownIt from "markdown-it";
+import { kimiFiveHourMessage, KimiQuotaRejection, KimiRpcRejection } from "../src/desktop/kimi-acp.ts";
+import { waitingForKimi } from "../src/desktop/kimi-limits.ts";
 import { boardReviewMode, taskReviewMode, taskReviewModeVersion, codexThreadPattern, defaultBoardAgents, hexTagColor, isAgentProvider, kimiSessionPattern, maxAttachmentBytes, reviewVerifier, TaskboardError, taskAgentSettings, taskIdPattern, threadAgentProvider, reviewsAcceptanceRepair, usesIndependentReviewer } from "../src/cli/model.ts";
 import { availableRoleModel, managerModelChain, roleModelChain } from "../src/desktop/agent-settings.ts";
 import { universalConversationHistory, universalSessionHistory } from "../src/desktop/universal-session.ts";
 import { managerInbox, matchesDraftDependency, needsManagerAttention } from "../src/cli/task-messages.ts";
+import { createTask } from "../src/cli/tasks.ts";
 import { reviewDecisionSequence, reviewSkillActionIssue } from "../src/cli/expert-team.ts";
 import { usageKey } from "../src/cli/token-usage.ts";
 import type { RunActivity, Task } from "../src/cli/model.ts";
@@ -78,7 +81,7 @@ import { rememberTaskCodexThread } from "../src/desktop/codex-task-archive.ts";
 import { registerReviewSkillAttempt } from "../src/desktop/skill-evidence.ts";
 import { confirmedQuota, type ProviderLimits, type QuotaWait } from "../src/desktop/provider-limits.ts";
 import { quotaViewPaused, quotaViewState, type QuotaPlanView } from "../src/desktop/codex-quota-plan.ts";
-import { migrateBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-agents.ts";
+import { migrateBoardProjectRules, readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-agents.ts";
 
 process.env.GIT_CEILING_DIRECTORIES = realpathSync(tmpdir());
 process.env.GIT_CONFIG_NOSYSTEM = "1";
@@ -263,9 +266,9 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
   });
   let quotaWait: QuotaWait | undefined;
   const providerLimits: ProviderLimits[] = [];
-  const quotaPlanStatus: { Codex?: QuotaPlanView } = {};
+  const quotaPlanStatus: { Codex?: QuotaPlanView; Kimi?: QuotaPlanView } = {};
   const quotaPlanSettings = (provider: string) => ({
-    enabled: providerLimits.length ? provider === "Codex" && Boolean(quotaPlanStatus.Codex) : planWaiting,
+    enabled: providerLimits.length ? Boolean(provider === "Kimi" ? quotaPlanStatus.Kimi : quotaPlanStatus.Codex) : planWaiting,
   });
   const createAdmission = () => runInNewContext(quotaAdmission + "\n({ quotaPlanPaused, taskQuotaProvider })", {
     latestProviderLimits: providerLimits, confirmedQuota, codexApiMode: false,
@@ -384,6 +387,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
       return "codex";
     },
     configuredKimiProfile: async () => undefined,
+    kimiFiveHourMessage, KimiQuotaRejection, waitingForKimi,
     isAgentProvider, kimiSessionPattern, taskAgentSettings, threadAgentProvider, universalConversationHistory, universalSessionHistory,
     readSettingsNotices, settingsDelivery, syncSettingsNotices, automationDelivery,
     reviewWithCodex: async (_profile: string, cwd: string, settings: BoardAgentSettings | null, context: string,
@@ -593,6 +597,9 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
     automationError: (error: string) => runtime.boardWorkRequests.get(project)?.automationEvent?.({ error }),
     automaticNotice: (board: unknown) =>
       runtime.runBoardRequest(sender, board, "AI Taskboard queue: test notice", [], false, false, undefined, undefined, undefined, true),
+    draftNotice: (board: { managerInbox: unknown[] }) =>
+      runtime.runBoardRequest(sender, board, "Answer the assigned draft questions.", [], false, false,
+        undefined, undefined, undefined, { draftQuestions: board.managerInbox }),
     repair: (task: Task, reply: Reply) => {
       respond = reply;
       return runtime.runBoardRequest(sender, { project, tasks: [task] }, "Repair this acceptance", [], false, false, undefined, undefined, undefined, false, task);
@@ -633,6 +640,16 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
       if (codex !== undefined) {
         quotaWait = codex === "available" ? undefined : codex;
       }
+    },
+    setKimiReading: (observedAt: number, remaining: number, daily = 2) => {
+      quotaPlanStatus.Kimi = {
+        enabled: true, allowance: 6, remaining: daily, observedAt, nextAt: observedAt + 60_000,
+        reason: daily === 0 ? "exhausted" : undefined,
+      };
+      admission ??= createAdmission();
+      providerLimits.splice(0, providerLimits.length, {
+        provider: "Kimi", state: "ready", observedAt, windows: [{ name: "limit5h", remaining }],
+      });
     },
     setQuotaProvider: (provider: "Codex" | "Kimi") => { quotaProvider = provider; },
     interruptForQuota: () => {
@@ -766,6 +783,146 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
     goal: (kind: string, objective?: string) => handlers.get("board:goal")!({ sender }, kind, objective),
   };
 }
+
+test("release dependency repair leaves ordinary dependency questions with the manager", () => {
+  for (const text of [
+    "Проверь направление зависимости T-0101 и T-0102",
+    "Исправь направление зависимости T-0101 и T-0102.",
+    "Проверь направление зависимости T-0101 и выпуска T-0102.",
+    "Проверь направление зависимости T-0101 и выпуска T-0102. Не нужно менять связь.",
+    "Проверь, нужно ли исправить направление зависимости T-0101 от выпуска T-0102. Ничего не меняй",
+    "Нужно ли исправить направление зависимости T-0101 от выпуска T-0102?",
+    "Исправить направление зависимости T-0101 от выпуска T-0102?",
+    "Исправь направление зависимости T-0101 от выпуска T-0102. Пока ничего не меняй.",
+    "Можешь проверить, нужно ли исправить направление зависимости T-0101 от выпуска T-0102?",
+    "Is the release dependency direction between T-0101 and T-0102 correct?",
+    "Should we reverse the release dependency between T-0101 and T-0102?",
+    "Reverse the release dependency between T-0101 and T-0102?",
+    "Fix the title. Is the release dependency direction between T-0101 and T-0102 correct?",
+    "Fix the title. Check the release dependency direction between T-0101 and T-0102.",
+    "Do not reverse the release dependency between T-0101 and T-0102.",
+    "Check the direction of the release dependency between T-0101 and T-0102.",
+  ]) {
+    const draft = createTask("T-0101", { actor: "user", title: "Fix" });
+    const replyTo = draft.history.push({
+      action: "coordination", actor: "agent", at: draft.createdAt, messageKind: "question", text,
+      expertMessage: { from: draft.id, to: "manager" },
+    });
+    const [question] = managerInbox([draft]);
+    assert.equal(question.draftQuestion, true);
+    assert.equal(question.releaseTarget, undefined, text);
+    draft.history.push({
+      action: "coordination", actor: "manager", at: draft.createdAt, messageKind: "update",
+      text: "В этой очереди отсутствуют task_show и редактирование карточек.",
+      expertMessage: { from: "manager", to: draft.id, replyTo },
+    });
+    assert.deepEqual(managerInbox([draft]), [], text);
+  }
+});
+
+test("release dependency repair recognizes direct instructions and the original manager request", () => {
+  for (const text of [
+    "Можешь исправить направление зависимости и подтвердить сохранение? Сейчас T-0101 ждёт T-0102, хотя по правилу выпуска T-0102 должна ждать приёмки исправления T-0101.",
+    "Пожалуйста, исправь направление зависимости T-0101 от выпуска T-0102.",
+    "Please reverse the release dependency between T-0101 and T-0102.",
+    "Correct the release dependency direction between T-0101 and T-0102.",
+  ]) {
+    const draft = createTask("T-0101", { actor: "user", title: "Fix" });
+    draft.history.push({
+      action: "coordination", actor: "agent", at: draft.createdAt, messageKind: "question", text,
+      expertMessage: { from: draft.id, to: "manager" },
+    });
+    assert.equal(managerInbox([draft])[0].releaseTarget, "T-0102", text);
+  }
+});
+
+test("release dependency repair survives denied manager mail, restart, busy board and stale revisions", async t => {
+  const f = fixture(t);
+  const cli = async (args: string[], input?: unknown) => {
+    const result = await f.cli(args, input);
+    assert.equal(result.ok, true, JSON.stringify(result));
+    return result.data;
+  };
+  await cli(["init"], { git: false });
+  const create = (title: string, dependencies: string[] = []) =>
+    cli(["create"], plannedDraft({ title, criteria: ["Verified"], dependencies, workingDirectory: f.project }));
+  const other = await create("Existing prerequisite");
+  const release = await create("Release", [other.id]);
+  await cli(["approve", release.id]);
+  const draft = await create("Fix", [other.id, release.id]);
+  const id = draft.id;
+  const milestone = { repository: "owner/repo", number: 9, title: "3.1-beta" };
+  onBoard(locateBoard(f.project), store => {
+    for (const key of [id, release.id]) {
+      const task = store.card(key);
+      store.save({ ...task, revision: task.revision + 1, milestone });
+    }
+  });
+  const question = await cli(["expert-message", id], {
+    actor: "agent", to: "manager", kind: "question",
+    text: `Исправь направление зависимости. По правилу выпуска ${release.id} ждёт ${id}.`,
+  });
+  for (const text of [
+    "В этой очереди отсутствуют task_show и редактирование карточек.",
+    "В этой очереди недоступны task_show и редактирование карточек.",
+  ]) {
+    await cli(["expert-message", id], {
+      actor: "manager", to: id, kind: "update", replyTo: question.sequence, text,
+    });
+    const inbox = await cli(["manager-inbox"]);
+    assert.equal(inbox.length, 1, text);
+    assert.equal(inbox[0].sequence, question.sequence);
+    assert.equal(inbox[0].releaseTarget, release.id);
+    assert.equal((await cli(["show", id])).draftDiscussion?.managerReply, undefined);
+  }
+  const board = await cli(["list", "--compact"]);
+  assert.equal(board.managerInbox[0].releaseTarget, release.id);
+  assert.equal((await f.draftNotice(board)).error.code, "USER_DIRECTION_REQUIRED");
+  assert.equal((await f.cli(["approve", id])).error.code, "PENDING_OPERATION");
+  f.restartReviewRuntime();
+  writeBoardProjectRules(f.project, {
+    revision: readBoardProjectRules(f.project).revision,
+    text: `До приёмки ${release.id} добавляй каждое новое исправление ${milestone.title} в её зависимости.`,
+  });
+  f.busyDecisions.set("draft-release-dependency " + id, 1);
+  assert.equal((await f.draftNotice(board)).error.code, "BOARD_BUSY");
+  const extra = await create("Concurrent prerequisite");
+  const current = await cli(["show", release.id]);
+  await cli(["update", release.id], { revision: current.revision, dependencies: [other.id, extra.id] });
+  assert.equal((await f.draftNotice(board)).error.code, "REVISION_CONFLICT");
+  const beforeCycle = await cli(["list", "--compact"]);
+  const indirect = await create("Depends on release", [release.id]);
+  const fix = await cli(["show", id]);
+  const cyclic = await cli(["update", id], { revision: fix.revision, dependencies: [other.id, release.id, indirect.id] });
+  assert.equal((await f.draftNotice(beforeCycle)).error.code, "REVISION_CONFLICT");
+  assert.equal((await f.draftNotice(await cli(["list", "--compact"]))).error.code, "DEPENDENCY_CYCLE");
+  assert.deepEqual((await cli(["show", id])).dependencies, cyclic.dependencies);
+  await cli(["update", id], { revision: cyclic.revision, dependencies: [other.id, release.id] });
+  assert.deepEqual((await cli(["show", id])).dependencies, [other.id, release.id]);
+  const fresh = await cli(["list", "--compact"]);
+  assert.equal((await f.draftNotice(fresh)).ok, true);
+  assert.equal((await f.draftNotice(fresh)).ok, true);
+  assert.deepEqual((await cli(["show", release.id])).dependencies, [other.id, extra.id, id]);
+  const queued = await cli(["show", id]);
+  assert.deepEqual(queued.dependencies, [other.id]);
+  assert.equal(queued.draftDiscussion.phase, "queued");
+  assert.equal((await cli(["manager-inbox"])).length, 0);
+  const running = await cli(["draft-discussion", id], { phase: "running", revision: queued.revision });
+  const ready = await cli(["chat", id], {
+    model: "fixture", effort: "low", actor: "agent", draftDiscussion: true, awaitingAnswer: false,
+    awaitingOwnerAnswer: false, dialogueAudience: "owner", revision: running.revision,
+    managerReply: queued.draftDiscussion.managerReply, text: "Ready for approval.",
+  });
+  assert.equal(ready.status, "draft");
+  assert.equal(ready.draftConfirmed, true);
+  assert.equal(ready.awaitingAnswer, false);
+  assert.equal(ready.draftDiscussion, undefined);
+  const snapshot = await cli(["list", "--compact"]);
+  const confirmed = snapshot.tasks.find((task: Task) => task.id === id);
+  assert.equal(confirmed.questionAudience, undefined);
+  assert.equal(confirmed.draftConfirmed, true);
+  assert.equal(confirmed.status, "draft");
+});
 
 test("manual manager edits personal tasks but cannot launch or move them", async t => {
   const f = fixture(t);
@@ -2727,6 +2884,81 @@ test("a stale reviewer-human snapshot cannot reserve a reviewer after switching 
   queue.tick();
   await queue.done();
   assert.equal(calls, 1);
+});
+
+test("Kimi five-hour reviewer wait survives restart, daily pacing and legacy exhaustion", async t => {
+  const f = fixture(t);
+  const { id } = await submitForAutoReview(f, "reviewer", false);
+  const session = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+  f.selectReviewer(() => "kimi");
+  f.setQuotaProvider("Kimi");
+  let calls = 0;
+  f.setReviewer(async (_context, _call, _settings, checkpoint) => {
+    assert.ok(checkpoint);
+    calls++;
+    if (calls === 1) {
+      checkpoint.save(session);
+      throw new KimiQuotaRejection(new KimiRpcRejection("quota"));
+    }
+    assert.equal(checkpoint.id, session);
+    return { summary: "Verified", needsHuman: false, findings: [], evidence: ["Checked"] };
+  });
+  const reopen = async () => {
+    const board = (await f.cli(["list", "--compact"])).data;
+    board.tasks.find((task: Task) => task.id === id).agents = { reviewer: { provider: "kimi" } };
+    const queue = f.schedule(board, async () => assert.fail("Unexpected manager run"));
+    queue.tick();
+    await queue.done();
+  };
+  const read = () => runtimeEntries(f.project).find(entry => entry.kind === "review-retry")?.reviewRetry;
+  await reopen();
+  const original = read();
+  assert.ok(original?.kimiRejectedAt, JSON.stringify(f.reviewNotices));
+  assert.equal(original.providerAttempts, 0);
+  assert.equal(f.pauses()[id].label, "limits.kimi.five_hour");
+  assert.match(original.reason, /Kimi.*five-hour/);
+  assert.equal(runtimeEntries(f.project).some(entry => entry.kind === "slot"), false);
+  const legacy = { ...original, kimiRejectedAt: undefined, exhausted: true as const,
+    reason: "You've reached your 5-hour usage limit. https://kimi.com/billing" };
+  for (const row of [
+    { ...legacy, reason: "Kimi transport closed" },
+    { ...legacy, reason: "You've reached your 5-hour usage limit." },
+    { ...legacy, invalidReports: true as const },
+    { ...legacy, manual: true as const, exhausted: undefined, notBefore: Date.now() + 60_000 },
+    { ...legacy, binding: "obsolete" },
+    legacy,
+  ]) {
+    runtimeTransaction(f.project, entries => {
+      entries.find(entry => entry.kind === "review-retry")!.reviewRetry = row;
+    });
+    f.waitForPlan(true);
+    await reopen();
+    if (row !== legacy) {
+      assert.deepEqual(read(), JSON.parse(JSON.stringify(row)));
+    }
+  }
+  const migrated = read();
+  assert.ok(migrated?.kimiRejectedAt);
+  assert.equal(migrated.exhausted, undefined);
+  assert.equal(migrated.reason, original.reason);
+  await reopen();
+  assert.deepEqual(read(), migrated);
+  assert.equal(calls, 1);
+  f.waitForPlan(false);
+  f.setKimiReading(migrated.kimiRejectedAt, 100);
+  await reopen();
+  f.setKimiReading(Date.now(), 0);
+  await reopen();
+  assert.equal(calls, 1);
+  f.setKimiReading(Date.now(), 100, 0);
+  await reopen();
+  assert.equal(calls, 1);
+  assert.ok(f.pauses()[id]);
+  f.setKimiReading(Date.now(), 100);
+  await reopen();
+  await reopen();
+  assert.equal(calls, 2, JSON.stringify(f.reviewNotices));
+  assert.equal(read(), undefined);
 });
 
 test("Codex quota does not pause an assigned Kimi reviewer", { timeout: 120_000 }, async t => {
