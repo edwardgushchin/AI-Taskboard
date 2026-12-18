@@ -12,7 +12,7 @@ import { assignedExpertSkills, expertSkill, projectEditingSkills, expertSkillRea
 import { readTask } from "./archive.ts";
 import { artifactSource, canReadReviewArtifact, reviewArtifactFiles } from "./artifacts.ts";
 import type { ReviewArtifactTask } from "./artifacts.ts";
-import { withDraftQuestionMail, acceptedOwnerAnswer, confirmedOwnerRelay, activeManagerQuestion, currentReviewApproval, draftDependencyDecision, draftDependencySubject, draftManagerQuestion, draftManagerReply, matchesOwnerAnswer, ownerRelayQuestion, pendingDraftDependency, taskQuestionAudience } from "./task-messages.ts";
+import { withDraftQuestionMail, acceptedOwnerAnswer, confirmedOwnerRelay, activeManagerQuestion, currentReviewApproval, draftDependencyDecision, draftDependencySubject, draftManagerQuestion, draftManagerReply, linkedDraftManagerReply, matchesOwnerAnswer, ownerRelayQuestion, pendingDraftDependency, taskQuestionAudience } from "./task-messages.ts";
 import { runtimeEntries } from "../desktop/board-runtime.ts";
 import { changeTask } from "./tasks.ts";
 import { isDeepStrictEqual } from "node:util";
@@ -895,7 +895,7 @@ export function sendTeamMessage(store: BoardStore, taskId: string, sender: strin
   store.save({
     ...parent,
     ...(planReview ? { expertPlanReview: { ...planReview, question: sequence } } : {}),
-    ...(answersDraft && replyTo !== parent.expertPlanReview?.question ? { draftDiscussion: {
+    ...(answersDraft && replyTo !== parent.expertPlanReview?.question && linkedDraftManagerReply(parent, event) ? { draftDiscussion: {
       ...(parent.draftDiscussion?.phase === "running" || parent.draftDiscussion?.phase === "recovering"
         ? parent.draftDiscussion : { phase: "queued" as const }),
       ...(parent.draftDiscussion?.phase === "running" && !parent.draftDiscussion.request && parent.draftDiscussion.replayInput

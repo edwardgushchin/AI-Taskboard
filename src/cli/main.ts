@@ -41,6 +41,7 @@ import type { ReviewDecisionTiming } from "./token-usage.ts";
 import { projectUsage } from "./project-usage.ts";
 import { managerUsage } from "./manager-usage.ts";
 import { dependencyStatus, unfinishedDependencies, validateDependencies } from "./dependencies.ts";
+import { readBoardProjectRules } from "./board-agents.ts";
 import { buildWorktree, checkoutTaskWorktree, cleanTaskWorktree, finishTaskStart, hasPending, inspectCleanup, prepareTaskStart, taskWithCurrentWorktree } from "./worktree.ts";
 import { prepareBuild } from "./build-output.ts";
 import { hasMultipleReviewSubmissions, openReviewArtifact, readReviewArtifact, reviewArtifactFiles } from "./artifacts.ts";
@@ -139,7 +140,7 @@ function isMergeRepair(task: Task) {
 }
 
 function requireDraftApprovalPlan(task: Task, settings: BoardSettings) {
-  if (taskMessages(task, "manager").some(message => message.draftDependencyPending)) {
+  if (taskMessages(task, "manager").some(message => message.draftDependencyPending || message.releaseTarget)) {
     throw new TaskboardError("PENDING_OPERATION", "Finish saving the draft dependency before approval.");
   }
   requireApprovalPlan(task, settings);
@@ -363,6 +364,46 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
     tasks: board.tasks.map(task => task.dependencies?.length
       ? { ...task, unfinishedDependencies: unfinishedDependencies(task, id => statuses.get(id)) } : task),
   };
+}
+
+function repairReleaseDependency(store: BoardStore, id: string, input: Record<string, unknown>) {
+  const source = store.card(id);
+  const replyTo = number(input.replyTo, "replyTo");
+  const question = taskMessages(source, "manager").find(message => message.sequence === replyTo);
+  const target = question?.releaseTarget;
+  if (!target || question.expertMessage?.from !== id || isManual(store.index.settings)) {
+    throw new TaskboardError("INVALID_INPUT", "Expected a pending release dependency question from this draft.");
+  }
+  const release = store.card(target);
+  requireRevision(source, input.revision, true);
+  requireRevision(release, input.releaseRevision, true);
+
+  // Mail only selects the pair. Authority comes from the current managed rule and both milestone links.
+  const rules = readBoardProjectRules(store.location.root).text;
+  const directives = [...rules.matchAll(/(?:^|\.\s+)До приёмки (T-\d{4,}) добавляй каждое новое исправление (\S+) в её зависимости(?=[,.]|$)/gmu)];
+  if (directives.length !== 1 || directives[0][1] !== target || !source.milestone ||
+      source.milestone.title !== directives[0][2] || !isDeepStrictEqual(source.milestone, release.milestone) ||
+      !["draft", "ready"].includes(release.status)) {
+    throw new TaskboardError("USER_DIRECTION_REQUIRED", `${id} → ${target}: нет действующего разрешения на запись зависимости выпуска. Запрос остаётся в очереди.`);
+  }
+
+  const remaining = (source.dependencies ?? []).filter(value => value !== target);
+  const required = [...new Set([...(release.dependencies ?? []), id])];
+  validateDependencies(store, { ...release, dependencies: required }, { ...source, dependencies: remaining });
+  for (const [task, dependencies] of [[source, remaining], [release, required]] as const) {
+    if (!isDeepStrictEqual(task.dependencies ?? [], dependencies)) {
+      run(store, "update", task.id, undefined, { revision: task.revision, actor: "manager", dependencies }, {}, 0);
+    }
+  }
+  const saved = store.card(id);
+  const savedRelease = store.card(target);
+  if (!isDeepStrictEqual(saved.dependencies ?? [], remaining) || !isDeepStrictEqual(savedRelease.dependencies, required)) {
+    throw new TaskboardError("REVISION_CONFLICT", "Recheck the release dependencies before confirming.");
+  }
+  return sendTeamMessage(store, id, "manager", {
+    to: id, replyTo, kind: "decision",
+    text: `Проверены обе карточки. ${target} ждёт ${id}, обратной зависимости нет.`,
+  });
 }
 
 function draftDependency(store: BoardStore, id: string, input: Record<string, unknown>) {
@@ -977,6 +1018,7 @@ function run(
   }
   if (command === "manager-inbox") return managerInbox(store.snapshot().tasks);
   if (command === "draft-dependency") return draftDependency(store, text(id, "task ID", true), input);
+  if (command === "draft-release-dependency") return repairReleaseDependency(store, text(id, "task ID", true), input);
   if (command === "tool-request" || command === "tool-grant" || command === "tool-revoke") {
     if (!id) throw new TaskboardError("INVALID_INPUT", "Supply a task ID.");
     const task = store.card(id);
