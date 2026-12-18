@@ -1164,6 +1164,30 @@ test("draft edits recheck open questions without a new chat message", t => {
   assert.equal(cli(root, ["approve", id], { revision: complete.revision }).status, "ready");
 });
 
+test("an incomplete draft reply queues one read-only retry against the latest revision", t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const draft: Task = cli(root, ["create"], { title: "Recover draft" });
+  const transition = (card: Task, phase: string, reason?: string, error?: string): Task =>
+    cli(root, ["draft-discussion", card.id], { revision: card.revision, phase, reason }, error);
+  const reason = "Codex did not complete the reply.";
+  const running = transition(draft, "running");
+  const recovery = transition(running, "recovering", "unconfirmed");
+  const updated = cli(root, ["update", draft.id], { actor: "user", revision: recovery.revision,
+    title: "Updated brief", note: "New title" });
+  transition(recovery, "failed", reason, "REVISION_CONFLICT");
+  const retry = transition(updated, "failed", reason);
+  assert.equal(retry.title, "Updated brief");
+  assert.deepEqual(retry.draftDiscussion, { phase: "queued", readOnlyReplay: true });
+  assert.equal(retry.draftConfirmed, false);
+  const repeated = transition(transition(retry, "running"), "failed", reason);
+  assert.equal(repeated.draftDiscussion?.phase, "failed");
+  transition(repeated, "queued", undefined, "CHAT_CHANGED");
+  const other = cli(root, ["create"], { title: "Stop draft" });
+  const stopped = transition(transition(other, "running"), "failed", "Stopped by owner");
+  assert.equal(stopped.draftDiscussion?.phase, "failed");
+});
+
 test("a timed-out draft can queue one retry while keeping saved plans", t => {
   const root = fixture(t);
   cli(root, ["init"]);

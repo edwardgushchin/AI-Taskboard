@@ -5440,7 +5440,7 @@ async function showTask(id, dialogue = false, source, retryStale = true) {
   }
   if (task.status === "draft") {
     if (task.questionAudience || task.awaitingAnswer === true || !manualBoard() && !hasDraftConfirmation(task)) {
-      const phase = task.draftDiscussion?.phase;
+      const phase = draftDiscussionPhase(task.draftDiscussion);
       const label = task.questionAudience === "manager" ? "task_question.approval_waiting_for_manager" :
         task.questionAudience === "owner" ? "task_question.approval_blocked" :
         phase === "recovering" ? "draft_discussion.recovering_" + task.draftDiscussion.reason :

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { legacyDraftTurn, recoveringLegacyDraftTurn, resumeLegacyDraft } from "./legacy-draft-discussion.ts";
+import { incompleteDraftReply, legacyDraftTurn, recoveringLegacyDraftTurn, resumeLegacyDraft } from "./legacy-draft-discussion.ts";
 import { draftOwnerAnswers, markOwnerDecision } from "./draft-owner-answer.ts";
 import { beginBoardOperation } from "../desktop/board-worklog.ts";
 import { recoverStageJournal } from "../desktop/stage-run-recovery.ts";
@@ -1519,10 +1519,11 @@ function run(
     const canRecheck = input.phase === "queued" && phase === undefined && task.status === "draft" &&
       task.awaitingAnswer && task.awaitingOwnerAnswer && draftOwnerAnswers(store.location.root, task).complete;
     const canRecover = (phase === "running" || phase === "failed") && input.phase === "recovering";
+    const retrySaved = input.phase === "queued" && incompleteDraftReply(discussion);
     const canFinish = (phase === "running" || phase === "recovering") &&
       (input.phase === "failed" || input.phase === "completed" || input.phase === "queued");
     if (isManual(store.index.settings) || task.status !== "draft" || task.closedAt ||
-        !(canStart || canRecheck || canRecover || canFinish)) {
+        !(canStart || canRecheck || canRecover || canFinish || retrySaved)) {
       throw new TaskboardError("CHAT_CHANGED", "The draft discussion is no longer in this state.");
     }
     if (input.unsentClientId !== undefined && (input.phase !== "queued" || discussion?.phase !== "running" ||
@@ -1574,6 +1575,10 @@ function run(
         replayInput: sameBrief && usable ? checkpoint : undefined,
       };
       return store.save(record({ ...task, draftConfirmed: false, draftDiscussion }, "draft-discussion-queued", "agent"));
+    }
+    if (retrySaved || (input.phase === "failed" && incompleteDraftReply(discussion, input.reason))) {
+      // Rebuild from the current brief once. Never resend mail from the interrupted turn.
+      return store.save(resumeLegacyDraft(task, managerReply === undefined));
     }
     if (input.phase === "recovering" || input.phase === "failed") {
       const reason = text(input.reason, "reason", true).slice(0, 1500);

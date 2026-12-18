@@ -56,7 +56,7 @@ import { githubReadTool, readBoardGitHub } from "./github-read.ts";
 import { codexAuthMode, codexStatus, configuredCodex, executorFullAccess, isManagerAccess, managerAccess, setCodexAuth, setCodexExecutable, setCodexWindowsSandbox, setTaskExecutorAccess, withAccountServer } from "./codex.ts";
 import { chatModels, CodexResponseTimeout, readDialogueGoal, readBoardHistory, readDraftDiscussion, readExecutorRecovery, readLastTaskTurn, readLegacyDraftDiscussion, readManagerTurn, readTaskRunHistory, replyToBoard, replyToTask, reviewWithCodex, updateBoardGoal } from "./codex-chat.ts";
 import { isKimiQuotaError } from "./kimi-chat.ts";
-import { recoveringLegacyDraftTurn } from "../cli/legacy-draft-discussion.ts";
+import { incompleteDraftReply, recoveringLegacyDraftTurn } from "../cli/legacy-draft-discussion.ts";
 import type { BoardActivity, BoardGoal, BoardGoalAction, ReviewTurn } from "./codex-chat.ts";
 import { boardReviewModeTool, reviewModeConfirmation, reviewModeQuestion, reviewModeReceipt,
   reviewModeReply, setReviewModeFromChat, taskChatActions } from "./chat-actions.ts";
@@ -2148,6 +2148,7 @@ async function saveTaskTokenUsage(project: string, id: string, role: TaskUsageRo
 }
 
 function legacyInterruptedDiscussion(discussion: Task["draftDiscussion"]) {
+  if (incompleteDraftReply(discussion)) return true;
   return discussion?.phase === "failed" && Object.keys(localization.names).some(language =>
     t("draft_discussion.interrupted", {}, language) === discussion.reason);
 }
@@ -2250,7 +2251,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
         const request = discussion?.phase === "running" ? discussion.request : undefined;
         const unsent = discussion?.phase === "running" && discussion.checkpoints && !request;
         const result = await callCli<Task>(project, ["draft-discussion", id], {
-          revision: task.revision, phase: unsent ? "queued" : "recovering",
+          revision: task.revision, phase: unsent || incompleteDraftReply(discussion) ? "queued" : "recovering",
           reason: request ? "unconfirmed" : "unlinked",
         });
         return { saved, result };

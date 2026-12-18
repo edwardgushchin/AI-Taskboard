@@ -1481,6 +1481,13 @@ function stageWork(task) {
   return tracker;
 }
 
+function draftDiscussionPhase(state) {
+  if (state?.phase === "failed" && state.reason === "Codex did not complete the reply.") {
+    return state.readOnlyReplay || state.timeoutReplay || state.replayInput ? "interrupted" : "queued";
+  }
+  return state?.phase;
+}
+
 function taskChat(task, discussionHandoff, previousWork, questionSequence) {
   const stages = stageWork(task);
   const project = frame.project;
@@ -2245,7 +2252,7 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
   microphone.append(icon("mic"));
   controlLabelForIcon(microphone, () => t("ui.voice_input_a05b7480"));
   controls.append(attach, microphone, retryReply);
-  const discussionPhase = task.draftDiscussion?.phase;
+  const discussionPhase = draftDiscussionPhase(task.draftDiscussion);
   const agentDraft = !manualBoard() && task.status === "draft";
   const canStartReview = !discussionPhase && task.awaitingAnswer !== true && !hasDraftConfirmation(task);
   function draftReviewButton(retry) {
@@ -2290,7 +2297,7 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
     composer.append(target);
   }
   composer.append(quoteDraft.root, pendingFiles, input, fileInput, controls, feedback);
-  if (agentDraft && (discussionPhase === "failed" || discussionPhase === "recovering")) {
+  if (agentDraft && (discussionPhase === "failed" || discussionPhase === "recovering" || discussionPhase === "interrupted")) {
     const phase = discussionPhase;
     const reason = task.draftDiscussion?.reason;
     const discussion = element("div", undefined, "chat-status");
