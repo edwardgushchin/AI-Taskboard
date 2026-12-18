@@ -719,6 +719,7 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
   };
   let previous: string | undefined;
   let refreshTimer: NodeJS.Timeout | undefined;
+  let runtimeTimer: NodeJS.Timeout | undefined;
   let interval: NodeJS.Timeout | undefined;
   const watchers: FSWatcher[] = [];
   async function refreshGitInfo() {
@@ -735,11 +736,16 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
     gitPending = false;
   }
 
+  const flushRuntime = () => {
+    clearTimeout(runtimeTimer);
+    runtimeTimer = undefined;
+    refreshRuntime?.();
+  };
   const refresh = (refreshGit: boolean) => {
     if (refreshTimer) clearTimeout(refreshTimer);
     refreshTimer = undefined;
     if (gitWork.signal.aborted) return;
-    refreshRuntime?.();
+    flushRuntime();
     let current: string;
     try {
       current = JSON.stringify(read(refreshGit));
@@ -764,6 +770,13 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
   const observe = (path: string, relevant: (name: string) => boolean, gitEvent = false, recursive = false) => {
     try {
       const watcher = watch(path, { recursive }, (_event, filename) => {
+        if (refreshRuntime && path === location.directory && filename === "runtime.json") {
+          // Bound slot latency even during continuous writes. A full refresh also drains this timer.
+          if (!gitWork.signal.aborted) {
+            runtimeTimer ??= setTimeout(flushRuntime, 25);
+          }
+          return;
+        }
         if (!filename || relevant(filename)) schedule(gitEvent);
       });
       watcher.on("error", () => {
@@ -791,6 +804,7 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
   const stop = () => {
     gitWork.abort();
     clearInterval(interval);
+    clearTimeout(runtimeTimer);
     if (refreshTimer) clearTimeout(refreshTimer);
     for (const watcher of watchers) watcher.close();
   };
@@ -802,7 +816,7 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
         if (!refreshRuntime || !(error instanceof TaskboardError && error.code === "BOARD_BUSY")) throw error;
       }
     }
-    observe(location.directory, name => name === "board.json" || Boolean(refreshRuntime && name === "runtime.json"));
+    observe(location.directory, name => name === "board.json");
     observe(join(location.directory, "tasks"), name => /^T-[0-9]{4,}\.json$/.test(name));
     interval = setInterval(refresh, 1500, true);
     // Install subscriptions before the early revision can signal readiness.

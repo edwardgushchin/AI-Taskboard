@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
+import { on } from "node:events";
 import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,6 +8,7 @@ import { test } from "node:test";
 import { Worker } from "node:worker_threads";
 import { fileURLToPath } from "node:url";
 import type { Task } from "../src/cli/model.ts";
+import { createTask } from "../src/cli/tasks.ts";
 import { initializeBoard, locateBoard, onBoard, withLock, withRuntimeLock } from "../src/cli/storage.ts";
 import { cachedTaskLimits, createAgentSlots, defaultAgentLimits, readProfileTaskLimits } from "../src/desktop/agent-limits.ts";
 import { projectIdentity } from "../src/desktop/project-tabs.ts";
@@ -707,6 +709,96 @@ test("board watcher publishes queued requests before and during a busy board rea
   });
 });
 
+
+test("runtime events skip card scans without losing mixed or missed updates", { timeout: 15_000 }, async t => {
+  const project = mkdtempSync(join(tmpdir(), "taskboard-watch-events-"));
+  let watch: Worker | undefined;
+  t.after(async () => {
+    await watch?.terminate();
+    rmSync(project, { recursive: true, maxRetries: 5 });
+  });
+  initializeBoard(locateBoard(project, true, false, true), () => {}, "manual");
+  const location = locateBoard(project);
+  // Control delivery and the reconciliation clock inside the worker. Counting
+  // published snapshots alone would miss scans discarded by JSON comparison.
+  const preload = `
+    import fs from "node:fs";
+    import { EventEmitter } from "node:events";
+    import { syncBuiltinESMExports } from "node:module";
+    import { basename } from "node:path";
+    import { mock } from "node:test";
+    import { parentPort } from "node:worker_threads";
+    import { BoardStore } from ${JSON.stringify(new URL("../src/cli/storage.ts", import.meta.url).href)};
+    const watchers = new Map();
+    fs.watch = (path, options, listener) => {
+      watchers.set(basename(path), listener);
+      return new EventEmitter();
+    };
+    syncBuiltinESMExports();
+    mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+    const scans = mock.method(BoardStore.prototype, "indexedCards");
+    parentPort.on("message", steps => {
+      scans.mock.resetCalls();
+      for (const step of steps) {
+        if (typeof step === "number") {
+          mock.timers.tick(step);
+        } else {
+          const directory = step?.startsWith("T-") ? "tasks" : ".tasks";
+          watchers.get(directory)("rename", step);
+        }
+      }
+      parentPort.postMessage({ scans: scans.mock.callCount() });
+    });
+  `;
+  const worker = watch = new Worker(new URL("../src/cli/main.ts", import.meta.url), {
+    workerData: { boardWatchProject: project },
+    execArgv: ["--import=data:text/javascript;base64," + Buffer.from(preload).toString("base64")],
+  });
+  const messages = on(worker, "message", { signal: t.signal });
+  async function next() {
+    const { value } = await messages.next();
+    assert.ok(value, "Board worker stopped before publishing the expected update");
+    return value[0];
+  }
+  let initial = await next();
+  while (!initial.snapshot) {
+    initial = await next();
+  }
+  assert.ok(JSON.parse(initial.snapshot).ok, initial.snapshot);
+
+  const slot = registerRuntime(project, { kind: "slot", role: "executor", task: "T-0001" })!;
+  worker.postMessage(["runtime.json", 20, "runtime.json", 5]);
+  assert.ok((await next()).runtime.some((entry: { id: string }) => entry.id === slot.id));
+  assert.deepEqual(await next(), { scans: 0 });
+
+  onBoard(location, store => {
+    const task = createTask(store.allocateId(), { actor: "user", title: "Mixed" });
+    task.status = store.index.settings.manualColumns![0].id;
+    store.create(task);
+  });
+  slot();
+  worker.postMessage(["board.json", "T-0001.json", 10, "runtime.json", 15]);
+  assert.ok(!(await next()).runtime.some((entry: { id: string }) => entry.id === slot.id));
+  const mixed = JSON.parse((await next()).snapshot).data;
+  assert.equal(mixed.tasks[0].title, "Mixed");
+  assert.notEqual(mixed.cardUsageStamp, JSON.parse(initial.snapshot).data.cardUsageStamp);
+  assert.deepEqual(await next(), { scans: 1 });
+
+  onBoard(location, store => store.save({ ...store.card("T-0001"), title: "Missed" }));
+  const missed = registerRuntime(project, { kind: "task", task: "T-0002" })!;
+  worker.postMessage([1450]);
+  assert.ok((await next()).runtime.some((entry: { id: string }) => entry.id === missed.id));
+  assert.equal(JSON.parse((await next()).snapshot).data.tasks[0].title, "Missed");
+  assert.deepEqual(await next(), { scans: 1 });
+
+  // An event without a filename can include a board change.
+  missed();
+  onBoard(location, store => store.save({ ...store.card("T-0001"), title: "Unknown file" }));
+  worker.postMessage(["runtime.json", 10, null, 25]);
+  assert.ok(!(await next()).runtime.some((entry: { id: string }) => entry.id === missed.id));
+  assert.equal(JSON.parse((await next()).snapshot).data.tasks[0].title, "Unknown file");
+  assert.deepEqual(await next(), { scans: 1 });
+});
 
 test("manager context and reviewer capacity are shared with another process", t => {
   const scratch = mkdtempSync(join(tmpdir(), "taskboard-manager-pool-"));
