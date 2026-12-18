@@ -60,6 +60,7 @@ import { requestDesktopRestart } from "../desktop/desktop-restart.ts";
 import { deferExecutor, forgetExecutor, isManualExecutorRequest, linkQueuedExecutor, markQueuedExecutorManual, matchesQueuedExecutor,
   preserveLegacyFirstLaunch, queueEarlyExecutor, registerRuntime, runtimeEntries } from "../desktop/board-runtime.ts";
 import { boardWatchHandoffMs } from "../desktop/board-watch-protocol.ts";
+import { runtimeProcessCheck } from "../desktop/runtime-processes.ts";
 import type { BoardWatchGitReply, BoardWatchGitResult, BoardWatchWorkerUpdate } from "../desktop/board-watch-protocol.ts";
 import type { WatchGitRunner } from "./watch-git.ts";
 import { migrateSharedBoard, migrateSharedBoardChat, sharedBoardRequest } from "./shared-board.ts";
@@ -2281,9 +2282,11 @@ async function watchInWorker(port: NonNullable<typeof parentPort>, project: stri
     const syncSettingsDefaults = reconcileSettingsDefaults(project, error => console.warn("Could not synchronize manager settings.", project, error));
     let initialized = false;
     let previous: ReturnType<typeof runtimeEntries> | undefined;
-    const refreshRuntime = () => {
+    const checkProcesses = process.platform === "win32" ? runtimeProcessCheck(project) : undefined;
+    const refreshRuntime = async () => {
       try {
-        const entries = runtimeEntries(project);
+        const snapshot = runtimeEntries(project);
+        const entries = checkProcesses ? await checkProcesses(snapshot) : snapshot;
         if (!isDeepStrictEqual(previous, entries)) {
           previous = entries;
           publish({ runtime: entries });
@@ -2297,7 +2300,7 @@ async function watchInWorker(port: NonNullable<typeof parentPort>, project: stri
         console.warn("Could not read board runtime.", project, error);
       }
     };
-    refreshRuntime();
+    await refreshRuntime();
     await watchBoard(location, true, snapshot => publish({ snapshot }), runGit, refreshRuntime, preparing);
   } catch (error) {
     const snapshot = JSON.stringify({ ok: false, error: describe(error) });
