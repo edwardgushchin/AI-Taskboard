@@ -121,6 +121,32 @@ function visibleRunStatus(frame: object, task: Task, compactQueue: boolean) {
   assert.equal(target.hidden, false);
   return target.textContent;
 }
+test("acceptance hourglass follows the last overlapping operation and clears on failure", async () => {
+  const { acceptanceActivity, duringAcceptance } = await import("../src/desktop/cli.ts");
+  const task = { ...createTask("T-0001", { actor: "user", title: "Merge" }), status: "review" as const };
+  const events: string[] = [];
+  const previous = acceptanceActivity.changed;
+  acceptanceActivity.changed = (project, id, active) => {
+    events.push(project + ":" + active);
+    if (active) {
+      const frame = { reviewingTasks: { [id]: "accepting" }, waitingReviewTasks: [id] };
+      for (const compact of [true, false]) {
+        assert.equal(visibleRunStatus(frame, task, compact), russian("ui.accepting_task_39473c27"));
+      }
+    }
+  };
+  try {
+    await duringAcceptance("a", task.id, async () => {
+      await duringAcceptance("a", task.id, async () => {});
+      await duringAcceptance("b", task.id, async () => {});
+    });
+    await assert.rejects(duringAcceptance("a", task.id, async () => { throw Error("conflict"); }), /conflict/);
+    assert.deepEqual(events, ["a:true", "b:true", "b:false", "a:false", "a:true", "a:false"]);
+  } finally {
+    acceptanceActivity.changed = previous;
+  }
+});
+
 test("a ready skill retry shows the reviewer slot wait until capacity returns", () => {
   const task = { ...createTask("T-0001", { actor: "user", title: "Review" }), status: "review" as const };
   const routingRetries = { [task.id]: { reason: "Missing proof", exhausted: false } };

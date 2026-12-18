@@ -48,7 +48,7 @@ import { basename, dirname, extname, join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
-import { callCli, cliFailure } from "./cli.ts";
+import { acceptanceActivity, callCli, cliFailure, duringAcceptance } from "./cli.ts";
 import { BoardWatchProcess } from "./board-watch-process.ts";
 import { ApplicationUsage } from "./application-usage.ts";
 import { TokenUsageQueue } from "./token-usage-queue.ts";
@@ -260,6 +260,7 @@ interface BoardWatch {
   shared?: { runtime: string; context?: string; goalRunning: boolean; activity: string; queue: number; history: number;
     binding: number; iteration: number; unread: number };
   reviewReports: Map<string, ReviewedSubmission>;
+  acceptingTasks?: Set<string>;
   reviewerRuns: Map<string, Promise<void>>;
 }
 
@@ -575,6 +576,7 @@ function frame(state: ProjectTab) {
   })));
   const reviewingTasks = Object.fromEntries(state.board?.tasks.flatMap(task => {
     if (task.status !== "review") return [];
+    if (watch?.acceptingTasks?.has(task.id)) return [[task.id, "accepting"]];
     if (reviewerRuns?.has(task.id) || sharedRuns.some(entry => entry.kind === "slot" && entry.role === "reviewer" && entry.task === "review:" + task.id)) return [[task.id, "reviewer"]];
     if (request?.reviewing?.has(task.id) || work?.reviewing?.has(task.id) || sharedRuns.some(entry => entry.state?.reviewing?.includes(task.id))) return [[task.id, "manager"]];
     return [];
@@ -838,6 +840,16 @@ function send(state: ProjectTab): void {
 observeActiveRuns(() => {
   for (const { active } of windowStates.values()) send(active);
 });
+
+acceptanceActivity.changed = (project, id, active) => {
+  const watch = subscriptions.get(project);
+  if (!watch) return;
+  if (active) (watch.acceptingTasks ??= new Set()).add(id);
+  else watch.acceptingTasks?.delete(id);
+  for (const { active: tab } of windowStates.values()) {
+    if (tab.project === project) send(tab);
+  }
+};
 
 function publishReviewActivity(project: string) {
   for (const requests of [boardRequests, boardWorkRequests, backgroundManagerRequests, maintenanceRequests]) {
@@ -8728,9 +8740,9 @@ async function confirmHumanAcceptance(state: ProjectTab, project: string, id: st
     return cliFailure("REVIEW_REQUIRED", "The reviewer must approve the current submission and target before acceptance.");
   }
   try {
-    const data = await applyDesktopAcceptance(locateBoard(project), id, {
+    const data = await duringAcceptance(project, id, () => applyDesktopAcceptance(locateBoard(project), id, {
       revision, targetHead, reviewModeVersion, actor: "user", message: input.message, commit: input.commit,
-    }, state.window, card.data.title, () => state.project === project);
+    }, state.window, card.data.title, () => state.project === project));
     return { ok: true as const, data };
   } catch (error) {
     const code = error instanceof TaskboardError ? error.code : "IO_ERROR";

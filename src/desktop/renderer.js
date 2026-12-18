@@ -1163,6 +1163,16 @@ function quotaPlanPauseLabel() {
   return reason && reason !== "unsupported" ? t(kimi ? "limits.pacing.kimi." + reason : "limits.pacing." + reason) : "";
 }
 
+function showQueueHourglass(target, queueLabel) {
+  // Request text presentation of U+231B.
+  const hourglass = element("span", "\u231B\uFE0E", "task-queue-indicator");
+  hourglass.setAttribute("role", "img");
+  bindLocalized(hourglass, "title", queueLabel);
+  bindLocalized(hourglass, "aria-label", queueLabel, true);
+  target.replaceChildren(hourglass);
+  target.hidden = false;
+}
+
 function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
   const boardTask = frame.board?.tasks.find(card => card.id === task.id) ?? task;
   if (boardTask.status === "review" && boardTask.expertPlanPending) {
@@ -1172,6 +1182,15 @@ function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
     return;
   }
   const review = frame.reviewingTasks?.[task.id];
+  if (review === "accepting") {
+    const label = () => t("ui.accepting_task_39473c27");
+    if (compactQueue) showQueueHourglass(target, label);
+    else {
+      target.textContent = label();
+      target.hidden = false;
+    }
+    return;
+  }
   const stagePause = boardTask?.reviewStagePause;
   const routingRetry = frame.routingRetries?.[task.id] ?? (stagePause && {
     reason: t("ui.review_waiting_for_stages", { stages: stagePause.missingStages.map(stage => stage.title).join(", ") }),
@@ -1250,13 +1269,7 @@ function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
       } else {
         const queueLabel = () => t(waitsForReview ? reviewerSlotLabel : "ui.waiting_for_an_available_executor_cc0934a8");
         if (compactQueue) {
-          // Request text presentation of U+231B.
-          const hourglass = element("span", "\u231B\uFE0E", "task-queue-indicator");
-          hourglass.setAttribute("role", "img");
-          bindLocalized(hourglass, "title", queueLabel);
-          bindLocalized(hourglass, "aria-label", queueLabel, true);
-          target.replaceChildren(hourglass);
-          target.hidden = false;
+          showQueueHourglass(target, queueLabel);
           return;
         }
         status = queueLabel();

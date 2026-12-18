@@ -54,8 +54,41 @@ function cliChild(project: string, args: string[], onError: (error: Error) => vo
   return child;
 }
 
+// Both the manager tools and the desktop scheduler use the same CLI bridge.
+export const acceptanceActivity = {
+  changed: undefined as ((project: string, id: string, active: boolean) => void) | undefined,
+};
+
+const pendingAcceptances = new Map<string, number>();
+
+export async function duringAcceptance<T>(project: string, id: string, run: () => Promise<T>): Promise<T> {
+  const key = project + "\0" + id;
+  const previous = pendingAcceptances.get(key) ?? 0;
+  pendingAcceptances.set(key, previous + 1);
+  try {
+    if (!previous) acceptanceActivity.changed?.(project, id, true);
+    return await run();
+  } finally {
+    const remaining = pendingAcceptances.get(key)! - 1;
+    if (remaining) pendingAcceptances.set(key, remaining);
+    else {
+      pendingAcceptances.delete(key);
+      acceptanceActivity.changed?.(project, id, false);
+    }
+  }
+}
+
 export async function callCli<T>(project: string, args: string[], input?: unknown,
   { retryBusy = true }: { retryBusy?: boolean } = {}): Promise<CliReply<T>> {
+  const fields = input as Record<string, unknown> | undefined;
+  if (args[0] === "accept" && args[1] && !fields?.cancelPending && !fields?.cancelRepair &&
+      !fields?.pauseRepairForQuota && !fields?.repairFailure) {
+    return duringAcceptance(project, args[1], () => runCli<T>(project, args, input, retryBusy));
+  }
+  return runCli<T>(project, args, input, retryBusy);
+}
+
+async function runCli<T>(project: string, args: string[], input: unknown, retryBusy: boolean): Promise<CliReply<T>> {
   const result = await callCliOnce<T>(project, args, input);
   // BOARD_BUSY is returned before the CLI starts the operation.
   return retryBusy && !result.ok && result.error.code === "BOARD_BUSY" ? callCliOnce<T>(project, args, input) : result;
