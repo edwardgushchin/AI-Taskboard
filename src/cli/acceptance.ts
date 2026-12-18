@@ -960,7 +960,9 @@ function executeAcceptance(store: BoardStore, task: Task, input: Record<string, 
       } }, "acceptance-requested", "user");
       return store.save(exhausted ? sendTaskMessage(requested, { kind: "question", text: requested.acceptanceRepair!.reason }, "agent") : requested);
     }
+    // The dispatcher reports a stale worktree and retries. A coordination event would invalidate approval.
     if (store.index.settings.autoMode && error instanceof TaskboardError &&
+        !(input.autoMode === true && error.code === "STALE_SUBMISSION") &&
         !["AUTO_REVIEW_DISABLED", "HUMAN_ACCEPTANCE_REQUIRED", "REVIEW_MODE_CHANGED", "REVISION_CONFLICT", "REVIEW_REQUIRED"].includes(error.code)) {
       const message = "AI Taskboard integration: " + error.code + "\n" + error.message + "\n" + JSON.stringify(error.details ?? {}).slice(0, 1800);
       const latest = store.card(task.id);

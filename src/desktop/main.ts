@@ -29,7 +29,7 @@ import { beginTurnRecovery, bindRecoveredExecutorTurn, exhaustExecutorRoutingRet
   queueExecutorRoutingRetry, queueExecutorWriterRetry,
   queueMissingExecutorContinuations, queueWriteProbeRetry, queuedTurnNotDispatched, recordReviewReturnFailure, recordWriteProbeRetryFailure,
   recordTurnRecoveryFailure, registerRuntime, rememberExecutor, rememberExecutorTurn, runtimeEntries, runtimeLocation, runtimeTransaction,
-  legacyRecoveryPlanRefusal, settleCrashedExecutorTurn, taskWriterId, turnRecoveryDue, turnRecoveryExhausted, waitingForWriter,
+  legacyAutomaticContinuation, legacyRecoveryPlanRefusal, settleCrashedExecutorTurn, taskWriterId, turnRecoveryDue, turnRecoveryExhausted, waitingForWriter,
   waitForRecoveryPlan } from "./board-runtime.ts";
 import type { ExecutorFollowUp, ExecutorRequeueReason, RuntimeEntry } from "./board-runtime.ts";
 import { queuedRequestMissing, type RolloutEvidence, type TurnReference } from "./codex-queued-turn.ts";
@@ -686,13 +686,14 @@ function frame(state: ProjectTab) {
         return false;
       }
       const key = state.project + "\0" + task.id;
-      if (runningTasks.has(key) || replyingTasks.has(key) ||
+      if (runningTasks.has(key) ||
           sharedRuns.some(entry => entry.kind === "slot" && entry.task === task.id)) {
         return false;
       }
       const failedRevision = watch?.failedDiscussionStarts?.get(task.id);
       const settings = state.board!.settings;
       const queued = sharedRuns.find(entry => matchesQueuedExecutor(entry, task));
+      if (replyingTasks.has(key) && !queued?.automaticContinuation) return false;
       const discussion = task.discussionReturn !== undefined && (failedRevision ?? -1) < task.revision;
       if (!queued && !discussion) {
         return false;
@@ -732,6 +733,9 @@ function frame(state: ProjectTab) {
       const recovery = sharedRuns.find(entry => matchesQueuedExecutor(entry, task) &&
         (entry.turnRecovery || (entry.reviewReturn && (entry.turnDispatched || entry.confirmPreviousTurn))));
       if (recovery) {
+        if (recovery.automaticContinuation && !turnRecoveryExhausted(recovery)) {
+          return [];
+        }
         const diagnostic = recovery.turnRecovery?.reason;
         const reason = diagnostic === queuedRequestMissing ? t("ui.executor_queued_request_missing")
           : diagnostic === "Codex has not confirmed the queued turn's completion."
@@ -746,6 +750,9 @@ function frame(state: ProjectTab) {
       }
       const writerRetry = sharedRuns.find(entry => entry.writerRetryAt !== undefined && matchesQueuedExecutor(entry, task));
       if (writerRetry) {
+        if (writerRetry.automaticContinuation) {
+          return [];
+        }
         let key = "ui.waiting_for_codex_retry";
         if (writerRetry.writerRetryReason === "CODEX_THREAD_BUSY") {
           key = "ui.executor_writer_busy";
@@ -9394,6 +9401,11 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
           condition: t("ui.write_probe_retry_condition"), providerDiscovery: writeProbeRetry.providerDiscovery,
         });
       }
+      if (providerChanged && !kimiLaunch && legacyAutomaticContinuation(pending)) {
+        // A Kimi session has no Codex rollout. Keep the old binding until the new chat is linked.
+        restart = undefined;
+        confirmPreviousTurn = false;
+      }
       if (confirmPreviousTurn && !(kimiLaunch || kimiSessionPattern.test(pending.turnRequest?.threadId ?? ""))) {
         let reference = pending.turnRequest;
         const requireFreshTurn = Boolean(pending.recoveryPlan || legacyRecoveryPlanRefusal(pending) || waitingForWriter(pending));
@@ -9472,6 +9484,16 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       client = await configuredCodex(app.getPath("userData"));
       if (!client) {
         const reason = t("ui.choose_the_codex_executable_in_settings_06a08a7e");
+        if (automaticContinuation && !manual && !confirmPreviousTurn && (providerChanged || threadChoice === "missing")) {
+          const task = current.data;
+          runtimeTransaction(project, entries => {
+            const pending = entries.find(entry => matchesQueuedExecutor(entry, task));
+            if (pending?.automaticContinuation && !pending.turnRequest) {
+              pending.turnRecovery = { attempts: 0, notBefore: Date.now() + 60_000, reason };
+            }
+          });
+          return current;
+        }
         if (prepared || recoveringThreadId || restart || earlyLaunch || manualRetry || returnTask) throw new Error(reason);
         await failDiscussionStart("CODEX_UNAVAILABLE", reason);
         return cliFailure("CODEX_UNAVAILABLE", reason);
@@ -9626,7 +9648,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         codexThreadId: startedThreadId, actor: replacing ? "user" : "agent", launchDetails: true,
         ...(queued ? { queuedExecutor: true, revision: linked.revision, preserveStatus: true } : {}),
         ...(replacing ? { previousCodexThreadId,
-          note: (threadChoice && threadChoice !== "missing" ? t("ui.continued_in_a_new_chat_previous_chat_6e40fb2d") :
+          note: (providerChanged || threadChoice && threadChoice !== "missing" ? t("ui.continued_in_a_new_chat_previous_chat_6e40fb2d") :
             t("ui.codex_could_not_find_the_previous_chat_continued_726501de")) +
             "`" + previousCodexThreadId + "`" } : {}),
       });

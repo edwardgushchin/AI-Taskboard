@@ -1742,6 +1742,7 @@ for (const staleAt of ["review", "accept"] as const) {
         reviewResults.push(result.data.stale);
       }
       if (command === "accept") {
+        assert.equal((input as { revision: number }).revision, revision);
         acceptResults.push(result.ok ? "accepted" : result.error.code);
       }
       return result;
@@ -1763,14 +1764,22 @@ for (const staleAt of ["review", "accept"] as const) {
     assert.equal(reviewResults.length, 1);
     const retry = Date.now() + 30_000;
     await f.tick(retry);
-    assert.deepEqual(reviewResults, [staleAt === "review", true]);
+    const listed = () => cli(["list", "--compact"]).tasks.find((task: { id: string }) => task.id === id);
+    const changed = listed();
+    assert.equal(changed.status, "review");
+    assert.equal(changed.revision, revision);
+    assert.equal(changed.reviewApproved, false);
+    assert.equal(readFileSync(submittedFile, "utf8"), "unsubmitted edit\n");
+    assert.deepEqual(acceptResults, staleAt === "accept" ? ["STALE_SUBMISSION"] : []);
+    assert.equal(reviewResults.length, 1);
     assert.equal(f.errors.length, 1);
 
     git("-C", worktree, "restore", "--", "source.txt");
-    await f.tick(retry + 29_999);
-    assert.equal(reviewResults.length, 2);
+    const restored = listed();
+    assert.equal(restored.revision, revision);
+    assert.equal(restored.reviewApproved, true);
     await f.tick(retry + 30_000);
-    assert.deepEqual(reviewResults, [staleAt === "review", true, false]);
+    assert.deepEqual(reviewResults, [staleAt === "review", false]);
     assert.deepEqual(acceptResults, staleAt === "accept" ? ["STALE_SUBMISSION", "accepted"] : ["accepted"]);
     assert.deepEqual(f.reviews, []);
     assert.equal(f.errors.length, 1);
