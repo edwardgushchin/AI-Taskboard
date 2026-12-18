@@ -9,6 +9,7 @@ import { archiveCodexThread } from "./codex-chat.ts";
 
 const firstDelay = 60_000;
 const maxDelay = 60 * firstDelay;
+const probeInterval = 5 * firstDelay;
 
 type ArchiveQueue = Pick<Task, "status" | "codexArchivePending" | "codexArchiveRetry" | "codexArchiveReconciled">;
 
@@ -24,6 +25,48 @@ function dueThread(task: ArchiveQueue, id: string, now: number) {
 export function hasDueCodexArchives(task: ArchiveQueue, now: number) {
   return task.status === "done" &&
     (!task.codexArchiveReconciled || (task.codexArchivePending?.some(id => dueThread(task, id, now)) ?? false));
+}
+
+const unloadedMessage = "thread/read: thread not loaded";
+const unloadedFailure = createHash("sha256").update(unloadedMessage).digest("hex");
+
+function unloaded(id: string, retry?: CodexArchiveRetry) {
+  if (!retry?.failure) return false;
+  return retry.failure === unloadedFailure ||
+    retry.failure === createHash("sha256").update(unloadedMessage + ": " + id).digest("hex");
+}
+
+interface ArchiveJob {
+  probe?: string;
+}
+
+// The persisted failure time also paces other cards after reopening a board.
+export function planCodexArchives(tasks: (ArchiveQueue & { id: string })[], now: number,
+  available: (id: string) => boolean) {
+  const jobs = new Map<string, ArchiveJob>();
+  let oldest: { card: string; thread: string; due: number } | undefined;
+  let cooling = false;
+  for (const task of tasks) {
+    if (task.status !== "done") continue;
+    const ready = hasDueCodexArchives(task, now) && available(task.id);
+    if (ready && !task.codexArchiveReconciled) jobs.set(task.id, {});
+    for (const id of task.codexArchivePending ?? []) {
+      const retry = task.codexArchiveRetry?.[id];
+      const due = ready && dueThread(task, id, now);
+      const recent = retry && retry.delay > firstDelay && retry.notBefore - retry.delay > now - probeInterval;
+      if (!due && !recent) continue;
+      if (!retry || !unloaded(id, retry)) {
+        if (due) jobs.set(task.id, {});
+        continue;
+      }
+      if (recent) cooling = true;
+      if (due && (!oldest || retry.notBefore < oldest.due)) {
+        oldest = { card: task.id, thread: id, due: retry.notBefore };
+      }
+    }
+  }
+  if (oldest && !cooling) jobs.set(oldest.card, { probe: oldest.thread });
+  return jobs;
 }
 
 export async function runArchiveQueue<T>(items: Iterable<T>, run: (item: T) => Promise<void>) {
@@ -136,7 +179,7 @@ export function rememberTaskCodexThread(project: string, id: string, threadId: s
 }
 
 export async function archiveAcceptedCodexChats(profile: string, project: string, id: string, archive = archiveCodexThread,
-  now = Date.now) {
+  now = Date.now, job?: ArchiveJob) {
   if (!taskIdPattern.test(id)) return;
   const location = runtimeLocation(project);
   if (location.root !== project) return;
@@ -161,7 +204,9 @@ export async function archiveAcceptedCodexChats(profile: string, project: string
     }, 0);
     if (task.status !== "done") return;
     const startedAt = now();
-    const pending = new Set(task.codexArchivePending?.filter(threadId => dueThread(task, threadId, startedAt)));
+    const pending = new Set(task.codexArchivePending?.filter(threadId =>
+      dueThread(task, threadId, startedAt) &&
+      (!job || job.probe === threadId || !unloaded(threadId, task.codexArchiveRetry?.[threadId]))));
     const closedAt = closure(task);
     const writeErrors: unknown[] = [];
     await runArchiveQueue(pending, async threadId => {

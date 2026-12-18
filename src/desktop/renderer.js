@@ -895,6 +895,10 @@ async function command(action, id, input) {
   const generation = projectGeneration;
   const project = frame.project;
   const result = await api.command(action, id, input);
+  if (action === "auto-queue-pause" && result.ok &&
+      (frame.project === project || frame.tabs?.some(tab => tab.path === project))) {
+    rememberQueuePause(project, result.data);
+  }
   if (action === "expert-save" && result.ok) taskExpertCatalog.delete(project);
   if (generation !== projectGeneration) return undefined;
   if (!result.ok) {
@@ -1159,6 +1163,16 @@ function quotaPlanPauseLabel() {
   return reason && reason !== "unsupported" ? t(kimi ? "limits.pacing.kimi." + reason : "limits.pacing." + reason) : "";
 }
 
+function showQueueHourglass(target, queueLabel) {
+  // Request text presentation of U+231B.
+  const hourglass = element("span", "\u231B\uFE0E", "task-queue-indicator");
+  hourglass.setAttribute("role", "img");
+  bindLocalized(hourglass, "title", queueLabel);
+  bindLocalized(hourglass, "aria-label", queueLabel, true);
+  target.replaceChildren(hourglass);
+  target.hidden = false;
+}
+
 function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
   const boardTask = frame.board?.tasks.find(card => card.id === task.id) ?? task;
   if (boardTask.status === "review" && boardTask.expertPlanPending) {
@@ -1168,6 +1182,15 @@ function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
     return;
   }
   const review = frame.reviewingTasks?.[task.id];
+  if (review === "accepting") {
+    const label = () => t("ui.accepting_task_39473c27");
+    if (compactQueue) showQueueHourglass(target, label);
+    else {
+      target.textContent = label();
+      target.hidden = false;
+    }
+    return;
+  }
   const stagePause = boardTask?.reviewStagePause;
   const routingRetry = frame.routingRetries?.[task.id] ?? (stagePause && {
     reason: t("ui.review_waiting_for_stages", { stages: stagePause.missingStages.map(stage => stage.title).join(", ") }),
@@ -1190,18 +1213,19 @@ function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
     const waitsForReview = frame.waitingReviewTasks?.includes(task.id);
     const waitsForExecutor = frame.waitingTasks?.includes(task.id);
     const budgetPaused = frame.budgetPausedTasks?.includes(task.id);
-    const queuePaused = (waitsForReview ||
-      (waitsForExecutor && !(task.mergeRepair || boardTask?.mergeRepair))) && boardPausedByLimit();
+    const queuePause = frame.queuePauses?.[task.id];
+    const pauseLabel = t(budgetPaused ? "ui.waiting_to_resume" : queuePause?.label ?? "task_chat.waiting_for_limit") +
+      (queuePause?.resetsAt ? " · " + shortDate(queuePause.resetsAt) : "");
     const reviewerSlotLabel = "ui.waiting_for_a_reviewer_slot_8918dd95";
     let status = "";
     if (repair && !stagePause && !(hybridReview && repair.phase === "checking" && !task.reviewApproved)) {
       status = acceptanceRepairStatus(repair);
     } else if (boardTask?.acceptanceWaitUnchanged === true) {
       status = t("ui.acceptance_wait_local_changes");
-    } else if (routingRetry?.stoppedExecutor || routingRetry?.waitingForChat) {
+    } else if (routingRetry?.stoppedExecutor || (routingRetry?.waitingForChat && !queuePause)) {
       status = routingRetry.reason;
-    } else if (budgetPaused || queuePaused) {
-      status = t(budgetPaused ? "ui.waiting_to_resume" : "task_chat.waiting_for_limit");
+    } else if ((budgetPaused || queuePause) && (compactQueue || !routingRetry?.exhausted)) {
+      status = pauseLabel;
       if (compactQueue) {
         const pause = icon("debug-pause");
         pause.classList.add("task-budget-pause");
@@ -1213,10 +1237,11 @@ function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
         target.hidden = false;
         return;
       }
-    } else if (routingRetry) {
+    } else if (routingRetry && (!waitsForReview || routingRetry.exhausted)) {
       if (routingRetry.exhausted && !compactQueue) {
         const previous = target.querySelector("button");
-        if (target.firstElementChild?.textContent !== routingRetry.reason || !previous ||
+        const label = budgetPaused || queuePause ? pauseLabel : routingRetry.reason;
+        if (target.firstElementChild?.textContent !== label || !previous ||
             previous.dataset.recovery !== routingRetry.executorRecovery) {
           const retry = routingRetry.executorRecovery
             ? button(() => t("ui.retry_executor_recovery"), async () => {
@@ -1231,7 +1256,7 @@ function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
             })
             : button(() => t("ui.retry_review"), () => api.retryReview(task.id));
           if (routingRetry.executorRecovery) retry.dataset.recovery = routingRetry.executorRecovery;
-          target.replaceChildren(element("span", routingRetry.reason), retry);
+          target.replaceChildren(element("span", label), retry);
         }
         target.hidden = false;
         return;
@@ -1244,13 +1269,7 @@ function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
       } else {
         const queueLabel = () => t(waitsForReview ? reviewerSlotLabel : "ui.waiting_for_an_available_executor_cc0934a8");
         if (compactQueue) {
-          // Request text presentation of U+231B.
-          const hourglass = element("span", "\u231B\uFE0E", "task-queue-indicator");
-          hourglass.setAttribute("role", "img");
-          bindLocalized(hourglass, "title", queueLabel);
-          bindLocalized(hourglass, "aria-label", queueLabel, true);
-          target.replaceChildren(hourglass);
-          target.hidden = false;
+          showQueueHourglass(target, queueLabel);
           return;
         }
         status = queueLabel();
@@ -1333,7 +1352,7 @@ function cardSignature(task, cover) {
   return JSON.stringify([frame.localization?.locale, task.title, task.description,
     task.tags?.map(name => boardTags.get(tagKey(name)) ?? { name }), cover?.file,
     frame.runningTasks?.includes(task.id) ?? false, waitsForExecutor,
-    frame.reviewingTasks?.[task.id], waitsForReview, (waitsForExecutor || waitsForReview) && boardPausedByLimit(), frame.routingRetries?.[task.id],
+    frame.reviewingTasks?.[task.id], waitsForReview, frame.queuePauses?.[task.id], frame.routingRetries?.[task.id],
     frame.budgetPausedTasks?.includes(task.id), task.status, task.mergeRepair, task.acceptanceRepair,
     task.acceptanceWaitUnchanged, task.expertPlanPending, task.expertPlanMissing, task.reviewStagePause, Boolean(task.codexThreadId),
     task.reviewModeOverride?.mode ?? frame.board?.settings.reviewMode, task.reviewApproved,
@@ -2000,23 +2019,7 @@ function render({ affectedLanes = [], added = [], moves = [] } = {}) {
   renderAppUpdate();
   const board = frame.board;
   const noBoard = !board;
-  const autoMode = byId("status-auto-mode");
-  autoMode.hidden = noBoard || manualBoard();
-  const enabled = board?.settings.autoMode === true;
-  const queuePaused = board?.settings.autoQueue?.paused === true;
-  const limitPaused = enabled && boardPausedByLimit();
-  const pauseLabel = queuePaused ? t("autoMode.queuePaused") :
-    limitPaused ? (frame.quotaWait ? t("autoMode.quota") : quotaPlanPauseLabel() || t("task_chat.waiting_for_limit")) : "";
-  autoMode.title = pauseLabel;
-  if (pauseLabel) {
-    autoMode.setAttribute("aria-description", pauseLabel);
-  } else {
-    autoMode.removeAttribute("aria-description");
-  }
-  autoMode.dataset.enabled = String(enabled);
   renderAutoMode();
-  const glyph = pauseLabel ? "debug-pause" : enabled ? "sync" : "play";
-  autoMode.querySelector("i").className = `icon codicon codicon-${glyph}`;
   const loading = Boolean(frame.loading || frame.restoring);
   byId("welcome").hidden = !noBoard || loading;
   byId("app-content").setAttribute("aria-busy", String(noBoard && loading));
@@ -5443,6 +5446,9 @@ async function showTask(id, dialogue = false, source, retryStale = true) {
         phase === "recovering" ? "draft_discussion.recovering_" + task.draftDiscussion.reason :
         phase ? "draft_discussion." + phase : "draft_discussion.confirmation_required";
       body.append(element("p", () => t(label, { reason: task.draftDiscussion?.reason }), "muted"));
+      if (task.questionAudience === "manager" && task.draftManagerQuestionText) {
+        body.append(element("p", task.draftManagerQuestionText));
+      }
       if (task.questionAudience !== "manager") {
         actions.append(button(() => t("task_question.open_dialogue_button"), () => showTask(task.id, true)));
       }
@@ -7223,8 +7229,10 @@ async function gitCommand(action, input, project) {
     return;
   }
   notice();
-  if (result.data?.gitInfo && frame.board) {
-    frame.board.gitInfo = result.data.gitInfo;
+  const summary = result.data?.gitInfo;
+  const current = frame.board?.gitInfo;
+  if (summary && frame.board && summary.branch === current?.branch && summary.head === current?.head) {
+    frame.board.gitInfo = summary;
     renderStatusBar(false);
   }
   return result.data;
@@ -7232,11 +7240,9 @@ async function gitCommand(action, input, project) {
 
 function updateGitRevision(data) {
   const git = frame.board.gitInfo;
-  const tracking = git?.branch === data.branch && git?.head === data.head ? git?.tracking : undefined;
-  const sameBranch = git?.branch === data.branch;
-  frame.board.gitInfo = { ...git, branch: data.branch, head: data.head, tracking,
-    pushTarget: sameBranch ? git?.pushTarget : undefined,
-    pushError: sameBranch ? git?.pushError : "destination" };
+  if (git?.branch !== data.branch || git?.head !== data.head) {
+    frame.board.gitInfo = { branch: data.branch, head: data.head, loading: true };
+  }
   renderStatusBar(false);
 }
 
@@ -7542,7 +7548,7 @@ function renderActiveAgents() {
 
 function renderStatusBar(projectChanged) {
   renderActiveAgents();
-  const { branch, head, tracking, remotes, pushTarget, pushError, trackingError, gitError } = frame.board?.gitInfo ?? {};
+  const { branch, head, tracking, remotes, pushTarget, pushError, trackingError, gitError, loading } = frame.board?.gitInfo ?? {};
   const revision = head ? branch ?? head.slice(0, 8) : branch && t("ui.before_the_first_commit_7e00a15b");
   const item = byId("status-branch");
   const branchLabel = head && branch ? t("ui.git_branch_5fc2f4ee") : "Git";
@@ -7550,17 +7556,18 @@ function renderStatusBar(projectChanged) {
   item.title = revision ? branchLabel + " · " + revision : "";
   item.querySelector("span").textContent = revision ?? "";
   const status = byId("status-tracking");
-  status.hidden = !gitError && (!branch || !head || !remotes?.length);
+  status.hidden = !gitError && !loading && (!branch || !head || !remotes?.length);
   const pushingBranch = gitPushes.get(frame.project);
-  status.disabled = pushingBranch !== undefined || !pushTarget;
-  const pushing = !status.hidden && pushingBranch === branch;
-  status.setAttribute("aria-busy", String(pushing));
+  status.disabled = Boolean(loading || gitError) || pushingBranch !== undefined || !pushTarget;
+  const pushing = pushingBranch !== undefined && pushingBranch === branch;
+  status.setAttribute("aria-busy", String(Boolean(loading || pushing)));
   if (!status.hidden) {
     const { behind, ahead } = tracking ?? {};
-    status.querySelector("span").textContent = tracking ? behind + "↓ " + ahead + "↑" : "?↓ ?↑";
+    const message = loading ? t("ui.loading_2ad65fd8") : gitError ? t("ui.git_state_unavailable") : undefined;
+    status.querySelector("span").textContent = message ?? (tracking ? behind + "↓ " + ahead + "↑" : "?↓ ?↑");
     bindLocalized(status, "title", () => {
-      const reason = gitError ? t("ui.git_state_unavailable") :
-        pushError ? t("ui.configure_git_upstream") :
+      if (message) return message;
+      const reason = pushError ? t("ui.configure_git_upstream") :
         trackingError ? t("ui.git_counts_unavailable") : t("ui.git_upstream_missing");
       if (!tracking || !pushTarget) return reason + (pushTarget ? " · " +
         t("ui.push_branch_destination") + pushTarget.remote + "/" + pushTarget.remoteRef.slice(11) : "");
@@ -7734,6 +7741,7 @@ function update(next) {
   if (next.localization) localization.install(next.localization);
   if (referenceNamesChanged) rememberBoardReferenceNames(next.boardReferenceNames ?? []);
   const quotaChanged = frame.managerQuotaWaiting !== next.managerQuotaWaiting;
+  rememberQueuePause(next.project, next.board?.settings.autoQueue);
   frame = next;
   window.renderProviderLimits?.(frame.dailyBudget, frame.project, frame.commonBudget, frame.quotaWait, frame.quotaPlan, frame.kimiQuotaPlan);
   const languageSelect = byId("language-select");
@@ -7766,6 +7774,11 @@ function update(next) {
   }
   if (Array.isArray(next.tabs)) {
     const openProjects = new Map(next.tabs.map(tab => [tab.path, tab.expertCatalogVersion]));
+    for (const project of queuePauses.keys()) {
+      if (!openProjects.has(project) && project !== next.project) {
+        queuePauses.delete(project);
+      }
+    }
     const dialogueBusyByProject = new Map(next.activeAgents?.details?.map(board => [board.path, board.managerBusy]));
     for (const [project, view] of boardViews) {
       const composer = view.composer[0];
@@ -7880,6 +7893,14 @@ let savingAutoMode = false;
 const autoModeSwitch = byId("auto-mode-switch");
 const autoQueuePauseSwitch = byId("auto-queue-pause-switch");
 const savingQueuePauses = new Set();
+const queuePauses = new Map();
+
+function rememberQueuePause(project, queue) {
+  if (project && queue && queue.revision > (queuePauses.get(project)?.revision ?? -1)) {
+    queuePauses.set(project, { revision: queue.revision, paused: queue.paused });
+  }
+}
+
 const goalHint = byId("iterative-goal-hint");
 const goalRule = byId("iterative-goal-rule");
 const goalEvents = byId("iterative-goal-events");
@@ -7888,9 +7909,26 @@ const goalLastRun = byId("iterative-goal-last-run");
 function renderAutoMode() {
   const settings = frame.board?.settings;
   const goal = frame.goalIteration;
+  const queue = queuePauses.get(frame.project);
+  const autoMode = byId("status-auto-mode");
+  autoMode.hidden = !frame.board || manualBoard();
+  const enabled = settings?.autoMode === true;
+  const queuePaused = queue?.paused === true;
+  const limitPaused = enabled && boardPausedByLimit();
+  const pauseLabel = queuePaused ? t("autoMode.queuePaused") :
+    limitPaused ? (frame.quotaWait ? t("autoMode.quota") : quotaPlanPauseLabel() || t("task_chat.waiting_for_limit")) : "";
+  autoMode.title = pauseLabel;
+  if (pauseLabel) {
+    autoMode.setAttribute("aria-description", pauseLabel);
+  } else {
+    autoMode.removeAttribute("aria-description");
+  }
+  autoMode.dataset.enabled = String(enabled);
+  const glyph = pauseLabel ? "debug-pause" : enabled ? "sync" : "play";
+  autoMode.querySelector("i").className = `icon codicon codicon-${glyph}`;
   autoModeSwitch.checked = settings?.autoMode === true;
   autoModeSwitch.disabled = savingAutoMode;
-  autoQueuePauseSwitch.checked = settings?.autoQueue?.paused === true;
+  autoQueuePauseSwitch.checked = queuePaused;
   autoQueuePauseSwitch.disabled = !frame.project || savingQueuePauses.has(frame.project);
   let rule = "";
   let hint;
@@ -7998,7 +8036,7 @@ autoQueuePauseSwitch.addEventListener("change", protect(async () => {
   const project = frame.project;
   if (!project || savingQueuePauses.has(project)) return;
   const paused = autoQueuePauseSwitch.checked;
-  const revision = frame.board?.settings.autoQueue?.revision ?? 0;
+  const revision = queuePauses.get(project)?.revision ?? 0;
   savingQueuePauses.add(project);
   renderAutoMode();
   try {

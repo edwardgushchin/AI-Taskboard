@@ -1,12 +1,12 @@
 import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rm, statfs, unlink } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, statfs, unlink } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, parse, resolve } from "node:path";
 import { once } from "node:events";
-import { gzipSync } from "node:zlib";
+import { fileURLToPath } from "node:url";
 import { redactSecrets } from "../cli/redact.ts";
 
 const prefix = "ai-taskboard-executor-temp-";
@@ -15,7 +15,6 @@ const receiptOffset = 512;
 const windowsEpoch = 11644473600000n;
 const filetime = (ms: number) => (BigInt(Math.floor(ms)) + windowsEpoch) * 10000n;
 const errorCode = (error: unknown) => (error as NodeJS.ErrnoException).code ?? "UNKNOWN";
-const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
 // The Electron filesystem opens ASAR files while walking a tree, which can lock them on Windows.
 const removeTree: typeof rm = process.versions.electron
   ? (createRequire(import.meta.url)("original-fs") as typeof import("original-fs")).promises.rm
@@ -179,39 +178,84 @@ async function removeDrained(path: string, gone?: Set<string>, reportFailure = t
   }
 }
 
-let encodedLauncher: Promise<string> | undefined;
-function launcher() {
-  encodedLauncher ??= readFile(new URL("./executor-temp-job.ps1", import.meta.url), "utf8")
-    .then(script => {
-      // UTF-16 plus base64 would push the packaged source past CreateProcess's command-line limit.
-      const compressed = gzipSync(script).toString("base64");
-      const bootstrap = `
-$ErrorActionPreference = 'Stop'
-$bytes = [Convert]::FromBase64String('${compressed}')
-$inputStream = [IO.MemoryStream]::new([byte[]] $bytes, $false)
-$stream = [IO.Compression.GZipStream]::new($inputStream, [IO.Compression.CompressionMode]::Decompress, $false)
-$reader = [IO.StreamReader]::new($stream)
-try { $source = $reader.ReadToEnd() } finally { $reader.Dispose() }
-& ([ScriptBlock]::Create($source))
-exit $LASTEXITCODE
-`;
-      return Buffer.from(bootstrap, "utf16le").toString("base64");
-    }).catch(error => {
-      encodedLauncher = undefined;
+let launcherPath: Promise<string> | undefined;
+
+async function resolveLauncher() {
+  const root = fileURLToPath(new URL("../../", import.meta.url));
+  if (process.versions.electron && root.endsWith("\\app.asar\\")) {
+    return join(root, "..", "executor-temp-job.exe");
+  }
+  const source = fileURLToPath(new URL("./executor-temp-job.cs", import.meta.url));
+  const hash = createHash("sha256").update(await readFile(source)).digest("hex");
+  const directory = join(root, "dist", "executor");
+  const output = join(directory, hash + ".exe");
+  if (process.platform !== "win32") {
+    return output;
+  }
+  try {
+    await lstat(output);
+    return output;
+  } catch (error) {
+    if (errorCode(error) !== "ENOENT") {
       throw error;
-    });
-  return encodedLauncher;
+    }
+  }
+  return buildExecutorJob(output, true);
 }
 
-function spawnLauncher(script: string, cwd: string, env: NodeJS.ProcessEnv) {
-  return spawn(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", script], {
-    cwd, windowsHide: true, stdio: "pipe", env,
+export async function buildExecutorJob(output: string, concurrent = false) {
+  const directory = dirname(output);
+  const source = fileURLToPath(new URL("./executor-temp-job.cs", import.meta.url));
+  const compiler = join(process.env.SystemRoot ?? "C:\\Windows", "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe");
+  const staging = join(directory, randomUUID() + ".exe");
+  try {
+    await mkdir(directory, { recursive: true });
+    const child = spawn(compiler, ["/nologo", "/optimize+", "/utf8output", "/out:" + staging, source], {
+      cwd: directory, windowsHide: true, env: { ...process.env, TEMP: directory, TMP: directory },
+    });
+    let detail = "";
+    for (const stream of [child.stdout, child.stderr]) {
+      stream.setEncoding("utf8").on("data", chunk => {
+        detail = (detail + chunk).slice(-4096);
+      });
+    }
+    const [code] = await once(child, "close");
+    if (code !== 0) {
+      const full = /ENOSPC|not enough (?:free )?space|disk (?:is )?full|недостаточно места/i.test(detail);
+      throw Object.assign(new Error("Windows executor helper compilation failed: " + detail.trim()),
+        { code: full ? "ENOSPC" : "CSC_" + code });
+    }
+    // Concurrent desktop processes may publish the same build. Never expose a partial EXE.
+    try {
+      await rename(staging, output);
+    } catch (error) {
+      if (!concurrent || errorCode(error) !== "EPERM" || !await lstat(output).catch(() => undefined)) {
+        throw error;
+      }
+    }
+    return output;
+  } catch (error) {
+    throw executorSpaceError(error, directory);
+  } finally {
+    await rm(staging, { force: true });
+  }
+}
+
+function executorJobLauncher() {
+  launcherPath ??= resolveLauncher().catch(error => {
+    launcherPath = undefined;
+    throw error;
   });
+  return launcherPath;
+}
+
+function spawnLauncher(path: string, cwd: string, env: NodeJS.ProcessEnv) {
+  return spawn(path, [], { cwd, windowsHide: true, stdio: "pipe", env });
 }
 
 async function goneJobs(tokens: string[], reportFailure = true) {
   try {
-    const child = spawnLauncher(await launcher(), process.cwd(), { ...process.env, TASKBOARD_EXECUTOR_JOB_PROBE: "1" });
+    const child = spawnLauncher(await executorJobLauncher(), process.cwd(), { ...process.env, TASKBOARD_EXECUTOR_JOB_PROBE: "1" });
     const timer = setTimeout(() => child.kill(), 15_000);
     let diagnosticOutput = "";
     child.stderr.setEncoding("utf8").on("data", chunk => { diagnosticOutput = (diagnosticOutput + chunk).slice(-4096); });
@@ -222,10 +266,7 @@ async function goneJobs(tokens: string[], reportFailure = true) {
       child.stdin.end(tokens.join("\n") + "\n");
       const [code] = await once(child, "close");
       if (code !== 0) {
-        const encoded = /^TASKBOARD_EXECUTOR_DIAGNOSTIC ([A-Za-z0-9+/]+={0,2})\r?$/m.exec(diagnosticOutput)?.[1];
-        const detail = encoded && redactSecrets(Buffer.from(encoded, "base64").toString("utf8"))
-          .replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 512);
-        const jobQueryError = detail || "EXIT_" + code;
+        const jobQueryError = redactSecrets(diagnosticOutput).trim().slice(0, 512) || "EXIT_" + code;
         if (reportFailure) console.warn("Executor temporary files: job query failed (%s). %s", "EXIT_" + code, jobQueryError);
         return { gone: new Set<string>(), present: new Set<string>(), jobQueryError };
       }
@@ -236,7 +277,15 @@ async function goneJobs(tokens: string[], reportFailure = true) {
       clearTimeout(timer);
     }
   } catch (error) {
-    if (reportFailure) warn("job query failed", powershell, error);
+    if (errorCode(error) === "ENOSPC" && error instanceof Error) {
+      if (reportFailure) {
+        console.warn("Executor job query failed: %s", error.message);
+      }
+      return { gone: new Set<string>(), present: new Set<string>(), jobQueryError: error.message };
+    }
+    if (reportFailure) {
+      warn("job query failed", "executor-temp-job.exe", error);
+    }
     return { gone: new Set<string>(), present: new Set<string>(), jobQueryError: errorCode(error) };
   }
 }
@@ -474,6 +523,23 @@ function windowsArgument(value: string) {
   return '"' + value.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1") + '"';
 }
 
+export async function withSkillCommandTemp<T>(
+  root: string | undefined,
+  execute: (env?: Record<string, string>) => Promise<T>,
+) {
+  if (!root) {
+    return execute();
+  }
+  const path = await mkdtemp(join(root, "cmd-"));
+  try {
+    return await execute({ TEMP: path, TMP: path, TMPDIR: path });
+  } finally {
+    // An external timeout can kill the entire tree, including Electron's cleanup supervisor.
+    await removeTree(path, { recursive: true, force: true, maxRetries: 10, retryDelay: 250 })
+      .catch(error => warn("skill command cleanup failed", path, error));
+  }
+}
+
 export async function createExecutorTemp(root = tmpdir()) {
   // Record the current root before any new run can leave files there.
   await startupRegistration;
@@ -493,8 +559,7 @@ export async function createExecutorTemp(root = tmpdir()) {
     }
   }
   try {
-    // Read the packaged script through Node so it also works from an ASAR archive.
-    const script = await launcher();
+    const launcher = await executorJobLauncher();
     const identity = await lstat(path, { bigint: true });
     return {
       path,
@@ -520,7 +585,7 @@ export async function createExecutorTemp(root = tmpdir()) {
         } catch (error) {
           throw executorSpaceError(error, path);
         }
-        const child = spawnLauncher(script, cwd, {
+        const child = spawnLauncher(launcher, cwd, {
           ...env, TEMP: directory, TMP: directory, TMPDIR: directory, TASKBOARD_EXECUTOR_JOB_PROBE: "0",
           TASKBOARD_RUN_TEMP: path, TASKBOARD_RUN_EXE: executable,
           TASKBOARD_RUN_COMMAND: [executable, ...args].map(windowsArgument).join(" "),

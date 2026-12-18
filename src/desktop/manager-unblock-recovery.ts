@@ -1,7 +1,7 @@
 export type UnblockStep = { id: string; independent: boolean };
 export type UnblockAttempts = Record<string, number>;
 
-const command = /^(?:(?:пожалуйста,?|please) +)?(?:разблокируй(?:те)?|сними(?:те)? блокировку(?: с)?|unblock) +(?:(?:карточку|карточки|card) +)?#?[tт]-?([0-9]{1,16})(?:,? +(?:пожалуйста|please))?[.!]?$/iu;
+const command = /^(?:(?:пожалуйста,?|please) +)?(?:разблокируй(?:те)?|сними(?:те)? блокировку(?: с)?|unblock) +(?:(?:карточку|карточки|card) +)?(?:#?[tт]-?([0-9]{1,16})|([0-9]{1,16}) +(?:таску|карточку|задачу))(?:,? +(?:пожалуйста|please))?[.!]?$/iu;
 
 export function ownerUnblockSteps(text: string): UnblockStep[] | undefined {
   const steps: UnblockStep[] = [];
@@ -10,7 +10,7 @@ export function ownerUnblockSteps(text: string): UnblockStep[] | undefined {
     const prefix = steps.length ? /^(независимо|independently|затем|then) +/iu.exec(clause) : null;
     const match = command.exec(prefix ? clause.slice(prefix[0].length) : clause);
     if (!match) return;
-    const number = Number(match[1]);
+    const number = Number(match[1] ?? match[2]);
     if (!Number.isSafeInteger(number) || number < 1) return;
     const id = "T-" + String(number).padStart(4, "0");
     if (steps.some(step => step.id === id)) return;

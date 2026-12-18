@@ -263,9 +263,12 @@ async function withServer<T>(
 }
 
 function requireChatModel(settings: ChatSettings, model?: ModelEntry) {
-  if (!model || (!model.supportedReasoningEfforts.some(option => option.reasoningEffort === settings.effort) &&
-      model.defaultReasoningEffort !== settings.effort)) {
-    throw new CodexModelUnavailable("The model or reasoning effort is unavailable in Codex.");
+  if (!model) {
+    throw new CodexModelUnavailable(`Codex model ${settings.model} is unavailable.`);
+  }
+  if (!model.supportedReasoningEfforts.some(option => option.reasoningEffort === settings.effort) &&
+      model.defaultReasoningEffort !== settings.effort) {
+    throw new CodexModelUnavailable(`Codex reasoning effort ${settings.effort} is unavailable for ${settings.model}.`);
   }
 }
 
@@ -606,7 +609,7 @@ export function boardTurnNeedsInterruptionNotice(turnStatus: string, goalStatus?
 }
 
 export function replyToTask(
-  profile: string, project: string, settings: ChatSettings, prompt: string, images: string[],
+  profile: string, project: string, settings: BoardAgentSettings, prompt: string, images: string[],
   onCommentary: (text: string) => void,
   runAction: RunAction,
   imageDirectory: string | (() => Promise<string>), imageLimit: number,
@@ -620,7 +623,11 @@ export function replyToTask(
   closedCard = false,
   draft = false,
   beforeStart?: (threadId: string) => void,
-  discussionThread?: { id?: string; accepted: (threadId: string) => void },
+  discussionThread?: {
+    id?: string;
+    accepted: (threadId: string) => void;
+    kimiClient?: () => Promise<import("./kimi.ts").KimiClient | undefined>;
+  },
   draftTurn?: DraftDiscussionTurn,
   readOnlyReplay = false,
 ) {
@@ -745,7 +752,7 @@ export function replyToTask(
   const boardTools = readOnlyReplay
     ? [githubReadTool, ...specialistTools.filter(tool => tool.name === "team_inbox")]
     : [worklogTool, githubReadTool, ...specialistTools];
-  return withBoardMcp(boardTools, async (name, args) => {
+  const boardAction: RunAction = async (name, args) => {
     if (!boardTools.some(tool => tool.name === name)) throw new Error("This discussion tool is unavailable.");
     if (Object.hasOwn(expertCommands, name)) {
       const mail = args as { to?: string; kind?: string } | undefined;
@@ -757,7 +764,37 @@ export function replyToTask(
       return worklog.remind(saved);
     }
     return name === githubReadTool.name ? worklog.remind(await readBoardGitHub(project, args)) : worklog.submit(args);
-  }, async (config, env) => {
+  };
+  if (settings.provider === "kimi") {
+    return runKimiDiscussion();
+  }
+  async function runKimiDiscussion() {
+    const client = await discussionThread?.kimiClient?.();
+    if (!client) {
+      throw new TaskboardError("KIMI_UNAVAILABLE", "Choose the Kimi executable in AI Taskboard settings.");
+    }
+    const instructions = options.instructions + "\nReturn only JSON matching " + JSON.stringify(options.finalAnswerSchema);
+    const result = await replyToBoardWithKimi(project, prompt, images,
+      (name, args, toolSignal) => options.tools.some(tool => tool.name === name)
+        ? runAction(name, args, toolSignal)
+        : boardAction(name, args, toolSignal),
+      options.tools, instructions, signal ?? new AbortController().signal, {
+        taskDiscussion: { taskId }, settings, title: taskId ?? "", separateTurn: true,
+        save() {}, onWaiting() {},
+        onActivity: discussionActivity,
+        onControl: control => onControl?.(control),
+        mcpTools: [...boardTools, ...options.tools],
+      }, client);
+    if (result.interrupted) {
+      return { interrupted: true } as const;
+    }
+    try {
+      return parseTaskDiscussion(result.text, mode, tracksExpertPlan, draftDialogue, replyAt, sentManagerQuestion);
+    } catch (error) {
+      throw new Error("Kimi returned an invalid task discussion result.", { cause: error });
+    }
+  }
+  return withBoardMcp(boardTools, boardAction, async (config, env) => {
     const result = await reply(profile, project, prompt, images, runAction, { ...options, worklog, mcp: { config, env } });
     if ("interrupted" in result) {
       return result;
@@ -947,6 +984,7 @@ export function replyToSharedBoard(
 }
 
 export interface BoardSession {
+  taskDiscussion?: { taskId?: string };
   id?: string;
   universalHistory?: string;
   maintenance?: boolean;
@@ -981,6 +1019,7 @@ export interface BoardSession {
   onMessage?: (id: string) => void;
   onGoal?: (goal: BoardGoal | null) => void;
   onGoalControl?: (control: (action: BoardGoalAction) => Promise<BoardGoal | null>) => void;
+  checkTurnQuota?: () => void;
   onTurnStarting?: () => void;
   onTurnInterrupted?: () => void;
   onTurnAccepted?: (threadId: string, turnId: string) => void;
@@ -994,7 +1033,7 @@ export interface BoardSession {
 }
 
 type BoardMessage = { at?: string; id: string; sequence: number; actor: "manager" | "agent" | "reviewer"; text: string;
-  kind?: "request-changes" };
+  kind?: "request-changes" | "question"; replyTo?: number };
 export type BoardActivity = RunActivity & { taskChanges?: BoardChange[]; messages?: BoardMessage[]; messagesOnly?: boolean;
   completedAt?: string; statusTransition?: { task: string; status: string };
   reviewModeCardQuestion?: true;
@@ -1317,8 +1356,8 @@ function boardActivity(entries: Map<string, BoardActivity>, method: string, para
   if (item.tool === "manager_ack") {
     activity.messagesOnly = true;
   } else if (item.tool === "task_message") {
-    const args = item.arguments as { id?: unknown; text?: unknown } | undefined;
-    const messages = args?.id === data?.id ? coordinationMessage(data, "manager", args?.text) : [];
+    const args = item.arguments as { id?: unknown; text?: unknown; replyTo?: unknown } | undefined;
+    const messages = args?.id === data?.id ? coordinationMessage(data, "manager", args?.text, undefined, args?.replyTo) : [];
     if (messages.length) {
       activity.messages = messages;
       activity.messagesOnly = true;
@@ -1330,7 +1369,10 @@ function boardActivity(entries: Map<string, BoardActivity>, method: string, para
         if (entry?.actor === "reviewer" && ["review-approve", "request-changes"].includes(entry.kind)) {
           return coordinationMessage(entry, "reviewer", entry.text, entry.kind === "request-changes" ? entry.kind : undefined);
         }
-        return ["question", "update", "decision"].includes(entry?.kind) ? coordinationMessage(entry, "agent", entry.text) : [];
+        if (!["question", "update", "decision"].includes(entry?.kind)) {
+          return [];
+        }
+        return coordinationMessage(entry, "agent", entry.text, entry.kind === "question" ? "question" : undefined);
       });
       if (messages.length) activity.messages = messages;
       activity.messagesOnly = item.tool === "manager_inbox" && messages.length === inbox.length;
@@ -1346,11 +1388,21 @@ function boardActivity(entries: Map<string, BoardActivity>, method: string, para
 }
 
 function coordinationMessage(entry: { id?: unknown; sequence?: unknown; at?: unknown } | undefined,
-  actor: BoardMessage["actor"], text: unknown, kind?: BoardMessage["kind"]): BoardMessage[] {
+  actor: BoardMessage["actor"], text: unknown, kind?: BoardMessage["kind"], replyTo?: unknown): BoardMessage[] {
   const { id, sequence } = entry ?? {};
   if (typeof id !== "string" || !taskIdPattern.test(id) || typeof sequence !== "number" ||
       !Number.isSafeInteger(sequence) || sequence < 1 || typeof text !== "string" || !text.trim()) return [];
-  return [{ id, sequence, actor, text: text.trim(), ...(typeof entry?.at === "string" ? { at: entry.at } : {}), ...(kind ? { kind } : {}) }];
+  const message: BoardMessage = { id, sequence, actor, text: text.trim() };
+  if (typeof entry?.at === "string") {
+    message.at = entry.at;
+  }
+  if (kind) {
+    message.kind = kind;
+  }
+  if (typeof replyTo === "number" && Number.isSafeInteger(replyTo) && replyTo > 0 && replyTo < sequence) {
+    message.replyTo = replyTo;
+  }
+  return [message];
 }
 
 function boardToolResult(item: Record<string, unknown>) {
@@ -1777,6 +1829,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
         const projectRules = options.taskDiscussion || options.role === "reviewer" || session
           ? boardProjectRulesPrompt(project) : "";
         signal?.throwIfAborted();
+        session?.checkTurnQuota?.();
         session?.onTurnStarting?.();
         const reviewClientId = reviewThread?.saveTurn ? randomUUID() : undefined;
         const skillAttempt = options.reviewSkill && { agentId: thread.id, sessionId: options.reviewSkill.sessionId };

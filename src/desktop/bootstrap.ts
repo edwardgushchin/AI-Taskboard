@@ -12,7 +12,9 @@ if (app.isPackaged) {
   const root = app.getAppPath();
   const snapshot = mkdtempSync(join(tmpdir(), "ai-taskboard-source-"));
   const dependencyLink = join(snapshot, "node_modules");
+  let closeGuard: (() => void) | undefined;
   const removeSnapshot = () => {
+    closeGuard?.();
     try {
       try {
         // Remove the junction itself before recursively removing the snapshot on Windows.
@@ -54,6 +56,8 @@ if (app.isPackaged) {
 
     // Relative URLs in main and its modules must resolve inside this copy, including in fresh workers and CLI processes.
     app.once("quit", removeSnapshot);
+    const guard = await import(pathToFileURL(join(snapshot, "src", "desktop", "cli-snapshot.ts")).href);
+    closeGuard = await guard.captureCliSnapshot();
     await import(pathToFileURL(join(snapshot, "src", "desktop", "main.ts")).href);
   } catch (error) {
     app.removeListener("quit", removeSnapshot);

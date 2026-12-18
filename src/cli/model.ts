@@ -154,7 +154,10 @@ export interface TaskEvent {
     attempt: 1 | 2;
   };
   ownerQuestion?: true;
+  ownerQuestionsResolved?: true;
   ownerBriefSource?: number;
+  addedOwnerDecision?: boolean;
+  draftOwnerAnswers?: { question: number; messageId: string; update: number; revision: number }[];
   submissionBrief?: Pick<Task, "title" | "description" | "criteria">;
   draftDependency?: {
     question: number;
@@ -195,7 +198,7 @@ export interface TaskEvent {
   attachment?: string;
   from?: TaskState;
   to?: TaskState;
-  chat?: ChatSettings & {
+  chat?: BoardAgentSettings & {
     files?: string[]; usage?: ChatUsage; commentary?: string[]; requestId?: string; dialogueAudience?: "owner" | "manager";
   };
   previousCodexThreadId?: string;
@@ -307,7 +310,8 @@ export interface Task {
   draftDiscussion?: DraftDiscussion;
   pendingLimitChat?: number[];
   unavailableChat?: number;
-  limitChatSettings?: ChatSettings & { index: number };
+  unavailableChatReason?: string;
+  limitChatSettings?: BoardAgentSettings & { index: number };
   limitChatContinuation?: { index: number; threadId: string };
   draftManagerReplyThrough?: number;
   expertId?: string;

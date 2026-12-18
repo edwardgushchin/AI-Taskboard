@@ -21,6 +21,13 @@ let nextId = 1;
 
 const send = message => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n");
 
+function readMcpServers(params) {
+  return (params.mcpServers ?? []).map(server => ({
+    ...server,
+    headers: Object.fromEntries(server.headers.map(({ name, value }) => [name, value])),
+  }));
+}
+
 async function probeBoardTools(server) {
   if (!server?.url) return;
   try {
@@ -43,12 +50,47 @@ async function finishPrompt(id, params) {
     return;
   }
   if (received.toolNames === undefined) await probeBoardTools(received.mcpServers?.[0]);
+  if (scenario === "worklog") {
+    const server = received.mcpServers[0];
+    const name = received.toolNames.find(tool => tool === "worklog_record");
+    if (!name || !received.prompt.includes("mcp__" + server.name + "__" + name)) {
+      throw Error("Worklog discovery failed");
+    }
+    const entry = { title: "Kimi recorded the result", timeline: [{ time: null, items: ["Checked the result."] }] };
+    for (const field of ["context", "changes", "decisions", "checks", "next_steps"]) {
+      entry[field] = ["Fixture result."];
+    }
+    const response = await fetch(server.url, {
+      method: "POST", headers: { "Content-Type": "application/json", ...server.headers },
+      body: JSON.stringify({ jsonrpc: "2.0", id: nextId++, method: "tools/call",
+        params: { name, arguments: { language: "en", entries: [entry] } } }),
+    });
+    const receipt = JSON.parse((await response.json()).result.content[0].text);
+    if (!receipt.data?.recorded || receipt.data.staged !== false) throw Error("Worklog write failed");
+  }
+  if (scenario === "editing") {
+    const { editDocument } = await import("./editing-session.mjs");
+    await editDocument(received.prompt, process.cwd(), received.mcpServers[0]);
+  }
   send({ method: "session/update", params: { sessionId: params.sessionId,
     update: { sessionUpdate: "tool_call", toolCall: { id: "call-1", title: "npm test", kind: "command", status: "in_progress" } } } });
   send({ method: "session/update", params: { sessionId: params.sessionId,
     update: { sessionUpdate: "tool_call_update", toolCall: { id: "call-1", title: "npm test", kind: "command", status: "completed", content: "tests passed" } } } });
-  send({ method: "session/update", params: { sessionId: params.sessionId,
-    update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Готово: " + (received.toolNames?.join(",") ?? "no-tools") } } } });
+  let text = scenario === "discussion"
+    ? JSON.stringify({ text: "Ответ", awaitingAnswer: false, awaitingOwnerAnswer: false, dialogueAudience: "owner" })
+    : "Готово: " + (received.toolNames?.join(",") ?? "no-tools");
+  if (scenario === "no-worklog" || scenario === "write-failure") {
+    const { submitWithWorklogFailure } = await import("./worklog-submission.mjs");
+    const { url, headers } = received.mcpServers[0];
+    text = await submitWithWorklogFailure(process.cwd(), url, headers, scenario);
+  }
+  send({
+    method: "session/update",
+    params: {
+      sessionId: params.sessionId,
+      update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
+    },
+  });
   send({ id, result: { stopReason: "end_turn" } });
   if (dumpPath) {
     const { writeFileSync } = await import("node:fs");
@@ -70,26 +112,51 @@ const handlers = {
     }
     return {};
   },
-  "session/new": params => {
+  "session/new": async params => {
     received.api = {
       model: process.env.KIMI_MODEL_NAME,
       providerType: process.env.KIMI_MODEL_PROVIDER_TYPE,
       baseUrl: process.env.KIMI_MODEL_BASE_URL,
       hasKey: Boolean(process.env.KIMI_MODEL_API_KEY),
     };
-    received.mcpServers = params.mcpServers ?? [];
-    void probeBoardTools(received.mcpServers[0]);
+    received.mcpServers = readMcpServers(params);
+    if (scenario !== "missing-mcp") await probeBoardTools(received.mcpServers[0]);
     return { sessionId: SESSION_ID, configOptions: catalogOptions(), modes: [{ modeId: "auto", name: "Auto" }, { modeId: "yolo", name: "YOLO" }] };
   },
   "session/set_mode": () => ({}),
-  "session/set_config_option": () => ({}),
+  "session/set_config_option": params => {
+    received.effort = params.value;
+    if (params.value === "missing-effort") {
+      return { error: { code: -32602, message: "unsupported thinking level" } };
+    }
+    return {};
+  },
   "session/set_model": params => {
+    received.model = params.modelId;
     if (params.modelId === "missing-model") return { error: { code: -32602, message: "unknown model alias", data: { code: "unknownModel" } } };
     send({ method: "session/update", params: { sessionId: SESSION_ID, update: { sessionUpdate: "config_option_update", configOptions: catalogOptions() } } });
     return {};
   },
   "session/prompt": (params, id) => {
     received.prompt = params.prompt?.map(block => block.text).join("\n");
+    if (received.prompt === "/mcp") {
+      const tools = received.toolNames.filter(name => scenario !== "missing-submit" || name !== "task_record_result");
+      const text = `MCP servers (2):\n- other (http): connected, 1 tools\n- ai_taskboard (http): connected, ${tools.length} tools`;
+      send({
+        method: "session/update",
+        params: {
+          sessionId: params.sessionId,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
+        },
+      });
+      return { stopReason: "end_turn" };
+    }
+    if (scenario === "quota" || scenario === "ordinary-error") {
+      const message = scenario === "quota"
+        ? "You've reached your 5-hour usage limit. Upgrade at https://kimi.com/billing"
+        : "Insufficient permissions for file 429.txt";
+      return { error: { code: -32603, message } };
+    }
     pendingPrompts.push(id);
     void finishPrompt(id, params);
     return undefined;
@@ -101,7 +168,8 @@ const handlers = {
   "session/close": () => ({}),
   "session/delete": () => ({}),
   "session/load": params => {
-    received.sessionLoads.push(params.sessionId);
+    received.sessionLoads.push({ sessionId: params.sessionId, cwd: params.cwd });
+    received.mcpServers = readMcpServers(params);
     return {};
   },
   "session/resume": () => ({}),
@@ -125,9 +193,10 @@ process.stdin.on("data", chunk => {
       send({ id: message.id, error: { code: -32601, message: "Method not found." } });
       continue;
     }
-    const result = handled(message.params ?? {}, message.id);
-    if (result?.error) send({ id: message.id, error: result.error });
-    else if (result !== undefined) send({ id: message.id, result });
+    Promise.resolve(handled(message.params ?? {}, message.id)).then(result => {
+      if (result?.error) send({ id: message.id, error: result.error });
+      else if (result !== undefined) send({ id: message.id, result });
+    });
   }
 });
 process.stdin.on("end", () => process.exit(0));

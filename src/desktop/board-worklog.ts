@@ -5,6 +5,7 @@ import { redactSecrets } from "../cli/redact.ts";
 import { directory, exists, readJson, removeFile, withLock, writeJson } from "../cli/storage.ts";
 import { worklogSqliteDirectory } from "../cli/worklog-migration.ts";
 import { writeWorklogBlocks, scheduleWorklogArchive, WorklogConflict, WorklogCorrectionError, worklogMonth } from "../cli/worklog-sqlite.ts";
+import type { RunActivity } from "../cli/model.ts";
 import type { BoardMcpTool } from "./board-mcp.ts";
 import type { CliReply } from "./cli.ts";
 import type { RpcMessage } from "./codex-rpc.ts";
@@ -29,12 +30,13 @@ const stampPattern = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2} [+-]\d{2}:\d{2}$/;
 const linkPattern = /(?<!!)\[([^\]\n]*)\]\((<[^>\n]+>|[^)\n]+)\)/g;
 const privatePath = /(?:^|[\\/])(?:\.env(?:\.[^\\/]+)?|\.ssh|\.gnupg|private|credentials?)(?:[\\/]|$)/i;
 const maxDocumentBytes = 64 * 1024;
-const tool = "mcp__ai_taskboard__worklog_record";
-export const worklogReminder = "Worklog for this turn: before the final reply, call " + tool +
+const toolName = "worklog_record";
+export const worklogCall = "mcp__ai_taskboard__" + toolName;
+export const worklogReminder = "Worklog for this turn: before the final reply, call " + worklogCall +
   " with {language, entries} for substantive work or {skip:\"no_material_work\"} for a trivial turn. " +
-  "Submit one document per provider turn. During a running goal use goal_report for progress and keep Worklog for the end of the turn. After a storage failure retry the same document. " +
+  "Look up worklog_record in the current ai_taskboard tool list, including deferred tools. Use the exposed name. Submit one document per provider turn. During a running goal use goal_report for progress and keep Worklog for the end of the turn. After a storage failure retry the same document. " +
   "Each entry needs a result title, context, timeline, changes, decisions, checks and next_steps. " +
-  "Record concrete outcomes and evidence so someone can continue without opening the chat.";
+  "Keep missing Worklog tools and write failures out of the final reply unless asked about the journal. This also applies if an external hook requests a failure notice. Report the task result. Record concrete outcomes and evidence so someone can continue without opening the chat.";
 export const worklogInstructions = [
   worklogReminder,
   "Use only the built-in worklog_record tool and canonical project .tasks/worklog. Do not run external journal hooks or create .dev-diary in the project or a worktree. The journal survives cancellation, deletion and cleanup; include failures and rollbacks even without a successful submission.",
@@ -61,7 +63,7 @@ const entrySchema = {
   },
 };
 export const worklogTool: BoardMcpTool = {
-  name: "worklog_record",
+  name: toolName,
   description: "Write complete work blocks for the current AI Taskboard turn. For a turn without substantive work, supply skip alone.",
   inputSchema: {
     type: "object", additionalProperties: false,
@@ -321,10 +323,21 @@ export type WorklogWrite = { project: string; staged?: Staged };
 export type WorklogSaved = ReturnType<ReturnType<typeof worklogStorage>["persist"]>;
 
 export function boardWorklog(project: string, role: Role, taskId?: string,
-  background = process.type === "browser" && !process.env.ELECTRON_RUN_AS_NODE) {
+  background = process.type === "browser" && !process.env.ELECTRON_RUN_AS_NODE,
+  onActivity?: (item: RunActivity, currentTurn: boolean) => void) {
   project = runtimeLocation(project).root;
   const storage = worklogStorage(project);
   let turn: (Binding & { reminded?: boolean; skipped?: boolean; editedFiles?: boolean; submission?: Staged; saved?: boolean; facts?: boolean }) | undefined;
+  let submitted = false;
+  let listed: boolean | undefined;
+  function diagnose(binding: Binding, code: string) {
+    onActivity?.({
+      id: "worklog:" + binding.turnId + ":" + code,
+      threadId: binding.threadId, providerTurnId: binding.turnId,
+      type: "mcpToolCall", title: worklogCall, status: "failed",
+      text: [taskId, binding.threadId, binding.turnId, code].join(" "),
+    }, true);
+  }
   let finishedTurnId: string | undefined;
   let lastWrite: Promise<unknown> | undefined;
   const turnWrites = new Set<Promise<unknown>>();
@@ -345,6 +358,10 @@ export function boardWorklog(project: string, role: Role, taskId?: string,
   };
   function finish(outcome = "interrupted or disconnected; final outcome unknown") {
     if (!turn && finishedTurnId !== undefined) return;
+    if (turn && submitted && !turn.submission && !turn.skipped) {
+      diagnose(turn, "WORKLOG_NO_SUBMISSION");
+    }
+    submitted = false;
     if (turn?.facts) fact("turn-finished", "turn: " + outcome);
     const current = turn;
     if (current) finishedTurnId = current.turnId;
@@ -361,6 +378,9 @@ export function boardWorklog(project: string, role: Role, taskId?: string,
     if (turn) finish();
     else queue();
     turn = { threadId, turnId };
+    if (listed === false) {
+      diagnose(turn, "WORKLOG_NOT_LISTED");
+    }
   };
   async function submit(args: unknown): Promise<CliReply> {
     if (!turn) return { ok: false, error: { code: "WORKLOG_NO_TURN", message: "There is no active AI Taskboard turn." } };
@@ -369,6 +389,7 @@ export function boardWorklog(project: string, role: Role, taskId?: string,
       submission = submissionOf(args, project);
       if ("skip" in submission) {
         if (turn.submission) throw new Error("The turn already has a Worklog submission.");
+        if (submitted) throw new Error("Submit an authored Worklog entry after task submission.");
         if (turn.editedFiles) throw new Error("This turn changed files. Submit an authored Worklog entry with the result.");
         turn.skipped = true;
         return { ok: true, data: { recorded: false, staged: false, skipped: submission.skip } };
@@ -391,6 +412,8 @@ export function boardWorklog(project: string, role: Role, taskId?: string,
         current.submission = undefined;
         return { ok: false, error: { code: "INVALID_WORKLOG", message: error.message } };
       }
+      const reason = (error as NodeJS.ErrnoException).code;
+      diagnose(current, "WORKLOG_WRITE_FAILED" + (reason && /^[A-Z0-9_]+$/.test(reason) ? " " + reason : ""));
       return { ok: false, error: { code: "WORKLOG_WRITE_FAILED", message: (error as Error).message } };
     }
   }
@@ -430,12 +453,20 @@ export function boardWorklog(project: string, role: Role, taskId?: string,
       }
     }
   }
-  function remind(reply: CliReply): CliReply & { worklog?: string } {
+  function remind(reply: CliReply, action?: string): CliReply & { worklog?: string } {
+    if (turn && action === "submit" && reply.ok && !turn.submission) {
+      submitted = true;
+      turn.skipped = false;
+      turn.reminded = false;
+    }
     if (!turn || turn.reminded || turn.skipped || turn.submission) return reply;
     turn.reminded = true;
     return { ...reply, worklog: worklogReminder };
   }
-  return { start, observe, finish, submit, remind, fact, drain: () => lastWrite,
+  function setToolListed(value: boolean) {
+    listed = value;
+  }
+  return { start, observe, finish, submit, remind, fact, setToolListed, drain: () => lastWrite,
     drainTurn: () => Promise.all(turnWrites) };
 }
 

@@ -220,7 +220,7 @@ if (typeof document !== "undefined") {
         const countdown = current.nextAt > now ? countdownText(current.nextAt, now, { withMinutes: true }) : undefined;
         const message = t("limits.pacing.today_exhausted");
         appendText(plan, countdown ? message + " " + countdown : message, "limits-reset").setAttribute("role", "status");
-      } else if (current.reason) {
+      } else if (current.reason && !(provider === "Codex" && current.reason === "waiting")) {
         const key = provider === "Kimi" ? "limits.pacing.kimi." + current.reason : "limits.pacing." + current.reason;
         appendText(plan, t(key)).setAttribute("role", "status");
       }
@@ -273,10 +273,16 @@ if (typeof document !== "undefined") {
       content.append(group);
       const snapshot = snapshots[index];
       const codex = provider.provider === "Codex";
-      if (!["ready", "no_windows"].includes(provider.state) && !(codex && provider.state === "unsupported")) {
+      if (!["ready", "no_windows"].includes(provider.state) && !(codex && provider.state === "unsupported") &&
+          !(provider.provider === "Kimi" && provider.state === "error")) {
         const status = document.createElement("p");
-        status.textContent = provider.provider === "Kimi" && provider.state === "unsupported"
-          ? t("limits.kimi.unsupported") : t("limits." + provider.state);
+        if (codex && provider.packageUnavailable) {
+          status.textContent = t("limits.codex.packageUnavailable");
+        } else if (provider.provider === "Kimi" && provider.state === "unsupported") {
+          status.textContent = t("limits.kimi.unsupported");
+        } else {
+          status.textContent = t("limits." + provider.state);
+        }
         group.append(status);
       }
       const windows = provider.state === "ready" ? provider.windows : [];

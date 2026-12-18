@@ -1,4 +1,5 @@
 import { member, object } from "../cli/model.ts";
+import type { boardWorklog } from "./board-worklog.ts";
 import { callCli, cliFailure } from "./cli.ts";
 
 const actions = ["progress", "checklist", "pause", "block", "message", "submit"] as const;
@@ -14,11 +15,13 @@ export const executorResultTool = {
   }, required: ["action", "input"], additionalProperties: false },
 };
 
-export async function recordExecutorResult(project: string, id: string, args: unknown) {
+export async function recordExecutorResult(project: string, id: string, args: unknown,
+  worklog?: ReturnType<typeof boardWorklog>) {
   try {
     const value = object(args);
     const action = member(value.action, actions, "action");
-    return await callCli(project, [action, id, "--compact"], object(value.input));
+    const reply = await callCli(project, [action, id, "--compact"], object(value.input));
+    return worklog ? worklog.remind(reply, action) : reply;
   } catch (error) {
     return cliFailure("INVALID_INPUT", (error as Error).message);
   }

@@ -87,7 +87,7 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
         const jobs = savedQueue.get(project) ?? new Map();
         savedQueue.set(project, jobs);
         if (action === 'list') return { ok: true, data: [...jobs.values()] };
-        if (action === 'add') {
+        if (action === 'add' || action === 'add-direct') {
           id = 'message-' + (jobs.size + 1) + '-' + Math.random();
           jobs.set(id, { id, draft, goal, files });
         } else if (action === 'edit') jobs.get(id).draft = draft;
@@ -812,29 +812,41 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
       };
       const queueIconSize = runIconSize('.task-queue-indicator');
     `);
-    for (const [key, limit] of [
-      ['quotaWait', {}], ['commonBudget', { reason: 'exhausted' }], ['dailyBudget', { reason: 'exhausted' }],
-    ]) {
-      await evaluate(`fixture.${key} = ${JSON.stringify(limit)}; push(); void 0`);
-      await check(`(() => {
-        const card = findCard('T-0096');
-        const pause = card.querySelector('.task-card-footer .task-budget-pause');
-        return pause?.title === t('task_chat.waiting_for_limit') &&
-          pause.getAttribute('aria-label') === pause.title && !card.querySelector('.task-queue-indicator') &&
-          runIconSize('.task-budget-pause') === queueIconSize;
-      })()`, key + ' replaces an existing queue icon with a same-size pause');
-      await evaluate(`delete fixture.${key}; push(); void 0`);
-      await check(`Boolean(findCard('T-0096').querySelector('.task-queue-indicator'))`,
-        key + ' clearing restores the queue icon');
-    }
-    await evaluate(`fixture.waitingTasks = []; fixture.waitingReviewTasks = ['T-0096'];
-      fixture.commonBudget = { reason: 'exhausted' }; push(); void 0`);
+    await evaluate(`
+      fixture.queuePauses = { 'T-0096': {} };
+      push();
+    `);
+    await check(`(() => {
+      const card = findCard('T-0096');
+      const pause = card.querySelector('.task-card-footer .task-budget-pause');
+      return pause?.title === t('task_chat.waiting_for_limit') &&
+        pause.getAttribute('aria-label') === pause.title && !card.querySelector('.task-queue-indicator') &&
+        runIconSize('.task-budget-pause') === queueIconSize;
+    })()`, 'unknown reset replaces the queue icon with a same-size pause');
+    await evaluate(`
+      fixture.queuePauses['T-0096'].resetsAt = 1900000000000;
+      push();
+    `);
+    await check(`findCard('T-0096').querySelector('.task-budget-pause').title.includes(shortDate(1900000000000))`,
+      'a newly known reset updates the existing pause');
+    await evaluate(`
+      fixture.queuePauses = {};
+      push();
+    `);
+    await check(`Boolean(findCard('T-0096').querySelector('.task-queue-indicator'))`,
+      'clearing the pause restores the queue icon');
+    await evaluate(`
+      fixture.waitingTasks = [];
+      fixture.waitingReviewTasks = ['T-0096'];
+      fixture.queuePauses = { 'T-0096': {} };
+      push();
+    `);
     await check(`Boolean(findCard('T-0096').querySelector('.task-budget-pause'))`,
       'the reviewer queue also pauses at the shared limit');
     await evaluate(`fixture.reviewingTasks = { 'T-0096': 'reviewer' }; push(); void 0`);
     await check(`Boolean(findCard('T-0096').querySelector('.agent-spinner'))`,
       'a still-running review keeps its activity icon during limit exhaustion');
-    await evaluate(`delete fixture.commonBudget; delete fixture.reviewingTasks;
+    await evaluate(`delete fixture.queuePauses; delete fixture.reviewingTasks;
       delete fixture.waitingReviewTasks; fixture.waitingTasks = ['T-0096']; push(); void 0`);
     await evaluate(`fixture.budgetPausedTasks = ['T-0096']; push(); void 0`);
     await check(`(() => {
@@ -1007,17 +1019,28 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
   if (process.argv.includes("--auto-only")) {
     await evaluate(`
     const queueWrites = [];
+    let delayReply = false;
+    let finishWrite;
+    let failWrite = false;
     window.taskboard.command = async (action, id, input) => {
       if (action === 'settings') { Object.assign(fixture.board.settings, input); push(); return {ok:true,data:fixture.board.settings}; }
       if (action === 'auto-queue-pause') {
         queueWrites.push(input);
+        if (failWrite) {
+          return {ok:false, error:{code:'WRITE_FAILED', message:'Queue write failed'}};
+        }
         const queue = fixture.board.settings.autoQueue;
         if (input.project !== fixture.project || input.revision !== (queue?.revision ?? 0)) {
           return {ok:false,error:{code:'REVISION_CONFLICT',message:'Queue changed'}};
         }
         fixture.board.settings.autoQueue = {...queue,revision:input.revision + 1,paused:input.paused};
-        push();
-        return {ok:true,data:fixture.board.settings.autoQueue};
+        const saved = fixture.board.settings.autoQueue;
+        if (delayReply) {
+          await new Promise(resolve => {
+            finishWrite = resolve;
+          });
+        }
+        return {ok:true, data:saved};
       }
       if (action === 'show') return {ok:true,data:{...fixture.board.tasks.find(task => task.id === id), criteria:[]}};
       if (action === 'update') { Object.assign(fixture.board.tasks.find(task => task.id === id), input); push(); return {ok:true,data:fixture.board.tasks.find(task => task.id === id)}; }
@@ -1037,6 +1060,13 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
     await check(`!byId('auto-queue-pause-switch').checked && byId('status-auto-mode').querySelector('.codicon-sync') &&
       queueWrites[1].revision === 1 && queueWrites[1].paused === false`,
     "resuming uses the updated revision and restores the running glyph");
+    await evaluate(`
+      const stale = structuredClone(fixture);
+      stale.board.settings.autoQueue = {revision:1, paused:true};
+      window.pushBoard(stale);
+    `);
+    await check(`!byId('auto-queue-pause-switch').checked && Boolean(byId('status-auto-mode').querySelector('.codicon-sync'))`,
+      "a stale pause snapshot cannot undo resume");
     await capture('auto-mode-on.png');
     await evaluate(`push(); void 0`);
     await check(`byId('status-auto-mode').dataset.enabled === 'true'`, "a restored board snapshot retains the mode");
@@ -1059,6 +1089,80 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
       fixture.board.settings.autoQueue.paused === false && firstSettings.autoQueue.revision === 2`,
     "resuming the second board edits only its queue");
     await evaluate(`fixture.project = firstProject; fixture.board.settings = firstSettings; push(); void 0`);
+    await evaluate(`
+      fixture.tabs = [{path:firstProject, name:'First'}, {path:'another-board', name:'Second'}];
+      firstSettings.autoMode = true;
+      firstSettings.autoQueue = {revision:3, paused:true};
+      fixture.quotaWait = true;
+      push();
+      failWrite = true;
+      byId('auto-queue-pause-switch').click();
+    `);
+    await check(`queueWrites.at(-1).revision === 3 && byId('auto-queue-pause-switch').checked &&
+      !byId('auto-queue-pause-switch').disabled && byId('status-auto-mode').title === t('autoMode.queuePaused')`,
+      "a failed resume preserves the newer external pause");
+    await evaluate(`
+      failWrite = false;
+      byId('auto-queue-pause-switch').click();
+    `);
+    await check(`!byId('auto-queue-pause-switch').checked && byId('status-auto-mode').querySelector('.codicon-debug-pause') &&
+      byId('status-auto-mode').title === t('autoMode.quota')`, "quota still pauses the resumed queue");
+    await evaluate(`
+      fixture.quotaWait = false;
+      push();
+      delayReply = true;
+      byId('auto-queue-pause-switch').click();
+    `);
+    await check(`typeof finishWrite === 'function' && byId('auto-queue-pause-switch').disabled`,
+      'the pause request is in flight before changing tabs');
+    await evaluate(`
+      fixture.project = 'another-board';
+      fixture.board.settings = secondSettings;
+      push();
+      finishWrite();
+    `);
+    await check(`!byId('auto-queue-pause-switch').checked && Boolean(byId('status-auto-mode').querySelector('.codicon-play'))`,
+      "a late confirmation leaves the selected board alone");
+    await evaluate(`
+      fixture.project = firstProject;
+      fixture.board.settings = firstSettings;
+      const beforePause = structuredClone(fixture);
+      beforePause.board.settings.autoQueue = {revision:4, paused:false};
+      window.pushBoard(beforePause);
+    `);
+    await check(`byId('auto-queue-pause-switch').checked && Boolean(byId('status-auto-mode').querySelector('.codicon-debug-pause'))`,
+      "returning to the original board uses its confirmed pause");
+    await evaluate(`
+      finishWrite = undefined;
+      byId('auto-queue-pause-switch').click();
+    `);
+    await check(`typeof finishWrite === 'function' && queueWrites.at(-1).revision === 5`,
+      "resume uses the confirmation received on another tab");
+    await evaluate(`
+      firstSettings.autoQueue = {revision:7, paused:true};
+      push();
+      finishWrite();
+    `);
+    await check(`!byId('auto-queue-pause-switch').disabled && byId('auto-queue-pause-switch').checked &&
+      byId('status-auto-mode').title === t('autoMode.queuePaused')`,
+      "a newer external pause takes priority over a delayed resume response");
+    await evaluate(`
+      for (let cycle = 0; cycle < 3; cycle++) {
+        push();
+        fixture.tabs.pop();
+        push();
+        if (queuePauses.has('another-board')) {
+          throw new Error('Closed queue retained');
+        }
+        fixture.tabs.push({path:'another-board', name:'Second'});
+        fixture.project = 'another-board';
+        fixture.board.settings = secondSettings;
+        push();
+        fixture.project = firstProject;
+        fixture.board.settings = firstSettings;
+      }
+      push();
+    `);
     await evaluate("byId('auto-mode-panel').hidePopover()");
     await evaluate(`fixture.board.tasks[1].unfinishedDependencies = ['T-0001']; push(); void 0`);
     await check(`lane('ready').contains(findCard('T-0002')) && findCard('T-0002').querySelector('.task-dependency-message').textContent.includes('T-0001')`, "dependency waiting retains the ready column and explanation");
@@ -1868,7 +1972,25 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
       "naming the first branch does not present the pending name as a source reference");
     await evaluate(`body.querySelector('form input').value = 'main'; body.querySelector('form').requestSubmit(); waitFor(() => !sheet.open)`);
     await check(`byId('status-branch').textContent === 'До первого коммита'`, "renaming the unborn HEAD keeps the empty state");
-    await evaluate(`fixture.board.gitInfo = { branch: 'main', head: '0123456789abcdef' }; push(); void 0`);
+    await evaluate(`
+      fixture.board.gitInfo = { branch: 'main', head: '0123456789abcdef', loading: true };
+      push();
+    `);
+    await check(`byId('status-branch').textContent === 'main' && byId('status-publish').hidden &&
+      byId('status-tracking').disabled && byId('status-tracking').textContent === 'Загрузка…'`,
+      "the branch appears before publication and push are available");
+    await evaluate(`
+      fixture.board.gitInfo = { branch: 'main', head: '0123456789abcdef', gitError: true };
+      push();
+    `);
+    await check(`byId('status-branch').textContent === 'main' && byId('status-publish').hidden &&
+      byId('status-tracking').disabled && byId('status-tracking').textContent === 'Состояние Git недоступно' &&
+      byId('status-tracking').getAttribute('aria-busy') === 'false'`,
+      "a late failure keeps the known branch and stops loading");
+    await evaluate(`
+      fixture.board.gitInfo = { branch: 'main', head: '0123456789abcdef', remotes: [] };
+      push();
+    `);
     await check(`byId('status-branch').textContent === 'main' && !byId('status-publish').hidden && byId('status-tracking').hidden`,
       "a branch without tracking shows the publication control");
     await evaluate(`
@@ -1886,7 +2008,12 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
     await check(`publicationCalls.length === 1 && publicationCalls[0].action === 'git-publish' &&
       publicationCalls[0].input.branch === 'main' && !byId('status-publish').disabled`,
       "publication submits the branch and restores its button without a user element");
-    await evaluate(`fixture.board.gitInfo.tracking = { behind: 0, ahead: 19 }; push(); void 0`);
+    await evaluate(`
+      fixture.board.gitInfo.remotes = ['origin'];
+      fixture.board.gitInfo.pushTarget = { remote: 'origin', remoteRef: 'refs/heads/main' };
+      fixture.board.gitInfo.tracking = { behind: 0, ahead: 19 };
+      push();
+    `);
     await check(`!byId('status-tracking').hidden && byId('status-publish').hidden &&
       byId('status-tracking').textContent === '0↓ 19↑' &&
       byId('status-tracking').getAttribute('aria-label').includes('Опережение 19') &&
@@ -1951,7 +2078,8 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
       byId('notice').textContent.includes('Отправка коммитов')`,
       "a rejected push restores the button and preserves the counts with a contextual error");
     await evaluate(`updateGitRevision({ branch: 'side', head: fixture.board.gitInfo.head }); void 0`);
-    await check(`byId('status-tracking').hidden && byId('status-branch').textContent === 'side'`,
+    await check(`pushButton.disabled && pushButton.getAttribute('aria-busy') === 'true' &&
+      pushButton.textContent === 'Загрузка…' && byId('status-branch').textContent === 'side'`,
       "switching branches clears the previous counts until the watcher refreshes");
     await evaluate(`delete fixture.board.gitInfo.branch; push(); void 0`);
     await check(`byId('status-branch').textContent === '01234567' && byId('status-publish').hidden && byId('status-tracking').hidden`,
@@ -1961,9 +2089,11 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
         window.setContentSize(width, 760);
         await evaluate(`fixture.theme = '${theme}'; void 0`);
         for (const git of [undefined, { branch: 'main' },
-          { branch: 'main', head: '0123456789abcdef' },
+          { branch: 'main', head: '0123456789abcdef', loading: true },
+          { branch: 'main', head: '0123456789abcdef', gitError: true },
+          { branch: 'main', head: '0123456789abcdef', remotes: [] },
           { head: '0123456789abcdef' },
-          { branch: 'main', head: '0123456789abcdef', tracking: { behind: 1, ahead: 2 } }]) {
+          { branch: 'main', head: '0123456789abcdef', remotes: ['origin'], tracking: { behind: 1, ahead: 2 } }]) {
           await evaluate(`
             fixture.board.gitInfo = ${JSON.stringify(git)};
             if (fixture.board.gitInfo) fixture.board.gitInfo.user = 'Developer';
@@ -1974,7 +2104,7 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
           await check(`document.documentElement.dataset.theme === '${theme}' &&
             !byId('status-user') && !document.querySelector('.status-bar .codicon-account') &&
             !document.querySelector('.status-bar').textContent.includes('Developer') &&
-            document.querySelector('.status-activity').previousElementSibling.id === 'git-branches' &&
+            document.querySelector('.status-activity').previousElementSibling.id === 'provider-limits' &&
             (() => {
               const bar = document.querySelector('.status-bar').getBoundingClientRect();
               const group = document.querySelector('.status-repository').getBoundingClientRect();
@@ -2034,15 +2164,50 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
       const activeGoal = { objective: 'Проверить карточки', status: 'active' };
       fixture.managerWork = { id: 'goal-run', phase: 'running', lane: 'work', startedAt: Date.now(),
         item: { type: 'mcpToolCall', title: 'ai_taskboard / task_wait', text: '', status: 'inProgress' } };
+      const coordination = (sequence, at, actor, text, fields) => ({
+        id: 'coordination:T-0036/' + sequence, type: 'mcpToolCall', title: '', text: '',
+        status: 'completed', at, messagesOnly: true,
+        messages: [{ id: 'T-0036', sequence, at, actor, text, ...fields }],
+      });
+      const question117 = coordination(117, '2026-12-08T12:57:39Z', 'agent',
+        'Можно ли выделить тихое окно до 300 с на вход?', { kind: 'question' });
+      const reply118 = coordination(118, '2026-12-08T12:58:31Z', 'manager',
+        'Да, выделяю до 300 с.', { replyTo: 117 });
+      const savedWork = [{ messages: [], items: [question117] }];
+      const liveWork = [];
       window.taskboard.boardHistory = async (_project, _cursor, view) => ({ ok: true, data: view === 'live'
-        ? { work: [], chat: [] } : { turns: [], goal: activeGoal, goalRunning: true } });
+        ? { work: liveWork, chat: [] } : { turns: view === 'work' ? savedWork : [], goal: activeGoal, goalRunning: true } });
       push();
     `);
-    await clickManagerField();
-    await evaluate(`waitFor(() => !document.querySelector('.board-goal').hidden)`);
-    await click(".board-work-toggle");
     await evaluate(`
       const workForm = document.querySelector('#board-draft');
+      workForm.style.setProperty('--board-chat-height', '660px');
+      workForm.querySelector('.draft-input textarea').click();
+      window.pushChat({ project: fixture.project, type: 'orchestrator-goal', goal: activeGoal, goalRunning: true });
+      waitFor(() => !workForm.querySelector('.board-work-toggle').parentElement.hidden);
+    `);
+    await evaluate(`
+      workForm.querySelector('.board-work-toggle').click();
+      const row = sequence => workForm.querySelector('.board-work [data-coordination-key="T-0036/' + sequence + '"]');
+      waitFor(() => row(117));
+    `);
+    await check(`row(117).textContent.includes('Исполнитель → Менеджер') &&
+      row(117).textContent.includes('Служебный вопрос №117 · Ваш ответ не требуется') &&
+      row(117).textContent.includes(question117.messages[0].text) &&
+      workForm.querySelector('.manager-question-trigger').hidden && !document.querySelector('.manager-question[open]')`,
+      "a restored executor question is informational for the owner");
+    await evaluate(`Promise.all(workForm.querySelector('.board-chat').getAnimations().map(animation => animation.finished))`);
+    await evaluate(`
+      liveWork.push(reply118);
+      window.pushChat({ project: fixture.project, type: 'orchestrator-work-activity' });
+      waitFor(() => row(118));
+    `);
+    await check(`row(118).textContent.includes('Менеджер → Исполнитель') &&
+      row(118).textContent.includes('В ответ на №117') && row(118).textContent.includes(reply118.messages[0].text) &&
+      workForm.querySelector('.manager-question-trigger').hidden`,
+      "the live manager reply identifies its original message");
+    await capture("goal-coordination.png");
+    await evaluate(`
       const workSends = [];
       window.taskboard.boardRequest = async (text, _files, project, goal, immediate, id) => {
         workSends.push({ text, goal, immediate, id });
@@ -2071,6 +2236,16 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
     `);
     await check(`document.querySelector('.manager-question[open]')?.textContent.includes(goalQuestion.text)`,
       "a goal question opens an answer form over Work Activity");
+    await evaluate(`
+      document.querySelector('.manager-question[open]').close();
+      settle();
+    `);
+    await click(".board-dialogue-toggle");
+    await click(".board-work-toggle");
+    await click(".manager-question-trigger");
+    await check(`document.querySelector('.manager-question[open]')?.textContent.includes(goalQuestion.text)`,
+      "the same owner question reopens after switching tabs");
+    await capture("goal-owner.png");
     await evaluate(`document.querySelector('.manager-question[open] .manager-question-options button').click(); settle()`);
     await check(`goalAnswer?.id === 'goal-question' && goalAnswer.answer === 'Да' &&
       document.querySelector('.board-work').checkVisibility()`,

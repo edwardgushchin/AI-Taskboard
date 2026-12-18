@@ -282,10 +282,12 @@ test("board activity extracts actual coordination messages from successful calls
     }
   }
   const inbox = activity(make("manager_inbox", [question]));
+  assert.equal(inbox.messages[0].kind, "question");
   assert.equal(inbox.messages[0].actor, "agent");
   assert.equal(inbox.messages[0].text, question.text);
   assert.equal(inbox.messagesOnly, true);
   const wait = activity(make("task_wait", { inbox: [question, { ...question, sequence: 22, kind: "submit" }] }));
+  assert.equal(wait.messages[0].kind, "question");
   assert.equal(wait.messages.length, 1);
   assert.equal(wait.messagesOnly, false);
   const approval = { ...question, sequence: 22, kind: "review-approve", actor: "reviewer", text: "Сдача согласована." };
@@ -296,11 +298,12 @@ test("board activity extracts actual coordination messages from successful calls
   assert.equal(activity(make("manager_inbox", [returned])).messages[0].kind, "request-changes");
   assert.equal(activity(make("task_wait", { inbox: [returned] })).messages[0].text, returned.text);
   const sent = make("task_message", { id: question.id, sequence: 23, at: question.at, notified: false },
-    { arguments: { id: question.id, text: "Да, сначала CPU." } });
+    { arguments: { id: question.id, replyTo: question.sequence, text: "Да, сначала CPU." } });
   assert.equal(activity(sent).messages[0].actor, "manager");
   assert.equal(activity(sent).messages[0].sequence, 23);
   assert.equal(activity(sent).messages[0].text, "Да, сначала CPU.");
   for (const item of [sent, JSON.parse(JSON.stringify(sent))]) {
+    assert.equal(activity(item).messages[0].replyTo, question.sequence);
     assert.equal(activity(item).messages[0].at, question.at);
   }
   assert.equal(inbox.messages[0].at, question.at);
@@ -1027,7 +1030,7 @@ test("board chat keeps a goal streaming across turns and times out only after in
 
   await assert.rejects(runtime("profile", directory, "Unsupported effort", [], () => {}, [], "", controller.signal, {
     ...session, settings: { model: "manager-model", effort: "max" },
-  }), /model or reasoning effort is unavailable/);
+  }), /Codex reasoning effort max is unavailable for manager-model/);
 
   providerMode = "";
   const goalControls = Promise.withResolvers<(action: BoardGoalAction) => Promise<BoardGoal | null>>();

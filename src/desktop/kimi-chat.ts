@@ -10,7 +10,7 @@ import { cliFailure } from "./cli.ts";
 import { kimiSpawn } from "./kimi.ts";
 import type { KimiClient } from "./kimi.ts";
 import { acpAuthenticate, acpCancel, acpCloseSession, acpInitialize, acpLoadSession, acpNewSession, acpPrompt,
-  acpSetConfigOption, acpSetMode, acpSetModel, approvePermissionOptions, kimiAcp, KimiAuthRequired } from "./kimi-acp.ts";
+  acpSetConfigOption, acpSetMode, acpSetModel, approvePermissionOptions, kimiAcp, KimiAuthRequired, KimiQuotaRejection } from "./kimi-acp.ts";
 import type { AcpContentBlock, AcpSessionUpdate, AcpToolCall } from "./kimi-acp.ts";
 import type { BoardActivity, BoardSession, RunAction } from "./codex-chat.ts";
 import { kimiSessionPattern } from "../cli/model.ts";
@@ -29,6 +29,7 @@ async function contentBlocks(text: string, images: string[]): Promise<AcpContent
 }
 
 export function isKimiQuotaError(error: unknown): boolean {
+  if (error instanceof KimiQuotaRejection) return true;
   const value = error as { dataCode?: unknown; message?: string };
   return /quota|rate.?limit|usage.?limit|429|insufficient/i.test(String(value?.dataCode ?? "") + " " + String(value?.message ?? ""));
 }
@@ -38,16 +39,18 @@ export async function replyToBoardWithKimi(
   tools: object[], instructions: string, signal: AbortSignal, session: BoardSession, client: KimiClient,
 ): Promise<{ text: string; model?: string; interrupted?: true;
   goalStatus?: "active" | "paused" | "blocked" | "usageLimited" | "budgetLimited" | "complete" | "cleared" }> {
-  const role = session.role ?? "manager";
-  const worklog = boardWorklog(project, role);
+  const discussion = session.taskDiscussion;
+  const role = discussion ? "executor" : session.role ?? "manager";
+  const worklog = boardWorklog(project, role, discussion?.taskId);
   const dispatch: RunAction = (name, args, toolSignal) => !session.recovery &&
       (name === "provider_tools" || name === "task_tool_grant" || name === "task_tool_revoke")
     ? Promise.resolve(cliFailure("PROVIDER_TOOLS_UNAVAILABLE", "Provider MCP catalogs are not available in the Kimi manager session."))
     : runAction(name, args, toolSignal);
   const dialogue = !session.goal && !session.resumeGoal && !session.iterativeGoal && !session.separateTurn;
-  const roleInstructions = boardAgentInstructions(role, instructions + "\n" + (dialogue ? "Work in the current manager dialogue." : ""));
-  const mcpTools = [...session.mcpTools, worklogTool];
+  const roleInstructions = discussion ? instructions : boardAgentInstructions(role, instructions + "\n" + (dialogue ? "Work in the current manager dialogue." : ""));
+  const mcpTools = discussion ? session.mcpTools : [...session.mcpTools, worklogTool];
   const mcp = await openBoardMcp(mcpTools, async (name, args, toolSignal) =>
+    discussion ? dispatch(name, args, toolSignal) :
     name === worklogTool.name ? worklog.submit(args) : worklog.remind(await dispatch(name, args, toolSignal)));
   const env = { ...(client.env ?? process.env), ...mcp.env };
   for (const name of Object.keys(env)) {
@@ -101,6 +104,9 @@ export async function replyToBoardWithKimi(
     },
     async onRequest(method, params) {
       if (method === "session/request_permission") {
+        if (discussion) {
+          return { outcome: "cancelled" };
+        }
         const options = (params.options as { optionId?: string; kind?: string }[] | undefined) ?? [];
         return approvePermissionOptions(options.filter(option => typeof option.optionId === "string") as { optionId: string; kind?: string }[]);
       }
@@ -129,7 +135,7 @@ export async function replyToBoardWithKimi(
     }
     if (!boardToken) throw new Error("The board MCP configuration is unavailable for the Kimi manager.");
     if (sessionId) {
-      await acpLoadSession(rpc, sessionId, {
+      await acpLoadSession(rpc, sessionId, project, {
         ai_taskboard: { type: "http", url: mcp.url, headers: { Authorization: "Bearer " + boardToken } },
       });
     } else {
@@ -141,8 +147,21 @@ export async function replyToBoardWithKimi(
       session.save(sessionId);
     }
     await acpSetMode(rpc, sessionId, "auto");
-    if (model && client.authMode !== "api") await acpSetModel(rpc, sessionId, model);
-    if (session.settings?.effort) await acpSetConfigOption(rpc, sessionId, "thinking", session.settings.effort);
+    if (model && client.authMode !== "api") {
+      try {
+        await acpSetModel(rpc, sessionId, model);
+      } catch (error) {
+        throw new Error(`Kimi model ${model}: ${error instanceof Error ? error.message : error}`, { cause: error });
+      }
+    }
+    const effort = session.settings?.effort;
+    if (effort) {
+      try {
+        await acpSetConfigOption(rpc, sessionId, "thinking", effort);
+      } catch (error) {
+        throw new Error(`Kimi thinking ${effort}: ${error instanceof Error ? error.message : error}`, { cause: error });
+      }
+    }
     session.bindProvider?.((method, params) => rpc.request(method, params), sessionId);
     const control = {
       async steer(text: string, steeringImages: string[]) {
@@ -158,9 +177,14 @@ export async function replyToBoardWithKimi(
       session.onTurnStarting?.();
       const result = await acpPrompt(rpc, sessionId, next);
       emit({ id: "kimi:manager:reply", type: "agentMessage", title: "", text: replyText, status: "completed", phase: "final_answer" });
-      if (result.stopReason === "refusal") throw new Error("Kimi refused the manager request.");
+      if (result.stopReason === "refusal") {
+        throw new Error(discussion ? "Kimi refused the task discussion request." : "Kimi refused the manager request.");
+      }
       if (!pending.length) break;
       if (stopRequested || signal.aborted) break;
+      if (discussion) {
+        replyText = "";
+      }
       next = pending.shift()!;
     }
     if (stopRequested || signal.aborted) {

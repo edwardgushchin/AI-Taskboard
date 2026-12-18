@@ -82,7 +82,10 @@ export function skillEvidence(project: string, phase: "work" | "review", session
   const latestAnswers = new Map<string, string>();
   let provider: Request | undefined;
   let lead: string | undefined;
-  const bind = (request: Request, threadId: string) => { provider = request; lead = threadId; };
+  const bind = (request: Request | undefined, threadId: string) => {
+    provider = request;
+    lead = threadId;
+  };
   const runCommand = async (input: Record<string, unknown>, execute: (command: string) => Promise<{
     exitCode: number; stdout: string; stderr: string;
   }>) => {

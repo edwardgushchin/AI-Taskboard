@@ -13,6 +13,9 @@ import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import { createAgentSlots } from "../src/desktop/agent-limits.ts";
+import { confirmedQuota, providerLimitSource, type ProviderLimits } from "../src/desktop/provider-limits.ts";
+import { planAccountQuota, quotaViewPaused, quotaViewState } from "../src/desktop/codex-quota-plan.ts";
+import { isDeepStrictEqual } from "node:util";
 import { availableRoleModel } from "../src/desktop/agent-settings.ts";
 import { launchableTasks, needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
 import { isManualExecutorRequest, matchesQueuedExecutor, type RuntimeEntry } from "../src/desktop/board-runtime.ts";
@@ -37,7 +40,16 @@ const code = parsed.statements.filter(node => ts.isFunctionDeclaration(node) &&
     dispatcherState.includes(d.name.text)))
   .map(node => node.getText(parsed)).join("\n");
 
-function fixture(mode = "human", readVersion?: () => Promise<string | undefined>) {
+const quotaCode = parsed.statements.filter(node => ts.isFunctionDeclaration(node) &&
+  ["quotaPlanPaused", "refreshQuota", "updateQuota", "updateQuotaPlan", "publishQuotaPlan"].includes(node.name?.text ?? ""))
+  .map(node => node.getText(parsed)).join("\n");
+
+function fixture(mode = "human", readVersion?: () => Promise<string | undefined>, quota?: {
+  now: number;
+  read: () => Promise<ProviderLimits>;
+  api?: boolean;
+  pacing?: boolean;
+}) {
   const board: any = { project: "project", settings: { autoMode: true, reviewMode: mode, taskLimits: { executor: 1, reviewer: 1 } },
     tasks: [], managerInbox: [] };
   const watch: any = { board, tabs: new Set([{ window: { isDestroyed: () => false, webContents: {} } },
@@ -50,7 +62,9 @@ function fixture(mode = "human", readVersion?: () => Promise<string | undefined>
   let reconciliationTime: number | undefined;
   let iterativeGoal: IterativeGoalState | undefined;
   class FixtureDate extends Date {
-    static now() { return reconciliationTime ?? Date.now(); }
+    static now() {
+      return quota?.now ?? reconciliationTime ?? Date.now();
+    }
   }
   const slots = createAgentSlots();
   const queued: RuntimeEntry[] = [];
@@ -71,7 +85,38 @@ function fixture(mode = "human", readVersion?: () => Promise<string | undefined>
   let fallbackChain: { provider: string; model: string; effort: string }[] = [];
   const fail = (code: string) => ({ ok: false, error: { code, message: code } });
   const goalStarts: string[] = [];
-  const runtime = runInNewContext(stripTypeScriptTypes(code) +
+  const plans: Record<string, unknown> = {
+    Codex: { enabled: quota?.pacing, accounts: {} },
+    Kimi: { enabled: false },
+  };
+  const polling = quota && {
+    readProviderLimits: providerLimitSource(quota.read, FixtureDate.now),
+    codexAuthMode: () => quota.api ? "api" : "profile",
+    codexApiMode: undefined,
+    confirmedQuota,
+    quotaViewPaused,
+    quotaViewState,
+    planAccountQuota,
+    isDeepStrictEqual,
+    quotaRefresh: undefined,
+    quotaRejectionRevision: 0,
+    quotaPlanStatus: {},
+    savedQuotaPlans: plans,
+    quotaPlanSettings: (provider = "Codex") => plans[provider],
+    applicationQuotaSchedule: () => ({ time: "00:00", changedAt: 0 }),
+    quotaPlanFiles: { Codex: () => "plan" },
+    writeJson: () => {},
+    ownerNotificationStore: () => ({ observeReset: () => undefined }),
+    quotaFile: () => "quota",
+    rmSync: () => {},
+    projectOperations: new Map(),
+    publishProviderLimits: () => {},
+    scheduleLimitChat: () => {},
+    scheduleAutoReview: () => {},
+    scheduleDraftDiscussions: () => {},
+    console,
+  };
+  const runtime = runInNewContext(stripTypeScriptTypes(code + (quota ? "\n" + quotaCode : "")) +
     "\n({scheduleAutoBoard, scheduleAgentWork, scheduleRecurringTasks, resumeWaitingBoardGoal, autoBoards, pauseQuota: () => { quotaWait = true; }, " +
     "beginRestart: () => { restartQuiescing = true; }})", {
     Date: FixtureDate,
@@ -238,6 +283,7 @@ function fixture(mode = "human", readVersion?: () => Promise<string | undefined>
       afterLaunch?.();
       return { ok: true, data: {} };
     },
+    ...polling,
   });
   const settle = async () => {
     for (let i = 0; i < 100; i++) {
@@ -265,7 +311,7 @@ function fixture(mode = "human", readVersion?: () => Promise<string | undefined>
     task.status = "review"; task.revision++; task.reviewApproved = mode === "reviewer";
   };
   return { board, watch, slots, queued, launches, accepted, reviews, notices, calls, errors, tick, add, finish, managers, dialogues,
-    reads, versionChecks, versions,
+    reads, versionChecks, versions, settle,
     setIterativeGoal: (state: IterativeGoalState) => {
       iterativeGoal = state;
       watch.runtime = [];
@@ -650,6 +696,118 @@ test("the daily budget defers dispatch until the next eligible scheduler pass", 
   assert.deepEqual(first.launches, ["T-0001"]);
 });
 
+function quotaBoard(provider = "Codex", pacing = false, api = false) {
+  const started = new Date(2026, 11, 4, 12).getTime();
+  const reads: number[] = [];
+  let pending = Promise.withResolvers<ProviderLimits>();
+  const clock = {
+    now: started, pacing, api,
+    read() {
+      reads.push(clock.now - started);
+      return pending.promise;
+    },
+  };
+  const f = fixture("reviewer", undefined, clock);
+  f.addBoard("second", true);
+  const poll = async (elapsed: number) => {
+    clock.now = started + elapsed;
+    await f.tick(clock.now, true);
+  };
+  const reply = async (week = 80, short = 90, fields: Partial<ProviderLimits> = {}) => {
+    pending.resolve({
+      provider, state: "ready", observedAt: clock.now, resetObservationAccount: "shared",
+      windows: [
+        { name: provider, durationMins: 10080, remaining: week, resetsAt: started + 604_800_000 },
+        { name: provider, durationMins: 300, remaining: short, resetsAt: clock.now + 18_000_000 },
+      ],
+      ...fields,
+    });
+    pending = Promise.withResolvers<ProviderLimits>();
+    await new Promise(resolve => setImmediate(resolve));
+    await f.settle();
+  };
+  return { ...f, reads, poll, reply };
+}
+
+test("closed limits panel: first poll waits for a complete subscription snapshot and respects the board budget", async () => {
+  for (const pacing of [false, true]) {
+    const f = quotaBoard("Codex", pacing);
+    f.add("T-0001", { status: "review", reviewApproved: true });
+    f.add("T-0002");
+    await f.poll(0);
+    assert.deepEqual(f.accepted, ["T-0001"]);
+    assert.deepEqual(f.launchRequests, []);
+    await f.reply(0, 0, { state: "error", windows: [] });
+    await f.poll(5000);
+    await f.reply(80, 90, { incomplete: true });
+    await f.poll(60000);
+    assert.deepEqual(f.launchRequests, []);
+    f.waitForBudget(pacing);
+    await f.poll(65000);
+    await f.reply();
+    if (pacing) {
+      assert.deepEqual(f.launchRequests, []);
+      f.waitForBudget(false);
+      await f.poll(66000);
+    }
+    assert.deepEqual(f.launchRequests, ["T-0002"]);
+    assert.deepEqual(f.reads, [0, 5000, 65000]);
+  }
+});
+
+test("closed limits panel: shared minute poll blocks dispatch at 60 seconds until all windows recover", async () => {
+  for (const provider of ["Codex", "Kimi"]) {
+    const f = quotaBoard(provider);
+    const execution = { provider: provider.toLowerCase() };
+    f.add("T-0001", { execution });
+    await f.poll(0);
+    await f.reply(0, 0, { state: "error", windows: [] });
+    await f.poll(5000);
+    assert.deepEqual(f.launchRequests, []);
+    await f.reply();
+    assert.deepEqual(f.launchRequests, ["T-0001"]);
+    f.finish("T-0001");
+    f.add("T-0002", { execution });
+    await f.poll(64000);
+    assert.deepEqual(f.launchRequests, ["T-0001", "T-0002"]);
+    f.finish("T-0002");
+    f.add("T-0003", { execution });
+    await f.poll(65000);
+    await f.poll(66000);
+    assert.deepEqual(f.launchRequests, ["T-0001", "T-0002"]);
+    await f.reply(0, 0, { state: "error", windows: [] });
+    await f.poll(71000);
+    await f.reply(0, 70);
+    await f.poll(131000);
+    await f.reply(40, 0);
+    await f.poll(191000);
+    assert.deepEqual(f.launchRequests, ["T-0001", "T-0002"]);
+    await f.reply(40, 50);
+    assert.deepEqual(f.launchRequests, ["T-0001", "T-0002", "T-0003"]);
+    assert.deepEqual(f.reads, [0, 5000, 65000, 71000, 131000, 191000]);
+  }
+});
+
+test("closed limits panel: external spending consumes the daily allowance while API mode bypasses subscription checks", async () => {
+  const f = quotaBoard("Codex", true);
+  await f.poll(0);
+  await f.reply();
+  f.add("T-0001");
+  await f.poll(60000);
+  assert.deepEqual(f.launchRequests, []);
+  await f.reply(50, 80);
+  await f.poll(61000);
+  assert.deepEqual(f.launchRequests, []);
+  await f.poll(86_400_000);
+  await f.reply(50, 80);
+  assert.deepEqual(f.launchRequests, ["T-0001"]);
+  const api = quotaBoard("Codex", true, true);
+  api.add("T-0002");
+  await api.poll(0);
+  assert.deepEqual(api.launchRequests, ["T-0002"]);
+  await api.reply(0, 0, { state: "error", windows: [] });
+});
+
 test("quota pacing pauses new work across boards but allows approved local acceptance", async () => {
   const first = fixture("reviewer");
   const second = fixture();
@@ -784,7 +942,12 @@ test("a budget-deferred native goal requires confirmation, auto mode, budget and
     boardGoalResumes: resumes,
     boardGoalClears: new Map(),
     boardThreadPath: () => "binding",
-    managerQuotaPaused: () => false,
+    taskAgentSettings,
+    roleModelChain: () => [],
+    app: { getPath: () => "profile" },
+    quotaPlanStatus: {},
+    latestProviderLimits: [],
+    availableRoleModel,
     readBoardThread: () => ({ budgetDeferred: deferred, budgetCompletedTurnId: completedTurnId, goal }),
     boardBudgetFailure: () => budgetWaiting ? {} : undefined,
     iterativeEnabled: () => false,
@@ -1401,26 +1564,33 @@ test("automatic acceptance retains only attempts for current review snapshots", 
   assert.equal(f.integrationAttempts(), 0);
 });
 
-test("a busy review read ends the pass and retries only the affected attempt after its deadline", async () => {
+test("a busy review read during a quota pause defers only the affected card", async () => {
   const f = fixture("reviewer");
+  f.waitForQuotaPlan(true);
   f.add("T-0001", { status: "review", reviewApproved: true });
   f.add("T-0002", { status: "review", reviewApproved: true });
   f.add("T-0003", { status: "review", reviewApproved: true });
   const [failedTask, busyTask] = f.board.tasks;
   const revision = busyTask.revision;
   f.afterReviewRead(id => {
-    if (id === failedTask.id) return "GIT_ERROR";
-    if (id === busyTask.id) return "BOARD_BUSY";
+    if (id === failedTask.id) {
+      return "GIT_ERROR";
+    }
+    if (id === busyTask.id) {
+      return "BOARD_BUSY";
+    }
   });
   const reviewReads = () => f.calls.filter(([command]) => command === "review").map(([, id]) => id);
 
   const started = Date.now();
   await f.tick(started);
 
-  assert.deepEqual(f.accepted, []);
+  assert.deepEqual(f.accepted, ["T-0003"]);
   assert.equal(busyTask.status, "review");
-  assert.deepEqual(reviewReads(), ["T-0001", "T-0002"]);
-  assert.deepEqual(f.calls.map(([command]) => command), ["list", "review", "list", "review"]);
+  assert.deepEqual(reviewReads(), ["T-0001", "T-0002", "T-0003"]);
+  assert.deepEqual(f.calls.map(([command]) => command), [
+    "list", "review", "list", "review", "list", "review", "accept", "list",
+  ]);
   assert.deepEqual(f.errors, ["review T-0001: GIT_ERROR"]);
 
   f.afterReviewRead(() => {});
@@ -1572,6 +1742,7 @@ for (const staleAt of ["review", "accept"] as const) {
         reviewResults.push(result.data.stale);
       }
       if (command === "accept") {
+        assert.equal((input as { revision: number }).revision, revision);
         acceptResults.push(result.ok ? "accepted" : result.error.code);
       }
       return result;
@@ -1593,14 +1764,22 @@ for (const staleAt of ["review", "accept"] as const) {
     assert.equal(reviewResults.length, 1);
     const retry = Date.now() + 30_000;
     await f.tick(retry);
-    assert.deepEqual(reviewResults, [staleAt === "review", true]);
+    const listed = () => cli(["list", "--compact"]).tasks.find((task: { id: string }) => task.id === id);
+    const changed = listed();
+    assert.equal(changed.status, "review");
+    assert.equal(changed.revision, revision);
+    assert.equal(changed.reviewApproved, false);
+    assert.equal(readFileSync(submittedFile, "utf8"), "unsubmitted edit\n");
+    assert.deepEqual(acceptResults, staleAt === "accept" ? ["STALE_SUBMISSION"] : []);
+    assert.equal(reviewResults.length, 1);
     assert.equal(f.errors.length, 1);
 
     git("-C", worktree, "restore", "--", "source.txt");
-    await f.tick(retry + 29_999);
-    assert.equal(reviewResults.length, 2);
+    const restored = listed();
+    assert.equal(restored.revision, revision);
+    assert.equal(restored.reviewApproved, true);
     await f.tick(retry + 30_000);
-    assert.deepEqual(reviewResults, [staleAt === "review", true, false]);
+    assert.deepEqual(reviewResults, [staleAt === "review", false]);
     assert.deepEqual(acceptResults, staleAt === "accept" ? ["STALE_SUBMISSION", "accepted"] : ["accepted"]);
     assert.deepEqual(f.reviews, []);
     assert.equal(f.errors.length, 1);

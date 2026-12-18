@@ -2,12 +2,12 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { directory, exists, locateBoard, readJson, withRuntimeLock, writeJson } from "../cli/storage.ts";
-import { TaskboardError } from "../cli/model.ts";
+import { TaskboardError, threadAgentProvider } from "../cli/model.ts";
 import type { BoardLocation } from "../cli/storage.ts";
 import type { AgentLimits, RunActivity, Task } from "../cli/model.ts";
 import type { PendingLimitChange } from "../cli/settings-notices.ts";
 import type { BoardActivity } from "./codex-chat.ts";
-import { lastTurnUnconfirmed, rolloutStamp } from "./codex-queued-turn.ts";
+import { lastTurnUnconfirmed, missingCodexThread, rolloutStamp } from "./codex-queued-turn.ts";
 import type { RolloutEvidence, TurnReference } from "./codex-queued-turn.ts";
 
 const context = new AsyncLocalStorage<string>();
@@ -53,6 +53,8 @@ export interface RuntimeEntry {
     reportBinding?: string;
     invalidReports?: true;
     pauseRevision?: number;
+    skillRetry?: boolean;
+    kimiRejectedAt?: number;
     providerAttempts?: number;
     reconcile?: true;
   };
@@ -72,11 +74,12 @@ export interface RuntimeEntry {
   };
   launchStopped?: true;
   continuation?: { afterDisconnect?: boolean; afterMalformedMessage?: boolean; withoutProgress?: boolean };
+  kimiRejectedAt?: number;
   quotaPaused?: boolean;
   budgetPaused?: true;
   reviewReturn?: true;
   reviewReturnFailure?: { reason: string; condition: string; retryExecutor?: true; providerDiscovery?: unknown };
-  newThread?: "user" | "manager";
+  newThread?: "user" | "manager" | "missing";
   queuedMessageId?: string;
   steeringMessageId?: string;
   state?: {
@@ -97,7 +100,7 @@ export type ExecutorFollowUp = Pick<RuntimeEntry, "continuation" | "automaticCon
   binding: { revision: number; restart: NonNullable<RuntimeEntry["restart"]> };
   unconfirmedReason?: string;
 };
-export type ExecutorRequeueReason = boolean | "quota" | "budget" | "reopen";
+export type ExecutorRequeueReason = boolean | "quota" | "kimi-quota" | "budget" | "reopen";
 
 function alive(pid: number) {
   try { process.kill(pid, 0); return true; }
@@ -148,7 +151,7 @@ function liveEntries(entries: RuntimeEntry[]) {
   return live;
 }
 
-function queueRestart(entries: RuntimeEntry[], slot: RuntimeEntry, reason?: "quota" | "budget" | "reopen",
+function queueRestart(entries: RuntimeEntry[], slot: RuntimeEntry, reason?: "quota" | "kimi-quota" | "budget" | "reopen",
   budgetPaused = false, turnSettled = false, followUp?: ExecutorFollowUp) {
   const { task, continuation, newThread, automaticContinuation } = slot;
   const revision = followUp?.binding.revision ?? slot.revision;
@@ -172,7 +175,11 @@ function queueRestart(entries: RuntimeEntry[], slot: RuntimeEntry, reason?: "quo
   }
   if (reason === "reopen" && slot.role === "executor") queue.resumeOnReopen = true;
   if (limit) {
-    queue.quotaPaused = limit === "quota" || undefined;
+    queue.quotaPaused = limit === "quota" || limit === "kimi-quota" || undefined;
+    if (limit === "kimi-quota") {
+      queue.kimiRejectedAt = Date.now();
+      queue.restart = restart;
+    }
     if (budgetPaused) queue.budgetPaused = true;
   }
   if (turnSettled) {
@@ -334,6 +341,8 @@ type QueuedTask = Pick<Task, "id" | "revision" | "status" | "codexThreadId" | "r
 export function matchesQueuedExecutor(entry: RuntimeEntry, task: QueuedTask) {
   if (entry.kind !== "queue" || entry.stoppedTurn || entry.task !== task.id || task.status !== "in_progress") return false;
   if (entry.reviewReturn) return task.reviewReturn !== undefined && entry.revision === task.reviewReturn;
+  if (entry.kimiRejectedAt && entry.linkedThread?.revision === task.revision &&
+      entry.linkedThread.codexThreadId === task.codexThreadId) return true;
   if (entry.restart) return entry.restart.threadId === task.codexThreadId && (entry.revision ?? Infinity) <= task.revision;
   if (entry.writeProbeRetry) {
     return entry.revision !== undefined && entry.revision <= task.revision &&
@@ -502,6 +511,11 @@ export function linkQueuedExecutor(project: string, task: QueuedTask, updated: Q
     if (!entry.reviewReturn && updated.revision !== task.revision && updated.codexThreadId) {
       if (!entry.earlyLaunch && !entry.manualRetry) entry.revision = task.revision;
       entry.linkedThread = { revision: updated.revision, codexThreadId: updated.codexThreadId };
+      if (legacyAutomaticContinuation(entry) && threadAgentProvider(task.codexThreadId) === "kimi" &&
+          threadAgentProvider(updated.codexThreadId) === "codex") {
+        delete entry.restart;
+        clearQueuedTurnRecovery(entry);
+      }
     }
     return true;
   });
@@ -548,7 +562,8 @@ export function waitingForWriter(entry: RuntimeEntry) {
 }
 
 export function turnRecoveryExhausted(entry: RuntimeEntry) {
-  return (entry.turnRecovery?.attempts ?? 0) > recoveryDelays.length && !waitingForWriter(entry);
+  return (entry.turnRecovery?.attempts ?? 0) > recoveryDelays.length &&
+    (!waitingForWriter(entry) || legacyAutomaticContinuation(entry));
 }
 
 function rolloutChanged(evidence: RolloutEvidence | undefined) {
@@ -564,7 +579,9 @@ function rolloutChanged(evidence: RolloutEvidence | undefined) {
 export function turnRecoveryDue(entry: RuntimeEntry, now: number) {
   if (!entry.turnRecovery) return true;
   if (queuedTurnNotDispatched(entry) || legacyMissingRequest(entry) || legacyRecoveryPlanRefusal(entry)) return true;
-  if (waitingForWriter(entry)) return entry.turnRecovery.notBefore <= now;
+  if (waitingForWriter(entry)) {
+    return !turnRecoveryExhausted(entry) && entry.turnRecovery.notBefore <= now;
+  }
   if (needsLegacyCrashCheck(entry)) return entry.turnRecovery.notBefore <= now;
   return (!turnRecoveryExhausted(entry) && entry.turnRecovery.notBefore <= now) || rolloutChanged(entry.turnRecovery.rollout);
 }
@@ -584,10 +601,23 @@ function legacyMissingRequest(entry: RuntimeEntry) {
     entry.turnRecovery?.reason === "The queued request was not found in the Codex turn history.";
 }
 
+export function legacyAutomaticContinuation(entry: RuntimeEntry) {
+  return Boolean(entry.automaticContinuation && entry.restart && entry.confirmPreviousTurn && !entry.turnRequest &&
+    !entry.reviewReturn && !entry.writeProbeRetry && entry.routingRetryAt === undefined);
+}
+
 function needsLegacyCrashCheck(entry: RuntimeEntry) {
-  return entry.automaticContinuation && entry.restart && entry.confirmPreviousTurn && !entry.turnRequest &&
-    !entry.reviewReturn && !entry.writeProbeRetry && entry.routingRetryAt === undefined &&
-    entry.turnRecovery?.reason === lastTurnUnconfirmed && !entry.turnRecovery.legacyCrashChecked;
+  const reason = entry.turnRecovery?.reason;
+  if (entry.reviewReturn) {
+    return Boolean(entry.restart && entry.turnRequest?.threadId === entry.restart.threadId &&
+      (entry.confirmPreviousTurn || entry.turnDispatched) && !entry.turnRecovery?.legacyCrashChecked &&
+      !entry.writeProbeRetry && entry.routingRetryAt === undefined &&
+      reason === "Codex has not confirmed the queued turn's completion.");
+  }
+  return legacyAutomaticContinuation(entry) && !entry.turnRecovery?.legacyCrashChecked &&
+    (reason === lastTurnUnconfirmed || reason === "thread not loaded" ||
+      reason === "thread not loaded: " + entry.restart?.threadId ||
+      missingCodexThread(reason, entry.restart?.threadId));
 }
 
 export function legacyRecoveryPlanRefusal(entry: RuntimeEntry) {
@@ -665,12 +695,19 @@ export function waitForRecoveryPlan(project: string, slotId: string | undefined,
 }
 
 export function settleCrashedExecutorTurn(project: string, slotId: string | undefined, task: QueuedTask,
-  reference: TurnReference | undefined, withoutExecution = false) {
+  reference: TurnReference | undefined, verdict?: "crashed" | "terminal" | "active" | "without-execution" | "missing") {
   // The caller has verified the turn in Codex, possibly using only the saved client ID.
   return runtimeTransaction(project, entries => {
     const entry = recoveryEntry(entries, slotId, task, reference);
-    if (!entry) return false;
-    if (withoutExecution) {
+    if (!entry || verdict === "active") return false;
+    if (verdict === "missing") {
+      if (!legacyAutomaticContinuation(entry) || waitingForWriter(entry)) {
+        return false;
+      }
+      entry.newThread = "missing";
+      entry.revision = task.revision;
+      delete entry.restart;
+    } else if (verdict === "without-execution") {
       if (!entry.reviewReturn || !reference || reference.threadId !== task.codexThreadId) return false;
       if (entry.writeProbeRetry) delete entry.writeProbeRetry.failure;
     } else if (!entry.restart || (reference

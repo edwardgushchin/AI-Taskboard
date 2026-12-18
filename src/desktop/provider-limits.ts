@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { codexSupportsResetCredit, configuredCodex, withAccountServer } from "./codex.ts";
+import { codexPackageUnavailable, codexSupportsResetCredit, configuredCodex, withAccountServer } from "./codex.ts";
 import { CodexRpcRejection } from "./codex-rpc.ts";
 
 export interface LimitWindow {
@@ -15,6 +15,7 @@ interface WeeklyWindowWithoutBalance extends Omit<LimitWindow, "remaining"> {
   invalidForecastBalance?: true;
 }
 export interface ProviderLimits {
+  packageUnavailable?: boolean;
   provider: string;
   state: "ready" | "unknown" | "no_windows" | "unsupported" | "auth" | "error" | "stale";
   windows: LimitWindow[];
@@ -165,7 +166,12 @@ function resetIdentity(account: LimitAccount, clientPath: string) {
 
 export async function readCodexLimits(profile: string): Promise<ProviderLimits | undefined> {
   const client = await configuredCodex(profile);
-  if (!client) return undefined;
+  if (!client) {
+    if (codexPackageUnavailable(profile)) {
+      return { provider: "Codex", state: "error", packageUnavailable: true, windows: [] };
+    }
+    return undefined;
+  }
   let plan: string | undefined;
   try {
     const snapshot = await withAccountServer<ProviderLimits>(client, async rpc => {

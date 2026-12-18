@@ -206,6 +206,18 @@ export function verifyReviewDecision(store: BoardStore, task: Task, expectedHead
   return head;
 }
 
+export function verifyStaleReviewReturn(store: BoardStore, task: Task, expectedHead: unknown, expectedSubmitted: unknown) {
+  requireState(task, ["review"]);
+  const noChanges = task.result?.noChanges;
+  const { stale, head, submitted } = noChanges
+    ? { stale: noChangesReviewIsStale(store, task, noChanges.head), head: null, submitted: undefined }
+    : reviewGitState(store, task);
+  if (!stale || expectedHead !== head || expectedSubmitted !== submitted) {
+    throw new TaskboardError("REVIEW_REQUIRED", "The stale submission changed before it could be returned. Review the current state.");
+  }
+  return head;
+}
+
 export function inspectReview(store: BoardStore, task: Task, snapshot: ReturnType<typeof reviewDetails>,
   compact: boolean, previousTargetHead?: unknown, previousSubmitted?: unknown) {
   const reviewMode = taskReviewMode(task, store.index.settings);
@@ -948,7 +960,9 @@ function executeAcceptance(store: BoardStore, task: Task, input: Record<string, 
       } }, "acceptance-requested", "user");
       return store.save(exhausted ? sendTaskMessage(requested, { kind: "question", text: requested.acceptanceRepair!.reason }, "agent") : requested);
     }
+    // The dispatcher reports a stale worktree and retries. A coordination event would invalidate approval.
     if (store.index.settings.autoMode && error instanceof TaskboardError &&
+        !(input.autoMode === true && error.code === "STALE_SUBMISSION") &&
         !["AUTO_REVIEW_DISABLED", "HUMAN_ACCEPTANCE_REQUIRED", "REVIEW_MODE_CHANGED", "REVISION_CONFLICT", "REVIEW_REQUIRED"].includes(error.code)) {
       const message = "AI Taskboard integration: " + error.code + "\n" + error.message + "\n" + JSON.stringify(error.details ?? {}).slice(0, 1800);
       const latest = store.card(task.id);

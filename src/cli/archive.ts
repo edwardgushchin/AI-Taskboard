@@ -1,4 +1,5 @@
 import { beginBoardOperation } from "../desktop/board-worklog.ts";
+import { draftOwnerAnswers } from "./draft-owner-answer.ts";
 import { recoveringLegacyDraftTurn, resumeLegacyDraft } from "./legacy-draft-discussion.ts";
 import { captureFileLink, isFileLink, snapshotFileLink, verifyFileLink } from "./attachment-links.ts";
 import { createHash, randomUUID } from "node:crypto";
@@ -6,11 +7,11 @@ import { readdirSync, realpathSync, rmdirSync, statSync, writeFileSync } from "n
 import { basename, join, resolve } from "node:path";
 import { gzipSync, gunzipSync } from "node:zlib";
 import { unzipSync, zipSync } from "fflate";
-import { hasDraftConfirmation, imageAttachmentPattern, invalidateDraftDiscussion, maxAttachmentBytes, number, object, record, registerTags, requireRevision, requireState, strings, TaskboardError, text } from "./model.ts";
+import { isAgentProvider, hasDraftConfirmation, imageAttachmentPattern, invalidateDraftDiscussion, maxAttachmentBytes, number, object, record, registerTags, requireRevision, requireState, strings, TaskboardError, text } from "./model.ts";
 import type { ArchiveLink, Attachment, BoardTag, Task } from "./model.ts";
 import { directory, exists, readBinary, removeFile, validateCard, writeAtomic, writeJson } from "./storage.ts";
 import type { BoardStore } from "./storage.ts";
-import { linkedDraftManagerReply, managerInbox, taskNoticeHistory } from "./task-messages.ts";
+import { linkedDraftManagerReply, taskQuestionState, managerInbox, taskNoticeHistory } from "./task-messages.ts";
 import { actorFor, parseRunEntries, withoutVerification } from "./tasks.ts";
 
 const maxCard = 16 * 1024 * 1024;
@@ -360,6 +361,16 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
     throw new TaskboardError("INVALID_INPUT", "Only an agent reply can supply an ISO timestamp from its first event.");
   }
   const message = text(input.text, "text");
+  const replyTo = input.ownerQuestionSequence === undefined
+    ? undefined : number(input.ownerQuestionSequence, "ownerQuestionSequence");
+  if (replyTo !== undefined) {
+    if (actor !== "user" || !message || !["in_progress", "review"].includes(task.status)) {
+      throw new TaskboardError("INVALID_INPUT", "Only the owner can answer a work or review question.");
+    }
+    if (!taskQuestionState(task).openOwnerQuestionSequences.includes(replyTo)) {
+      throw new TaskboardError("CHAT_CHANGED", "This question is no longer open.");
+    }
+  }
   const model = text(input.model, "model", true);
   const effort = text(input.effort, "effort", true);
   if (input.awaitingAnswer !== undefined && (actor !== "agent" || typeof input.awaitingAnswer !== "boolean")) {
@@ -425,15 +436,23 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
   const awaitingAnswer = requiresChoice ? true : input.awaitingAnswer;
   const waitsForOwner = requiresChoice ? true : awaitingOwnerAnswer;
   const savedAudience = waitsForOwner ? "owner" : dialogueAudience;
-  const preserveOwnerQuestion = draftDiscussion && task.awaitingOwnerAnswer === true;
+  const waiting = draftDiscussion && task.awaitingOwnerAnswer === true;
+  const resolution = waiting && awaitingAnswer === false && pendingManagerReply === managerReply
+    ? draftOwnerAnswers(store.location.root, task) : undefined;
+  const preserveOwnerQuestion = waiting && !resolution?.complete;
   const draftReply = actor === "agent" && task.status === "draft" && typeof awaitingAnswer === "boolean";
   const confirmsDraft = awaitingAnswer === false && (draftDiscussion || input.confirmsDraft === true);
   const usage = actor === "agent" && input.usage !== undefined ? object(input.usage) : undefined;
   const commentary = actor === "agent" && input.commentary !== undefined ? strings(input.commentary, "commentary") : [];
   const durationMs = actor === "agent" && input.durationMs !== undefined ? number(input.durationMs, "durationMs", 0) : undefined;
   const run = actor === "agent" && input.run !== undefined ? parseRunEntries(input.run) : undefined;
+  const provider = input.provider;
+  if (provider !== undefined && !isAgentProvider(provider)) {
+    throw new TaskboardError("INVALID_INPUT", "Unknown chat provider.");
+  }
   const chat = {
     model, effort,
+    ...(provider ? { provider } : {}),
     ...(typeof requestId === "string" ? { requestId } : {}),
     ...(commentary.length ? { commentary } : {}),
     ...(usage ? { usage: { used: number(usage.used, "used", 0), limit: number(usage.limit, "limit") } } : {}),
@@ -449,6 +468,7 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
       current.pendingLimitChat = pendingAfterReply;
       if (repliesToPending) {
         delete current.unavailableChat;
+        delete current.unavailableChatReason;
         delete current.limitChatSettings;
       }
       if (repliesToPending && current.limitChatContinuation?.index === pending?.[0]) delete current.limitChatContinuation;
@@ -486,10 +506,21 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
       }
     }
     if (preserveOwnerQuestion && managerReply === undefined && awaitingAnswer === false) {
-      return store.save(record(current, "draft-discussion-settled", actor));
+      const settled = record(current, "draft-discussion-settled", actor);
+      if (resolution?.answers.length) settled.history.at(-1)!.draftOwnerAnswers = resolution.answers;
+      return store.save(settled);
     }
     const updated = record(current, "chat", actor, task.status, message);
     const event = updated.history.at(-1)!;
+    if (replyTo !== undefined) {
+      // The chat entry is also the delivery. Keep request deduplication and the inbox atomic.
+      event.messageKind = "decision";
+      event.expertMessage = { from: "owner", to: task.history[replyTo - 1].expertMessage!.from, replyTo };
+    }
+    if (draftReply && !staleDraftReply && task.awaitingOwnerAnswer && confirmsDraft && current.draftConfirmed) {
+      event.ownerQuestionsResolved = true;
+    }
+    if (resolution?.answers.length) event.draftOwnerAnswers = resolution.answers;
     if (waitsForOwner) {
       event.ownerQuestion = true;
     }

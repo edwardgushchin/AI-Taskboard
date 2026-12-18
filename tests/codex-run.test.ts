@@ -1,8 +1,12 @@
+import { editingTask, checkEditingProof } from "./fixtures/editing-skills.ts";
 import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
+import { confirmedQuota, type ProviderLimits } from "../src/desktop/provider-limits.ts";
 import { activeRunSummary } from "../src/desktop/active-runs.ts";
 import { BoardCodexUsage } from "../src/desktop/codex-daily-budget.ts";
 import { CodexTokenUsage } from "../src/desktop/codex-token-usage.ts";
 import assert from "node:assert/strict";
+import { startKimiRun } from "../src/desktop/kimi-run.ts";
+import { runLog } from "../src/desktop/run-activity.ts";
 import { callCli } from "../src/desktop/cli.ts";
 import childProcess, { execFileSync, spawn, type SpawnOptions } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -11,7 +15,7 @@ import { createRequire, syncBuiltinESMExports } from "node:module";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
-import { rm } from "node:fs/promises";
+import fsPromises, { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, parse } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -21,8 +25,11 @@ import { startCodexRun, writeProbeTimeoutCode } from "../src/desktop/codex-run.t
 import { checkExecutorSpace, createExecutorTemp, executorSpaceError, executorTempRoots, inspectExecutorTemps, recoverExecutorTemps, recoverExecutorTempsOnStartup } from "../src/desktop/executor-temp.ts";
 import { confirmExecutorTurn, confirmResumedExecutorTurn, lastTurnUnconfirmed } from "../src/desktop/codex-queued-turn.ts";
 import { readDraftDiscussion, readExecutorRecovery, readLegacyDraftDiscussion } from "../src/desktop/codex-chat.ts";
-import { executorFullAccess, setCodexExecutable } from "../src/desktop/codex.ts";
-import { beginTurnRecovery, prepareQueuedTurn, registerRuntime, runtimeEntries, runtimeTransaction, settleCrashedExecutorTurn, turnRecoveryDue } from "../src/desktop/board-runtime.ts";
+import { executorFullAccess, setCodexExecutable, taskboardCliLaunch } from "../src/desktop/codex.ts";
+import {
+  beginTurnRecovery, prepareQueuedTurn, recordTurnRecoveryFailure, registerRuntime, runtimeEntries,
+  runtimeTransaction, settleCrashedExecutorTurn, turnRecoveryDue, turnRecoveryExhausted, waitingForWriter,
+} from "../src/desktop/board-runtime.ts";
 import { initializeBoard } from "../src/cli/storage.ts";
 import { CodexMalformedMessage, CodexRpcRejection, codexRpc, dailyBudgetInterruption,
   stopCodexProcess, watchCodexQuotaExceeded } from "../src/desktop/codex-rpc.ts";
@@ -32,6 +39,12 @@ import { readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-
 import { readProjectWorklog } from "../src/cli/worklog-migration.ts";
 import type { RunActivity, Task } from "../src/cli/model.ts";
 import type { TokenUsageReport } from "../src/cli/token-usage.ts";
+
+test("executor prefers the installed CLI and rejects missing source entries", () => {
+  const missing = join(process.execPath, "missing main.ts");
+  assert.deepEqual(taskboardCliLaunch(process.execPath, missing), [process.execPath]);
+  assert.deepEqual(taskboardCliLaunch(missing, missing), []);
+});
 
 test("executor temporary space reports the destination volume and only warns above available bytes", async () => {
   const path = join(realpathSync(tmpdir()), "future-output", "result.txt");
@@ -52,11 +65,12 @@ test("executor temporary space reports the destination volume and only warns abo
   assert.equal((await checkExecutorSpace(path, 1)).requestedBytes, 1);
 });
 
-test("executor temp retries a failed launcher read and keeps the successful script", async t => {
+test("executor temp shares one build after missing source and compiler ENOSPC", async t => {
   const root = mkdtempSync(join(tmpdir(), "taskboard-launcher-read-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const desktop = join(root, "desktop");
-  const cli = join(root, "cli");
+  const desktop = join(root, "src", "desktop");
+  const cli = join(root, "src", "cli");
+  mkdirSync(join(root, "src"));
   const runs = join(root, "runs");
   for (const directory of [desktop, cli, runs]) mkdirSync(directory);
   copyFileSync(new URL("../src/desktop/executor-temp.ts", import.meta.url), join(desktop, "executor-temp.ts"));
@@ -66,13 +80,84 @@ test("executor temp retries a failed launcher read and keeps the successful scri
 
   await assert.rejects(isolated.createExecutorTemp(runs), { code: "ENOENT" });
   assert.deepEqual(readdirSync(runs), []);
-  const script = join(desktop, "executor-temp-job.ps1");
-  copyFileSync(new URL("../src/desktop/executor-temp-job.ps1", import.meta.url), script);
-  const parallel = await Promise.all([isolated.createExecutorTemp(runs), isolated.createExecutorTemp(runs)]);
-  await Promise.all(parallel.map(temp => temp.cleanup()));
+  const script = join(desktop, "executor-temp-job.cs");
+  copyFileSync(new URL("../src/desktop/executor-temp-job.cs", import.meta.url), script);
+  const originalSpawn = childProcess.spawn;
+  let builds = 0;
+  const compiler = t.mock.method(childProcess, "spawn", ((file: string, args: string[], options: SpawnOptions) => {
+    if (file.endsWith("\\csc.exe")) {
+      builds++;
+      if (builds === 1) {
+        const failure = [
+          "console.error('CS2012: There is not enough space on the disk.');",
+          "process.exitCode = 1;",
+        ].join("\n");
+        return originalSpawn(process.execPath, ["-e", failure], options);
+      }
+    }
+    return originalSpawn(file, args, options);
+  }) as typeof childProcess.spawn);
+  syncBuiltinESMExports();
+  try {
+    if (process.platform === "win32") {
+      await assert.rejects(isolated.createExecutorTemp(runs), {
+        code: "ENOSPC",
+        message: "ENOSPC on volume " + parse(root).root + " while writing " + join(root, "dist", "executor"),
+      });
+      assert.deepEqual(readdirSync(join(root, "dist", "executor")), []);
+      assert.deepEqual(readdirSync(runs), []);
+    }
+    const parallel = await Promise.all([isolated.createExecutorTemp(runs), isolated.createExecutorTemp(runs)]);
+    await Promise.all(parallel.map(temp => temp.cleanup()));
+    if (process.platform === "win32") {
+      assert.equal(builds, 2);
+      assert.equal(readdirSync(join(root, "dist", "executor")).length, 1);
+    }
+  } finally {
+    compiler.mock.restore();
+    syncBuiltinESMExports();
+  }
   rmSync(script);
   await (await isolated.createExecutorTemp(runs)).cleanup();
   assert.deepEqual(readdirSync(runs), []);
+});
+
+test("Windows job rejects malformed owner identities before starting a provider", {
+  skip: process.platform !== "win32", timeout: 30_000,
+}, async t => {
+  const root = mkdtempSync(join(tmpdir(), "taskboard-owner-format-"));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5 }));
+  const marker = join(root, "started");
+  const originalSpawn = childProcess.spawn;
+  let suffix = "";
+  const intercepted = t.mock.method(childProcess, "spawn", ((file: string, args: string[], options: SpawnOptions) => {
+    const env = options.env;
+    if (env?.TASKBOARD_RUN_OWNER) {
+      env.TASKBOARD_RUN_OWNER += suffix;
+    }
+    return originalSpawn(file, args, options);
+  }) as typeof childProcess.spawn);
+  syncBuiltinESMExports();
+  try {
+    for (suffix of ["x", " ", "e0", ""]) {
+      const temp = await createExecutorTemp(root);
+      const provider = "require('node:fs').writeFileSync('started', 'ok')";
+      const child = await temp.start(process.execPath, ["-e", provider], root, process.env);
+      child.stdout.resume();
+      child.stderr.resume();
+      assert.equal((await once(child, "close"))[0], suffix ? 1 : 0);
+      assert.equal(existsSync(marker), !suffix);
+      if (suffix) {
+        assert.equal(readFileSync(temp.path + ".owner")[512], 0);
+      } else {
+        await temp.cleanup();
+        assert.equal(existsSync(temp.path), false);
+      }
+    }
+  } finally {
+    intercepted.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
 
 test("Windows executor temp cleans a proven early CreateProcess failure normally and after restart", {
@@ -184,73 +269,6 @@ test("Windows startup recovers verified executor scratch from the previous TEMP 
   }
 });
 
-test("Windows executor temp diagnoses compiler ENOSPC on the host TEMP volume", {
-  skip: process.platform !== "win32", timeout: 90_000,
-}, async t => {
-  const work = realpathSync(mkdtempSync(join(tmpdir(), "taskboard-executor-compile-failure-")));
-  const host = realpathSync(mkdtempSync(join(process.env.TASKBOARD_TEST_LEGACY_TEMP ?? tmpdir(), "taskboard-compiler-temp-")));
-  t.after(async () => {
-    await rm(work, { recursive: true, force: true, maxRetries: 5 });
-    await rm(host, { recursive: true, force: true, maxRetries: 5 });
-  });
-  const launcher = fileURLToPath(new URL("../src/desktop/executor-temp-job.ps1", import.meta.url));
-  const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-  const cases = [
-    { script: "throw [IO.IOException]::new('compiler could not reserve temporary space', -2147024784)", detail: "compiler could not reserve temporary space" },
-    { script: "throw 'CS2012: There is not enough space on the disk.'", detail: "CS2012: There is not enough space on the disk." },
-    { script: "exit 1", detail: null },
-  ];
-  for (const { script, detail } of cases) {
-    const temp = mkdtempSync(join(work, "ai-taskboard-executor-temp-"));
-    const identity = statSync(temp, { bigint: true });
-    const launched = ((BigInt(Date.now()) + 11644473600000n) * 10000n).toString();
-    const token = randomUUID();
-    const record = Buffer.alloc(1024);
-    record.write(JSON.stringify({
-      version: 1, token, ownerPid: process.pid, launched,
-      birth: identity.birthtimeNs.toString(), fileId: identity.ino.toString(), volumeId: identity.dev.toString(),
-    }));
-    writeFileSync(temp + ".owner", record);
-    writeFileSync(temp + ".stop", Buffer.alloc(1));
-    writeFileSync(join(temp, "sentinel"), "untouched");
-    const providerMarker = join(work, "unexpected-provider");
-    // Substitute an isolated compiler failure where the launcher normally calls Add-Type.
-    const command = `
-      function Add-Type { ${script} }
-      & ([scriptblock]::Create([IO.File]::ReadAllText($env:TASKBOARD_TEST_LAUNCHER)))
-      exit $LASTEXITCODE
-    `;
-    const child = spawn(powershell, ["-NoProfile", "-NonInteractive", "-EncodedCommand",
-      Buffer.from(command, "utf16le").toString("base64")], {
-      windowsHide: true,
-      env: { ...process.env, TEMP: host, TMP: host, TASKBOARD_TEST_LAUNCHER: launcher,
-        TASKBOARD_RUN_TEMP: temp, TASKBOARD_RUN_OWNER: String(process.pid), TASKBOARD_RUN_LAUNCHED: launched,
-        TASKBOARD_RUN_TOKEN: token, TASKBOARD_RUN_EXE: process.execPath, TASKBOARD_EXECUTOR_JOB_PROBE: "0",
-        TASKBOARD_RUN_COMMAND: '"'+ process.execPath + '" -e "require(\'fs\').writeFileSync(process.env.TASKBOARD_TEST_PROVIDER, \'started\')"',
-        TASKBOARD_TEST_PROVIDER: providerMarker },
-    });
-    child.stdout.resume();
-    let stderr = "";
-    child.stderr.setEncoding("utf8").on("data", data => { stderr += data; });
-    assert.equal((await once(child, "close"))[0], 1);
-    assert.equal(existsSync(providerMarker), false);
-    const outcome = await recoverExecutorTemps([work]);
-    if (detail) {
-      assert.ok(stderr.includes("ENOSPC on volume " + parse(host).root + " while compiling"));
-      assert.ok(stderr.includes(detail));
-      assert.deepEqual(outcome.removed, [temp]);
-      assert.deepEqual(readdirSync(work), []);
-    } else {
-      assert.deepEqual(outcome.removed, []);
-      assert.deepEqual(outcome.inventory, [temp]);
-      assert.deepEqual(readFileSync(temp + ".owner"), record);
-      assert.equal(existsSync(temp + ".stop"), true);
-      assert.equal(readFileSync(join(temp, "sentinel"), "utf8"), "untouched");
-    }
-  }
-  t.diagnostic(JSON.stringify({ compilerVolume: parse(host).root, executorVolume: parse(work).root }));
-});
-
 test("Windows executor startup observes cancellation during the job launcher spawn", {
   skip: process.platform !== "win32", timeout: 90_000,
 }, async t => {
@@ -317,14 +335,12 @@ test("Windows executor startup observes cancellation during the job launcher spa
   }
 });
 
-test("Windows executor temp reports Add-Type ENOSPC through the production entry points", {
+test("Windows executor temp reports ENOSPC through the production entry points", {
   skip: process.platform !== "win32", timeout: 120_000,
 }, async t => {
   const work = realpathSync(mkdtempSync(join(tmpdir(), "taskboard-executor-entry-failure-")));
-  const host = realpathSync(mkdtempSync(join(process.env.TASKBOARD_TEST_LEGACY_TEMP ?? tmpdir(), "taskboard-executor-host-")));
   t.after(async () => {
     await rm(work, { recursive: true, force: true, maxRetries: 5 });
-    await rm(host, { recursive: true, force: true, maxRetries: 5 });
   });
   const tempRoot = join(work, "executor");
   mkdirSync(tempRoot);
@@ -341,44 +357,44 @@ test("Windows executor temp reports Add-Type ENOSPC through the production entry
   receipt.write(activated, 512);
   writeFileSync(receiptPath, receipt);
   const originalSpawn = childProcess.spawn;
-  const message = "compiler could not allocate temporary files";
-  const reached: string[] = [];
   const intercepted = t.mock.method(childProcess, "spawn", ((file: string, args: string[], options: SpawnOptions) => {
-    const marker = options?.env?.TASKBOARD_EXECUTOR_JOB_PROBE;
-    if ((marker === "0" || marker === "1") && file.endsWith("\\powershell.exe") && args.includes("-EncodedCommand")) {
-      reached.push(marker);
-      const preload = "function Add-Type { throw [IO.IOException]::new('" + message + "', -2147024784) }\n";
-      const argsWithFailure = [...args];
-      const index = argsWithFailure.indexOf("-EncodedCommand") + 1;
-      const bootstrap = Buffer.from(argsWithFailure[index], "base64").toString("utf16le");
-      argsWithFailure[index] = Buffer.from(preload + bootstrap, "utf16le").toString("base64");
-      return originalSpawn(file, argsWithFailure, { ...options, env: { ...options.env, TEMP: host, TMP: host } });
+    if (options?.env?.TASKBOARD_EXECUTOR_JOB_PROBE === "1") {
+      throw Object.assign(new Error("Job query unavailable"), { code: "EACCES" });
     }
     return originalSpawn(file, args, options);
   }) as typeof childProcess.spawn);
-  const expected = "ENOSPC on volume " + parse(host).root + " while compiling the Windows executor helper: " + message;
+  const originalOpen = fsPromises.open;
+  const reserve = t.mock.method(fsPromises, "open", ((...args: Parameters<typeof originalOpen>) => {
+    if (String(args[0]).endsWith(".stop") && args[1] === "wx") {
+      throw Object.assign(new Error("Disk full"), { code: "ENOSPC", path: args[0] });
+    }
+    return originalOpen(...args);
+  }) as typeof originalOpen);
   syncBuiltinESMExports();
   try {
-    await t.test("recovery logs the actual compiler volume and retains the pending directory", async t => {
+    await t.test("recovery logs the failed probe and retains the pending directory", async t => {
       const warn = t.mock.method(console, "warn", (..._args: unknown[]) => {});
       const failed = await recoverExecutorTemps([tempRoot]);
       assert.deepEqual(failed.inventory, [pending.path]);
       assert.deepEqual(failed.removed, []);
-      assert.equal(failed.jobQueryError, expected);
-      assert.ok(warn.mock.calls.some(call => call.arguments.includes(expected)));
+      assert.equal(failed.jobQueryError, "EACCES");
+      assert.ok(warn.mock.calls.some(call => call.arguments.includes("EACCES")));
       assert.ok(readFileSync(receiptPath).equals(receipt));
     });
-    await t.test("startCodexRun surfaces the compiler volume before the provider starts", async () => {
+    await t.test("startCodexRun surfaces the receipt volume before the provider starts", async () => {
       const saved = process.env.TEMP;
       process.env.TEMP = tempRoot;
       const marker = join(work, "unexpected-provider");
-      const task = { ...createTask("T-0001", { actor: "user", title: "Compiler failure", description: "" }),
+      const task = { ...createTask("T-0001", { actor: "user", title: "Receipt failure", description: "" }),
         workingDirectory: work, fullAccess: true };
       try {
         await assert.rejects(startCodexRun({
           path: process.execPath, args: ["-e", "require('node:fs').writeFileSync(process.env.PROVIDER_MARKER, 'started')"],
           version: "test", env: { ...process.env, PROVIDER_MARKER: marker },
-        }, work, work, task), { message: expected });
+        }, work, work, task), (error: Error) => {
+          assert.ok(error.message.includes("ENOSPC on volume " + parse(tempRoot).root), error.message);
+          return error.message.endsWith(".stop");
+        });
       } finally {
         if (saved === undefined) delete process.env.TEMP;
         else process.env.TEMP = saved;
@@ -387,13 +403,12 @@ test("Windows executor temp reports Add-Type ENOSPC through the production entry
       assert.equal(readdirSync(tempRoot).length, 3);
     });
   } finally {
+    reserve.mock.restore();
     intercepted.mock.restore();
     syncBuiltinESMExports();
   }
-  assert.deepEqual(reached, ["1", "0"]);
   assert.deepEqual((await recoverExecutorTemps([tempRoot])).removed, [pending.path]);
   assert.deepEqual(readdirSync(tempRoot), []);
-  t.diagnostic(JSON.stringify({ compilerVolume: parse(host).root, executorVolume: parse(tempRoot).root }));
 });
 
 async function waitForFixture(check: () => boolean, detail = () => "") {
@@ -1257,7 +1272,7 @@ test("legacy executor queue recovers an interrupted turn only with an idle chat 
   initializeBoard({ root: project, directory: join(project, ".tasks"), repository: null }, () => {});
   runtimeTransaction(project, entries => {
     entries.push({ id: "queue:" + task.id, kind: "queue", owner: 0, task: task.id, revision: task.revision,
-      restart: { threadId, cwd: project }, automaticContinuation: true, confirmPreviousTurn: true,
+      restart: { threadId, cwd: project }, automaticContinuation: true, confirmPreviousTurn: true, budgetPaused: true,
       turnRecovery: { attempts: 4, notBefore: 0, reason: lastTurnUnconfirmed } });
   });
   const slot = registerRuntime(project, { kind: "slot", role: "executor", task: task.id });
@@ -1270,10 +1285,53 @@ test("legacy executor queue recovers an interrupted turn only with an idle chat 
     assert.equal(settleCrashedExecutorTurn(project, slot.id, task, undefined), true);
     const queued = runtimeEntries(project).find(entry => entry.kind === "queue" && entry.task === task.id);
     assert.deepEqual(queued?.restart, { threadId, cwd: project });
+    assert.equal(queued?.budgetPaused, true);
     assert.equal(queued?.confirmPreviousTurn, undefined);
     assert.equal(prepareQueuedTurn(project, task, threadId)?.recover, false);
   } finally {
     slot();
+  }
+});
+
+test("legacy executor queue stops polling after a writer conflict exhausts recovery", t => {
+  const project = mkdtempSync(join(tmpdir(), "taskboard-legacy-writer-"));
+  t.after(() => rmSync(project, { recursive: true, maxRetries: 5 }));
+  initializeBoard({ root: project, directory: join(project, ".tasks"), repository: null }, () => {});
+  const task = { id: "T-0001", revision: 4, status: "in_progress" as const, codexThreadId: "saved" };
+  const restart = { threadId: task.codexThreadId, cwd: project };
+  const pending = () => runtimeEntries(project).find(entry => entry.kind === "queue")!;
+  for (const attempts of [4, 0]) {
+    runtimeTransaction(project, entries => {
+      entries.splice(0, entries.length, {
+        id: "queue:" + task.id, kind: "queue", owner: 0, task: task.id, revision: task.revision,
+        restart, automaticContinuation: true, confirmPreviousTurn: true, budgetPaused: true,
+        turnRecovery: { attempts, notBefore: 0, reason: lastTurnUnconfirmed },
+      });
+    });
+    const slot = registerRuntime(project, { kind: "slot", role: "executor", task: task.id });
+    assert.ok(slot);
+    try {
+      const failures = attempts === 4 ? 1 : 4;
+      for (let i = 0; i < failures; i++) {
+        const now = pending().turnRecovery!.notBefore;
+        assert.equal(beginTurnRecovery(project, slot.id, task, undefined, false, now), true);
+        const reason = i === 0 ? "already has an active writer" : lastTurnUnconfirmed;
+        assert.equal(recordTurnRecoveryFailure(project, slot.id, task, undefined, reason, undefined, i === 0), true);
+        const entry = pending();
+        assert.equal(waitingForWriter(entry), true);
+        assert.equal(turnRecoveryDue(entry, entry.turnRecovery!.notBefore - 1), false);
+        assert.equal(turnRecoveryDue(entry, entry.turnRecovery!.notBefore), i + 1 < failures);
+      }
+      assert.equal(beginTurnRecovery(project, slot.id, task, undefined, false, Number.MAX_SAFE_INTEGER), false);
+    } finally {
+      slot();
+    }
+    const saved = pending();
+    assert.equal(turnRecoveryExhausted(saved), true);
+    assert.equal(turnRecoveryDue(saved, Number.MAX_SAFE_INTEGER), false);
+    assert.deepEqual(saved.restart, restart);
+    assert.equal(saved.confirmPreviousTurn, true);
+    assert.equal(saved.budgetPaused, true);
   }
 });
 
@@ -1550,7 +1608,8 @@ test("Codex quota rejection keeps the server error when the quota listener abort
 
 async function codexLaunchFixture(t: TestContext) {
   const folder = realpathSync(mkdtempSync(join(tmpdir(), "ai-taskboard-codex-run-")));
-  t.after(() => rm(folder, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  // On Windows the last CLI process can still hold its working directory during teardown.
+  t.after(() => rm(folder, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
   const worktree = join(folder, ".worktrees", "T-0001");
   mkdirSync(join(folder, ".worktrees"), { recursive: true });
   const git = (...args: string[]) => execFileSync("git", args, { cwd: folder, encoding: "utf8", windowsHide: true }).trim();
@@ -1612,7 +1671,8 @@ async function codexLaunchFixture(t: TestContext) {
     '  let result = {};',
     '  if (method === "command/exec" && params.command.at(-1).includes("TaskboardWindowStation")) {',
     '    result = { exitCode: 0, stdout: params.permissionProfile === ":danger-full-access" ? "0" : "5" };',
-    '  } else if (method === "command/exec" && params.command.at(-1) === skillCommand) {',
+    '  } else if (method === "command/exec" && (params.command.at(-1) === skillCommand ||',
+    '      (outcome === "editing" && params.command.at(-1).startsWith("node -e ")))) {',
     '    result = runSkill(params);',
     '  } else if (method === "command/exec") {',
     '    if (outcome === "spawn-error") {',
@@ -1710,10 +1770,14 @@ async function codexLaunchFixture(t: TestContext) {
     '    const response = await fetch(url, { method: "POST", headers: { authorization: "Bearer " + process.env.AI_TASKBOARD_MCP_TOKEN },',
     '      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) });',
     '    const { tools } = (await response.json()).result;',
+    '    const first = requests.filter(request => request.method === method).length === 1;',
+    '    if (outcome === "no-worklog" || (outcome === "late-worklog" && first)) {',
+    '      tools.splice(tools.findIndex(tool => tool.name === "worklog_record"), 1);',
+    '    }',
     '    result = { data: [{ name: "ai_taskboard", tools: Object.fromEntries(tools.map(tool => [tool.name, tool])) }] };',
     '  } else if (method === "thread/start" || method === "thread/resume") {',
     '    if (outcome === "busy") { send({ id, error: { message: "thread " + thread + " already has an active writer" } }); return; }',
-    '    if (outcome === "missing" && method === "thread/resume") { send({ id, error: { message: "no rollout found for thread id " + params.threadId } }); return; }',
+    '    if (["missing", "replace-worklog"].includes(outcome) && method === "thread/resume") { send({ id, error: { message: "no rollout found for thread id " + params.threadId } }); return; }',
     '    if (outcome === "archived" && method === "thread/resume" && !requests.some(request => request.method === "thread/unarchive")) {',
     '      send({ id, error: { message: "session " + params.threadId + " is archived. Run codex unarchive first." } });',
     '      return;',
@@ -1802,7 +1866,8 @@ async function codexLaunchFixture(t: TestContext) {
     '        if (payload.error?.code !== "GITHUB_REMOTE_REQUIRED") throw new Error("Unexpected GitHub reply for " + name);',
     '      }',
     '    }',
-    '    if (outcome === "authored-worklog") {',
+    '    if (["authored-worklog", "resume-worklog", "replace-worklog", "late-worklog"].includes(outcome)) {',
+    '      if (!params.input[0].text.includes("mcp__ai_taskboard__worklog_record")) throw Error("Missing tool name");',
     '      const endpoint = flags.find(flag => flag.startsWith("mcp_servers.ai_taskboard=")).match(/http[^"]+/)[0];',
     '      const invalid = await fetch(endpoint, { method: "POST", headers: { authorization: "Bearer " + process.env.AI_TASKBOARD_MCP_TOKEN },',
     '        body: JSON.stringify({ jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "task_request_executor_access", arguments: { id: "T-9999" } } }) });',
@@ -1863,6 +1928,31 @@ async function codexLaunchFixture(t: TestContext) {
     '    }',
     '    const turnId = result.turn.id;',
     '    const itemEvent = (method, params) => send({ method: "item/" + method, params: { threadId: thread, ...params } });',
+    '    if (process.env.FIXTURE_PREVIEW && ["no-worklog", "write-failure"].includes(outcome)) {',
+    '      const { submitWithWorklogFailure } = await import(' + JSON.stringify(new URL("./fixtures/worklog-submission.mjs", import.meta.url).href) + ');',
+    '      const url = flags.find(flag => flag.startsWith("mcp_servers.ai_taskboard=")).match(/http[^"]+/)[0];',
+    '      const text = await submitWithWorklogFailure(require("node:path").dirname(capture), url, { authorization: "Bearer " + process.env.AI_TASKBOARD_MCP_TOKEN }, outcome);',
+    '      itemEvent("completed", { turnId, item: { id: "final", type: "agentMessage", phase: "final_answer", text } });',
+    '      send({ method: "turn/completed", params: { threadId: thread, turn: { id: turnId, status: "completed" } } });',
+    '      return;',
+    '    }',
+    '    if (outcome === "editing") {',
+    '      const { editDocument } = await import(' + JSON.stringify(new URL("./fixtures/editing-session.mjs", import.meta.url).href) + ');',
+    '      const { cwd, developerInstructions } = requests.find(request => request.method === "thread/start").params;',
+    '      const url = flags.find(flag => flag.startsWith("mcp_servers.ai_taskboard=")).match(/http[^"]+/)[0];',
+    '      const headers = { authorization: "Bearer " + process.env.AI_TASKBOARD_MCP_TOKEN };',
+    '      await editDocument(developerInstructions, cwd, { url, headers }, async (method, item) => {',
+    '        itemEvent(method, { turnId, item });',
+    '        if (method !== "completed") return;',
+    '        const id = "observed-" + item.id;',
+    '        itemEvent("completed", { turnId, item: { id, type: "agentMessage", text: "Event delivered" } });',
+    '        const deadline = Date.now() + 5000;',
+    '        while (!fs.existsSync(capture + "." + id)) {',
+    '          if (Date.now() > deadline) throw Error("Missing " + id);',
+    '          await new Promise(resolve => setTimeout(resolve, 10));',
+    '        }',
+    '      });',
+    '    }',
     '    if (outcome === "assigned-command") {',
     '      try {',
     '        const assert = require("node:assert/strict");',
@@ -1981,6 +2071,51 @@ async function codexLaunchFixture(t: TestContext) {
   });
   return { folder, worktree, git, capture, thread, task, client, skillCommand };
 }
+
+test("executor checks subscription quota after thread preparation before sending turn/start", async t => {
+  const { folder, worktree, capture, thread, task, client } = await codexLaunchFixture(t);
+  let now = 59_000;
+  const snapshot: ProviderLimits = {
+    provider: "Codex",
+    state: "ready",
+    windows: [{ name: "weekly", remaining: 40 }],
+    observedAt: 0,
+  };
+  const sent: string[] = [];
+  const interruption = new Error("Quota expired");
+  const launch = (resume: boolean) => {
+    const controller = new AbortController();
+    assert.equal(confirmedQuota(snapshot, now), "available");
+    return startCodexRun(client(resume ? "resumed" : "completed"), folder, worktree, {
+      ...task,
+      codexThreadId: resume ? thread : undefined,
+    }, undefined, undefined, controller.signal, async id => {
+      assert.equal(id, thread);
+      await new Promise(resolve => setImmediate(resolve));
+      now = 60_000;
+    }, undefined, undefined, false, undefined, false, false, request => {
+      sent.push(request.threadId);
+    }, () => {
+      if (confirmedQuota(snapshot, now) !== "available") {
+        controller.abort(interruption);
+        controller.signal.throwIfAborted();
+      }
+    });
+  };
+  const methods = () => JSON.parse(readFileSync(capture, "utf8")).requests.map(
+    (request: { method: string }) => request.method,
+  ) as string[];
+  await assert.rejects(launch(false), interruption);
+  assert.ok(methods().includes("thread/start"));
+  assert.ok(!methods().includes("turn/start"));
+  assert.deepEqual(sent, []);
+
+  snapshot.observedAt = now;
+  const run = await launch(true);
+  await run.completion;
+  assert.equal(methods().filter(method => method === "turn/start").length, 1);
+  assert.equal(sent[0], thread);
+});
 
 test("executor card reference follows the board and revision across turns", async t => {
   const { folder, worktree, capture, thread, task, client } = await codexLaunchFixture(t);
@@ -2530,6 +2665,94 @@ test("the Codex launch probes access only for Windows GUI requests under MXC", a
   }
 });
 
+test("executor Worklog uses the current Codex inventory on resume, replacement and delayed discovery", async t => {
+  for (const outcome of ["authored-worklog", "resume-worklog", "replace-worklog", "late-worklog", "no-worklog"]) {
+    const { folder, worktree, capture, thread, task, client } = await codexLaunchFixture(t);
+    const activity: RunActivity[] = [];
+    const run = await startCodexRun(client(outcome), folder, worktree, {
+      ...task,
+      codexThreadId: outcome === "authored-worklog" ? undefined :
+        outcome === "replace-worklog" ? "01234567-1234-5678-1234-000000000001" : thread,
+    }, item => activity.push(item), undefined, undefined, undefined, folder);
+    assert.equal(await run.completion, undefined);
+    const { requests } = JSON.parse(readFileSync(capture, "utf8"));
+    const methods = requests.map((r: { method: string }) => r.method);
+    assert.equal(methods.includes("thread/resume"), outcome !== "authored-worklog");
+    assert.equal(methods.includes("thread/start"), outcome === "replace-worklog" || outcome === "authored-worklog");
+    const flags: string[] = JSON.parse(readFileSync(capture, "utf8")).flags;
+    const endpoint = flags.find(flag => flag.startsWith("mcp_servers.ai_taskboard="))!.match(/http[^"]+/)![0];
+    await assert.rejects(fetch(endpoint), /fetch failed/);
+    const prompt = requests.at(-1).params.input[0].text;
+    const blocks = readProjectWorklog(folder, { taskId: task.id, search: "Исполнитель записал результат" });
+    if (outcome === "no-worklog") {
+      assert.equal(blocks.length, 0);
+      assert.doesNotMatch(prompt, /Инструмент подключён/);
+      assert.ok(activity.some(item => item.threadId === thread &&
+        item.providerTurnId === "turn-1" && item.text.includes("WORKLOG_NOT_LISTED")));
+    } else {
+      assert.match(prompt, /Инструмент подключён/);
+      assert.equal(blocks.length, 1);
+      assert.ok(blocks[0]!.text.includes(thread + " turn:turn-1"));
+    }
+  }
+});
+
+for (const [agent, outcome, code] of [
+  ["codex", "no-worklog", "WORKLOG_NOT_LISTED"],
+  ["codex", "write-failure", "WORKLOG_WRITE_FAILED"],
+  ["kimi", "no-worklog", "WORKLOG_NO_SUBMISSION"],
+  ["kimi", "write-failure", "WORKLOG_WRITE_FAILED"],
+] as const) {
+  test("executor Worklog persists the diagnostic separately from the final reply: " + agent + " " + outcome, async t => {
+    const { folder, client } = await codexLaunchFixture(t);
+    const draft = await callCli<Task>(folder, ["create"], plannedDraft({
+      title: "Check report", criteria: ["Verify report"], workingDirectory: folder,
+    }));
+    assert.ok(draft.ok);
+    const id = draft.data.id;
+    confirmFixtureDraft(folder, id);
+    assert.ok((await callCli(folder, ["approve", id])).ok);
+    assert.ok((await callCli(folder, ["start", id])).ok);
+    const card = await callCli<Task>(folder, ["show", id]);
+    assert.ok(card.ok);
+    const preview = await callCli<{ token: string }>(folder, ["preview", id]);
+    assert.ok(preview.ok);
+    const activity = new Map<string, RunActivity>();
+    const track = (item: RunActivity) => activity.set(item.id, item);
+    const provider = client(outcome);
+    const env = { ...provider.env, FIXTURE_PREVIEW: preview.data.token };
+    const run = agent === "codex"
+      ? await startCodexRun({ ...provider, env }, folder, folder, card.data, track)
+      : await startKimiRun({
+        path: process.execPath, args: [fileURLToPath(new URL("./fixtures/fake-kimi.mjs", import.meta.url))],
+        version: "1.2.3", env: { ...env, FAKE_KIMI_SCENARIO: outcome },
+      }, folder, folder, card.data, track);
+    const thread = run.threadId;
+    const turn = agent === "codex" ? "turn-1" : "kimi-turn";
+    assert.equal(await run.completion, undefined);
+    const receipt = await callCli<{ runLogSequence: number }>(folder, ["run-log", id, "--compact"], {
+      entries: runLog(activity, 900_000, true), runThreadId: run.threadId,
+    });
+    assert.ok(receipt.ok, JSON.stringify(receipt));
+    const saved = await callCli<Task>(folder, ["show", id]);
+    assert.ok(saved.ok);
+    assert.equal(saved.data.status, "review");
+    assert.equal(saved.data.result?.summary, "Проверка отчёта завершена.");
+    const event = saved.data.history[receipt.data.runLogSequence - 1]!;
+    assert.equal(event.action, "run-log");
+    assert.equal(event.runThreadId, thread);
+    const diagnostic = event.run!.find(item => item.text.includes(code));
+    assert.equal(diagnostic?.type, "mcpToolCall");
+    assert.equal(diagnostic?.threadId, thread);
+    assert.equal(diagnostic?.providerTurnId, turn);
+    assert.ok(diagnostic?.text.startsWith([id, thread, turn, code].join(" ")));
+    const replies = event.run!.filter(item => item.phase === "final_answer");
+    assert.deepEqual(replies.map(item => item.text), [saved.data.result.summary]);
+    const blocks = readProjectWorklog(folder, { taskId: id, search: "Исполнитель проверил отчёт" });
+    assert.equal(blocks.length, outcome === "write-failure" ? 1 : 0);
+  });
+}
+
 test("the Codex launch applies settings, and monitors the turn", async t => {
   const { folder, worktree, git, capture, thread, task, client } = await codexLaunchFixture(t);
   const activity: RunActivity[] = [];
@@ -2836,6 +3059,13 @@ test("the Codex launch applies settings, and monitors the turn", async t => {
   assert.match(resumedCalls[5].params.input[0].text, /После возврата проверь другие затронутые сценарии того же критерия/);
   assert.match(resumedCalls[5].params.input[0].text, /mcp__ai_taskboard__worklog_record.*подключён к текущему ходу.*из истории относятся к прошлым ходам/);
   assert.equal(resumedCalls[5].params.additionalContext.ai_taskboard_worklog.kind, "application");
+  for (const request of [turn, resumedCalls[5]]) {
+    const context = request.params.additionalContext.ai_taskboard_cli;
+    assert.equal(context.kind, "application");
+    const launch = JSON.parse(context.value.split("\n").at(-1));
+    assert.ok(launch.length);
+    assert.ok(started.params.developerInstructions.includes(JSON.stringify(launch)));
+  }
 
   const skippedLog = await startCodexRun(client("legacy-worklog"), folder, worktree, { ...task, codexThreadId: thread });
   assert.equal(await skippedLog.completion, undefined);
@@ -3143,8 +3373,28 @@ test("assigned rg command can recover verification and submit in the same turn",
     method === "command/exec" && params.command.at(-1) === skillCommand);
   assert.equal(routed.params.cwd, directory);
   assert.equal(routed.params.permissionProfile, "ai-taskboard");
-  if (process.platform === "win32") assert.equal(existsSync(temp), false);
+  if (process.platform === "win32") {
+    const { TEMP, TMP, TMPDIR } = routed.params.env;
+    assert.equal(parse(TEMP).dir, temp);
+    assert.equal(TMP, TEMP);
+    assert.equal(TMPDIR, TEMP);
+    assert.equal(existsSync(temp), false);
+  }
   const submitted = await callCli<Task>(folder, ["show", id]);
   assert.ok(submitted.ok);
   assert.equal(submitted.data.history.filter(event => event.action === "submit").length, 1);
+});
+
+test("Codex loads project editing skills from the work plan", async t => {
+  const { folder, worktree, capture, client, task } = await codexLaunchFixture(t);
+  const card = editingTask(t, folder, worktree);
+  const provider = client("editing");
+  const env = { ...provider.env, EDITING_REVISION: String(card.revision) };
+  const run = await startCodexRun({ ...provider, env }, folder, worktree, { ...task, ...card, git: task.git }, item => {
+    if (item.id.startsWith("observed-")) {
+      writeFileSync(capture + "." + item.id, "");
+    }
+  });
+  assert.equal(await run.completion, undefined);
+  checkEditingProof(folder, worktree, card.id, run.threadId);
 });

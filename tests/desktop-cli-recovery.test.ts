@@ -15,6 +15,7 @@ import { initializeBoard, locateBoard, onBoard } from "../src/cli/storage.ts";
 import { changeTask, createTask } from "../src/cli/tasks.ts";
 import { emptyTokenCounts, maxTokenUsageBatch, recordTokenUsage } from "../src/cli/token-usage.ts";
 import { callCli } from "../src/desktop/cli.ts";
+import { ApplicationUsage } from "../src/desktop/application-usage.ts";
 import { TokenUsageQueue } from "../src/desktop/token-usage-queue.ts";
 import { plannedDraft } from "./fixtures/planned-draft.ts";
 
@@ -81,6 +82,26 @@ test("CLI reports synchronous UNKNOWN and asynchronous launch failure, and maint
   assert.doesNotMatch(JSON.stringify(async), /missing-executable/);
   await successful(board, ["maintenance"]);
   assert.equal(failures, 3);
+});
+
+test("missing CLI import reports the filename without disclosing paths or replaying a write", async t => {
+  const scratch = mkdtempSync(join(tmpdir(), "taskboard-import-"));
+  t.after(() => rmSync(scratch, { recursive: true }));
+  const entry = join(scratch, "private-entry.mjs");
+  writeFileSync(entry, 'import "./legacy-draft-discussion.ts";');
+  const launch = t.mock.method(childProcess, "spawn", () =>
+    nativeSpawn(process.execPath, [entry], { windowsHide: true, stdio: "pipe" }));
+  syncBuiltinESMExports();
+  t.after(() => {
+    launch.mock.restore();
+    syncBuiltinESMExports();
+  });
+  const reply = await callCli(scratch, ["create"]);
+  assert.equal(launch.mock.callCount(), 1);
+  assert.ok(!reply.ok);
+  assert.equal(reply.error.code, "CLI_UNAVAILABLE");
+  assert.match(reply.error.message, /ERR_MODULE_NOT_FOUND.*legacy-draft-discussion\.ts/);
+  assert.doesNotMatch(JSON.stringify(reply), /taskboard-import-|private-entry/);
 });
 
 test("CLI handles EMFILE and ENFILE from a child without stdio", async t => {
@@ -301,9 +322,115 @@ test("delivered task usage stops retrying a locked journal until restart", async
   assert.deepEqual(delivered, [false]);
 });
 
+test("queued duplicates reuse current totals across open and closed boards", async t => {
+  const root = mkdtempSync(join(tmpdir(), "taskboard-usage-replay-"));
+  t.after(() => rmSync(root, { recursive: true }));
+  const profile = join(root, "profile");
+  const journal = join(profile, "pending-token-usage");
+  mkdirSync(journal, { recursive: true });
+  const boards = ["open", "open-archive", "closed", "closed-archive"].map(name => {
+    const project = join(root, name);
+    mkdirSync(project);
+    const task = initializeBoard(locateBoard(project, true), store => {
+      const card = store.create(createTask(store.allocateId(), { actor: "user", title: name }));
+      if (name.endsWith("-archive")) {
+        store.save(changeTask(card, "cancel", { reason: "Fixture" }));
+        assert.deepEqual(archiveCancelled(store).archived, [card.id]);
+      }
+      return card.id;
+    });
+    return { project, task };
+  });
+  const open = boards.slice(0, 2).map(board => board.project);
+  const report = (sequence: number) => ({
+    id: "sample",
+    sequence,
+    records: [{
+      ...emptyTokenCounts(), totalTokens: 15 + sequence, threadId: "thread", turnId: "turn",
+      model: "fixture", incomplete: true,
+    }],
+  });
+  const spawn = t.mock.method(childProcess, "spawn");
+  syncBuiltinESMExports();
+  t.after(() => {
+    spawn.mock.restore();
+    syncBuiltinESMExports();
+  });
+  const count = (command: string) => spawn.mock.calls.filter(call => {
+    const args = call.arguments[1];
+    return Array.isArray(args) && args.includes(command);
+  }).length;
+  const deliver = async ({ project, task }: typeof boards[number], sequence: number, restore = false) => {
+    const usage = new ApplicationUsage(profile);
+    const ready = Promise.withResolvers<void>();
+    const queue = new TokenUsageQueue(profile, [], undefined, undefined, (path, changed) => {
+      ready.resolve(usage.refresh(path, open.includes(path) ? null : undefined, changed ? true : "if-stale"));
+    });
+    if (restore) {
+      queue.restore();
+    } else {
+      await queue.enqueue(project, task, report(sequence));
+    }
+    await ready.promise;
+    assert.deepEqual(readdirSync(journal), []);
+  };
+  const checkTotals = (expected: number[]) => {
+    const summary = new ApplicationUsage(profile).summary(open);
+    assert.equal(summary.total, expected.reduce((sum, value) => sum + value, 0));
+    for (const [index, board] of boards.entries()) {
+      const entry = summary.projects.find(item => item.path === board.project);
+      assert.equal(entry?.open, open.includes(board.project));
+      assert.equal(entry?.total, expected[index]);
+    }
+  };
+  for (const board of boards) {
+    await deliver(board, 2);
+  }
+  checkTotals([17, 17, 17, 17]);
+  assert.equal(count("project-usage"), 4);
+  spawn.mock.resetCalls();
+  const durations = [];
+  for (const sequence of [2, 1, 2]) {
+    for (const board of boards) {
+      const start = performance.now();
+      await deliver(board, sequence);
+      durations.push(Math.round(performance.now() - start));
+    }
+    checkTotals([17, 17, 17, 17]);
+  }
+  t.diagnostic(JSON.stringify({ durations, writes: count("token-usage"), scans: count("project-usage") }));
+  assert.equal(count("token-usage"), 12);
+  assert.equal(count("project-usage"), 0);
+
+  await deliver(boards[1], 3);
+  checkTotals([17, 18, 17, 17]);
+  assert.equal(count("project-usage"), 1);
+  // Simulate a committed write whose receipt never reached the queue.
+  const { project, task } = boards[2];
+  writeFileSync(join(journal, "lost.json"), JSON.stringify({ project, task, report: report(4) }));
+  await successful(project, ["token-usage", task, "--compact"], report(4));
+  await deliver(boards[2], 4, true);
+  checkTotals([17, 18, 19, 17]);
+  assert.equal(count("project-usage"), 2);
+
+  rmSync(join(profile, "application-usage.json"));
+  const archived = boards[3];
+  writeFileSync(join(journal, "lost.json"), JSON.stringify({ ...archived, report: report(5) }));
+  await successful(archived.project, ["token-usage", archived.task, "--compact"], report(5));
+  await deliver(archived, 5, true);
+  const recovered = new ApplicationUsage(profile).summary(open);
+  assert.equal(recovered.projects.length, 1);
+  assert.equal(recovered.projects[0].path, archived.project);
+  assert.equal(recovered.total, 20);
+  assert.equal(count("project-usage"), 3);
+});
+
 test("deferred usage survives archiving, duplicate delivery, failed publication and reopening", async t => {
   const scratch = mkdtempSync(join(tmpdir(), "taskboard-archived-usage-"));
-  t.after(() => rmSync(scratch, { recursive: true }));
+  t.after(() => {
+    rmSync(scratch, { recursive: true });
+    assert.equal(fs.existsSync(scratch), false);
+  });
   const project = join(scratch, "project");
   const profile = join(scratch, "profile");
   const journal = join(profile, "pending-token-usage");
@@ -312,13 +439,28 @@ test("deferred usage survives archiving, duplicate delivery, failed publication 
   const attachment = join(project, "sample.txt");
   writeFileSync(attachment, "preserved");
   const location = locateBoard(project, true);
-  const report = { id: "late", sequence: 2, records: [
-    { ...emptyTokenCounts(), totalTokens: 17, threadId: "thread", turnId: "turn", model: "model", incomplete: true },
-  ] };
+  const queueSnapshot = (task: string, sequence: number) => {
+    const id = sequence <= 5 ? "early" : "late";
+    const report = {
+      id,
+      sequence,
+      records: [{
+        ...emptyTokenCounts(),
+        totalTokens: sequence * 10,
+        threadId: "thread",
+        turnId: id,
+        model: "model",
+        incomplete: true,
+      }],
+    };
+    writeFileSync(join(journal, `t-${sequence}.json`), JSON.stringify({ project, task, report }));
+    return report;
+  };
   const { id, revision, history } = initializeBoard(location, store => {
     const task = createWithAttachments(store, createTask(store.allocateId(), { actor: "user", title: "Archive" }), [{ path: attachment }]);
-    writeFileSync(join(journal, "earlier.json"), JSON.stringify({ project, task: task.id, report: { ...report, sequence: 1 } }));
-    writeFileSync(join(journal, "queued.json"), JSON.stringify({ project, task: task.id, report }));
+    for (const sequence of [1, 2, 3, 4, 5]) {
+      queueSnapshot(task.id, sequence);
+    }
     const closed = store.save(changeTask(task, "cancel", { reason: "Fixture" }));
     assert.deepEqual(archiveCancelled(store).archived, [task.id]);
     return closed;
@@ -326,21 +468,39 @@ test("deferred usage survives archiving, duplicate delivery, failed publication 
   const archive = join(location.directory, "archive", id + ".zip");
   const original = readFileSync(archive);
   const snapshot = onBoard(location, store => captureArchivedCard(store, id));
+  for (const sequence of [6, 7, 8, 9]) {
+    queueSnapshot(id, sequence);
+  }
+  assert.equal(readdirSync(journal).length, 9);
   for (let pass = 0; pass < 2; pass++) {
-    // A lost CLI acknowledgement leaves exactly this journal entry on disk.
-    if (pass) writeFileSync(join(journal, "replayed.json"), JSON.stringify({ project, task: id, report }));
+    if (pass) {
+      // Commit the update but leave its journal file as if the acknowledgement was lost.
+      const update = queueSnapshot(id, 10);
+      await successful(project, ["token-usage", id, "--compact"], update);
+      queueSnapshot(id, 6);
+      assert.equal(readdirSync(journal).length, 2);
+    }
     new TokenUsageQueue(profile, []).restore();
     await until(() => readdirSync(journal).length === 0);
+    const shown = await successful<Task>(project, ["show", id]);
+    assert.deepEqual(shown.tokenUsage?.reports.map(entry => [entry.id, entry.sequence]), [
+      ["early", 5], ["late", 9 + pass],
+    ]);
+    assert.equal(shown.status, "cancelled");
+    assert.deepEqual(shown.history, history);
+    const usage = await successful<{ total: number }>(project, ["project-usage"]);
+    assert.equal(usage.total, pass ? 150 : 140);
+    assert.equal(onBoard(location, store => store.index.archive[id].usageVersion), pass + 1);
   }
   assert.equal(snapshot().tokenUsage, undefined);
   const archived = onBoard(location, store => readTask(store, id));
-  assert.equal(archived.tokenUsage?.reports.length, 1);
+  assert.equal(archived.tokenUsage?.reports.length, 2);
   assert.deepEqual(archived.history, history);
   assert.equal(archived.revision, revision);
   assert.equal(archived.status, "cancelled");
   onBoard(location, store => {
     const old = store.index.archive[id].usageVersion!;
-    assert.equal(old, 1);
+    assert.equal(old, 2);
     const fault = t.mock.method(store, "saveIndex", () => { throw new Error("index unavailable"); });
     assert.throws(() => saveArchivedUsage(store, archived), /index unavailable/);
     fault.mock.restore();
@@ -350,17 +510,16 @@ test("deferred usage survives archiving, duplicate delivery, failed publication 
     assert.equal(archiveDiagnostics(store, true).issues.length, 0);
     assert.equal(fs.existsSync(store.archivedUsagePath(id, old + 1)), false);
   });
-  await successful(project, ["token-usage", id, "--compact"], { ...report, sequence: 1 });
-  const latest = { ...report, sequence: 3, records: [{ ...report.records[0], totalTokens: 24 }] };
-  await successful(project, ["token-usage", id, "--compact"], latest);
-  const stats = await successful<{ total: number }>(project, ["project-usage"]);
-  assert.equal(stats.total, 24);
   assert.deepEqual(readFileSync(archive), original);
   const restored = await successful<Task>(project, ["return-to-draft", id], { revision });
-  assert.equal(restored.tokenUsage?.reports[0].sequence, 3);
+  assert.equal(restored.status, "draft");
+  const reopened = await successful<Task>(project, ["show", id]);
+  assert.deepEqual(reopened.tokenUsage, archived.tokenUsage);
+  const stats = await successful<{ total: number }>(project, ["project-usage"]);
+  assert.equal(stats.total, 150);
   assert.equal(readFileSync(join(location.directory, "attachments", id, restored.attachments[0].file), "utf8"), "preserved");
   assert.equal(readdirSync(join(location.directory, "archive")).some(name => name.includes(".usage-")), false);
-  const missing = await callCli(project, ["token-usage", "T-9999", "--compact"], report);
+  const missing = await callCli(project, ["token-usage", "T-9999", "--compact"], archived.tokenUsage!.reports[0]);
   assert.ok(!missing.ok);
   assert.equal(missing.error.code, "TASK_NOT_FOUND");
 });
@@ -419,6 +578,62 @@ test("ordered batches survive a lost acknowledgement and isolate an invalid repo
     await wait(100);
     assert.equal(launches.mock.callCount(), attempts);
     assert.deepEqual(onBoard(location, store => readTask(store, task.id)).tokenUsage, expected);
+  }
+});
+
+test("active and archived cards preserve sequential usage across a batch boundary", async t => {
+  const root = mkdtempSync(join(tmpdir(), "taskboard-usage-boundary-"));
+  t.after(() => rmSync(root, { recursive: true }));
+  const project = join(root, "board");
+  const pending = join(root, "pending-token-usage");
+  mkdirSync(project);
+  mkdirSync(pending);
+  const location = locateBoard(project, true);
+  const cards = initializeBoard(location, store => {
+    const active = store.create(createTask(store.allocateId(), { actor: "user", title: "Active" }));
+    const other = store.create(createTask(store.allocateId(), { actor: "user", title: "Archive" }));
+    const closed = store.save(changeTask(other, "cancel", { reason: "Fixture" }));
+    assert.deepEqual(archiveCancelled(store).archived, [closed.id]);
+    return [active, closed];
+  });
+  const snapshot = (id: string, sequence: number, totalTokens: number | null) => ({
+    id, sequence, role: "executor",
+    records: [{
+      ...emptyTokenCounts(), threadId: "thread", turnId: "work", model: "one", incomplete: true, totalTokens,
+    }],
+  });
+  const review = {
+    id: "review", sequence: 1, role: "reviewer",
+    records: [{
+      ...emptyTokenCounts(), threadId: "thread", turnId: "check", model: "two", incomplete: true, totalTokens: 7,
+    }],
+  };
+  const reports = [
+    snapshot("A", 1, null), snapshot("A", 2, 10),
+    ...Array(maxTokenUsageBatch - 3).fill(review),
+    snapshot("B", 1, 20),
+    snapshot("A", 3, 30), snapshot("A", 2, 10), review,
+    { ...review, sequence: 2, records: [{ ...review.records[0], dailyTerminal: true, completedAt: 1000 }] },
+  ];
+  for (const card of cards) {
+    reports.forEach((report, index) => {
+      const name = "t-" + String(index).padStart(16, "0") + "-" + card.id + ".json";
+      writeFileSync(join(pending, name), JSON.stringify({ project, task: card.id, report }));
+    });
+  }
+  const launches = t.mock.method(childProcess, "spawn");
+  syncBuiltinESMExports();
+  t.after(() => {
+    launches.mock.restore();
+    syncBuiltinESMExports();
+  });
+  new TokenUsageQueue(root).restore();
+  await until(() => readdirSync(pending).length === 0);
+  assert.equal(launches.mock.callCount(), 4);
+  for (const card of cards) {
+    const expected = reports.reduce((task, report) => recordTokenUsage(task, report), card);
+    const saved = onBoard(location, store => readTask(store, card.id));
+    assert.deepEqual(saved.tokenUsage, expected.tokenUsage);
   }
 });
 
