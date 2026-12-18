@@ -273,13 +273,43 @@ test("a legacy child receives team mail written during delivery and after a miss
     notifyTeamMail(f.root, [{ id: parent.id, historyLength: second }]);
     resume.resolve();
     assert.match(await received[1].promise, new RegExp("sequence " + second + "\\b"));
+    const started = performance.now();
     const third = await post("Only the external writer sees this change");
     assert.match(await received[2].promise, new RegExp("sequence " + third + "\\b"));
+    const elapsed = performance.now() - started;
+    t.diagnostic(`Missed mail delivered in ${elapsed} ms including CLI write`);
+    assert.ok(elapsed <= 30_000);
     await stop();
     assert.equal(f.run(store => store.card(child.id).teamMailNotifiedThrough?.agent), third);
   } finally {
     resume.resolve();
     stop();
+  }
+});
+
+test("team mail shares one recovery timer per board until the last turn ends", async t => {
+  const f = fixture(t);
+  const timers = t.mock.method(globalThis, "setInterval");
+  const cleared = t.mock.method(globalThis, "clearInterval");
+  const stops = Array.from({ length: 8 }, (_, index) => {
+    const task = f.run(store => store.create(createTask(store.allocateId(), {
+      actor: "user", title: "Mailbox " + index,
+    })));
+    return watchTeamMail(f.root, task.id, {
+      interrupt: async () => {},
+      steer: async () => assert.fail(),
+    }, "agent");
+  });
+  try {
+    assert.equal(timers.mock.callCount(), 1);
+    await Promise.all(stops.slice(1).map(stop => stop()));
+    const timer = timers.mock.calls[0].result;
+    const releases = () => cleared.mock.calls.filter(call => call.arguments[0] === timer).length;
+    assert.equal(releases(), 0);
+    await stops[0]();
+    assert.equal(releases(), 1);
+  } finally {
+    await Promise.all(stops.map(stop => stop()));
   }
 });
 
@@ -290,7 +320,7 @@ test("unchanged team mail does not spawn CLI processes after the initial claim",
   syncBuiltinESMExports();
   const stop = watchTeamMail(f.root, task.id, { interrupt: async () => {}, steer: async () => assert.fail() }, "agent");
   try {
-    assert.equal(spawn.mock.callCount(), 1);
+    await t.waitFor(() => assert.equal(spawn.mock.callCount(), 1));
     await once(spawn.mock.calls[0].result!, "close");
     const snapshot = [{ id: task.id, historyLength: task.history.length }];
     for (let tick = 0; tick < 3; tick++) {
