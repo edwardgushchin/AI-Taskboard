@@ -4,6 +4,7 @@ import type { ProviderLimits } from "./provider-limits.ts";
 
 export interface QuotaDay {
   startedAt: number;
+  lastObservedAt?: number;
   endsAt: number;
   resetsAt: number;
   allowance: number;
@@ -33,6 +34,7 @@ export function quotaViewPaused(view: QuotaPlanView | undefined, now: number) {
 
 const dayMinutes = 24 * 60;
 const resetTimeToleranceMs = 5_000;
+const minuteMs = 60_000;
 
 export function planCodexQuota(snapshot: ProviderLimits | undefined, previous: QuotaDay | undefined, now: number,
   resetTime?: string) {
@@ -54,17 +56,41 @@ export function planCodexQuota(snapshot: ProviderLimits | undefined, previous: Q
 
   const dayWindow = dailyWindow(now, resetTime);
   if (observedAt < dayWindow.startsAt) return;
-  // Small reset-time corrections still describe the same provider quota window.
-  const sameWeek = previous && resetsAt >= previous.resetsAt - resetTimeToleranceMs;
-  if (previous && now < previous.endsAt &&
-      (observedAt < previous.startedAt || (!sameWeek && resetsAt < previous.resetsAt))) return;
   const endsAt = Math.min(dayWindow.resetsAt, resetsAt);
-  const day: QuotaDay = previous && sameWeek &&
-      now < previous.endsAt && previous.startedAt <= observedAt
-    ? { ...previous, resetsAt, endsAt, allowance: Math.ceil(previous.allowance),
-        lowestBalance: Math.min(previous.lowestBalance, remaining) }
-    : { startedAt: observedAt, endsAt, resetsAt, openingBalance: remaining, lowestBalance: remaining,
-        allowance: Math.ceil(remaining * (endsAt - observedAt) / (resetsAt - observedAt)) };
+  let active = previous && now < previous.endsAt ? previous : undefined;
+  if (active) {
+    const last = active.lastObservedAt ?? active.startedAt;
+    const shift = resetsAt - active.resetsAt;
+    if (observedAt < last || shift < -resetTimeToleranceMs) {
+      return;
+    }
+    // Ignore sub-minute drift. Without an explicit start, require a full refill.
+    if (snapshot.provider === "Codex" && shift >= minuteMs) {
+      const start = startsAt === undefined && remaining === 100 && active.lowestBalance < 100
+        ? resetsAt - 7 * dayMinutes * minuteMs
+        : startsAt;
+      if (start != null && last < start && start <= observedAt) {
+        active = undefined;
+      }
+    }
+  }
+  const day: QuotaDay = active ? {
+    ...active,
+    resetsAt,
+    endsAt,
+    allowance: Math.ceil(active.allowance),
+    lowestBalance: Math.min(active.lowestBalance, remaining),
+  } : {
+    startedAt: observedAt,
+    endsAt,
+    resetsAt,
+    openingBalance: remaining,
+    lowestBalance: remaining,
+    allowance: Math.ceil(remaining * (endsAt - observedAt) / (resetsAt - observedAt)),
+  };
+  if (snapshot.provider === "Codex") {
+    day.lastObservedAt = observedAt;
+  }
 
   // The account delta already includes all boards and other provider clients.
   const spent = day.openingBalance - day.lowestBalance;
@@ -109,7 +135,11 @@ export function planAccountQuota(snapshot: ProviderLimits, accounts: Accounts, n
       ? Math.min(saved.resetsAt, dailyWindow(schedule.changedAt, schedule.time).resetsAt) : saved.endsAt;
     if (endsAt <= now) continue;
     const first: QuotaDay = !previous || saved.startedAt < previous.startedAt ? { ...saved, endsAt } : previous;
+    const last = Math.max(saved.lastObservedAt ?? saved.startedAt, previous?.lastObservedAt ?? previous?.startedAt ?? 0);
     previous = { ...first, lowestBalance: Math.min(saved.lowestBalance, previous?.lowestBalance ?? saved.lowestBalance) };
+    if (snapshot.provider === "Codex") {
+      previous.lastObservedAt = last;
+    }
   }
   const plan = planCodexQuota(snapshot, previous, now, schedule.time);
   if (!plan) return;
