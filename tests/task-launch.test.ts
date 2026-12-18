@@ -2225,6 +2225,106 @@ test("the dispatcher keeps the original plan recovery request when resumed histo
   }
 });
 
+test("a reopened review return confirms the interrupted turn before sending once", async t => {
+  for (const scenario of ["crash", "exhausted", "live writer", "newer turn", "changed revision",
+    "changed return", "missing start", "terminal"]) {
+    await t.test(scenario, async () => {
+      const project = "project";
+      const first = fixture("started", undefined, true);
+      const { task } = first;
+      task.status = "in_progress";
+      task.reviewReturn = task.revision;
+      const cwd = task.git!.worktree!;
+      const reference = { threadId: previousThread, clientId: "saved-client", turnId: "saved-turn" };
+      const reason = "Codex has not confirmed the queued turn's completion.";
+      runtimeTransaction(first.location(project), entries => {
+        entries.push({
+          id: "returned", owner: 0, kind: "queue", task: task.id, revision: task.revision,
+          reviewReturn: true, resumeOnReopen: true, restart: { cwd, threadId: previousThread },
+          turnRequest: reference, turnDispatched: true, confirmPreviousTurn: true,
+          turnRecovery: { attempts: scenario === "crash" ? 1 : 4, notBefore: 0, reason },
+        });
+      });
+      const path = join(first.registry, "returned.jsonl");
+      const records = [{ type: "session_meta", payload: { id: previousThread } },
+        { type: "event_msg", payload: { type: "task_started", turn_id: reference.turnId } }];
+      if (scenario === "missing start") {
+        records.pop();
+      }
+      writeFileSync(path, records.map(record => JSON.stringify(record)).join("\n") + "\n");
+      const terminal = scenario === "terminal";
+      const f = fixture(terminal ? "recovered" : "started", undefined, true, first);
+      f.openBoard();
+      f.setSlotLimits({ executor: 1, reviewer: 1 });
+      const occupied = f.slots.acquire(project, "executor");
+      assert.ok(occupied);
+      const pending = () => f.slots.entries(project).find(entry => entry.kind === "queue");
+      const frame = { project, board: f.subscriptions.get(project).board };
+      const retries = () => f.runtime.routingRetries(frame, f.slots.entries(project), russian);
+      let resumed = false;
+      f.recovery.request = async <R>(method: string) => {
+        const thread = { id: previousThread, path, status: { type: "idle" } };
+        if (method === "thread/read") {
+          return { thread } as R;
+        }
+        if (method === "thread/resume") {
+          resumed = true;
+          if (scenario === "live writer") {
+            throw new CodexRpcRejection("thread " + previousThread + " already has an active writer");
+          }
+          if (scenario === "changed revision" || scenario === "changed return") {
+            task.revision++;
+          }
+          if (scenario === "changed return") {
+            task.reviewReturn = task.revision;
+          }
+          return { thread } as R;
+        }
+        assert.equal(method, "thread/turns/list");
+        const turn = {
+          id: resumed && scenario === "newer turn" ? "newer" : reference.turnId,
+          status: terminal ? "completed" : "interrupted", completedAt: terminal ? 42 : null,
+          itemsView: "full", items: [{ type: "userMessage", clientId: reference.clientId }, { type: "agentMessage" }],
+        };
+        return { data: [turn] } as R;
+      };
+      f.runtime.scheduleAgentWork();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(f.recovery.reads, 0);
+      assert.equal(pending()?.reviewReturn, true);
+      const waitingTasks = f.runtime.waitingTasks(frame, f.slots.entries(project), russian);
+      assert.ok(waitingTasks.includes(task.id));
+      assert.equal(visibleRunStatus({ ...frame, waitingTasks, routingRetries: retries() }, task, false),
+        [russian("ui.executor_turn_unconfirmed"), russian("ui.executor_latest_turn_unconfirmed")].join("\n\n"));
+      occupied();
+      f.runtime.scheduleAgentWork();
+      if (scenario !== "crash" && scenario !== "exhausted" && !terminal) {
+        await waitFor(() => f.recovery.reads > 0 && f.runtime.projectOperations.size === 0, "confirmation finished");
+        assert.equal(resumed, scenario !== "missing start");
+        assert.equal(f.launched.length, 0);
+        assert.equal(f.sentTurns.length, 0);
+        return;
+      }
+      await waitFor(() => f.preparedTurns.length === 1, "returned executor prepared");
+      assert.equal(f.launched[0].codexThreadId, previousThread);
+      assert.equal(f.launched[0].git.worktree, cwd);
+      assert.equal(f.preparedTurns[0].recover, terminal);
+      assert.equal(resumed, !terminal);
+      assert.ok(f.runtime.runningTasks.has(project + "\0" + task.id));
+      assert.ok(!f.runtime.waitingTasks(frame, f.slots.entries(project), russian).includes(task.id));
+      if (!terminal) {
+        assert.equal(retries()[task.id], undefined);
+      }
+      task.status = "review";
+      f.completion.resolve(undefined);
+      await waitFor(() => f.runtime.projectOperations.size === 0, "return completed");
+      assert.deepEqual(f.sentTurns, terminal ? [] : [previousThread]);
+      assert.equal(pending(), undefined);
+      assert.equal(retries()[task.id], undefined);
+    });
+  }
+});
+
 test("two reopened windows reconcile a four-attempt checkpoint before sending any new turn", async t => {
   for (const scenario of ["terminal", "unsent", "late interrupted with live writer"]) {
     await t.test(scenario, async () => {

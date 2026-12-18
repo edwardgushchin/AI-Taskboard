@@ -608,6 +608,12 @@ export function legacyAutomaticContinuation(entry: RuntimeEntry) {
 
 function needsLegacyCrashCheck(entry: RuntimeEntry) {
   const reason = entry.turnRecovery?.reason;
+  if (entry.reviewReturn) {
+    return Boolean(entry.restart && entry.turnRequest?.threadId === entry.restart.threadId &&
+      (entry.confirmPreviousTurn || entry.turnDispatched) && !entry.turnRecovery?.legacyCrashChecked &&
+      !entry.writeProbeRetry && entry.routingRetryAt === undefined &&
+      reason === "Codex has not confirmed the queued turn's completion.");
+  }
   return legacyAutomaticContinuation(entry) && !entry.turnRecovery?.legacyCrashChecked &&
     (reason === lastTurnUnconfirmed || reason === "thread not loaded" ||
       reason === "thread not loaded: " + entry.restart?.threadId ||
