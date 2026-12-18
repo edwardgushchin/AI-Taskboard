@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ChildProcess } from "node:child_process";
+import { ensureCliSnapshot, snapshotFailure } from "./cli-snapshot.ts";
 
 export const entry = fileURLToPath(new URL("../cli/main.ts", import.meta.url));
 export const bundled = join(process.resourcesPath ?? dirname(process.execPath), "bin", process.platform === "win32" ? "ai-taskboard.exe" : "ai-taskboard");
@@ -15,7 +16,7 @@ export interface CliError {
 
 export type CliReply<T = unknown> = { ok: true; data: T } | { ok: false; error: CliError };
 
-export function cliFailure(code: string, message: string): CliReply<never> {
+export function cliFailure(code: string, message: string): Extract<CliReply, { ok: false }> {
   return { ok: false, error: { code, message } };
 }
 
@@ -33,7 +34,7 @@ export function cliSpawnFailure(operation: string, phase: "spawn" | "error", cau
   };
 }
 
-export function cliChild(project: string, args: string[], onError: (error: Error) => void, input?: unknown): ChildProcess {
+function cliChild(project: string, args: string[], onError: (error: Error) => void, input?: unknown): ChildProcess {
   const packaged = existsSync(bundled);
   const command = packaged ? bundled : process.execPath;
   const prefix = packaged ? [] : ["--disable-warning=ExperimentalWarning", entry];
@@ -53,14 +54,53 @@ export function cliChild(project: string, args: string[], onError: (error: Error
   return child;
 }
 
+// Both the manager tools and the desktop scheduler use the same CLI bridge.
+export const acceptanceActivity = {
+  changed: undefined as ((project: string, id: string, active: boolean) => void) | undefined,
+};
+
+const pendingAcceptances = new Map<string, number>();
+
+export async function duringAcceptance<T>(project: string, id: string, run: () => Promise<T>): Promise<T> {
+  const key = project + "\0" + id;
+  const previous = pendingAcceptances.get(key) ?? 0;
+  pendingAcceptances.set(key, previous + 1);
+  try {
+    if (!previous) acceptanceActivity.changed?.(project, id, true);
+    return await run();
+  } finally {
+    const remaining = pendingAcceptances.get(key)! - 1;
+    if (remaining) pendingAcceptances.set(key, remaining);
+    else {
+      pendingAcceptances.delete(key);
+      acceptanceActivity.changed?.(project, id, false);
+    }
+  }
+}
+
 export async function callCli<T>(project: string, args: string[], input?: unknown,
   { retryBusy = true }: { retryBusy?: boolean } = {}): Promise<CliReply<T>> {
+  const fields = input as Record<string, unknown> | undefined;
+  if (args[0] === "accept" && args[1] && !fields?.cancelPending && !fields?.cancelRepair &&
+      !fields?.pauseRepairForQuota && !fields?.repairFailure) {
+    return duringAcceptance(project, args[1], () => runCli<T>(project, args, input, retryBusy));
+  }
+  return runCli<T>(project, args, input, retryBusy);
+}
+
+async function runCli<T>(project: string, args: string[], input: unknown, retryBusy: boolean): Promise<CliReply<T>> {
   const result = await callCliOnce<T>(project, args, input);
   // BOARD_BUSY is returned before the CLI starts the operation.
   return retryBusy && !result.ok && result.error.code === "BOARD_BUSY" ? callCliOnce<T>(project, args, input) : result;
 }
 
-function callCliOnce<T>(project: string, args: string[], input?: unknown): Promise<CliReply<T>> {
+async function callCliOnce<T>(project: string, args: string[], input?: unknown): Promise<CliReply<T>> {
+  try {
+    const check = ensureCliSnapshot();
+    if (check) await check;
+  } catch (error) {
+    return cliFailure("CLI_UNAVAILABLE", snapshotFailure(error));
+  }
   return new Promise(resolve => {
     let child: ChildProcess;
     try {
@@ -72,14 +112,41 @@ function callCliOnce<T>(project: string, args: string[], input?: unknown): Promi
       return;
     }
     child.stdout?.setEncoding("utf8");
-    child.stderr?.resume();
+    let diagnostic = "";
+    child.stderr?.setEncoding("utf8");
+    child.stderr?.on("data", (chunk: string) => {
+      if (diagnostic.length < 4096) diagnostic += chunk.slice(0, 4096 - diagnostic.length);
+    });
+    // Opening a board needs the compact snapshot, which the CLI writes as one
+    // JSON line. Process or pipe cleanup can take longer than building it.
+    const compactList = args.length === 2 && args[0] === "list" && args[1] === "--compact";
     let output = "";
-    child.stdout?.on("data", chunk => { output += chunk; });
-    child.once("close", (exitCode, signal) => {
+    let replied = false;
+    function acceptReply(text: string) {
       try {
-        resolve(JSON.parse(output));
+        const reply: CliReply<T> = JSON.parse(text);
+        replied = true;
+        output = "";
+        resolve(reply);
       } catch {
-        resolve({ ok: false, error: { code: "CLI_UNAVAILABLE", message: "The CLI returned no result.",
+        // The process close handler reports a missing or invalid reply.
+      }
+    }
+    child.stdout?.on("data", (chunk: string) => {
+      if (replied) return;
+      output += chunk;
+      if (compactList && chunk.includes("\n")) {
+        acceptReply(output.slice(0, output.indexOf("\n")));
+      }
+    });
+    child.once("close", (exitCode, signal) => {
+      if (!replied) acceptReply(output);
+      if (!replied) {
+        const missing = diagnostic.match(/ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND/);
+        const file = diagnostic.match(/Cannot find module ['"][^'"\r\n]*[\\/]([\w.-]+)['"]/);
+        const message = missing ? "CLI dependency unavailable (" + missing[0] + "): " + (file?.[1] ?? "unknown module")
+          : "The CLI returned no result.";
+        resolve({ ok: false, error: { code: "CLI_UNAVAILABLE", message,
           details: { operation: args[0], phase: "reply", exitCode, signal } } });
       }
     });

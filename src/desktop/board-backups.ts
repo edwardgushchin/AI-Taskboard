@@ -5,15 +5,16 @@ import {
 } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { BoardStore, directory, exists, locateBoard, readJson, withLock, withRuntimeLock, writeJson } from "../cli/storage.ts";
+import { recoverWorklogTransactions } from "../cli/worklog-sqlite.ts";
 
 export const backupHour = 60 * 60 * 1000;
 export const backupLifetime = 24 * backupHour;
 const snapshotId = /^(\d{13})-[0-9a-f-]{36}$/;
 const temporaryFile = /^\..+\.[0-9a-f-]{36}\.tmp$/;
 const folders = new Set([
-  "tasks", "archive", "attachments", "artifacts", "worklog", "experts", "manager-chat",
+  "tasks", "archive", "attachments", "artifacts", "saved-artifacts", "worklog", "experts", "manager-chat",
   "manager-images", "manager-usage", "reviewer-chat", "maintenance-runs", "stage-run-history",
-  "codex-daily-usage",
+  "codex-daily-usage", "draft-discussion-inputs",
 ]);
 const files = new Set([
   "board.json", "findings.json", "goal-messages.json", "manager-conversation.json", "manager-dialog.json",
@@ -23,9 +24,12 @@ const files = new Set([
 
 function validateBoard(store: BoardStore): void {
   for (const taskId of Object.keys(store.index.tasks)) store.card(taskId);
-  for (const entry of Object.values(store.index.archive)) {
+  for (const [id, entry] of Object.entries(store.index.archive)) {
     if (!exists(join(store.location.directory, entry.path))) {
       throw new Error("Missing archived card: " + entry.path);
+    }
+    if (entry.usageVersion !== undefined && !exists(store.archivedUsagePath(id, entry.usageVersion))) {
+      throw new Error("Missing archived token usage: " + id);
     }
   }
 }
@@ -65,7 +69,9 @@ function inventory(root: string, measure: (path: string) => string, source = fal
   const result: Manifest["inventory"] = [];
   function walk(folder: string, prefix: string): void {
     for (const name of readdirSync(folder).sort()) {
-      if (source && (temporaryFile.test(name) || /^\.lock\.sqlite(?:-|$)/.test(name))) continue;
+      if (source && (temporaryFile.test(name) || /^\.lock\.sqlite(?:-|$)/.test(name) ||
+          (prefix === "worklog/" && name === ".restore-work") ||
+          (prefix.startsWith("stage-run-history/") && name.endsWith(".json.writer")))) continue;
       if (!prefix && !folders.has(name) && !files.has(name)) {
         if (source) continue;
         throw new Error("Unexpected item in the backup: " + name);
@@ -181,7 +187,10 @@ export function createBackup(root: string, project: string, now: number): Backup
           // Create the shared lock even on a board that has not recorded its first block.
           mkdirSync(journal, { recursive: true });
           directory(journal);
-          withLock(journal, save, 0);
+          withLock(journal, () => {
+            recoverWorklogTransactions(journal);
+            save();
+          }, 0);
         }, 0);
       }, 0);
       const manifest: Manifest = { version: 1, id, project: location.root, createdAt: now, inventory: inventory(data, digest) };
@@ -233,7 +242,9 @@ export function restoreBackup(root: string, id: string, parent: string, now: num
       if (store.index.settings.reviewMode === "reviewer-human") store.index.settings.reviewMode = "human";
       // Archived cards take their outstanding Codex archive requests from the index.
       for (const entry of Object.values(store.index.archive)) {
+        entry.codexArchiveReconciled = true;
         delete entry.codexArchivePending;
+        delete entry.codexArchiveRetry;
       }
       writeJson(join(board, "board.json"), store.index);
       for (const taskId of Object.keys(store.index.tasks)) {
@@ -241,7 +252,9 @@ export function restoreBackup(root: string, id: string, parent: string, now: num
         delete task.launchRequested;
         delete task.acceptanceRepair;
         delete task.discussionReturn;
+        task.codexArchiveReconciled = true;
         delete task.codexArchivePending;
+        delete task.codexArchiveRetry;
         if (task.draftDiscussion?.phase === "queued" || task.draftDiscussion?.phase === "running") {
           delete task.draftDiscussion;
         }
@@ -251,7 +264,7 @@ export function restoreBackup(root: string, id: string, parent: string, now: num
         if (task.reviewModeOverride?.mode === "reviewer-human") {
           task.reviewModeOverride.mode = "human";
         }
-        writeJson(join(board, "tasks", taskId + ".json"), task);
+        store.save(task);
       }
       mkdirSync(destination);
       try {

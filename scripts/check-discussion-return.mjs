@@ -9,7 +9,7 @@ import { pathToFileURL, fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { electronCheck } from "./electron-check.mjs";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "discussion-return", 150_000);
+const { scratch, artifacts } = await electronCheck(import.meta.url, "discussion-return", 150_000);
 const { app, BrowserWindow } = await import("electron");
 const require = createRequire(import.meta.url);
 const { transformSync } = require("esbuild");

@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "id": "game-producer",
+  "name": "Игровой продюсер",
+  "group": "Разработка игр",
+  "enabled": true,
+  "revision": 1,
+  "skills": [
+    {
+      "id": "workflow",
+      "name": "План производства игры",
+      "file": "skills/workflow/SKILL.md"
+    }
+  ],
+  "requirements": [
+    "Бриф, команда, календарь, целевые платформы и ограничения производства."
+  ],
+  "limitations": ""
+}

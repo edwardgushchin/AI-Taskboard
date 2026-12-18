@@ -12,7 +12,7 @@ import { runtimeEntries } from "../src/desktop/board-runtime.ts";
 import { goalMessages, saveManagerHistory } from "../src/desktop/manager-history.ts";
 import { electronCheck } from "./electron-check.mjs";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "manager-parallel", 120_000, [[], ["--reopen"]]);
+const { scratch, artifacts } = await electronCheck(import.meta.url, "manager-parallel", 120_000, [[], ["--reopen"]]);
 const { app, BrowserWindow } = await import("electron");
 const require = createRequire(import.meta.url);
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -171,7 +171,7 @@ function prepare() {
     cli(["settings"], { autoMode: false, reviewMode: "reviewer" });
     const lead = { lead: "qa-engineer", reason: "Изолированная проверка", stages: [] };
     effectTask = cli(["create"], {
-      title: "Счётчик эффектов",
+      actor: "user", title: "Счётчик эффектов",
       description: "Изолированная проверка",
       criteria: ["Два разных указания дают два комментария"],
       expertTeam: { work: lead, review: lead },

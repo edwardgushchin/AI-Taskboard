@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { TaskboardError, record, requireRevision, object, text, hexTagColor, registerTags } from "./model.ts";
+import { TaskboardError, record, requireRevision, object, text, hexTagColor, registerTaskTags } from "./model.ts";
 import type { BoardSettings, ManualColumn, Task } from "./model.ts";
 import type { BoardStore } from "./storage.ts";
 import { changeTask } from "./tasks.ts";
+import { recordSettings } from "./settings-notices.ts";
 
 export const isManual = (settings: Pick<BoardSettings, "boardType"> | undefined) => settings?.boardType === "manual";
 export function manualError(): never {
@@ -31,7 +32,8 @@ export function guardManual(settings: BoardSettings, command: string, input: Rec
   if (!isManual(settings)) return;
   if (!["list", "show", "settings", "create", "update", "comment", "chat", "attachment", "tag", "doctor", "watch",
     "manual-move", "manual-columns", "manager-inbox", "manager-ack", "messages", "message", "manager-message",
-    "manager-usage", "project-usage", "token-usage", "metrics", "experts", "expert-get", "expert-save", "expert-context", "expert-skill", "sync-notices"].includes(command)) manualError();
+    "manager-usage", "project-usage", "token-usage", "metrics", "experts", "expert-get", "expert-save", "expert-context", "expert-skill", "sync-notices",
+    "worklog-read", "worklog-migrate"].includes(command)) manualError();
   if (input.schedule != null || input.execution != null || input.workingDirectory != null || input.status !== undefined) manualError();
 }
 export function manualAction(store: BoardStore, command: string, id: string | undefined, input: Record<string, unknown>): Task | BoardSettings | undefined {
@@ -55,7 +57,9 @@ export function manualAction(store: BoardStore, command: string, id: string | un
       else delete updated.closedAt;
       store.save(updated);
     }
+    const journal = store.index.managerSettings ?? recordSettings(store.index.settings);
     store.index.settings.manualColumns = next;
+    store.index.managerSettings = recordSettings(store.index.settings, journal);
     store.saveIndex();
     return store.index.settings;
   }
@@ -79,7 +83,7 @@ export function manualAction(store: BoardStore, command: string, id: string | un
     if (updated.revision === card.revision) return card;
     updated.status = card.status;
     if (input.tags !== undefined) {
-      updated.tags = registerTags(store.index.tags ??= [], updated.tags);
+      updated.tags = registerTaskTags(store.index.tags ??= [], updated.tags, input);
       store.saveIndex();
     }
     updated.history = [...card.history, { at: updated.updatedAt, action: "update", actor: input.actor === "manager" ? "manager" : "user", text: typeof input.note === "string" ? input.note : undefined }];

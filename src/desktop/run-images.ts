@@ -12,17 +12,28 @@ export function imageViewPath(item: RunActivity): string | undefined {
   } catch { /* Incomplete or older tool output remains readable as text. */ }
 }
 
+export function runImagePaths(item: RunActivity): string[] {
+  const viewed = imageViewPath(item);
+  if (viewed !== undefined) return [viewed];
+  if (item.type !== "userMessage") return [];
+  return item.inputImages?.flatMap(image => "path" in image ? [image.path] : []) ?? [];
+}
+
+export function hasRunImage(item: RunActivity, path: string) {
+  return runImagePaths(item).includes(path);
+}
+
 // The renderer may request only files actually viewed in this task, never an arbitrary path.
 export async function readRunImage(project: string, task: Pick<Task, "history" | "git">,
-  live: RunActivity[], path: string) {
-  if (!live.some(item => imageViewPath(item) === path) &&
-      !task.history.some(event => event.run?.some(item => imageViewPath(item) === path))) return null;
+  live: RunActivity[], path: string, restored?: ReadonlySet<string>) {
+  if (!restored?.has(path) && !live.some(item => hasRunImage(item, path)) &&
+      !task.history.some(event => event.run?.some(item => hasRunImage(item, path)))) return null;
   return readViewedImage(task.git?.worktree ?? project, path);
 }
 
 export async function readReviewerImage(project: string, id: string, path: string) {
   try {
-    if (!readReviewerChat(project, id).some(attempt => attempt.items.some(item => imageViewPath(item) === path))) return null;
+    if (!readReviewerChat(project, id).some(attempt => attempt.items.some(item => hasRunImage(item, path)))) return null;
   } catch { return null; }
   // Reviewer sessions run from the board root.
   return readViewedImage(project, path);

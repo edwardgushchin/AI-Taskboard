@@ -442,11 +442,9 @@
   },
   "openai--plugins--plugins--codex-security--skills--threat-model": {
     "id": "openai--plugins--plugins--codex-security--skills--threat-model",
-    "repo": "openai/plugins",
-    "path": "plugins/codex-security/skills/threat-model/SKILL.md",
-    "commit": "d420d13051bffe4543ed39e30fa46b87148e47dd",
-    "sha256": "42568e50c787c4c0bfb9495ad67e72ab6c1a951bb910ecba2c67cff8961c4d56",
-    "url": "https://github.com/openai/plugins/blob/d420d13051bffe4543ed39e30fa46b87148e47dd/plugins/codex-security/skills/threat-model/SKILL.md",
+    "repo": "ai-taskboard",
+    "path": "skills/threat-model/SKILL.md",
+    "sha256": "37b41b7d8b4bd6811a2cc99d03b7e5f7b9ba7eb406901b651a324a9b34bbac9a",
     "frontmatter_name": "threat-model"
   },
   "trailofbits--skills--plugins--differential-review--skills--differential-review": {
@@ -1160,6 +1158,15 @@
     "url": "https://github.com/K-Dense-AI/claude-scientific-skills/blob/ec59a29a03d5c40f73ab40878df04860bc00e876/skills/peer-review/SKILL.md",
     "frontmatter_name": "peer-review"
   },
+  "k-dense-ai--scientific-agent-skills--skills--astropy": {
+    "id": "k-dense-ai--scientific-agent-skills--skills--astropy",
+    "repo": "K-Dense-AI/scientific-agent-skills",
+    "path": "skills/astropy/SKILL.md",
+    "commit": "c21d13b3cc2894680229ba9959a53281acb9200e",
+    "sha256": "2f9d43ae65766a9715112e3b56cb83fb9c12e4e8b6356c0c4c22131c6cfa536f",
+    "url": "https://github.com/K-Dense-AI/scientific-agent-skills/blob/c21d13b3cc2894680229ba9959a53281acb9200e/skills/astropy/SKILL.md",
+    "frontmatter_name": "astropy"
+  },
   "k-dense-ai--claude-scientific-skills--skills--sympy": {
     "id": "k-dense-ai--claude-scientific-skills--skills--sympy",
     "repo": "K-Dense-AI/claude-scientific-skills",
@@ -1402,6 +1409,15 @@
     "sha256": "fd528725f6c20ba2e5428358facd8caa3e64eb972997cdbc068e6aa5754ed401",
     "url": "https://github.com/alirezarezvani/claude-skills/blob/f8593c4941210a621a6629ce1da9e07897976d5f/business-operations/skills/procurement-optimizer/SKILL.md",
     "frontmatter_name": "procurement-optimizer"
+  },
+  "setcodes--gamedev-skills--skills--game-designer": {
+    "id": "setcodes--gamedev-skills--skills--game-designer",
+    "repo": "setcodes/gamedev-skills",
+    "path": "skills/game-designer/SKILL.md",
+    "commit": "096c224aa498a789fa99d476583029fcb9f538e1",
+    "sha256": "86cb61770809a2705d9a98dec268f312d493688ebe1689574a0d56fd0f0a0155",
+    "url": "https://github.com/setcodes/gamedev-skills/blob/096c224aa498a789fa99d476583029fcb9f538e1/skills/game-designer/SKILL.md",
+    "frontmatter_name": "game-designer"
   },
   "alirezarezvani--claude-skills--ra-qm-team--skills--regulatory-affairs-head": {
     "id": "alirezarezvani--claude-skills--ra-qm-team--skills--regulatory-affairs-head",

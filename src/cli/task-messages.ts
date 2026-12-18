@@ -2,6 +2,21 @@ import localization from "../desktop/localization.cjs";
 import { member, number, requireState, taskIdPattern, taskReviewModeVersion, TaskboardError, text } from "./model.ts";
 import type { BoardSettings, Task, TaskEvent } from "./model.ts";
 
+export type TaskNotice = { kind: "done" | "taskQuestion"; sequence: number };
+
+export function taskNoticeHistory(task: Pick<Task, "history">): TaskNotice[] {
+  return task.history.flatMap((event, index): TaskNotice[] => {
+    if (event.to === "done" && event.from !== "done") {
+      return [{ kind: "done", sequence: index + 1 }];
+    }
+    if (event.ownerQuestion || (event.action === "coordination" && event.messageKind === "question" &&
+        event.expertMessage?.to === "owner" && event.expertMessage.from !== "owner")) {
+      return [{ kind: "taskQuestion", sequence: index + 1 }];
+    }
+    return [];
+  });
+}
+
 export function statusNotice(task: Task, event: TaskEvent, language: string | boolean = true) {
   if (event.actor === "user") return;
   if (!event.from || !event.to || event.from === event.to) return;
@@ -30,16 +45,66 @@ function reviewerReturn(event: TaskEvent | undefined) {
 }
 
 export function currentReviewApproval(task: Task, settings?: Pick<BoardSettings, "reviewModeVersion">) {
-  if (task.status !== "review") return;
-  return task.history.findLast(event => event.actor === "reviewer" && event.action === "review-approve" &&
-    event.reviewApproval?.revision === task.revision &&
-    (!settings || event.reviewApproval.reviewModeVersion === taskReviewModeVersion(task, settings)));
+  if (task.status !== "review" || task.expertPlanReview) return;
+  let revision = task.revision;
+  for (let index = task.history.length - 1; index >= 0; index--) {
+    const event = task.history[index];
+    // The reviewer can include a question in the same revision as the approval.
+    if (event.action === "coordination" && event.actor === "reviewer" && event.messageKind === "question" &&
+        event.expertMessage?.from === "reviewer" && event.expertMessage.to === "owner") {
+      continue;
+    }
+    if (event.action === "chat" && !event.messageKind && !event.chat?.files?.length) {
+      revision--;
+      continue;
+    }
+    if (event.actor === "reviewer" && event.action === "review-approve" &&
+        event.reviewApproval?.revision === revision &&
+        (!settings || event.reviewApproval.reviewModeVersion === taskReviewModeVersion(task, settings))) {
+      return event;
+    }
+    break;
+  }
+}
+
+// A draft turn can finish without access to team_message. Use its chat sequence
+// as the mail ID so reading either inbox never appends a second question.
+export function withDraftQuestionMail(task: Task): Task {
+  if (task.status !== "draft" || !task.awaitingAnswer || task.awaitingOwnerAnswer !== false ||
+      task.draftConfirmed || task.draftDiscussion) return task;
+  let candidate = -1;
+  for (let index = task.history.length - 1; index >= 0; index--) {
+    const event = task.history[index];
+    if (event.to || event.action === "draft-discussion-running" ||
+        (event.action === "chat" && event.actor === "user")) break;
+    if (event.expertMessage?.to === "manager" && event.messageKind === "question") return task;
+    if (candidate < 0 && event.action === "chat" && event.actor === "agent") {
+      if (event.chat?.dialogueAudience !== "manager" || !event.text?.trim() || event.expertMessage) return task;
+      candidate = index;
+    }
+  }
+  if (candidate < 0) return task;
+  const history = task.history.slice();
+  history[candidate] = {
+    ...history[candidate],
+    messageKind: "question",
+    expertMessage: { from: task.id, to: "manager" },
+  };
+  return { ...task, history };
 }
 
 export function draftManagerQuestion(task: Task, sequence: number | undefined) {
   const event = sequence === undefined ? undefined : task.history[sequence - 1];
-  return task.status === "draft" && event?.action === "coordination" && event.actor === "agent" && event.messageKind === "question" &&
+  return task.status === "draft" && (event?.action === "coordination" || event?.action === "chat") &&
+    event.actor === "agent" && event.messageKind === "question" &&
     event.expertMessage?.to === "manager" ? event.expertMessage : undefined;
+}
+
+export function activeManagerQuestion(task: Task, event: TaskEvent | undefined) {
+  if (!["ready", "in_progress", "blocked", "review"].includes(task.status) ||
+      event?.action !== "coordination" || event.messageKind !== "question" ||
+      (event.actor !== "agent" && event.actor !== "reviewer")) return;
+  if (event.expertMessage?.to === "manager") return event.expertMessage;
 }
 
 export function linkedDraftManagerReply(task: Task, event: TaskEvent | undefined) {
@@ -62,18 +127,101 @@ export function taskQuestionAudience(task: Task) {
   return taskQuestionState(task).questionAudience;
 }
 
+function ownerTeamQuestion(event: TaskEvent | undefined) {
+  const mail = event?.expertMessage;
+  return event?.action === "coordination" && event.messageKind === "question" &&
+    mail?.to === "owner" && mail.from !== "owner";
+}
+
+export function ownerRelayQuestion(history: TaskEvent[], replyTo: number | undefined, recipient: string) {
+  if (replyTo === undefined || recipient === "manager") return;
+  const question = history[replyTo - 1];
+  if (ownerTeamQuestion(question) && question?.expertMessage?.from === recipient) return replyTo;
+}
+
+export function matchesOwnerAnswer(history: TaskEvent[], question: number, source: number, delivery: number) {
+  if (!Number.isSafeInteger(source) || source <= question || source >= delivery) return false;
+  const answer = history[source - 1];
+  if (answer?.action !== "chat" || answer.actor !== "user" || !answer.chat || !answer.text) return false;
+
+  if (answer.expertMessage) {
+    return answer.expertMessage.from === "owner" && answer.expertMessage.replyTo === question &&
+      answer.expertMessage.to === history[question - 1]?.expertMessage?.from;
+  }
+
+  // The dialogue stores selected text and its optional comment in separate fenced blocks.
+  const text = answer.text.replaceAll("\r\n", "\n");
+  const blocks = /^Quote [1-9]\d*:\n(`{3,})\n([\s\S]*?)\n\1$(?:\nUser comment:\n(`{3,})\n([\s\S]*?)\n\3$)?/gm;
+  const quotes = Array.from(text.matchAll(blocks));
+  if (!quotes.length) return false;
+  const hasReply = Boolean(text.slice(0, quotes[0].index).trim());
+
+  let matched: number | undefined;
+  for (let index = 0; index < source - 1; index++) {
+    const event = history[index];
+    if (!ownerTeamQuestion(event) || !event.text) continue;
+    const questionText = event.text.replaceAll("\r\n", "\n");
+    if (!quotes.some(([, , quote]) => quote.trim() && questionText.includes(quote))) continue;
+    if (matched !== undefined) return false;
+    if (!hasReply && !quotes.some(([, , quote, , comment]) =>
+      quote.trim() && comment?.trim() && questionText.includes(quote))) return false;
+    matched = index + 1;
+  }
+  return matched === question;
+}
+
+export function acceptedOwnerAnswer(history: TaskEvent[], question: number, delivery: number) {
+  let accepted: number | undefined;
+  for (let index = question; index < delivery - 1; index++) {
+    const event = history[index];
+    const source = event.ownerBriefSource;
+    if (event.action !== "update" || event.actor !== "user" || source === undefined || source > index ||
+        source === accepted || event.text !== history[source - 1]?.text ||
+        !matchesOwnerAnswer(history, question, source, delivery)) continue;
+    if (accepted !== undefined) return;
+    accepted = source;
+  }
+  return accepted;
+}
+
+// Legacy decisions can attest to an answer without a chat sequence.
+const ownerConfirmation = /^(?:владелец подтвердил(?:а)?(?: ответ)?|ответ владельца подтвержд[её]н|the owner confirmed)(?: через форму ответа AI Taskboard)?[.:]\s+\S/iu;
+
+export function confirmedOwnerRelay(history: TaskEvent[], event: TaskEvent, index: number) {
+  const mail = event.expertMessage;
+  if (event.action !== "coordination" || event.actor !== "manager" || mail?.from !== "manager" ||
+      event.messageKind === "question") return false;
+  const question = ownerRelayQuestion(history, mail.replyTo, mail.to);
+  if (question === undefined || question > index) return false;
+  if (mail.ownerAnswerSequence !== undefined) {
+    return matchesOwnerAnswer(history, question, mail.ownerAnswerSequence, index + 1);
+  }
+  return event.messageKind === "decision" && (ownerConfirmation.test(event.text?.trim() ?? "") ||
+    acceptedOwnerAnswer(history, question, index + 1) !== undefined);
+}
+
 export function taskQuestionState(task: Task): {
+  draftManagerQuestionText?: string;
   questionAudience?: "owner" | "manager";
   openOwnerQuestionSequences: number[];
 } {
   const openOwnerQuestionSequences: number[] = [];
   if (task.status === "cancelled") return { openOwnerQuestionSequences };
+  task = withDraftQuestionMail(task);
+  let draftManagerQuestionText: string | undefined;
   let waitingForManager = task.status === "draft" && task.draftDiscussion?.managerReply !== undefined;
   const answered = new Set<number>();
   for (let index = task.history.length - 1; index >= 0; index--) {
     const event = task.history[index];
     const mail = event.expertMessage;
-    if (event.action !== "coordination") continue;
+    if (event.action === "chat" && event.actor === "user" && mail?.from === "owner" &&
+        mail.replyTo !== undefined && event.text?.trim()) {
+      const question = task.history[mail.replyTo - 1];
+      if (ownerTeamQuestion(question) && question.expertMessage?.from === mail.to) {
+        answered.add(mail.replyTo);
+      }
+    }
+    if (event.action !== "coordination" && !draftManagerQuestion(task, index + 1)) continue;
     // Executor messages cannot be answered through the task inbox while the card is a draft.
     if (!mail && task.status === "draft") continue;
     if (event.messageKind === "question") {
@@ -84,6 +232,7 @@ export function taskQuestionState(task: Task): {
       if ((!mail && event.actor === "agent") ||
           mail?.to === "manager" && (event.actor === "agent" || event.actor === "reviewer")) {
         waitingForManager = true;
+        if (task.status === "draft") draftManagerQuestionText ??= event.text;
       }
     } else if (event.actor === "manager" && !mail && event.replyToMessage !== undefined) {
       if (!task.history[event.replyToMessage - 1]?.expertMessage) answered.add(event.replyToMessage);
@@ -92,13 +241,19 @@ export function taskQuestionState(task: Task): {
       if (question?.from === mail.to && question.to === mail.from &&
           (mail.from !== "manager" || !deferredDependencyReply(task, mail.replyTo, event))) {
         answered.add(mail.replyTo);
+      } else if (mail.from === "manager" && event.actor === "manager" && !answered.has(mail.replyTo)) {
+        if (confirmedOwnerRelay(task.history, event, index)) answered.add(mail.replyTo);
       }
     }
   }
   if (openOwnerQuestionSequences.length || task.awaitingAnswer === true && task.awaitingOwnerAnswer === true) {
     return { questionAudience: "owner", openOwnerQuestionSequences };
   }
-  if (waitingForManager) return { questionAudience: "manager", openOwnerQuestionSequences };
+  if (waitingForManager || (task.status === "draft" && task.awaitingAnswer === true &&
+      task.expertPlanReview?.awaitingDraftDiscussion)) {
+    return { questionAudience: "manager", openOwnerQuestionSequences,
+      ...(draftManagerQuestionText ? { draftManagerQuestionText } : {}) };
+  }
   // Older replies recorded one flag for both audiences.
   if (task.awaitingAnswer === true && task.awaitingOwnerAnswer === undefined) {
     return { questionAudience: "owner", openOwnerQuestionSequences };
@@ -113,8 +268,73 @@ export function pendingDraftDependency(task: Task, question: number) {
     event.draftDependency.subject)?.draftDependency;
 }
 
+const dependencyLabel = /^(?:Обязательная зависимость|Required dependency): /u;
+const cancelDependency = /^(?:Отменить обязательную зависимость|Cancel required dependency): ([^\r\n]+)$/u;
+const dependencyIdReference = /(?:`#?(T-\d{4,})`|#?(T-\d{4,}))/iu;
+const singleDependencyId = new RegExp(`^${dependencyIdReference.source}$`, "iu");
+const leadingDependencyId = new RegExp(`^${dependencyIdReference.source}(?![\\p{L}\\p{N}_])`, "iu");
+const trailingDependencyLabel = /[ \t]+\([ \t]*(`?#?T-\d[^()\s]*)[ \t]*\)$/iu;
+const dependencyIdInText = /(?<![\p{L}\p{N}_])#?(T-\d{4,})(?![\p{L}\p{N}_])/giu;
+const dependencyDisjunction = /(?<![\p{L}\p{N}_])(?:или|либо|or)(?![\p{L}\p{N}_])|\s+\/\s+/iu;
+const dependencyListSeparator = /^(?:[,;/]|(?:и|and)(?![\p{L}\p{N}_]))/iu;
+// Match stems for endings that also occur in nouns such as «части» or «области».
+const dependencyInfinitiveStems = [
+  "[\\p{Script=Cyrillic}]{2,}(?:[аеёиоуыэюя]ть|чь)",
+  "[\\p{Script=Cyrillic}]*(?:блюсти|вести|нести|расти|плести|грести|скрести|трясти|спасти|брести|лезти|везти|ползти)",
+  "[\\p{Script=Cyrillic}]+(?:йти|честь)",
+  "идти",
+];
+const dependencyInfinitive = `(?:${dependencyInfinitiveStems.join("|")})(?:ся|сь)?`;
+const dependencyListToken = new RegExp(
+  `[(),;]|(?<![\\p{L}\\p{N}_])(?:и|and|(?<action>${dependencyInfinitive}))(?![\\p{L}\\p{N}_])`,
+  "giu",
+);
+const actionAtStart = new RegExp(`^(?:[«"„“]\\s*)?${dependencyInfinitive}(?![\\p{L}\\p{N}_])`, "iu");
+const sequenceConnector = "(?:затем|потом|далее|после\\s+чего|then|next|after\\s+which)\\s+";
+const sequenceAtStart = new RegExp(`^(?:(?:а|but)\\s+)?${sequenceConnector}\\S`, "iu");
+const introductoryContext = /^(?:[«"„“]\s*)?(?:(?:что|that)\s+)?(?:(?<nominal>после|перед|до)(?!\s+того(?:\s|$))|после|перед|до|когда|если|как|поскольку|after|before|when|if|once|as|because)\s+/iu;
+const dependencyConjunction = "(?:или|либо|и|or|and)\\s+";
+const dependencySeparator = `\\s*(?:[,/;]\\s*(?:${dependencyConjunction})?|${dependencyConjunction})\\s*`;
+const dependencyLabelSuffix = "[ \\t]*\\([^()\\r\\n?？]*\\)";
+const labelledDependencyId = `${dependencyIdReference.source}(?:${dependencyLabelSuffix})?`;
+const dependencyLabelOnly = new RegExp(`^${dependencyLabelSuffix}$`, "u");
+const dependencyOptionsList = new RegExp(`^${labelledDependencyId}(?:${dependencySeparator}${labelledDependencyId})+$`, "iu");
+const listedDependencyId = new RegExp(labelledDependencyId, "giu");
+const alternativeDependencyIds = `(?:${labelledDependencyId}${dependencySeparator}|${dependencyIdReference.source}\\s*\\(\\s*${dependencyConjunction})` +
+  `${dependencyIdReference.source}(?![\\p{L}\\p{N}_])`;
+const alternativeDependenciesInOption = new RegExp(`(?<![\\p{L}\\p{N}_])${alternativeDependencyIds}`, "iu");
+
 export function draftDependencySubject(message: string | undefined) {
-  return /^(?:Обязательная зависимость|Required dependency): ([^\s«»"\r\n][^«»"\r\n]{0,199})$/u.exec(message ?? "")?.[1].trimEnd();
+  if (!message || !dependencyLabel.test(message)) return;
+  return dependencySubject(message.replace(dependencyLabel, "").trimEnd());
+}
+
+function dependencySubject(subject: string) {
+  if (!/^[^\s«»"\r\n][^«»"\r\n]{0,199}$/u.test(subject) || /[?？]$/u.test(subject)) return;
+  if (dependencyDisjunction.test(subject) || hasTopLevelDependencyList(subject) || hasListedDependencyIds(subject)) {
+    return;
+  }
+
+  // Sentence punctuation is optional on a card reference. Keep it in an ordinary title.
+  const referenceText = subject.replace(/[.!]$/u, "");
+  const leading = leadingDependencyId.exec(referenceText);
+  if (leading) {
+    const id = normalizeDependencyId(leading);
+    const suffix = referenceText.slice(leading[0].length);
+    if (hasAnotherDependencyId(suffix, id)) return;
+    if (!suffix || dependencyLabelOnly.test(suffix)) return id;
+  }
+
+  const trailing = trailingDependencyLabel.exec(referenceText);
+  if (trailing) {
+    const reference = singleDependencyId.exec(trailing[1]);
+    if (!reference) return;
+    const id = normalizeDependencyId(reference);
+    if (!hasAnotherDependencyId(referenceText.slice(0, trailing.index), id)) return id;
+  }
+
+  // A malformed reference on its own cannot be used as a title for a new draft.
+  if (!/^`?#?T-\d\S*$/iu.test(subject)) return subject;
 }
 
 export function draftDependencyRequest(task: Task, sequence: number) {
@@ -129,7 +349,34 @@ export function draftDependencyRequest(task: Task, sequence: number) {
   }
 }
 
+function draftReleaseTarget(id: string, message = "") {
+  if (!/выпуск|релиз|\brelease\b/iu.test(message) || draftDependencySubject(message)) {
+    return;
+  }
+  // Only a direct instruction can bypass the manager. A verb inside a question is not one.
+  const request = message.trimStart();
+  const imperative = /^(?:пожалуйста,?\s+)?(?:(?:исправь|поменяй|разверни)(?:те)?\s+направление зависимости|убери(?:те)?\s+обратную зависимость)(?!\p{L})/iu;
+  const english = /^(?:please\s+)?(?:reverse|fix|correct)\s+(?:the\s+)?(?:release\s+)?dependency\b/iu;
+  const confirmation = /^можешь исправить направление зависимости и подтвердить сохранение\?/iu;
+  const direct = !/[?？]/u.test(request) && (imperative.test(request) || english.test(request));
+  if (!direct && !confirmation.test(request)) {
+    return;
+  }
+  if (/не\s+(?:меняй|изменяй|исправляй|трогай|вноси)|\b(?:do not|don't)\b/iu.test(request)) {
+    return;
+  }
+  const ids = new Set(message.match(/\bT-\d{4,}\b/g));
+  if (ids.delete(id) && ids.size === 1) {
+    return [...ids][0];
+  }
+}
+
 function deferredDependencyReply(task: Task, sequence: number, event: TaskEvent) {
+  const reply = event.text ?? "";
+  if (!event.draftDependencyId && task.status === "draft" && draftReleaseTarget(task.id, task.history[sequence - 1]?.text)) {
+    return /недоступ|нет доступа|нет прав|без прав|не могу подтвердить|cannot access|unavailable|permission denied/iu.test(reply) ||
+      /(?:отсутству(?:ет|ют)|нет)\s+[`«"]?(?:task_show|task_update|редактирован|прав[ао]?\s+на запись)/iu.test(reply);
+  }
   return !event.draftDependencyId && event.text?.includes("ID отдельной карточки неизвестен.") &&
     event.text.includes("В этом сеансе нет инструментов для поиска, создания и связывания карточек.") &&
     draftDependencyRequest(task, sequence)?.legacy === true;
@@ -144,43 +391,272 @@ export function matchesDraftDependency(subject: string, task: Pick<Task, "id" | 
   return taskIdPattern.test(subject) ? task.id === subject : task.title === subject;
 }
 
+function normalizeDependencyId(match: RegExpExecArray) {
+  return (match[1] ?? match[2]).toUpperCase();
+}
+
+function hasAnotherDependencyId(text: string, id: string) {
+  return [...text.matchAll(dependencyIdInText)].some(match => match[1].toUpperCase() !== id);
+}
+
+function hasTopLevelDependencyList(subject: string, afterReference?: number, allowIntroduction = false) {
+  const hasCardReference = Boolean(subject.match(dependencyIdInText));
+  let listStartsAt = afterReference ?? 0;
+  let startsWithAction = actionAtStart.test(subject);
+  let introduction = allowIntroduction ? introductoryContext.exec(subject) : null;
+  let depth = 0;
+  for (const token of subject.matchAll(dependencyListToken)) {
+    if (token.groups?.action) {
+      // A work verb can end a prepositional introduction without a comma.
+      if (depth === 0 && introduction?.groups?.nominal) {
+        introduction = null;
+        startsWithAction = true;
+        listStartsAt = token.index;
+      }
+      continue;
+    }
+    if (token[0] === "(") {
+      depth++;
+    } else if (token[0] === ")") {
+      depth = Math.max(0, depth - 1);
+    } else if (depth === 0 && token.index > 0 && token.index + token[0].length < subject.length) {
+      const following = subject.slice(token.index + token[0].length).trimStart();
+      if (token[0] === ";" || sequenceAtStart.test(following) ||
+          (afterReference !== undefined && token.index >= afterReference)) {
+        return true;
+      }
+      if (introduction) {
+        if (token[0] === ",") {
+          introduction = introductoryContext.exec(following);
+          startsWithAction = actionAtStart.test(following);
+          // After the introduction, check lists even before the first card ID.
+          listStartsAt = token.index + token[0].length;
+        }
+        continue;
+      }
+      if ((hasCardReference && token.index >= listStartsAt) ||
+          (startsWithAction && actionAtStart.test(following))) {
+        return true;
+      }
+      // In an instruction, two names form a list unless they share one action.
+      // In an explanation, a comma or conjunction can belong to introductory context.
+      if (afterReference === undefined && (token[0] === "," || !startsWithAction)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function dependencyListRemainder(afterId: string) {
+  let depth = 0;
+  const start = afterId.startsWith("`") ? 1 : 0;
+  // Skip the closing parentheses around the ID and any balanced notes after it.
+  for (let index = start; index < afterId.length; index++) {
+    const character = afterId[index];
+    if (character === "(") {
+      depth++;
+    } else if (character === ")") {
+      depth = Math.max(0, depth - 1);
+    } else if (depth === 0 && character !== " " && character !== "\t") {
+      const separator = dependencyListSeparator.exec(afterId.slice(index));
+      if (separator) {
+        return afterId.slice(index + separator[0].length);
+      }
+      return;
+    }
+  }
+}
+
+function hasListedDependencyIds(text: string) {
+  for (const reference of text.matchAll(dependencyIdInText)) {
+    const afterId = text.slice(reference.index + reference[0].length);
+    const remaining = dependencyListRemainder(afterId);
+    if (remaining && hasAnotherDependencyId(remaining, normalizeDependencyId(reference))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function normalizeDependencySubject(subject: string) {
+  const match = singleDependencyId.exec(subject);
+  return match ? normalizeDependencyId(match) : subject;
+}
+
+function selectedDependencyOption(question: string, answer: string) {
+  const id = singleDependencyId.exec(answer);
+  if (!id) return;
+  const prompts = [...question.matchAll(
+    /^(?:Какую карточку (?:сделать обязательной зависимостью|выбрать в качестве обязательной зависимости)|Which card should (?:be|I make) a required dependency):[ \t]*([^?\r\n]+)\?[ \t]*$/gimu,
+  )];
+  if (prompts.length !== 1) return;
+  const options = prompts[0][1].trimEnd();
+  if (!dependencyOptionsList.test(options)) return;
+  const selected = normalizeDependencyId(id);
+  if ([...options.matchAll(listedDependencyId)].some(match => normalizeDependencyId(match) === selected)) return selected;
+}
+
+function dependencyCommand(message: string) {
+  const subject = draftDependencySubject(message);
+  if (subject) return subject;
+  const commands = [
+    `^(?:сделай(?:те)?|сделать) ${dependencyIdReference.source} обязательной зависимостью[.!]?$`,
+    `^(?:добавь(?:те)?|добавить) ${dependencyIdReference.source} (?:как обязательную зависимость|в качестве обязательной зависимости)[.!]?$`,
+    `^(?:добавь(?:те)?|добавить) обязательную зависимость от ${dependencyIdReference.source}[.!]?$`,
+    `^(?:make|add) ${dependencyIdReference.source} (?:as )?a required dependency[.!]?$`,
+    `^add a required dependency on ${dependencyIdReference.source}[.!]?$`,
+  ];
+  for (const command of commands) {
+    const match = new RegExp(command, "iu").exec(message);
+    if (match) return normalizeDependencyId(match);
+  }
+}
+
+const existingDependencyAction = [
+  "дожд(?:аться|[её]тся)(?: (?:миграции|завершения|при[её]мки))?",
+  "(?:пере)?использовать(?: (?:существующую )?карточку)?",
+  "wait for(?: (?:the )?(?:migration in|completion of|acceptance of))?",
+  "(?:reuse|use)(?: the existing card)?",
+].join("|");
+const existingDependencyReference = new RegExp(
+  `(?<![\\p{L}\\p{N}_])(?:${existingDependencyAction})\\s+${dependencyIdReference.source}(?![\\p{L}\\p{N}_])`,
+  "giu",
+);
+const coordinatedDependencyAction = new RegExp(
+  `(?:(?<![\\p{L}\\p{N}_])(?:и|and)\\s+(?:${sequenceConnector})?|,\\s*${sequenceConnector})$`,
+  "iu",
+);
+const currentTaskChoice = /в (?:этой|текущей|исходной) (?:задаче|карточке)|in (?:this|the current|the original) (?:task|card)/iu;
+const inTaskOptionSeparator = new RegExp(
+  `(?:,?\\s+(?:а|или|либо|but|while|or)\\s+)?[«"„“](?:${currentTaskChoice.source})[»"“”]`,
+  "iu",
+);
+const dependencyOptionSentenceBreak = /(?<=[.!?][»"“”]?)\s+(?=[\p{L}«"„“])|\r?\n[ \t]*\r?\n\s*/u;
+const dependencyDiscussionResumes = new RegExp(
+  "^(?:" +
+  "(?:когда (?:миграция|эта работа|зависимость) завершится,\\s*)?разбор продолжится|" +
+  "после (?:миграции|этой работы|завершения зависимости) (?:мы )?продолжим разбор|" +
+  "(?:when (?:the migration|this work|the dependency) (?:is complete|completes),\\s*)?(?:the )?analysis (?:will resume|resumes)" +
+  ")[.!]?[»\"“”]?\\.?$",
+  "iu",
+);
+
+function dependencyChoice(question: string, sourceId: string, legacy: boolean) {
+  if (legacy) {
+    const match = /(?:^|[.!?] )Как (?:оформляем|оформить) (.+?) [—–-] отдельной карточкой, которую нужно завершить до сдачи (T-\d+), или прямо в (T-\d+)\?$/u.exec(question);
+    if (match?.[2] === sourceId && match[3] === sourceId) return { title: match[1], subject: match[1] };
+  }
+
+  const prompts = [...question.matchAll(/(?<=^|[.!?]\s|\n)\s*(?:Вынести «([^«»\r\n]+)» в отдельную обязательную зависимость|Make "([^"\r\n]+)" a separate required dependency)\?/giu)];
+  if (prompts.length !== 1) return;
+  const title = dependencySubject(prompts[0][1] ?? prompts[0][2]);
+  if (!title) return;
+  const explanations = [...question.matchAll(/(?:[«"„“]отдельной карточкой[»"“”]\s+означает|"separate card"\s+means),?\s+/giu)];
+  if (explanations.length > 1) return;
+  let option = "";
+  const explanation = explanations[0];
+  if (explanation) {
+    const start = explanation.index + explanation[0].length;
+    const end = prompts[0].index >= start ? prompts[0].index : question.length;
+    const separateOption = question.slice(start, end).split(inTaskOptionSeparator)[0].trimEnd();
+    const [work, ...followUp] = separateOption.split(dependencyOptionSentenceBreak);
+    // Only a description of the same work's effect on the discussion can follow the choice.
+    if (followUp.some(sentence => !dependencyDiscussionResumes.test(sentence))) {
+      return;
+    }
+    option = work;
+  }
+  if (/[?？]/u.test(option) || alternativeDependenciesInOption.test(option) ||
+      dependencyDisjunction.test(option) || hasListedDependencyIds(option)) {
+    return;
+  }
+
+  // Bind an ID to the proposed dependency action, including when the same option names the source of new work.
+  const references = [...option.matchAll(existingDependencyReference)];
+  const first = references[0];
+  if (first) {
+    const beforeAction = option.slice(0, first.index);
+    if (coordinatedDependencyAction.test(beforeAction) ||
+        (actionAtStart.test(beforeAction) && beforeAction.trimEnd().endsWith(","))) {
+      return;
+    }
+  }
+  // Check for lists after any introductory clauses, including lists before the first ID.
+  const afterReference = first ? first.index + first[0].length : undefined;
+  if (hasTopLevelDependencyList(option, afterReference, true)) {
+    return;
+  }
+  const targets = new Set(references.map(normalizeDependencyId));
+  if (taskIdPattern.test(title)) targets.add(title);
+  const newDraft = /(?:нов|отдельн)(?:ый черновик|ую карточку)|\bnew (?:draft|card)\b/iu.test(option);
+  const negated = /(?:^|\s)(?:не|not|без|without)\s/iu.test(option);
+  if (targets.size > 1 || (targets.size > 0 && (newDraft || negated))) return;
+  const [target] = targets;
+  if (target) {
+    if (first && hasAnotherDependencyId(option.slice(first.index + first[0].length), target)) return;
+    return { title, subject: target };
+  }
+
+  const mentionsOtherCard = [...option.matchAll(dependencyIdInText)].some(match => match[1].toUpperCase() !== sourceId);
+  if (newDraft || !mentionsOtherCard) return { title, subject: title };
+}
+
+function ownerDependencyChoice(message: string) {
+  const separate = /^(?:(?:да,\s*|давайте\s+|выбираю\s+)?отдельной ?карточкой|(?:yes,\s*|use a\s+)?separate card)[.!]?$/iu;
+  const inTask = new RegExp(`^(?:(?:давайте|оставим|keep it)\\s+)?(?:${currentTaskChoice.source})[.!]?$`, "iu");
+  const lines = message.split(/\r?\n/u).map(line => line.trim()).filter(Boolean);
+  const choices = lines.filter(line => separate.test(line) || inTask.test(line));
+  if (choices.length !== 1) return;
+  const otherLines = lines.filter(line => line !== choices[0]);
+  const other = otherLines.join("\n");
+  const quotedOrQuestion = /^(?:>|["«“‘'`])|\?/mu;
+  const otherChoice = /отдельной ?карточкой|separate card/iu;
+  const negation = /(?:^|\s)(?:нет|не (?:надо|нужно|должны)|no|not)(?:\s|[,.!]|$)/iu;
+  const rejectsSeparation = /(?<![\p{L}\p{N}_])(?:не[ \t]+(?:выносить|выносим|выносите|выноси|вынести|вынесем|выделять|выделить)|don['’]t[ \t]+(?:separate|split[ \t]+out))(?![\p{L}\p{N}_])/iu;
+  if (quotedOrQuestion.test(other) || otherChoice.test(other) || currentTaskChoice.test(other) ||
+      negation.test(other) || rejectsSeparation.test(other) ||
+      otherLines.some(line => dependencyLabel.test(line) || cancelDependency.test(line) || dependencyCommand(line))) {
+    return;
+  }
+  return separate.test(choices[0]) ? "separate" : "in-task";
+}
+
 export function draftDependencyDecision(task: Task, subject: string, legacy = false, before = task.history.length + 1) {
   const transition = task.history.findLastIndex(event => event.to !== undefined);
   let previousChat: TaskEvent | undefined;
   let sequence = 0;
   let cancellation = 0;
+  let selectedSubject = subject;
+  let selectedTitle = subject;
   for (let index = transition + 1; index < task.history.length; index++) {
     const event = task.history[index];
     if (!event.chat || event.action !== "chat") continue;
     if (event.actor === "user") {
       const latestText = event.text ?? "";
-      const legacyQuestion = legacy && previousChat?.actor === "agent"
-        ? /(?:^|[.!?] )Как (?:оформляем|оформить) (.+?) [—–-] отдельной карточкой, которую нужно завершить до сдачи (T-\d+), или прямо в (T-\d+)\?$/u.exec(previousChat.text ?? "")
-        : null;
-      const answeredLegacy = legacyQuestion?.[1] === subject && legacyQuestion[2] === task.id &&
-        legacyQuestion[3] === task.id && /^отдельной ?карточкой$/iu.test(latestText);
-      const answeredChoice = previousChat?.actor === "agent" &&
-        ((previousChat.text === `Вынести «${subject}» в отдельную обязательную зависимость? Ответьте «отдельной карточкой» или «в этой задаче».` &&
-          /^(?:отдельной карточкой|в этой задаче)$/iu.test(latestText)) ||
-         (previousChat.text === `Make "${subject}" a separate required dependency? Reply "separate card" or "in this task".` &&
-          /^(?:separate card|in this task)$/iu.test(latestText)));
-      if (answeredChoice || answeredLegacy || draftDependencySubject(latestText) === subject) {
-        if (/^(?:в этой задаче|in this task)$/iu.test(latestText)) {
-          cancellation = index + 1;
-        } else if (index + 1 < before) {
-          sequence = index + 1;
-        }
-      } else if (latestText === `Отменить обязательную зависимость: ${subject}` ||
-          latestText === `Cancel required dependency: ${subject}`) {
+      const previousQuestion = previousChat?.actor === "agent" ? previousChat.text ?? "" : "";
+      const context = dependencyChoice(previousQuestion, task.id, legacy);
+      const choice = context && (context.title === subject || context.subject === subject) && ownerDependencyChoice(latestText);
+      const direct = dependencyCommand(latestText) ?? selectedDependencyOption(previousQuestion, latestText);
+      const cancelled = cancelDependency.exec(latestText)?.[1];
+      const cancelsSelection = cancelled && [subject, selectedSubject, selectedTitle].includes(normalizeDependencySubject(cancelled));
+      if (choice === "in-task" || cancelsSelection) {
         cancellation = index + 1;
+      } else if (index + 1 < before && (choice === "separate" || direct === subject)) {
+        sequence = index + 1;
+        selectedSubject = choice === "separate" && context ? context.subject : subject;
+        selectedTitle = choice === "separate" && context ? context.title : subject;
+      } else if (index + 1 < before) {
+        sequence = 0;
       }
     }
     previousChat = event;
   }
-  return { sequence, cancellation };
+  return { sequence, cancellation, subject: selectedSubject };
 }
 
 export function taskMessages(task: Task, recipient: "manager" | "agent") {
+  if (recipient === "manager") task = withDraftQuestionMail(task);
   const lifecycle = task.history.findLastIndex(event => event.to !== undefined || executorOutcome(event));
   const approval = recipient === "manager" ? currentReviewApproval(task) : undefined;
   const latestSubmissionEvent = recipient === "manager" && !["done", "cancelled"].includes(task.status)
@@ -188,18 +664,21 @@ export function taskMessages(task: Task, recipient: "manager" | "agent") {
   return task.history.flatMap((event, index) => {
     if (event.expertMessage && (recipient !== "manager" || event.expertMessage.from === "manager" ||
         event.expertMessage.from !== "owner" && !["manager", "owner", "team"].includes(event.expertMessage.to))) return [];
-    const message = event.action === "coordination" && (event.expertMessage ? recipient === "manager" : event.actor === (recipient === "manager" ? "agent" : "manager"));
+    const question = recipient === "manager" ? draftManagerQuestion(task, index + 1) : undefined;
+    const message = question || (event.action === "coordination" &&
+      (event.expertMessage ? recipient === "manager" : event.actor === (recipient === "manager" ? "agent" : "manager")));
     const outcome = recipient === "manager" && index === lifecycle && executorOutcome(event);
     const accepted = recipient === "manager" && index === lifecycle && reviewerAcceptance(event);
     const returned = index === latestSubmissionEvent && reviewerReturn(event);
     if (!message && !outcome && !accepted && !returned && event !== approval) return [];
     if (outcome && event.action === "submit" && approval) return [];
-    const question = message && recipient === "manager" ? draftManagerQuestion(task, index + 1) : undefined;
     if (question && draftManagerReply(task, index + 1, question.from)) return [];
+    const releaseTarget = question && draftReleaseTarget(task.id, event.text);
     return [{
       id: task.id, title: task.title, sequence: index + 1, at: event.at, status: task.status,
       ...(event.expertMessage ? { expertMessage: event.expertMessage } : {}),
       ...(question ? { draftQuestion: true as const,
+        ...(releaseTarget ? { releaseTarget } : {}),
         ...(pendingDraftDependency(task, index + 1) ? { draftDependencyPending: true as const } : {}) } : {}),
       kind: message ? event.messageKind ?? "update" : event.action, replyTo: event.replyToMessage,
       text: accepted ? task.result?.summary : event.text, ...(outcome && event.action === "submit" ? { result: task.result } : {}),
@@ -217,17 +696,39 @@ export function needsManagerAttention(kind: string) {
 }
 
 export function managerInbox(tasks: Task[]) {
-  return tasks.flatMap(task => taskMessages(task, "manager").filter(message =>
-    message.draftQuestion || message.sequence > (task.managerReadThrough ?? 0)))
+  return tasks.flatMap(task => {
+    const answered = new Set<number>();
+    for (const event of task.history) {
+      const mail = event.expertMessage;
+      if (mail?.from === "manager" && mail.replyTo !== undefined && event.messageKind !== "question" &&
+          activeManagerQuestion(task, task.history[mail.replyTo - 1])?.from === mail.to &&
+          !deferredDependencyReply(task, mail.replyTo, event)) {
+        answered.add(mail.replyTo);
+      }
+    }
+    return taskMessages(task, "manager").filter(message => {
+      if (activeManagerQuestion(task, task.history[message.sequence - 1])) {
+        return !answered.has(message.sequence);
+      }
+      return message.draftQuestion || message.sequence > (task.managerReadThrough ?? 0);
+    });
+  })
     .sort((left, right) => left.at.localeCompare(right.at) || left.id.localeCompare(right.id) || left.sequence - right.sequence);
 }
 
 export function sendTaskMessage(task: Task, input: Record<string, unknown>, sender: "manager" | "agent"): Task {
-  requireState(task, sender === "manager" ? ["ready", "in_progress", "blocked", "review"] : ["in_progress", "blocked", "review"]);
   const message = text(input.text, "text", true);
   if (message.length > 4000) throw new TaskboardError("INVALID_INPUT", "Keep coordination messages within 4000 characters.");
   const kind = input.kind === undefined ? "update" : member(input.kind, ["question", "update", "decision"], "kind");
   const replyTo = input.replyTo === undefined ? undefined : number(input.replyTo, "replyTo", 1);
+  const mail = replyTo === undefined ? undefined : task.history[replyTo - 1]?.expertMessage;
+  if (sender === "manager" && mail) {
+    if (mail.to !== "manager") {
+      throw new TaskboardError("INVALID_INPUT", "This team message is addressed to " + mail.to + ". Leave the reply to that recipient.");
+    }
+    throw new TaskboardError("INVALID_INPUT", `Use team_message with id ${task.id}, to ${mail.from}, and replyTo ${replyTo}.`);
+  }
+  requireState(task, sender === "manager" ? ["ready", "in_progress", "blocked", "review"] : ["in_progress", "blocked", "review"]);
   if (replyTo !== undefined && !taskMessages(task, sender).some(message => message.sequence === replyTo)) {
     throw new TaskboardError("INVALID_INPUT", "Reply to a message addressed to you on this card.");
   }

@@ -115,12 +115,15 @@ SOFTWARE.
 
 ## Board-owned expert skills
 
-The application ships 220 board-owned expert templates and a pinned selection of 157 upstream skill directories. Original instructions, scripts, references and applicable LICENSE, NOTICE and COPYING files remain beside or above the corresponding directories under src/experts/library. These packages are loaded inside a board and are not installed as Codex or Claude plugins. Upstream terms apply to their contents; the application license does not relicense them.
+The application ships board-owned expert templates and a pinned selection of upstream skill directories. Original instructions, scripts, references and applicable LICENSE, NOTICE and COPYING files remain beside or above the corresponding directories under src/experts/library. These packages are loaded inside a board and are not installed as Codex or Claude plugins. Upstream terms apply to their contents; the application license does not relicense them.
+
+The Astropy skill declares BSD-3-Clause in its frontmatter. Its bundled directory retains the upstream repository MIT notice and includes the BSD-3-Clause terms for the Astropy skill and references.
 
 | Source | Pinned commit |
 | --- | --- |
 | [AvdLee/SwiftUI-Agent-Skill](https://github.com/AvdLee/SwiftUI-Agent-Skill) | `62bd760f005093d1e2e4de5db156e456a5f96400` |
 | [Jeffallan/claude-skills](https://github.com/Jeffallan/claude-skills) | `67c1961b180dc92cf08983344627109e983e8f51` |
+| [K-Dense-AI/scientific-agent-skills](https://github.com/K-Dense-AI/scientific-agent-skills/tree/c21d13b3cc2894680229ba9959a53281acb9200e/skills/astropy) | `c21d13b3cc2894680229ba9959a53281acb9200e` |
 | [K-Dense-AI/claude-scientific-skills](https://github.com/K-Dense-AI/claude-scientific-skills) | `ec59a29a03d5c40f73ab40878df04860bc00e876` |
 | [alirezarezvani/claude-skills](https://github.com/alirezarezvani/claude-skills) | `f8593c4941210a621a6629ce1da9e07897976d5f` |
 | [android/skills](https://github.com/android/skills) | `c72942584fff970dac86ced78b367fce0c441e52` |
@@ -131,6 +134,7 @@ The application ships 220 board-owned expert templates and a pinned selection of
 | [obra/superpowers](https://github.com/obra/superpowers) | `22f0b463e7a5e579904dd6211a520321035526f7` |
 | [openai/plugins](https://github.com/openai/plugins) | `d420d13051bffe4543ed39e30fa46b87148e47dd` |
 | [openai/skills](https://github.com/openai/skills) | `49f948faa9258a0c61caceaf225e179651397431` |
+| [setcodes/gamedev-skills](https://github.com/setcodes/gamedev-skills) | `096c224aa498a789fa99d476583029fcb9f538e1` |
 | [supabase/agent-skills](https://github.com/supabase/agent-skills) | `c9be0e931b7930f7d02126d04774d904c381e7d7` |
 | [trailofbits/skills](https://github.com/trailofbits/skills) | `149d7b21f4067765b82e67029730b42d228ef4b4` |
 | [vercel-labs/agent-browser](https://github.com/vercel-labs/agent-browser) | `b06e2533ba9b3823b8a96c859d455cb55f4d7893` |

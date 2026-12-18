@@ -5,7 +5,9 @@ import { createHash } from "node:crypto";
 import { closeSync, lstatSync, openSync, readlinkSync, readSync } from "node:fs";
 import { beginBoardOperation } from "../desktop/board-worklog.ts";
 import { dirname, join, relative } from "node:path";
-import { artifactFiles } from "./artifacts.ts";
+import { reviewArtifactFiles } from "./artifacts.ts";
+import { taskCodexThreads } from "./codex-service-threads.ts";
+import { reconcileTaskArtifacts } from "./artifact-lifecycle.ts";
 import { isolatedWorktreesDirectory, excludeBoard, git, inspectMergeTree, isAncestor, localBranch, mergeTree, requireRepository, resolveCommit, scheduleGitMaintenance, skipAutoMaintenance, worktrees } from "./git.ts";
 import type { Repository, Worktree } from "./git.ts";
 import { taskReviewMode, taskReviewModeVersion, member, number, object, record, requireRevision, requireState, TaskboardError, text } from "./model.ts";
@@ -14,10 +16,11 @@ import { checkPreserveChanges, describeSavedChanges, inspectLocalChanges, restor
 import { directory, exists, onBoard, readJson, removeFile, writeJson } from "./storage.ts";
 import type { BoardLocation, BoardStore } from "./storage.ts";
 import { conventionalMessage, noChangesReviewIsStale } from "./submission.ts";
-import { checkProtectedPaths, cleanTaskWorktree, collidingPaths, findWorktree, gitStatus, isolateTaskWorktree, requireNoGitOperation, usableWorktree } from "./worktree.ts";
+import { checkProtectedPaths, cleanTaskWorktree, collidingPaths, findWorktree, gitStatus, hasTrackedSubmissionChanges, isolateTaskWorktree, requireNoGitOperation, usableWorktree } from "./worktree.ts";
 import { withoutVerification } from "./tasks.ts";
-import { requireExpertPlan, requireExpertResults } from "./expert-team.ts";
+import { requireCurrentExpertPlan, requireExpertPlan, requireExpertResults, submissionReviewSkillActionIssue } from "./expert-team.ts";
 import { currentReviewApproval, sendTaskMessage } from "./task-messages.ts";
+import { readReviewPatch, reviewDiffOptions as diffOptions } from "./review-diff.ts";
 
 interface AcceptIntent {
   action: "accept";
@@ -34,14 +37,13 @@ interface AcceptIntent {
 }
 
 const oid = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
-const diffOptions = ["--no-ext-diff", "--no-textconv"];
 const mergeOptions = ["-s", "ort", "--no-autostash", "--no-overwrite-ignore", "--no-rerere-autoupdate"];
 
 function splitPaths(output: string): string[] {
   return output.split("\0").filter(Boolean);
 }
 
-function reviewed(task: Task): TaskGit & { submission: NonNullable<TaskGit["submission"]> } {
+function reviewed(task: Pick<Task, "id" | "git">): TaskGit & { submission: NonNullable<TaskGit["submission"]> } {
   const context = task.git;
   if (!context?.submission || context.branch !== "refs/heads/ai-taskboard/" + task.id ||
       !oid.test(context.submission.sha)) {
@@ -105,9 +107,9 @@ export function acceptanceWaitUnchanged(repo: Repository | null, target: string,
   }
 }
 
-function submissionIsStale(item: Worktree | undefined, submitted: string): boolean {
+function submissionIsStale(project: string, item: Worktree | undefined, submitted: string): boolean {
   const path = item?.head === submitted ? reviewWorktreePath(item) : undefined;
-  return !path || Boolean(gitStatus(path, "tracked"));
+  return !path || hasTrackedSubmissionChanges(project, path);
 }
 
 function reviewMerge(path: string, base: string, head: string, submitted: string) {
@@ -144,7 +146,9 @@ export function inspectReviewQueue(store: BoardStore, tasks: Task[]) {
         targets.set(target, snapshot);
       }
       const gitEntry = { ...entry, target: snapshot.branch, targetHead: snapshot.head };
-      if (submissionIsStale(findWorktree(repository, branch, entries), sha)) return { ...gitEntry, status: "stale" as const };
+      if (submissionIsStale(store.location.root, findWorktree(repository, branch, entries), sha)) {
+        return { ...gitEntry, status: "stale" as const };
+      }
       const base = git(repository.root, ["merge-base", snapshot.head, sha]).trim();
       return { ...gitEntry, ...reviewStatus(snapshot.head), ...reviewMerge(snapshot.path, base, snapshot.head, sha) };
     } catch (error) {
@@ -161,20 +165,32 @@ export function reviewDetails(store: BoardStore, task: Task, compact: boolean) {
   const fullGitReview = !compact && !task.result?.noChanges;
   return {
     pending,
-    artifacts: compact ? artifactFiles(store, task.id) : [],
+    artifacts: compact ? reviewArtifactFiles(store, task) : [],
     intent: fullGitReview && pending ? readJson(path) : undefined,
     savedChanges: fullGitReview ? describeSavedChanges(store, task) : undefined,
   };
 }
 
-function reviewGitState(store: BoardStore, task: Task) {
+function reviewGitState(store: BoardStore, task: Pick<Task, "id" | "git">) {
   const context = reviewed(task);
   const repo = requireRepository(store.location.repository);
   const target = localBranch(repo, context.target);
   const head = targetHead(repo, target);
   const submitted = context.submission.sha;
-  const stale = submissionIsStale(findWorktree(repo, context.branch), submitted);
+  const stale = submissionIsStale(store.location.root, findWorktree(repo, context.branch), submitted);
   return { context, repo, target, head, submitted, stale };
+}
+
+export function reviewSubmissionIsCurrent(
+  store: BoardStore, task: Pick<Task, "id" | "git" | "workingDirectory" | "result">,
+): boolean {
+  try {
+    const noChanges = task.result?.noChanges;
+    return noChanges ? !noChangesReviewIsStale(store, task, noChanges.head) : !reviewGitState(store, task).stale;
+  } catch (error) {
+    if (error instanceof TaskboardError) return false;
+    throw error;
+  }
 }
 
 export function verifyReviewDecision(store: BoardStore, task: Task, expectedHead: unknown) {
@@ -190,16 +206,33 @@ export function verifyReviewDecision(store: BoardStore, task: Task, expectedHead
   return head;
 }
 
+export function verifyStaleReviewReturn(store: BoardStore, task: Task, expectedHead: unknown, expectedSubmitted: unknown) {
+  requireState(task, ["review"]);
+  const noChanges = task.result?.noChanges;
+  const { stale, head, submitted } = noChanges
+    ? { stale: noChangesReviewIsStale(store, task, noChanges.head), head: null, submitted: undefined }
+    : reviewGitState(store, task);
+  if (!stale || expectedHead !== head || expectedSubmitted !== submitted) {
+    throw new TaskboardError("REVIEW_REQUIRED", "The stale submission changed before it could be returned. Review the current state.");
+  }
+  return head;
+}
+
 export function inspectReview(store: BoardStore, task: Task, snapshot: ReturnType<typeof reviewDetails>,
   compact: boolean, previousTargetHead?: unknown, previousSubmitted?: unknown) {
   const reviewMode = taskReviewMode(task, store.index.settings);
   const reviewModeVersion = taskReviewModeVersion(task, store.index.settings);
   const approval = currentReviewApproval(task, store.index.settings);
-  const approvalState = (head: string | null, stale: boolean) => ({
-    reviewMode, reviewModeVersion,
-    ...(compact && snapshot.pending ? { pending: true } : {}),
-    awaitingHumanAcceptance: reviewMode === "reviewer-human" && !stale && approval?.reviewApproval?.targetHead === head,
-  });
+  const approvalState = (head: string | null, stale: boolean, diff: Parameters<typeof submissionReviewSkillActionIssue>[2]) => {
+    const skillActionIssue = submissionReviewSkillActionIssue(store, task, diff);
+    return {
+      reviewMode, reviewModeVersion,
+      ...(skillActionIssue ? { reviewSkillActionIssue: skillActionIssue } : {}),
+      ...(task.expertPlanReview ? { expertPlanPending: true as const, expertPlanMissing: task.expertPlanReview.missing } : {}),
+      ...(compact && snapshot.pending ? { pending: true } : {}),
+      awaitingHumanAcceptance: reviewMode === "reviewer-human" && !stale && approval?.reviewApproval?.targetHead === head,
+    };
+  };
   const details = compact ? { title: task.title, description: task.description, criteria: task.criteria,
     feedback: task.history.findLast(event => event.action === "request-changes")?.text,
     artifacts: snapshot.artifacts,
@@ -209,7 +242,7 @@ export function inspectReview(store: BoardStore, task: Task, snapshot: ReturnTyp
   if (task.result?.noChanges) {
     const stale = noChangesReviewIsStale(store, task, task.result.noChanges.head);
     return {
-      ...approvalState(null, stale), noChanges: true as const, revision: task.revision, targetHead: null, paths: [],
+      ...approvalState(null, stale, null), noChanges: true as const, revision: task.revision, targetHead: null, paths: [],
       stale, result: task.result,
       ...(details ?? { diff: "" }),
     };
@@ -222,7 +255,8 @@ export function inspectReview(store: BoardStore, task: Task, snapshot: ReturnTyp
   const checkout = !details || (canCheckMerge && diverged) ? findWorktree(repo, target) : undefined;
   const checkoutPath = reviewWorktreePath(checkout);
   const merge = canCheckMerge ? reviewMerge(checkoutPath ?? repo.root, base, head, submitted) : undefined;
-  const summary = { ...approvalState(head, stale), revision: task.revision, targetHead: head, submitted, stale, paths, result: task.result, merge };
+  const summary = { ...approvalState(head, stale, { base, paths }), revision: task.revision,
+    targetHead: head, submitted, stale, paths, result: task.result, merge };
   if (details) {
     const targetChanges = base !== head && paths.length
       ? new Set(splitPaths(git(repo.root, ["diff", "--no-renames", "--name-only", "-z", base, head]))) : undefined;
@@ -255,51 +289,6 @@ export function inspectReview(store: BoardStore, task: Task, snapshot: ReturnTyp
     pending: Boolean(retry), pendingModeChanged: Boolean(pendingModeChanged),
     diff: git(repo.root, ["diff", ...diffOptions, "--binary", base, submitted]),
   };
-}
-
-function reviewHunkAtLine(diff: string, line: number, radius?: number): string {
-  if ([...diff.matchAll(/^diff --git /gm)].length > 1) {
-    throw new TaskboardError("INVALID_INPUT", "Select a single file diff when reading by line.");
-  }
-  const hunks = [...diff.matchAll(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@([^\r\n]*)$/gm)];
-  const selected = hunks.findIndex(([, , , start, count]) => {
-    const first = Number(start);
-    return line >= first && line < first + Math.max(1, Number(count ?? 1));
-  });
-  if (selected < 0) return "";
-  const header = diff.slice(0, hunks[0].index);
-  const hunk = hunks[selected];
-  const end = hunks[selected + 1]?.index;
-  if (radius === undefined) return header + diff.slice(hunk.index, end);
-
-  const [, oldStart, oldCount, newStart, newCount, label] = hunk;
-  let oldLine = Number(oldStart) + (oldCount === "0" ? 1 : 0);
-  let newLine = Number(newStart) + (newCount === "0" ? 1 : 0);
-  let beginning: { old: number; new: number } | undefined;
-  let oldLines = 0;
-  let newLines = 0;
-  const rows: string[] = [];
-  let keep = false;
-  for (const text of diff.slice(hunk.index + hunk[0].length + 1, end).split(/(?<=\n)/)) {
-    const kind = text[0];
-    if (kind === " " || kind === "-" || kind === "+") {
-      const anchor = newCount === "0" ? Number(newStart) : newLine;
-      if (anchor > line + radius) break;
-      keep = anchor >= line - radius;
-      if (keep) {
-        beginning ??= { old: oldLine, new: newLine };
-        oldLines += kind === "+" ? 0 : 1;
-        newLines += kind === "-" ? 0 : 1;
-      }
-      oldLine += kind === "+" ? 0 : 1;
-      newLine += kind === "-" ? 0 : 1;
-    }
-    if (keep && text) rows.push(text);
-  }
-  if (!beginning) return "";
-  const oldRange = oldLines ? beginning.old : beginning.old - 1;
-  const newRange = newLines ? beginning.new : beginning.new - 1;
-  return header + `@@ -${oldRange},${oldLines} +${newRange},${newLines} @@${label}\n` + rows.join("");
 }
 
 export function inspectReviewDiff(repository: Repository | null, task: Task, input: Record<string, unknown>) {
@@ -343,10 +332,7 @@ export function inspectReviewDiff(repository: Repository | null, task: Task, inp
   if (contextLines !== undefined && contextLines > 100) {
     throw new TaskboardError("INVALID_INPUT", "Use between 0 and 100 context lines.");
   }
-  const context = contextLines === undefined ? [] : ["--unified=" + contextLines];
-  const format = line !== undefined ? ["--no-renames", "--submodule=short"] : compareTarget ? [] : ["--binary"];
-  const fullDiff = git(repo.root, ["--literal-pathspecs", "diff", ...diffOptions, ...format, "--no-color", ...context, base, compared, "--", ...paths]);
-  const diff = line === undefined ? fullDiff : reviewHunkAtLine(fullDiff, line, radius);
+  const diff = readReviewPatch(repo.root, base, compared, paths, { line, lineRadius: radius, contextLines }, compareTarget);
   if (offset > diff.length || /[\uDC00-\uDFFF]/.test(diff.charAt(offset))) {
     throw new TaskboardError("INVALID_INPUT", "Use the nextOffset returned for these paths.");
   }
@@ -496,8 +482,11 @@ function parseIntent(value: unknown, task: Task, target: string, submitted: stri
 }
 
 function recordAcceptance(task: Task, actor: "user" | "manager" | "reviewer", sha?: string) {
-  const codexArchivePending = task.codexServiceThreads?.length ? [...task.codexServiceThreads] : undefined;
-  return withoutVerification(record({ ...task, codexArchivePending }, "accept", actor, "done", sha));
+  const threads = taskCodexThreads(task);
+  const codexServiceThreads = threads.length ? threads : undefined;
+  return withoutVerification(record({
+    ...task, codexServiceThreads, codexArchivePending: codexServiceThreads, codexArchiveReconciled: true,
+  }, "accept", actor, "done", sha));
 }
 
 function finish(store: BoardStore, task: Task, sha: string, restoreLocalChanges = false, actor: "user" | "manager" | "reviewer" = "user") {
@@ -724,7 +713,7 @@ function integrateTask(store: BoardStore, task: Task, input: Record<string, unkn
 
   const source = usableWorktree(findWorktree(repo, context.branch));
   requireNoGitOperation(source);
-  if (resolveCommit(source, "HEAD") !== submitted || gitStatus(source, "tracked").length) {
+  if (resolveCommit(source, "HEAD") !== submitted || hasTrackedSubmissionChanges(store.location.root, source)) {
     throw new TaskboardError("STALE_SUBMISSION", "The task worktree changed. Submit the task again.", { path: source });
   }
   if (!intent && isAncestor(repo.root, submitted, head)) {
@@ -882,6 +871,7 @@ export async function applyDesktopAcceptance(location: BoardLocation, id: string
     throw error;
   }
   audit("completed");
+  if (data.status === "done") reconcileTaskArtifacts(location, id);
   if (data.git?.accepted && location.repository) scheduleGitMaintenance(location.repository.root);
   return data;
 }
@@ -919,6 +909,7 @@ function executeAcceptance(store: BoardStore, task: Task, input: Record<string, 
   const plan = task.expertTeam?.review;
   const managerReview = input.actor === "manager" && mode === "manager";
   const requiresAssignedSkills = mode !== "human" && (plan?.skills?.length || plan?.stages.some(stage => stage.skills?.length));
+  requireCurrentExpertPlan(task);
   if (task.status === "review" && !task.acceptanceRepair) {
     if (managerReview) requireExpertPlan(task, "review");
     if (requiresAssignedSkills || (managerReview && plan?.stages.length)) {
@@ -969,7 +960,9 @@ function executeAcceptance(store: BoardStore, task: Task, input: Record<string, 
       } }, "acceptance-requested", "user");
       return store.save(exhausted ? sendTaskMessage(requested, { kind: "question", text: requested.acceptanceRepair!.reason }, "agent") : requested);
     }
+    // The dispatcher reports a stale worktree and retries. A coordination event would invalidate approval.
     if (store.index.settings.autoMode && error instanceof TaskboardError &&
+        !(input.autoMode === true && error.code === "STALE_SUBMISSION") &&
         !["AUTO_REVIEW_DISABLED", "HUMAN_ACCEPTANCE_REQUIRED", "REVIEW_MODE_CHANGED", "REVISION_CONFLICT", "REVIEW_REQUIRED"].includes(error.code)) {
       const message = "AI Taskboard integration: " + error.code + "\n" + error.message + "\n" + JSON.stringify(error.details ?? {}).slice(0, 1800);
       const latest = store.card(task.id);

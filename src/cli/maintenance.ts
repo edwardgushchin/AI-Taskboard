@@ -1,15 +1,19 @@
+import { cleanRuntimeSnapshots } from "./runtime-snapshots.ts";
 import { beginBoardOperation } from "../desktop/board-worklog.ts";
 import { migrateIntegrationWorktree } from "./acceptance.ts";
 import { migrateSavedWorktree } from "./saved-changes.ts";
 import { readdirSync, rmSync, rmdirSync } from "node:fs";
 import { isAbsolute, join, relative } from "node:path";
 import { readTask } from "./archive.ts";
+import { taskArtifactFolders } from "./artifacts.ts";
+import { reconcileTaskArtifacts } from "./artifact-lifecycle.ts";
 import { directory, exists, onBoard, withTaskStartLock } from "./storage.ts";
 import type { BoardLocation, BoardStore } from "./storage.ts";
 import { cleanupRetryDeferred, maintenanceFailure, maintenanceSuccess } from "./maintenance-state.ts";
 import { cleanTaskWorktree, findTaskWorktree, hasPending, isolateTaskWorktree, taskResourcesInUse, usableWorktree } from "./worktree.ts";
 import { git, worktrees } from "./git.ts";
 import { TaskboardError } from "./model.ts";
+import { cleanSubmissionIndexes } from "./submission-index.ts";
 
 export function removeLegacyAttachments(store: BoardStore) {
   const root = store.location.root;
@@ -32,15 +36,21 @@ export function maintainBoard(location: BoardLocation): string[] {
   const branches = new Set(location.repository ? git(location.repository.root,
     ["for-each-ref", "--format=%(refname)", "refs/heads/ai-taskboard/"]).trim().split("\n") : []);
   let known = new Set<string>();
-  const ids = onBoard(location, store => {
+  let artifacts: string[] = [];
+  const { store, ids } = onBoard(location, store => {
     try { removeLegacyAttachments(store); }
     catch (error) { maintenanceFailure(store, "attachments", error); }
     known = new Set([...Object.keys(store.index.tasks), ...Object.keys(store.index.archive)]);
-    return [...known].filter(id => {
+    try { artifacts = taskArtifactFolders(store).filter(id => known.has(id)); }
+    catch { /* Unsafe or temporarily inaccessible artifact root. */ }
+    const ids = [...known].filter(id => {
       const task = readTask(store, id);
       return task.git && (branches.has(task.git.branch) || Boolean(task.git.worktree && exists(task.git.worktree)) || exists(store.pendingPath(id) + ".saved"));
     });
+    return { store, ids };
   });
+  cleanRuntimeSnapshots(location.directory);
+  cleanSubmissionIndexes(store);
   const cleaned: string[] = [];
   for (const id of ids) {
     try {
@@ -87,6 +97,7 @@ export function maintainBoard(location: BoardLocation): string[] {
       }
     }
   }
+  for (const id of artifacts) reconcileTaskArtifacts(location, id);
   let projectFault = false;
   for (const path of [join(location.root, ".taskboard-worktrees"), join(location.directory, "worktrees")]) {
     if (!exists(path)) continue;

@@ -39,7 +39,9 @@ export async function openBoardMcp(
 ) {
   const token = randomBytes(32).toString("hex");
   const tokenVariable = name.toUpperCase() + "_MCP_TOKEN";
-  const activeCalls = new Map<string | number, AbortController>();
+  const activeCalls = new Map<string | number, { lifetime: AbortController; settled: Promise<void> }>();
+  let listed: Set<string> | undefined;
+  let closing: Promise<void> | undefined;
   const server = createServer((request, response) => {
     const end = (status: number) => { response.writeHead(status).end(); };
     if (request.headers.origin !== undefined || request.headers.authorization !== "Bearer " + token) return end(403);
@@ -59,7 +61,7 @@ export async function openBoardMcp(
       const message = JSON.parse(body);
       if (message?.jsonrpc !== "2.0" || typeof message.method !== "string") return end(400);
       if (message.id === undefined) {
-        if (message.method === "notifications/cancelled") activeCalls.get(message.params?.requestId)?.abort();
+        if (message.method === "notifications/cancelled") activeCalls.get(message.params?.requestId)?.lifetime.abort();
         return end(202);
       }
       let result: object | undefined;
@@ -68,12 +70,14 @@ export async function openBoardMcp(
         result = { protocolVersion: ["2025-03-26", "2025-06-18", "2025-11-25"].includes(version) ? version : "2025-11-25",
           capabilities: { tools: {} }, serverInfo: { name, version: "0.1.0" } };
       } else if (message.method === "tools/list") {
+        listed = new Set(tools.map(tool => tool.name));
         result = { tools };
       } else if (message.method === "tools/call" && tools.some(tool => tool.name === message.params?.name)) {
-        if (response.destroyed) return;
+        if (response.destroyed || closing) return;
         if ((typeof message.id !== "string" && typeof message.id !== "number") || activeCalls.has(message.id)) return end(400);
         const lifetime = new AbortController();
-        activeCalls.set(message.id, lifetime);
+        const { promise: settled, resolve: settle } = Promise.withResolvers<void>();
+        activeCalls.set(message.id, { lifetime, settled });
         const closed = () => lifetime.abort();
         response.once("close", closed);
         try {
@@ -85,6 +89,7 @@ export async function openBoardMcp(
         } finally {
           activeCalls.delete(message.id);
           response.removeListener("close", closed);
+          settle();
         }
       } else if (message.method === "ping") {
         result = {};
@@ -105,12 +110,21 @@ export async function openBoardMcp(
   const { port } = server.address() as AddressInfo;
   // AI Taskboard authorizes these tools within the scope of the current chat.
   const policies = tools.map(tool => `${tool.name}={approval_mode="approve"}`).join(",");
+  const url = `http://127.0.0.1:${port}/mcp`;
   return {
-    config: `mcp_servers.${name}={url="http://127.0.0.1:${port}/mcp",bearer_token_env_var="${tokenVariable}",required=true,tool_timeout_sec=${toolTimeoutSeconds},tools={${policies}}}`,
+    config: `mcp_servers.${name}={url="${url}",bearer_token_env_var="${tokenVariable}",required=true,tool_timeout_sec=${toolTimeoutSeconds},tools={${policies}}}`,
+    url,
+    listedTools: () => listed,
     env: { [tokenVariable]: token },
-    close: () => new Promise<void>(resolve => {
-      server.close(() => resolve());
+    close() {
+      if (closing) return closing;
+      const calls = [...activeCalls.values()];
+      const disconnected = new Promise<void>(resolve => server.close(() => resolve()));
+      // A disconnected client cannot tell us whether an accepted mutation committed.
+      closing = Promise.all([disconnected, ...calls.map(call => call.settled)]).then(() => {});
       server.closeAllConnections();
-    }),
+      for (const { lifetime } of calls) lifetime.abort();
+      return closing;
+    },
   };
 }

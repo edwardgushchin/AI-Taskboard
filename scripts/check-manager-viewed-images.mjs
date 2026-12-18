@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { electronCheck } from "./electron-check.mjs";
 
 const restart = process.argv.includes("--restart");
-const { scratch, artifacts } = electronCheck(import.meta.url, "manager-viewed-images", 100_000, [[], ["--restart"]]);
+const { scratch, artifacts } = await electronCheck(import.meta.url, "manager-viewed-images", 100_000, [[], ["--restart"]]);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, dialog, nativeImage } = require("electron");
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -199,8 +199,7 @@ async function check() {
   window = BrowserWindow.getAllWindows()[0];
   window.setContentSize(1280, 900);
   window.webContents.setBackgroundThrottling(false);
-  window.show();
-  window.focus();
+  window.webContents.focus();
   const preferences = window.webContents.getLastWebPreferences();
   assert.equal(preferences.sandbox, true);
   assert.equal(preferences.contextIsolation, true);

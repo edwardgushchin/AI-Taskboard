@@ -7,6 +7,7 @@ let frame = {};
 let projectGeneration = 0;
 let archiveView = false;
 let sheetKind = "";
+let disposeStatistics;
 let taskInSheet;
 let taskSheetRequest = 0;
 let focusBeforeSheet;
@@ -108,9 +109,11 @@ function renderAppUpdate() {
   const release = byId("update-release");
   release.href = candidate.url;
   release.textContent = t("ui.open_release_b1c993b5");
-  const later = byId("update-later");
-  later.disabled = discarding;
-  later.textContent = t(ready || discarding || cleanupFailed ? "updates.later" : "updates.close");
+  byId("update-later").textContent = t("updates.close");
+  const cancel = byId("update-cancel");
+  cancel.hidden = !(downloading || ready || phase === "error" || discarding || cleanupFailed);
+  cancel.disabled = discarding;
+  cancel.textContent = t(downloading ? "ui.cancel_4c6dcc32" : "updates.later");
   const action = byId("update-action");
   action.hidden = !supported || downloading || discarding || cleanupFailed || phase === "installing";
   action.disabled = installing;
@@ -126,32 +129,57 @@ function openUpdateDialog() {
 
 const localizedBindings = new Set();
 const nodeBindings = new WeakMap();
+const collectedBindings = new FinalizationRegistry(ref => localizedBindings.delete(ref));
+function forgetLocalizedBinding(binding) {
+  localizedBindings.delete(binding.ref);
+  collectedBindings.unregister(binding.ref);
+}
 function bindLocalized(node, property, render, attribute = false) {
-  const bindings = nodeBindings.get(node) ?? new Map();
-  nodeBindings.set(node, bindings);
+  let bindings = nodeBindings.get(node);
+  if (!bindings) nodeBindings.set(node, bindings = new Map());
   const key = (attribute ? "@" : "") + property;
-  const previous = bindings.get(key);
-  if (previous) localizedBindings.delete(previous);
   const value = String(render());
   let target = node;
   if (property === "textContent" && !attribute) {
     node.textContent = value;
     target = node.firstChild ?? node.appendChild(document.createTextNode(""));
   } else if (attribute) node.setAttribute(property, value); else node[property] = value;
-  const binding = { node, target, property, render, attribute, value };
-  bindings.set(key, binding);
-  localizedBindings.add(binding);
+  let binding = bindings.get(key);
+  if (!binding) {
+    binding = { key, node, property, attribute };
+    binding.ref = new WeakRef(binding);
+    bindings.set(key, binding);
+    localizedBindings.add(binding.ref);
+    collectedBindings.register(binding, binding.ref, binding.ref);
+  }
+  binding.target = target;
+  binding.render = render;
+  binding.value = value;
   return value;
 }
 function refreshLocalizedBindings() {
-  for (const binding of localizedBindings) {
+  for (const ref of localizedBindings) {
+    const binding = ref.deref();
+    if (!binding) continue;
     const { node, target, property, render, attribute } = binding;
-    if (!node.isConnected || !target.isConnected) { localizedBindings.delete(binding); continue; }
+    if (!node.isConnected || !target.isConnected) continue;
     const current = target !== node ? target.textContent : attribute ? node.getAttribute(property) : node[property];
-    if (current !== binding.value) { localizedBindings.delete(binding); continue; }
+    if (current !== binding.value) {
+      forgetLocalizedBinding(binding);
+      nodeBindings.get(node).delete(binding.key);
+      continue;
+    }
     const value = String(render());
     if (target !== node) target.textContent = value; else if (attribute) node.setAttribute(property, value); else node[property] = value;
     binding.value = value;
+  }
+}
+function releaseLocalizedTree(root) {
+  for (const node of [root, ...root.querySelectorAll("*")]) {
+    const bindings = nodeBindings.get(node);
+    if (!bindings) continue;
+    for (const binding of bindings.values()) forgetLocalizedBinding(binding);
+    nodeBindings.delete(node);
   }
 }
 const lanes = [
@@ -209,23 +237,31 @@ function notice(message, context) {
 
 function syncBoardNotice(projectChanged) {
   const { project, error, tabs } = frame;
+  const migration = frame.board?.worklogMigrationIssue;
   if (Array.isArray(tabs)) {
     for (const path of dismissedBoardErrors.keys()) {
       if (path !== project && !tabs.some(tab => tab.path === path)) dismissedBoardErrors.delete(path);
     }
   }
-  if (!error) {
+  if (!error && !migration) {
     dismissedBoardErrors.delete(project);
     if (projectChanged || displayedBoardError) windowNotice();
     return;
   }
-  const key = JSON.stringify([project, error.operation, error.code, error.message, frame.localization?.locale]);
+  const key = JSON.stringify([project, error ?? migration, frame.localization?.locale]);
   if (key === displayedBoardError) return;
   if (key === dismissedBoardErrors.get(project)) {
     if (projectChanged || displayedBoardError) windowNotice();
     return;
   }
   dismissedBoardErrors.delete(project);
+  if (!error) {
+    const detail = t("worklog.migration_" + migration.reason, migration);
+    const message = migration.reason === "failed" && migration.code ? detail + " (" + migration.code + ")" : detail;
+    windowNotice(t("worklog.migration_incomplete", { source: migration.source, message }),
+      ["Worklog", projectName()].filter(Boolean).join(" · "), key);
+    return;
+  }
   const operations = {
     refresh: t("ui.board_refresh_4c949d36"),
     open: t("ui.opening_project_bc49a4b5"),
@@ -243,7 +279,30 @@ function projectName() {
   return frame.tabs?.find(tab => tab.path === frame.project)?.name ?? frame.project?.split(/[\\/]/).at(-1);
 }
 
+const gitErrorKeys = {
+  STALE_REPOSITORY: "ui.the_branch_changed_retry_with_its_current_revisi_f09480d6",
+  GIT_WORKTREE_REQUIRED: "ui.open_a_repository_with_a_main_worktree_31b281c4",
+  WORKING_DIRECTORY_UNAVAILABLE: "ui.the_selected_working_directory_is_unavailable_or_43dc81fb",
+  GIT_COMMIT_REQUIRED: "ui.select_a_branch_with_a_commit_first_6f14dd57",
+  GITHUB_UNAVAILABLE: "ui.install_github_cli_gh_and_sign_in_with_gh_auth_l_a1832f3d",
+  GITHUB_CLI_MISSING: "ui.install_github_cli_gh_on_the_host_and_make_it_av_af2f59c3",
+  GITHUB_AUTH_REQUIRED: "ui.github_cli_has_no_usable_login_in_the_host_profi_6912b192",
+  GITHUB_AUTH_STORAGE: "ui.github_cli_cannot_access_the_saved_credential_in_3651b110",
+  GITHUB_AUTH_OVERRIDE: "ui.github_rejected_the_credential_supplied_by_gh_to_45e56c03",
+  GITHUB_AUTH_REJECTED: "ui.github_rejected_the_host_credential_check_whethe_bb325ce4",
+  GITHUB_AUTH_SCOPE: "ui.check_the_credential_permissions_and_your_github_6cf04c8e",
+  GITHUB_RESOURCE_ACCESS: "ui.check_that_the_resource_exists_and_the_current_g_453062ba",
+  GITHUB_RATE_LIMIT: "ui.github_s_api_rate_limit_was_reached_retry_after__38f6e72a",
+  GITHUB_REMOTE_REQUIRED: "ui.use_a_milestone_from_the_github_repository_confi_3adf5b21",
+  GITHUB_MILESTONES_FAILED: "ui.could_not_load_github_milestones_check_your_conn_1a4e6e9b",
+  GITHUB_PUBLISH_FAILED: "ui.github_publication_failed_check_your_connection__39a77538",
+  GITHUB_PUSH_FAILED: "ui.the_repository_and_origin_were_created_but_the_p_c2c2798f",
+};
+
 function boardError(error) {
+  if (error.code === "EXPERT_PLAN_STALE") {
+    return t("ui.expert_reassessment_waiting");
+  }
   if (error.code === "DRAFT_DISCUSSION_REQUIRED") {
     return t("draft_discussion.confirmation_required");
   }
@@ -264,27 +323,12 @@ function boardError(error) {
   if (error.code === "ARTIFACT_UNAVAILABLE") {
     return t("ui.this_review_file_is_no_longer_available_cce7f583");
   }
-  const gitMessages = {
-    STALE_REPOSITORY: t("ui.the_branch_changed_retry_with_its_current_revisi_f09480d6"),
-    GIT_WORKTREE_REQUIRED: t("ui.open_a_repository_with_a_main_worktree_31b281c4"),
-    WORKING_DIRECTORY_UNAVAILABLE: t("ui.the_selected_working_directory_is_unavailable_or_43dc81fb"),
-    GIT_COMMIT_REQUIRED: t("ui.select_a_branch_with_a_commit_first_6f14dd57"),
-    REMOTE_EXISTS: localization.errorText(error.message),
-    GITHUB_UNAVAILABLE: t("ui.install_github_cli_gh_and_sign_in_with_gh_auth_l_a1832f3d"),
-    GITHUB_CLI_MISSING: t("ui.install_github_cli_gh_on_the_host_and_make_it_av_af2f59c3"),
-    GITHUB_AUTH_REQUIRED: t("ui.github_cli_has_no_usable_login_in_the_host_profi_6912b192"),
-    GITHUB_AUTH_STORAGE: t("ui.github_cli_cannot_access_the_saved_credential_in_3651b110"),
-    GITHUB_AUTH_OVERRIDE: t("ui.github_rejected_the_credential_supplied_by_gh_to_45e56c03"),
-    GITHUB_AUTH_REJECTED: t("ui.github_rejected_the_host_credential_check_whethe_bb325ce4"),
-    GITHUB_AUTH_SCOPE: t("ui.check_the_credential_permissions_and_your_github_6cf04c8e"),
-    GITHUB_RESOURCE_ACCESS: t("ui.check_that_the_resource_exists_and_the_current_g_453062ba"),
-    GITHUB_RATE_LIMIT: t("ui.github_s_api_rate_limit_was_reached_retry_after__38f6e72a"),
-    GITHUB_REMOTE_REQUIRED: t("ui.use_a_milestone_from_the_github_repository_confi_3adf5b21"),
-    GITHUB_MILESTONES_FAILED: t("ui.could_not_load_github_milestones_check_your_conn_1a4e6e9b"),
-    GITHUB_PUBLISH_FAILED: t("ui.github_publication_failed_check_your_connection__39a77538"),
-    GITHUB_PUSH_FAILED: t("ui.the_repository_and_origin_were_created_but_the_p_c2c2798f"),
-  };
-  if (gitMessages[error.code]) return [gitMessages[error.code], error.details?.output].filter(Boolean).join("\n");
+  if (error.code === "REMOTE_EXISTS" && error.message) {
+    return [localization.errorText(error.message), error.details?.output].filter(Boolean).join("\n");
+  }
+  if (Object.hasOwn(gitErrorKeys, error.code)) {
+    return [t(gitErrorKeys[error.code]), error.details?.output].filter(Boolean).join("\n");
+  }
   if (error.code === "DEPENDENCIES_INCOMPLETE") {
     return t("ui.complete_the_dependencies_first_4d0beead") + " " +
       (error.details?.dependencies ?? []).join(", ");
@@ -365,20 +409,60 @@ async function checkUpdates() {
 }
 
 async function projectStatistics() {
-  if (!frame.board) return;
-  openSheet("statistics", () => t("ui.project_statistics_e6a29f59"));
+  const hasProject = Boolean(frame.board);
+  let scope = hasProject ? "project" : "application";
+  const title = () => t(scope === "project" ? "ui.project_statistics_e6a29f59" : "ui.statistics_all_projects");
+  openSheet("statistics", title);
   const generation = projectGeneration;
   const content = element("section", undefined, "sheet-section");
   content.id = "project-statistics";
   const status = element("p");
   status.setAttribute("role", "status");
   const retry = button(() => t("ui.retry_553b2066"), run);
+  retry.hidden = true;
+  const project = button(() => t("ui.statistics_current_project"), () => selectScope("project"));
+  project.id = "statistics-project";
+  project.disabled = !hasProject;
+  const application = button(() => t("ui.statistics_all_projects_scope"), () => selectScope("application"));
+  application.id = "statistics-application";
+  const scopeButtons = element("div", undefined, "statistics-scope");
+  scopeButtons.setAttribute("role", "group");
+  bindLocalized(scopeButtons, "aria-label", () => t("ui.statistics_68cdd4da"), true);
+  scopeButtons.append(project, application);
+  const name = element("p", hasProject ? projectName() : "");
+  const help = element("p", () => t(scope === "project" ? "ui.all_available_project_records_including_closed_a_cae4b7bc"
+    : "ui.statistics_all_projects_help"), "muted");
   let timer;
   let loading = false;
+  let request = 0;
   const current = () => generation === projectGeneration && sheet.open && content.isConnected;
-  const stop = () => { clearTimeout(timer); sheet.removeEventListener("close", stop); };
-  sheet.addEventListener("close", stop);
-  body.append(element("p", projectName()), element("p", () => t("ui.all_available_project_records_including_closed_a_cae4b7bc"), "muted"), status, content, retry);
+  disposeStatistics = () => {
+    clearTimeout(timer);
+    releaseLocalizedTree(byId("sheet-title"));
+    releaseLocalizedTree(body);
+    body.replaceChildren();
+    disposeStatistics = undefined;
+  };
+  body.append(scopeButtons, name, help, status, content, retry);
+  function clearContent() {
+    releaseLocalizedTree(content);
+    content.replaceChildren();
+  }
+
+  function selectScope(next) {
+    if (!current() || scope === next && request) return;
+    scope = next;
+    project.setAttribute("aria-pressed", String(scope === "project"));
+    application.setAttribute("aria-pressed", String(scope === "application"));
+    name.hidden = scope !== "project";
+    bindLocalized(byId("sheet-title"), "textContent", title);
+    bindLocalized(help, "textContent", () => t(scope === "project"
+      ? "ui.all_available_project_records_including_closed_a_cae4b7bc" : "ui.statistics_all_projects_help"));
+    clearContent();
+    loading = false;
+    retry.hidden = true;
+    return run();
+  }
   const fields = [
     ["totalTokens", "ui.total_3398e3ff"], ["inputTokens", "ui.input_5a192b55"],
     ["outputTokens", "ui.output_44d9862a"], ["cachedInputTokens", "ui.cache_read_69f0ff95"],
@@ -397,28 +481,66 @@ async function projectStatistics() {
   async function run() {
     if (!current() || loading) return;
     clearTimeout(timer);
+    const sequence = ++request;
+    const overview = scope === "application";
+    const isLatest = () => current() && sequence === request;
     loading = true;
     retry.disabled = true;
     bindLocalized(status, "textContent", () => t("ui.loading_2ad65fd8"));
     try {
-      const result = await api.command("project-usage");
-      if (!current()) return;
+      const result = await api.command(overview ? "application-usage" : "project-usage");
+      if (!isLatest()) return;
       if (!result.ok) throw result.error;
       const data = result.data;
-      content.replaceChildren();
-      bindLocalized(status, "textContent", () => data.total === null ? t("ui.no_token_data_acff9652")
-        : data.incomplete ? t("ui.partial_accounting_3e4cdf56") : t("ui.recorded_usage_02e49032"));
+      clearContent();
+      bindLocalized(status, "textContent", () => {
+        if (data.total === null) {
+          const empty = t("ui.no_token_data_acff9652");
+          return overview && data.incomplete ? empty + " · " + t("ui.partial_accounting_3e4cdf56") : empty;
+        }
+        return t(data.incomplete ? "ui.partial_accounting_3e4cdf56" : "ui.recorded_usage_02e49032");
+      });
       content.append(element("h3", () => t("ui.known_total_ba291063")), element("p", () => data.total === null
         ? t("ui.no_data_24fdb418") : data.total.toLocaleString(localization.locale)));
-      content.append(element("p", () => t("ui.tasks_without_reports_1310f4b1") + data.missingTasks + " / " + data.tasks));
-      content.append(element("p", () => t("ui.manager_reports_ee9f6438") + data.managerReports));
-      content.append(element("p", () => t("ui.usage_before_telemetry_or_outside_the_board_is_u_2cc6c15c"), "muted"));
-      for (const [title, models] of [[t("ui.by_model_e992eced"), data.byModel],
-        ...Object.entries(data.byRole).map(([role, models]) => [{ manager: t("ui.manager_92a95b5c"),
-          executor: t("ui.executors_66276668"), reviewer: t("ui.reviewers_fd4fe839"),
-          discussion: t("ui.task_discussions_6e9601cc"), unattributed: t("ui.unattributed_role_4cbf5f24") }[role], models])]) {
+      if (data.conflict) content.append(element("p", () => t("ui.token_usage_conflict"), "muted"));
+      if (overview) {
         const group = element("section", undefined, "sheet-section");
-        group.append(element("h3", title));
+        group.id = "statistics-by-project";
+        group.append(element("h3", () => t("ui.statistics_by_project")));
+        const list = element("dl", undefined, "statistics-counts");
+        for (const entry of data.projects) {
+          const label = element("dt", entry.detail ? entry.name + " · " + entry.detail : entry.name);
+          label.title = entry.path;
+          if (entry.unavailable || entry.incomplete) {
+            const key = entry.unavailable ? "ui.statistics_project_unavailable" : "ui.partial_accounting_3e4cdf56";
+            label.append(element("div", () => t(key), "muted"));
+            if (entry.unavailable && !entry.open) {
+              label.append(element("div", () => t("ui.statistics_reopens_to_refresh"), "muted"));
+            }
+          }
+          list.append(label, element("dd", () => entry.total === null
+            ? t("ui.no_data_24fdb418") : entry.total.toLocaleString(localization.locale)));
+        }
+        if (data.projects.length) group.append(list);
+        else group.append(element("p", () => t("ui.no_data_24fdb418")));
+        content.append(group);
+      } else {
+        content.append(element("p", () => t("ui.tasks_without_reports_1310f4b1") + data.missingTasks + " / " + data.tasks));
+        content.append(element("p", () => t("ui.manager_reports_ee9f6438") + data.managerReports));
+        content.append(element("p", () => t("ui.usage_before_telemetry_or_outside_the_board_is_u_2cc6c15c"), "muted"));
+      }
+      const roles = {
+        manager: "ui.manager_92a95b5c",
+        executor: "ui.executors_66276668",
+        reviewer: "ui.reviewers_fd4fe839",
+        discussion: "ui.task_discussions_6e9601cc",
+        unattributed: "ui.unattributed_role_4cbf5f24",
+      };
+      const groups = [["ui.by_model_e992eced", data.byModel],
+        ...Object.entries(roles).map(([role, label]) => [label, data.byRole[role] ?? []])];
+      for (const [label, models] of groups) {
+        const group = element("section", undefined, "sheet-section");
+        group.append(element("h3", () => t(label)));
         if (!models.length) group.append(element("p", () => t("ui.no_data_24fdb418")));
         for (const model of models) {
           group.append(element("h4", () => model.model ?? t("ui.unknown_model_a335af5d")));
@@ -426,21 +548,21 @@ async function projectStatistics() {
         }
         content.append(group);
       }
-      retry.hidden = true;
+      retry.hidden = !overview || !data.projects.some(entry => entry.unavailable && entry.open);
     } catch (error) {
-      if (!current()) return;
-      content.replaceChildren();
+      if (!isLatest()) return;
+      clearContent();
       bindLocalized(status, "textContent", () => t("ui.could_not_load_statistics_f6605b49") + boardError(error));
       retry.hidden = false;
     } finally {
-      loading = false;
-      if (current()) {
+      if (isLatest()) {
+        loading = false;
         retry.disabled = false;
         timer = setTimeout(run, 5000);
-      } else stop();
+      }
     }
   }
-  await run();
+  await selectScope(scope);
 }
 
 function positionSettingsMenu() {
@@ -489,11 +611,15 @@ function openSettingsMenu(last = false) {
     trigger.focus();
     return projectStatistics();
   });
-  statistics.disabled = !frame.board;
   const backups = button(() => t("backup.title"), () => {
     menu.hidePopover();
     trigger.focus();
     return backupSettings();
+  });
+  const server = button(() => t("server.open"), () => {
+    menu.hidePopover();
+    trigger.focus();
+    return api.openServerBoards();
   });
   const update = button(() => t("updates.download"), () => {
     menu.hidePopover();
@@ -508,6 +634,7 @@ function openSettingsMenu(last = false) {
   for (const [id, item] of [
     ["app", app],
     ["board", board],
+    ["server", server],
     ["backups", backups],
     ["statistics", statistics],
     ["update", update],
@@ -768,6 +895,10 @@ async function command(action, id, input) {
   const generation = projectGeneration;
   const project = frame.project;
   const result = await api.command(action, id, input);
+  if (action === "auto-queue-pause" && result.ok &&
+      (frame.project === project || frame.tabs?.some(tab => tab.path === project))) {
+    rememberQueuePause(project, result.data);
+  }
   if (action === "expert-save" && result.ok) taskExpertCatalog.delete(project);
   if (generation !== projectGeneration) return undefined;
   if (!result.ok) {
@@ -798,19 +929,25 @@ async function command(action, id, input) {
 
 function replaceTaskSide(...children) {
   const side = byId("task-side");
-  side.firstElementChild?.disposeWork?.();
+  const previous = side.firstElementChild;
+  previous?.disposeWork?.();
   side.replaceChildren(...children);
+  if (previous && !previous.isConnected) releaseLocalizedTree(previous);
 }
 
 function openSheet(kind, title) {
+  disposeStatistics?.();
   if (kind !== "task") taskSheetRequest++;
   chatPreviews.disconnect();
+  if (sheetKind === "task") releaseLocalizedTree(body);
   sheetKind = kind;
   sheet.classList.toggle("task-sheet", kind === "task");
   replaceTaskSide();
   byId("task-side").hidden = true;
   if (typeof title === "function") bindLocalized(byId("sheet-title"), "textContent", title);
   else byId("sheet-title").textContent = title;
+  byId("task-details-loading")?.remove();
+  byId("task-details-load-error")?.remove();
   byId("task-retry-load")?.remove();
   body.replaceChildren();
   byId("sheet-notice").hidden = true;
@@ -1014,9 +1151,51 @@ function tagBadges(names) {
   return Array.from(tags.values(), tag => tagBadge(tag.name, tag.color));
 }
 
+function boardPausedByLimit() {
+  return Boolean(frame.quotaWait || frame.commonBudget?.reason === "exhausted" ||
+    frame.dailyBudget?.reason === "exhausted" || quotaPlanPauseLabel());
+}
+
+function quotaPlanPauseLabel() {
+  const kimi = frame.effectiveQuotaProvider === "Kimi";
+  const plan = kimi ? frame.kimiQuotaPlan : frame.quotaPlan;
+  const reason = plan?.reason;
+  return reason && reason !== "unsupported" ? t(kimi ? "limits.pacing.kimi." + reason : "limits.pacing." + reason) : "";
+}
+
+function showQueueHourglass(target, queueLabel) {
+  // Request text presentation of U+231B.
+  const hourglass = element("span", "\u231B\uFE0E", "task-queue-indicator");
+  hourglass.setAttribute("role", "img");
+  bindLocalized(hourglass, "title", queueLabel);
+  bindLocalized(hourglass, "aria-label", queueLabel, true);
+  target.replaceChildren(hourglass);
+  target.hidden = false;
+}
+
 function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
+  const boardTask = frame.board?.tasks.find(card => card.id === task.id) ?? task;
+  if (boardTask.status === "review" && boardTask.expertPlanPending) {
+    const status = t(boardTask.expertPlanMissing ? "ui.expert_reassessment_blocked" : "ui.expert_reassessment_waiting");
+    if (target.firstElementChild || target.textContent !== status) target.textContent = status;
+    target.hidden = false;
+    return;
+  }
   const review = frame.reviewingTasks?.[task.id];
-  const routingRetry = frame.routingRetries?.[task.id];
+  if (review === "accepting") {
+    const label = () => t("ui.accepting_task_39473c27");
+    if (compactQueue) showQueueHourglass(target, label);
+    else {
+      target.textContent = label();
+      target.hidden = false;
+    }
+    return;
+  }
+  const stagePause = boardTask?.reviewStagePause;
+  const routingRetry = frame.routingRetries?.[task.id] ?? (stagePause && {
+    reason: t("ui.review_waiting_for_stages", { stages: stagePause.missingStages.map(stage => stage.title).join(", ") }),
+    exhausted: true,
+  });
   const label = review === "reviewer" ? t("ui.reviewer_is_reviewing_d6afb5da") :
     review === "manager" ? t("ui.project_manager_is_reviewing_730137f9") :
     frame.runningTasks?.includes(task.id) ? t("ui.agent_is_working_28ccd334") : "";
@@ -1029,42 +1208,68 @@ function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
     spinner.title = label;
     if (!spinner.parentNode) target.replaceChildren(spinner);
   } else {
-    const boardTask = frame.board?.tasks.find(card => card.id === task.id);
     const repair = boardTask?.acceptanceRepair;
     const hybridReview = task.status === "review" && (task.reviewModeOverride?.mode ?? frame.board?.settings.reviewMode) === "reviewer-human";
     const waitsForReview = frame.waitingReviewTasks?.includes(task.id);
     const waitsForExecutor = frame.waitingTasks?.includes(task.id);
+    const budgetPaused = frame.budgetPausedTasks?.includes(task.id);
+    const queuePause = frame.queuePauses?.[task.id];
+    const pauseLabel = t(budgetPaused ? "ui.waiting_to_resume" : queuePause?.label ?? "task_chat.waiting_for_limit") +
+      (queuePause?.resetsAt ? " · " + shortDate(queuePause.resetsAt) : "");
     const reviewerSlotLabel = "ui.waiting_for_a_reviewer_slot_8918dd95";
     let status = "";
-    if (frame.quotaTasks?.includes(task.id)) {
-      status = quotaLabel();
-    } else if (repair && !(hybridReview && repair.phase === "checking" && !task.reviewApproved)) {
-      status = acceptanceRepairStatus(task.id, repair);
+    if (repair && !stagePause && !(hybridReview && repair.phase === "checking" && !task.reviewApproved)) {
+      status = acceptanceRepairStatus(repair);
     } else if (boardTask?.acceptanceWaitUnchanged === true) {
       status = t("ui.acceptance_wait_local_changes");
-    } else if (routingRetry) {
+    } else if (routingRetry?.stoppedExecutor || (routingRetry?.waitingForChat && !queuePause)) {
+      status = routingRetry.reason;
+    } else if ((budgetPaused || queuePause) && (compactQueue || !routingRetry?.exhausted)) {
+      status = pauseLabel;
+      if (compactQueue) {
+        const pause = icon("debug-pause");
+        pause.classList.add("task-budget-pause");
+        pause.removeAttribute("aria-hidden");
+        pause.setAttribute("role", "img");
+        pause.setAttribute("aria-label", status);
+        pause.title = status;
+        target.replaceChildren(pause);
+        target.hidden = false;
+        return;
+      }
+    } else if (routingRetry && (!waitsForReview || routingRetry.exhausted)) {
       if (routingRetry.exhausted && !compactQueue) {
-        if (target.firstElementChild?.textContent !== routingRetry.reason || !target.querySelector("button")) {
-          const retry = button(() => t("ui.retry_review"), () => api.retryReview(task.id));
-          target.replaceChildren(element("span", routingRetry.reason), retry);
+        const previous = target.querySelector("button");
+        const label = budgetPaused || queuePause ? pauseLabel : routingRetry.reason;
+        if (target.firstElementChild?.textContent !== label || !previous ||
+            previous.dataset.recovery !== routingRetry.executorRecovery) {
+          const retry = routingRetry.executorRecovery
+            ? button(() => t("ui.retry_executor_recovery"), async () => {
+              const generation = projectGeneration;
+              retry.disabled = true;
+              try {
+                const result = await api.launchTask(task.id, { retryRecovery: routingRetry.executorRecovery });
+                if (generation === projectGeneration && !result.ok) notice(boardError(result.error));
+              } finally {
+                retry.disabled = false;
+              }
+            })
+            : button(() => t("ui.retry_review"), () => api.retryReview(task.id));
+          if (routingRetry.executorRecovery) retry.dataset.recovery = routingRetry.executorRecovery;
+          target.replaceChildren(element("span", label), retry);
         }
         target.hidden = false;
         return;
       }
-      status = routingRetry.exhausted ? routingRetry.reason : t("ui.waiting_for_codex_retry");
+      status = routingRetry.exhausted || routingRetry.executorRecovery
+        ? routingRetry.reason : t("ui.waiting_for_codex_retry");
     } else if (waitsForReview || waitsForExecutor) {
       if (!waitsForReview && (task.mergeRepair || boardTask?.mergeRepair)) {
         status = t(reviewerSlotLabel);
       } else {
         const queueLabel = () => t(waitsForReview ? reviewerSlotLabel : "ui.waiting_for_an_available_executor_cc0934a8");
         if (compactQueue) {
-          // Request text presentation of U+231B.
-          const hourglass = element("span", "\u231B\uFE0E", "task-queue-indicator");
-          hourglass.setAttribute("role", "img");
-          bindLocalized(hourglass, "title", queueLabel);
-          bindLocalized(hourglass, "aria-label", queueLabel, true);
-          target.replaceChildren(hourglass);
-          target.hidden = false;
+          showQueueHourglass(target, queueLabel);
           return;
         }
         status = queueLabel();
@@ -1130,31 +1335,37 @@ function blockerBanner({ reason, condition }) {
   return banner;
 }
 
-function quotaLabel() {
-  if (!frame.quotaWait && frame.dailyBudget?.reason) {
-    return t("limits.board." + frame.dailyBudget.reason);
-  }
-  return frame.quotaWait?.resetsAt
-    ? t("ui.waiting_for_provider_quota_until", { time: new Date(frame.quotaWait.resetsAt).toLocaleString(frame.localization?.locale) })
-    : t("ui.waiting_for_provider_quota");
+function launchWaitsForLimit(task) {
+  return Boolean(frame.quotaWait || frame.dailyBudget?.reason ||
+    (frame.commonBudget?.reason && task.status !== "ready" && task.status !== "in_progress"));
+}
+
+function cardCover(task) {
+  const showCover = archiveView || frame.board.settings?.showCardPreviews !== false;
+  return showCover ? selectedCover(task, (task.attachments ?? []).filter(isImageAttachment)) : undefined;
+}
+
+function cardSignature(task, cover) {
+  // Only visible card data belongs in this key: chat/log/revision updates must not rebuild it.
+  const waitsForExecutor = frame.waitingTasks?.includes(task.id) ?? false;
+  const waitsForReview = frame.waitingReviewTasks?.includes(task.id) ?? false;
+  return JSON.stringify([frame.localization?.locale, task.title, task.description,
+    task.tags?.map(name => boardTags.get(tagKey(name)) ?? { name }), cover?.file,
+    frame.runningTasks?.includes(task.id) ?? false, waitsForExecutor,
+    frame.reviewingTasks?.[task.id], waitsForReview, frame.queuePauses?.[task.id], frame.routingRetries?.[task.id],
+    frame.budgetPausedTasks?.includes(task.id), task.status, task.mergeRepair, task.acceptanceRepair,
+    task.acceptanceWaitUnchanged, task.expertPlanPending, task.expertPlanMissing, task.reviewStagePause, Boolean(task.codexThreadId),
+    task.reviewModeOverride?.mode ?? frame.board?.settings.reviewMode, task.reviewApproved,
+    task.unfinishedDependencies, task.blocked, task.subtasks?.map(entry => entry.done),
+    task.attachments?.length, task.priority, task.dueDate, task.milestone, task.schedule, task.questionAudience,
+    manualColumns().find(c => c.id === task.status)]);
 }
 
 function card(task) {
   const audience = task.questionAudience;
   const questionDescription = audience === "owner" ? "task_question.open_dialogue" : "task_question.waiting_for_manager";
-  const showCover = archiveView || frame.board.settings?.showCardPreviews !== false;
-  const cover = showCover ? selectedCover(task, (task.attachments ?? []).filter(isImageAttachment)) : undefined;
-  // Only visible card data belongs in this key: chat/log/revision updates must not rebuild it.
-  const signature = JSON.stringify([frame.localization?.locale, task.title, task.description,
-    task.tags?.map(name => boardTags.get(tagKey(name)) ?? { name }), cover?.file,
-    frame.runningTasks?.includes(task.id) ?? false, frame.waitingTasks?.includes(task.id) ?? false,
-    frame.reviewingTasks?.[task.id], frame.waitingReviewTasks?.includes(task.id), frame.routingRetries?.[task.id],
-    frame.quotaTasks?.includes(task.id) ? quotaLabel() : null, task.status, task.mergeRepair, task.acceptanceRepair,
-    task.acceptanceWaitUnchanged, Boolean(task.codexThreadId),
-    task.reviewModeOverride?.mode ?? frame.board?.settings.reviewMode, task.reviewApproved,
-    task.unfinishedDependencies, task.blocked, task.subtasks?.map(entry => entry.done),
-    task.attachments?.length, task.priority, task.dueDate, task.milestone, task.schedule, audience,
-    manualColumns().find(c => c.id === task.status)]);
+  const cover = cardCover(task);
+  const signature = cardSignature(task, cover);
   const previous = boardCards.get(task.id);
   if (previous?.signature === signature) return previous.node;
   const card = previous?.node ?? button("", () => showTask(task.id, card.dataset.awaitingAnswer === "true"));
@@ -1393,10 +1604,14 @@ function codexTaskAction(task) {
   const newThread = task.status === "blocked" && /already has an active writer/i.test(task.blocked?.reason ?? "");
   const missingThread = task.status === "blocked" && task.codexThreadId &&
     task.blocked?.reason === "no rollout found for thread id " + task.codexThreadId;
-  const resumeWithFullAccess = task.status === "blocked" && task.executorFullAccess && !newThread && !missingThread;
   const retryExecutor = task.status === "blocked" && task.blocked?.retryExecutor;
-  if (task.status !== "ready" && task.status !== "in_progress" && !newThread && !missingThread && !resumeWithFullAccess && !retryExecutor) return null;
-  const label = resumeWithFullAccess ? t("ui.continue_with_full_access_18d73ae8")
+  const executorStopped = task.status === "blocked" && task.blocked?.executorStopped;
+  const resumeWithFullAccess = task.status === "blocked" && task.executorFullAccess && !newThread && !missingThread &&
+    !retryExecutor && !executorStopped;
+  if (task.status !== "ready" && task.status !== "in_progress" && !newThread && !missingThread &&
+      !resumeWithFullAccess && !retryExecutor && !executorStopped) return null;
+  const label = executorStopped ? t("ui.continue_06e52fca")
+    : resumeWithFullAccess ? t("ui.continue_with_full_access_18d73ae8")
     : newThread ? t("ui.continue_in_a_new_chat_7364ce62") : retryExecutor ? t("ui.retry_executor_launch") : missingThread || task.status === "in_progress" || task.git
     ? t("ui.continue_06e52fca")
     : t("ui.send_to_work_1c1a04e6");
@@ -1410,12 +1625,12 @@ function codexTaskAction(task) {
         [t("ui.starting_task_1cd51aaa"), task.id, projectName()].join(" · "));
       else if (sheetKind === "task" && taskInSheet?.id === task.id) await showTask(task.id);
     } finally {
-      launch.disabled = Boolean(frame.quotaWait || frame.dailyBudget?.reason || task.unfinishedDependencies?.length);
+      launch.disabled = launchWaitsForLimit(task) || Boolean(task.unfinishedDependencies?.length);
     }
   });
   launch.id = "task-launch";
   launch.hidden = frame.runningTasks?.includes(task.id) ?? false;
-  launch.disabled = Boolean(frame.quotaWait || frame.dailyBudget?.reason || task.unfinishedDependencies?.length);
+  launch.disabled = launchWaitsForLimit(task) || Boolean(task.unfinishedDependencies?.length);
   return launch;
 }
 
@@ -1489,6 +1704,13 @@ function scheduleLaneFit() {
   });
 }
 
+function activeLaneTasks(snapshot, state) {
+  return new Set([
+    ...(snapshot.runningTasks ?? []),
+    ...(state === "review" ? Object.keys(snapshot.reviewingTasks ?? {}) : []),
+  ]);
+}
+
 function laneTools(state, title, tasks, total, count, content) {
   const saved = lanePreferences[state];
   const selected = new Set(Array.isArray(saved?.tags) ? saved.tags.filter(key => boardTags.has(key)) : []);
@@ -1497,9 +1719,10 @@ function laneTools(state, title, tasks, total, count, content) {
   priority.append(localizedOption(t("ui.any_priority_369b9b54"), ""),
     ...priorities.map(value => localizedOption(priorityName(value), value)));
   priority.value = priorities.includes(saved?.priority) ? saved.priority : "";
+  let needsAnswer = saved?.needsAnswer === true;
   let collapsed = saved?.collapsed === true;
   const persist = () => {
-    lanePreferences[state] = { tags: [...selected], priority: priority.value, collapsed };
+    lanePreferences[state] = { tags: [...selected], priority: priority.value, needsAnswer, collapsed };
     try {
       localStorage.setItem(lanePreferenceKey(), JSON.stringify({ ...loadLanePreferences(), [state]: lanePreferences[state] }));
     } catch {
@@ -1515,9 +1738,14 @@ function laneTools(state, title, tasks, total, count, content) {
   const options = element("div", undefined, "lane-filter-options");
   const priorityLabel = element("label", undefined, "lane-priority");
   priorityLabel.append(element("span", () => t("ui.priority_b114c9b5")), priority);
+  const answerFilter = button(() => t("task_question.needs_answer"), () => {
+    needsAnswer = !needsAnswer;
+    persist();
+    updateCards();
+  }, "quiet lane-answer-filter");
   const resetLabel = t("ui.reset_column_filter_b2d9ca59");
-  const reset = button(resetLabel, clearFilters, "quiet");
-  options.append(priorityLabel);
+  const reset = button(resetLabel, clearFilters, "quiet lane-filter-reset");
+  options.append(answerFilter, priorityLabel);
   options.append(...tagChoices([...boardTags].sort(([, a], [, b]) => a.name.localeCompare(b.name)), selected));
   options.append(reset);
   if (state === "cancelled" && !manualBoard()) {
@@ -1550,6 +1778,7 @@ function laneTools(state, title, tasks, total, count, content) {
   });
   function clearFilters() {
     priority.value = "";
+    needsAnswer = false;
     selected.clear();
     for (const checkbox of options.querySelectorAll("input:checked")) checkbox.checked = false;
     persist();
@@ -1591,12 +1820,12 @@ function laneTools(state, title, tasks, total, count, content) {
     content.children[firstNew]?.focus({ preventScroll: true });
   }, "quiet lane-more");
   function updateCards() {
-    matching = tasks.filter(task => (!priority.value || task.priority === priority.value) &&
+    matching = tasks.filter(task => (!needsAnswer || task.questionAudience === "owner") &&
+      (!priority.value || task.priority === priority.value) &&
       (!selected.size || task.tags.some(name => selected.has(tagKey(name)))));
     activeCount = 0;
     if (!manualBoard() && (state === "in_progress" || state === "review")) {
-      const active = new Set([...(frame.runningTasks ?? []),
-        ...(state === "review" ? Object.keys(frame.reviewingTasks ?? {}) : [])]);
+      const active = activeLaneTasks(frame, state);
       matching.sort((a, b) => Number(active.has(b.id)) - Number(active.has(a.id)));
       activeCount = matching.filter(task => active.has(task.id)).length;
     }
@@ -1610,8 +1839,9 @@ function laneTools(state, title, tasks, total, count, content) {
       next.focus({ preventScroll: true });
     }
     scheduleLaneFit();
-    const active = selected.size + Number(Boolean(priority.value));
+    const active = selected.size + Number(Boolean(priority.value)) + Number(needsAnswer);
     const label = matching.length === total ? String(total) : matching.length + t("ui.of_45303c22") + total;
+    answerFilter.setAttribute("aria-pressed", String(needsAnswer));
     if (count.textContent !== label) count.textContent = label;
     if (filterCount.textContent !== String(active)) filterCount.textContent = active;
     filterCount.hidden = active === 0;
@@ -1622,14 +1852,13 @@ function laneTools(state, title, tasks, total, count, content) {
   const create = manualBoard() ? button("Создать задачу", () => createManualTask(state), "quiet lane-create") : undefined;
   if (create) create.prepend(icon("plus"));
   function renderBatch() {
-    fitted = undefined;
     const children = matching.slice(0, visibleLimit).map(card);
     if (matching.length > visibleLimit) {
       const remaining = matching.length - visibleLimit;
       bindLocalized(more, "textContent", () => t("tasks.show_more", { count: remaining }));
       children.push(more);
     }
-    const filtered = selected.size || priority.value;
+    const filtered = needsAnswer || selected.size || priority.value;
     if (!matching.length && (total || filtered)) {
       if (!empty) {
         empty = element("div", undefined, "lane-filter-empty");
@@ -1647,13 +1876,21 @@ function laneTools(state, title, tasks, total, count, content) {
     if (focused?.parentElement !== content || !focused.classList.contains("task-card")) return 0;
     return matching.findIndex(task => boardCards.get(task.id)?.node === focused) + 1;
   }
+  function nextCardKey() {
+    const next = matching[visibleLimit];
+    if (!next) return null;
+    return JSON.stringify([next.id, matching.length - visibleLimit, cardSignature(next, cardCover(next))]);
+  }
   function fit(availableHeight, bounds) {
     if (collapsed || !matching.length) return;
     const focused = document.activeElement;
     const firstNew = visibleLimit;
     const minimum = Math.min(matching.length, Math.max(1, manualLimit, activeCount, focusedCardPosition()));
+    // A background update can change a card without changing the batch's geometry.
+    // Keep the last fit if the next card and the number of hidden cards also match.
     if (fitted?.availableHeight === availableHeight && fitted.width === bounds.width &&
-        fitted.height === bounds.height && fitted.minimum === minimum) return;
+        fitted.height === bounds.height && fitted.minimum === minimum &&
+        fitted.limit === visibleLimit && visibleLimit <= matching.length && fitted.next === nextCardKey()) return;
     let height = bounds.height;
     const renderAndMeasure = () => {
       renderBatch();
@@ -1680,7 +1917,7 @@ function laneTools(state, title, tasks, total, count, content) {
       const next = more.isConnected ? more : content.children[firstNew];
       next?.focus({ preventScroll: true });
     }
-    fitted = { availableHeight, width: bounds.width, height, minimum };
+    fitted = { availableHeight, width: bounds.width, height, minimum, limit: visibleLimit, next: nextCardKey() };
   }
   updateCards();
   updateCollapse();
@@ -1705,17 +1942,31 @@ function recentlyUpdatedFirst(a, b) {
     b.id.localeCompare(a.id, "en", { numeric: true });
 }
 
-function cardLayoutChanges(previousBoard, tasks) {
-  const previousTasks = new Map(previousBoard.tasks.map(task => [task.id, task]));
-  const archivedIds = new Set(previousBoard.archived.map(task => task.id));
+function cardLayoutChanges(previousFrame, nextFrame) {
+  const previousTasks = new Map(previousFrame.board.tasks.map(task => [task.id, task]));
+  const archivedIds = new Set(previousFrame.board.archived.map(task => task.id));
+  const activity = new Map();
+  if (!manualBoard()) {
+    for (const state of ["in_progress", "review"]) {
+      activity.set(state, {
+        before: activeLaneTasks(previousFrame, state),
+        after: activeLaneTasks(nextFrame, state),
+      });
+    }
+  }
   const affected = new Set();
   const added = [];
-  for (const task of tasks) {
+  for (const task of nextFrame.board.tasks) {
     const previous = previousTasks.get(task.id);
     const from = previous?.status;
     const to = task.status;
     if (from === to) {
-      if (taskChangeTime(previous) !== taskChangeTime(task)) affected.add(to);
+      const active = activity.get(to);
+      if (taskChangeTime(previous) !== taskChangeTime(task) ||
+          Boolean(previous.schedule) !== Boolean(task.schedule) ||
+          active?.before.has(task.id) !== active?.after.has(task.id)) {
+        affected.add(to);
+      }
       continue;
     }
     if (from !== undefined) affected.add(from);
@@ -1729,10 +1980,10 @@ function captureCardMoves(affectedLanes) {
   const moves = [];
   for (const { content } of affectedLanes) {
     if (content.hidden) continue;
-    for (const node of content.children) {
+    for (const [index, node] of Array.from(content.children).entries()) {
       if (!node.classList.contains("task-card")) continue;
       const before = node.getBoundingClientRect();
-      if (before.width) moves.push({ node, content, before, offsetTop: node.offsetTop });
+      if (before.width) moves.push({ node, content, index, before, offsetTop: node.offsetTop });
     }
   }
   return moves;
@@ -1760,7 +2011,7 @@ function animateCardMoves(moves) {
   }
 }
 
-function render(previousBoard) {
+function render({ affectedLanes = [], added = [], moves = [] } = {}) {
   // Writing lang invalidates inherited styles throughout the board and chat.
   if (document.documentElement.lang !== localization.locale) {
     document.documentElement.lang = localization.locale;
@@ -1768,15 +2019,7 @@ function render(previousBoard) {
   renderAppUpdate();
   const board = frame.board;
   const noBoard = !board;
-  const autoMode = byId("status-auto-mode");
-  autoMode.hidden = noBoard || manualBoard();
-  const quota = byId("status-provider-quota");
-  quota.hidden = !frame.quotaWait;
-  quota.textContent = frame.quotaWait ? quotaLabel() : "";
-  const enabled = board?.settings.autoMode === true;
-  autoMode.dataset.enabled = String(enabled);
   renderAutoMode();
-  autoMode.querySelector("i").className = `icon codicon codicon-${enabled ? "sync" : "play"}`;
   const loading = Boolean(frame.loading || frame.restoring);
   byId("welcome").hidden = !noBoard || loading;
   byId("app-content").setAttribute("aria-busy", String(noBoard && loading));
@@ -1804,6 +2047,7 @@ function render(previousBoard) {
   byId("board-composer").hidden = archiveView;
   if (!byId("board-composer").firstChild) byId("board-composer").append(draftComposer());
   const composer = byId("board-composer").firstChild;
+  composer.resumeBoardView();
   composer.localize();
   composer.updateManagerBusy(frame.managerBusy);
   composer.updateManagerRun(frame.managerRun);
@@ -1821,9 +2065,6 @@ function render(previousBoard) {
     return;
   }
   const visible = [...board.tasks].sort(recentlyUpdatedFirst);
-  const { affectedLanes, added } = previousBoard && !reducedMotion.matches && !document.hidden ?
-    cardLayoutChanges(previousBoard, visible) : { affectedLanes: [], added: [] };
-  const moves = captureCardMoves(affectedLanes);
   const focused = document.activeElement;
   const toolsKey = JSON.stringify([frame.localization?.locale, [...boardTags], manualColumns()]);
   const columns = (manualBoard() ? manualColumns().map(c => [c.id, c.name]) : lanes).map(([state, labelKey]) => {
@@ -1860,8 +2101,11 @@ function render(previousBoard) {
   laneSizes.observe(byId("board-composer"));
   for (const lane of boardLanes.values()) laneSizes.observe(lane.column);
   if (focused?.isConnected && document.activeElement !== focused) focused.focus({ preventScroll: true });
-  // An incoming card can temporarily push a visible neighbor out of the current batch.
-  if (affectedLanes.length) fitLanes(affectedLanes);
+  // Fit synchronously if an insertion or move can push a neighbor out of the batch.
+  // When the batch order stays the same, laneTools already schedules the normal fit.
+  if (added.length || moves.some(({ node, content, index }) => content.children[index] !== node)) {
+    fitLanes(affectedLanes);
+  }
   animateCardMoves(moves);
   for (const id of added) {
     const node = boardCards.get(id)?.node;
@@ -1959,7 +2203,9 @@ function managerQuestionDialog(question, trigger) {
   const header = element("header", undefined, "sheet-header");
   header.append(title, close);
   const form = element("form", undefined, "sheet-body form");
-  const prompt = chatText(question.text, {});
+  const prompt = question.detail === undefined
+    ? chatText(question.text, {})
+    : element("div", question.text + "\n\n" + question.detail, "manager-question-literal");
   prompt.classList.add("manager-question-text");
   prompt.id = "manager-question-text";
   dialog.setAttribute("aria-describedby", prompt.id);
@@ -2042,6 +2288,8 @@ function chatViewport(list) {
   const key = row => row.dataset.chatAnchor ?? activityRowKey(row.dataset.item);
   const report = ".chat-report-details";
   const reportBlocks = report + "[open] > .chat-report-body > *";
+  const originalCommand = ".chat-run-original[open]";
+  const originalRows = originalCommand + ", " + originalCommand + " > pre[data-chat-anchor]";
   const foldsSelector = "details[data-item], " + report;
   function foldKey(fold) {
     if (!fold.matches(report)) return fold.dataset.item;
@@ -2062,7 +2310,7 @@ function chatViewport(list) {
   let restoring = false;
   const hasViewport = () => !suspended && list.clientHeight && visible(list);
   let position = { end: true, top: 0, anchors: [] };
-  const atEnd = () => suspended ? position.end : list.scrollHeight - list.scrollTop - list.clientHeight <= 1;
+  const atEnd = () => hasViewport() ? list.scrollHeight - list.scrollTop - list.clientHeight <= 1 : position.end;
   let restoredTop;
   let folds;
   function remember() {
@@ -2072,14 +2320,14 @@ function chatViewport(list) {
     const anchors = [];
     if (!end) {
       const bottom = top + list.clientHeight;
-      // Text wraps differently after a resize, so prefer anchors inside open reports.
+      // Prefer the content being read over its surrounding activity log.
       const anchorContainers = [...list.children].filter(child => {
         // Reading a descendant's bounds would lay out a skipped history run.
         if (child.style.contentVisibility !== "auto") return true;
         const bounds = child.getBoundingClientRect();
         return bounds.bottom > top && bounds.top < bottom;
       });
-      for (const selector of [reportBlocks, rows]) {
+      for (const selector of [reportBlocks, originalRows, rows]) {
         const candidates = anchorContainers.flatMap(child => [
           ...(child.matches(selector) ? [child] : []),
           ...child.querySelectorAll(selector),
@@ -2135,7 +2383,10 @@ function chatViewport(list) {
   function applyFolds(states) {
     for (const fold of list.querySelectorAll(foldsSelector)) {
       const id = foldKey(fold);
-      if (states.has(id)) fold.open = states.get(id);
+      if (!states.has(id)) continue;
+      fold.open = states.get(id);
+      // Restore the content before measuring the saved scroll anchor.
+      fold.renderOpenRunOutput?.();
     }
   }
   function snapshotPosition() {
@@ -2165,10 +2416,10 @@ function chatViewport(list) {
       resize.disconnect();
       observed.clear();
       for (const anchor of position.anchors) delete anchor.node;
-      change();
+      change?.();
     },
     resume(change) {
-      change();
+      change?.();
       if (!suspended) return;
       applyFolds(folds);
       folds = undefined;
@@ -2203,9 +2454,13 @@ function draftComposer() {
   let sendingQueuedMessage = false;
   let active;
   let managerRun;
-  let managerBusy = false;
+  let startingDialogue;
+  let managerQuotaWaiting = Boolean(frame.managerQuotaWaiting);
+  let managerBusy = Boolean(frame.managerBusy);
   let queueRetry;
-  let workBudgetRetry;
+  let queueRetryForBusy = false;
+  let recoveryTimer;
+  let workQueueRetry;
   let managerWork;
   let startingWork = false;
   let disposed = false;
@@ -2293,11 +2548,14 @@ function draftComposer() {
   bar.append(views, resize, pin);
   let currentGoal;
   let goalScope;
+  let goalConflict;
   let goalLogAvailable = false;
   let goalAvailabilityRevision = 0;
   let goalRunning = false;
   let goalResuming = false;
   let goalResumeWaiting = false;
+  let goalRecoveryWaiting = false;
+  let goalDeferred = false;
   let resumeRequest;
   let clearingGoal = false;
   let goalRevision = 0;
@@ -2312,6 +2570,9 @@ function draftComposer() {
   goalHeading.append(icon("target"), goalStatus, goalTitle);
   goalSummary.append(goalHeading);
   const goalBody = element("div", undefined, "board-goal-body");
+  const goalConflictNotice = element("div", undefined, "board-goal-error board-goal-conflict");
+  goalConflictNotice.setAttribute("role", "alert");
+  goalConflictNotice.hidden = true;
   const goalText = element("textarea");
   goalText.rows = 2;
   const goalError = element("div", undefined, "board-goal-error");
@@ -2344,7 +2605,7 @@ function draftComposer() {
   }, "quiet");
   const clearGoal = button("", () => changeGoal("clear"), "quiet danger");
   goalActions.append(saveGoal, pauseGoal, resumeGoal, clearGoal);
-  goalBody.append(goalText, goalActions, goalPending, goalError);
+  goalBody.append(goalConflictNotice, goalText, goalActions, goalPending, goalError);
   goalPanel.append(goalSummary, goalBody);
   const goalLabels = {
     active: ["ui.active_goal_4b86aa5f"], paused: ["ui.goal_paused_9030eeb9"],
@@ -2356,12 +2617,17 @@ function draftComposer() {
     const settings = frame.board?.settings;
     const automatic = settings?.autoMode && frame.goalIteration?.enabled && frame.iterativeGoalId === goalScope;
     const waitingForWork = automatic && currentGoal.status === "active" && !goalRunning;
-    const waitingToResume = currentGoal.status === "active" && !goalRunning && !waitingForWork;
-    bindLocalized(goalStatus, "textContent", () => waitingForWork ? t("autoMode.waitingForWork") : waitingToResume ? t("ui.goal_awaiting_continuation_27d0b1c3") :
+    const deferred = currentGoal.status === "active" && !goalRunning && (goalDeferred || waitingForWork);
+    const limitLabel = deferred && frame.goalLimitLabel;
+    const waitingToResume = currentGoal.status === "active" && !goalRunning && !deferred;
+    const checkingInterruption = waitingToResume && settings?.autoMode && goalRecoveryWaiting && !goalResuming;
+    bindLocalized(goalStatus, "textContent", () => limitLabel ? t(limitLabel) :
+      deferred ? t("autoMode.waitingForWork") :
+      checkingInterruption ? t("ui.waiting_for_goal_interruption") : waitingToResume ? t("ui.goal_awaiting_continuation_27d0b1c3") :
       t(...(goalLabels[currentGoal.status] ?? ["ui.goal_1730d64f"])));
     goalPanel.dataset.status = waitingToResume ? "idle" : currentGoal.status;
-    pauseGoal.hidden = currentGoal.status !== "active" || waitingToResume;
-    resumeGoal.hidden = currentGoal.status === "complete" || !pauseGoal.hidden;
+    pauseGoal.hidden = currentGoal.status !== "active" || (waitingToResume && !checkingInterruption);
+    resumeGoal.hidden = currentGoal.status === "complete" || (!pauseGoal.hidden && !checkingInterruption);
     const resuming = goalResuming || resumeRequest !== undefined;
     resumeGoal.disabled = changingGoal || resuming;
     goalPending.hidden = !clearingGoal && (!resuming || goalRunning);
@@ -2375,10 +2641,11 @@ function draftComposer() {
     const wasEditing = currentGoal && goalText.value !== currentGoal.objective;
     if (!wasEditing || !goal) goalText.value = goal?.objective ?? "";
     currentGoal = goal;
-    goalPanel.hidden = !goal;
-    if (!goal) goalPanel.open = false;
+    goalPanel.hidden = !goal && !goalConflict;
+    if (!goal && !goalConflict) goalPanel.open = false;
     goalTitle.textContent = goal?.objective ?? "";
     goalTitle.title = goalTitle.textContent;
+    goalText.hidden = goalActions.hidden = !goal;
     syncGoal();
   };
   editor.updateGoal = (goal, running, resuming, metadata = {}) => {
@@ -2390,13 +2657,27 @@ function draftComposer() {
       resumeRequest = undefined;
     }
     if (metadata.goalResumeWaiting !== undefined) goalResumeWaiting = metadata.goalResumeWaiting;
+    if (metadata.goalDeferred !== undefined) goalDeferred = metadata.goalDeferred;
+    else if (running || (goal !== undefined && goal?.status !== "active")) goalDeferred = false;
+    if (metadata.goalRecoveryWaiting !== undefined) goalRecoveryWaiting = metadata.goalRecoveryWaiting;
+    if (metadata.goalConflict !== undefined) {
+      goalConflict = metadata.goalConflict;
+      goalConflictNotice.hidden = !goalConflict;
+      goalConflictNotice.textContent = goalConflict
+        ? t("ui.independent_goal_conflict", { objective: goalConflict.objective }) : "";
+      goalPanel.hidden = !currentGoal && !goalConflict;
+      if (goalConflict) goalPanel.open = true;
+    }
     if (resuming === true) goalError.textContent = "";
     if (metadata.goalResumeError) goalError.textContent = metadata.goalResumeError;
     if (metadata.goalLogAvailable !== undefined) {
       goalAvailabilityRevision++;
       goalLogAvailable = metadata.goalLogAvailable;
     }
-    if (metadata.goalId !== undefined) goalScope = metadata.goalId;
+    if (metadata.goalId !== undefined) {
+      goalScope = metadata.goalId;
+      goalPanel.dataset.goalId = goalScope;
+    }
     if (goal !== undefined) showGoal(goal);
     else syncGoal();
     syncViews();
@@ -2424,6 +2705,10 @@ function draftComposer() {
     }
   }
   const log = element("div", undefined, "board-chat-log");
+  const messageWidths = userMessageWidths(log);
+  const savedQuestion = element("section", undefined, "chat-entry chat-coordination board-notification-question");
+  savedQuestion.hidden = true;
+  savedQuestion.tabIndex = -1;
   const dialogueViewport = chatViewport(log);
   log.setAttribute("role", "log");
   log.setAttribute("aria-live", "polite");
@@ -2501,21 +2786,35 @@ function draftComposer() {
     readVisibleMessages();
   }
   const readObserver = new ResizeObserver(showDialoguePosition);
+  const workPanel = element("div", undefined, "board-work-panel");
+  workPanel.hidden = true;
   const work = element("section", undefined, "board-chat-log board-work");
   const workViewport = chatViewport(work);
-  work.hidden = true;
   work.tabIndex = 0;
   const workTimeline = element("div", undefined, "chat-run board-work-timeline");
-  const workError = element("p", undefined, "muted");
+  const workError = element("div", undefined, "board-work-error");
   workError.hidden = true;
+  const workErrorMessage = element("p", undefined, "muted");
+  workErrorMessage.setAttribute("role", "alert");
+  const workRetry = button(
+    () => t("ui.retry_loading_d44dbc69"),
+    () => void loadWork(failedWorkCursor),
+    "quiet board-work-retry",
+  );
+  workError.append(workErrorMessage, workRetry);
   const workStatus = element("p", undefined, "muted");
   workStatus.setAttribute("role", "status");
   workStatus.hidden = true;
   bindLocalized(workStatus, "textContent", () => t("ui.loading_2ad65fd8"));
-  const workOlder = button(() => t("ui.earlier_activity_e8606f75"), () => void loadWork(workCursor), "quiet board-chat-older");
+  const workOlderLabel = () => t(workOlderLoading ? "ui.loading_2ad65fd8" : "ui.earlier_activity_e8606f75");
+  const workOlder = button("", () => void loadWork(workCursor), "quiet board-chat-older");
   workOlder.hidden = true;
-  work.append(workOlder, workStatus, workTimeline, workError);
+  work.append(workOlder, workStatus, workTimeline);
+  workPanel.append(work, workError);
   let workCursor;
+  let failedWorkCursor;
+  let workOlderLoading = false;
+  let workStatusTimer;
   let workLoading = false;
   let workReload = false;
   let workLivePending = false;
@@ -2526,20 +2825,30 @@ function draftComposer() {
   let savedWork = [];
   let olderWorkLoaded = false;
   let hasWorkHistory = false;
+  bindLocalized(workOlder, "textContent", workOlderLabel);
   function renderGoalTimeline() {
     renderActivity(workTimeline, goalTimeline(savedWork, liveWork, pendingWork.values()), true, {
       managerWork: true, liveIds: new Set(liveWork.map(item => item.id)),
     });
   }
   async function loadWork(cursor = null) {
-    if (disposed || work.hidden || !canBrowseHistory()) return;
+    if (disposed || workPanel.hidden || !canBrowseHistory()) return;
     if (workLoading) {
       if (!cursor) workReload = true;
       return;
     }
     workLoading = true;
     workOlder.disabled = true;
-    workStatus.hidden = false;
+    workRetry.disabled = true;
+    if (cursor) {
+      workOlderLoading = true;
+      workOlder.setAttribute("aria-busy", "true");
+      bindLocalized(workOlder, "textContent", workOlderLabel);
+    } else if (!hasWorkHistory && workTimeline.childElementCount === 0 && workError.hidden) {
+      workStatusTimer = setTimeout(() => {
+        if (!workPanel.hidden && workTimeline.childElementCount === 0) workStatus.hidden = false;
+      }, 200);
+    }
     try {
       let next = cursor;
       const visited = new Set();
@@ -2553,11 +2862,11 @@ function draftComposer() {
       do {
         visited.add(next);
         const result = await api.boardHistory(project, next, "work");
-        if (disposed || work.hidden || !canBrowseHistory()) return;
+        if (disposed || workPanel.hidden || !canBrowseHistory()) return;
         if (!result.ok) throw new Error(boardError(result.error));
         if (visited.size === 1 && revision === goalRevision) {
           editor.updateGoal(result.data.goal, result.data.goalRunning, result.data.goalResuming, result.data);
-          if (work.hidden) return;
+          if (workPanel.hidden) return;
         }
         turns.unshift(...result.data.turns);
         reachedOldest ||= result.data.turns.some(turn =>
@@ -2568,6 +2877,7 @@ function draftComposer() {
         if (visited.has(next)) next = null;
       } while (next && (!reachedOldest || !turns.length));
       workViewport.update(() => {
+        workStatus.hidden = true;
         // Pages arrive newest first, while turns within each page are chronological.
         if (cursor) savedWork.unshift(...turns);
         else savedWork = turns;
@@ -2581,22 +2891,30 @@ function draftComposer() {
         workOlder.hidden = !workCursor;
         workError.hidden = true;
         renderGoalTimeline();
-      });
+      }, true);
       if (!hasWorkHistory) workViewport.followEnd();
       hasWorkHistory = true;
       editor.refreshWork();
     } catch (error) {
-      if (!disposed && canBrowseHistory()) {
+      if (!disposed && !workPanel.hidden && canBrowseHistory()) {
         workViewport.update(() => {
-          workError.textContent = error.message;
+          workStatus.hidden = true;
+          failedWorkCursor = cursor;
+          workErrorMessage.textContent = error.message;
           workError.hidden = false;
-          workOlder.hidden = false;
           renderGoalTimeline();
-        });
+        }, true);
       }
     } finally {
       workLoading = false;
+      clearTimeout(workStatusTimer);
       workOlder.disabled = false;
+      workRetry.disabled = false;
+      if (workOlderLoading) {
+        workOlderLoading = false;
+        workOlder.removeAttribute("aria-busy");
+        if (!disposed) bindLocalized(workOlder, "textContent", workOlderLabel);
+      }
       workStatus.hidden = true;
       if (workReload) {
         workReload = false;
@@ -2607,13 +2925,16 @@ function draftComposer() {
   function syncViews() {
     views.hidden = !(goalRunning || startingWork || goalLogAvailable ||
       (currentGoal && currentGoal.status !== "complete"));
-    if (views.hidden && !work.hidden) showWork(false);
+    if (views.hidden && !workPanel.hidden) showWork(false);
   }
   function showWork(show) {
     if (show && views.hidden) return;
-    if (show === !work.hidden) return;
-    work.hidden = !show;
+    if (show === !workPanel.hidden) return;
+    dialogueViewport.remember();
+    workViewport.remember();
+    workPanel.hidden = !show;
     log.hidden = show;
+    savedQuestion.hidden = show || !savedQuestion.hasChildNodes();
     dialogueToggle.setAttribute("aria-pressed", String(!show));
     workToggle.setAttribute("aria-pressed", String(show));
     if (!show) {
@@ -2628,7 +2949,7 @@ function draftComposer() {
     editor.refreshWork();
   }
   editor.invalidateWork = () => {
-    if (work.hidden) {
+    if (workPanel.hidden) {
       const revision = goalRevision;
       void api.boardHistory(project, null, "work").then(result => {
         if (!disposed && result.ok && revision === goalRevision) {
@@ -2640,7 +2961,7 @@ function draftComposer() {
     void loadWork();
   };
   editor.refreshWork = async () => {
-    if (disposed || work.hidden || !editor.matches("[data-open], [data-pinned]")) return;
+    if (disposed || workPanel.hidden || !editor.matches("[data-open], [data-pinned]")) return;
     if (workLivePending) {
       workLiveDirty = true;
       return;
@@ -2648,7 +2969,7 @@ function draftComposer() {
     workLivePending = true;
     try {
       const result = await api.boardHistory(project, null, "live");
-      if (disposed || work.hidden || !canBrowseHistory() || !result.ok) return;
+      if (disposed || workPanel.hidden || !canBrowseHistory() || !result.ok) return;
       const previousLive = liveWork;
       liveWork = [...(result.data.work ?? []), ...(result.data.chat ?? [])];
       const liveIds = new Set(liveWork.map(item => item.id));
@@ -2697,7 +3018,7 @@ function draftComposer() {
   const queue = element("div", undefined, "board-chat-queue");
   queue.setAttribute("role", "list");
   log.append(olderHistory, greeting);
-  chat.append(bar, goalPanel, log, work, queue);
+  chat.append(bar, goalPanel, savedQuestion, log, workPanel, queue);
   const input = element("textarea");
   input.name = "request";
   input.rows = 1;
@@ -3068,7 +3389,7 @@ function draftComposer() {
     bindLocalized(unreadDivider, "textContent", () => t("ui.new_messages_bb42ec76"));
     bindLocalized(workToggle, "textContent", () => t("ui.goal_activity"));
     work.setAttribute("aria-label", workToggle.textContent);
-    bindLocalized(workOlder, "textContent", () => t("ui.earlier_activity_e8606f75"));
+    bindLocalized(workOlder, "textContent", workOlderLabel);
     bindLocalized(goalText, "aria-label", () => t("ui.goal_objective_c057a817"), true);
     bindLocalized(saveGoal, "textContent", () => t("ui.save_changes_c6c74561"));
     bindLocalized(pauseGoal, "textContent", () => t("ui.pause_2541bca6"));
@@ -3133,6 +3454,23 @@ function draftComposer() {
     }
   };
   editor.updateQuestion(undefined);
+  editor.openNotificationQuestion = (activeQuestion, text) => {
+    openChat();
+    showWork(false);
+    releaseLocalizedTree(savedQuestion);
+    savedQuestion.replaceChildren();
+    savedQuestion.hidden = true;
+    if (activeQuestion) {
+      if (question?.id === activeQuestion.id && questionDialog?.open) return;
+      editor.closeQuestion();
+      questionDialog = managerQuestionDialog(activeQuestion, answer);
+    } else if (text) {
+      editor.closeQuestion();
+      savedQuestion.append(element("span", () => t("notifications.boardQuestion"), "chat-author"), chatText(text, {}));
+      savedQuestion.hidden = false;
+      savedQuestion.focus();
+    }
+  };
   const inputArea = element("div", undefined, "draft-input");
   inputArea.append(input, prompt);
   field.append(quoteDraft.root, add, inputArea, controls, voiceRow, menu, mentions, picker, hint, goalChip, attachments, voiceStatus, progress);
@@ -3181,6 +3519,7 @@ function draftComposer() {
       const message = actor === "agent" ? chatText(text, { agent: true }) : element("p", text, "chat-text");
       if (actor !== "agent") showHexColors(message, true);
       entry.append(message);
+      if (actor === "user") messageWidths.observe(message);
     }
     appendChatTime(entry, at);
     if (insert) log.append(entry);
@@ -3192,7 +3531,16 @@ function draftComposer() {
     progress.textContent = text;
     progress.hidden = !text;
   };
-  editor.reviewError = (error, id) => {
+  const isReassessmentNotice = (error, code) => code === "EXPERT_PLAN_STALE" ||
+    /(?:^|[\n:·]\s*)(?:EXPERT_PLAN_STALE\s*[:·]?\s*)?Reassess the expert plan against the current requirements before continuing\.$/.test(error ?? "");
+  editor.clearReassessmentNotice = () => {
+    if (isReassessmentNotice(progress.textContent)) message("");
+  };
+  editor.reviewError = (error, id, code) => {
+    if (isReassessmentNotice(error, code)) {
+      editor.clearReassessmentNotice();
+      return;
+    }
     if (error) {
       message(t("ui.automatic_review_was_interrupted_2fded29c") + "\n" + error);
       reviewErrorTask = id;
@@ -3233,9 +3581,9 @@ function draftComposer() {
     syncAction();
   };
   const seenMessages = new Set();
-  const rememberMessages = container => {
+  const rememberMessages = (container, messages = seenMessages) => {
     for (const entry of container.querySelectorAll("[data-coordination-key]")) {
-      seenMessages.add(entry.dataset.coordinationKey);
+      messages.add(entry.dataset.coordinationKey);
     }
   };
   const streamedText = new WeakMap();
@@ -3325,6 +3673,7 @@ function draftComposer() {
   const historyRunHeights = new WeakMap();
   let savedLogWidth;
   let recentTurns;
+  let recentDelivered;
   let recentNodes = [];
   let historyUnmounted = false;
   const previewUrls = [];
@@ -3353,9 +3702,12 @@ function draftComposer() {
     quoteDraft.close();
     clearTimeout(readRetry);
     clearTimeout(queueRetry);
-    clearTimeout(workBudgetRetry);
+    clearTimeout(recoveryTimer);
+    clearTimeout(workQueueRetry);
+    clearTimeout(workStatusTimer);
     cancelAnimationFrame(readFrame);
     readObserver.disconnect();
+    messageWidths.disconnect();
     dialogueViewport.dispose();
     workViewport.dispose();
     editor.closeQuestion();
@@ -3364,9 +3716,31 @@ function draftComposer() {
     for (const url of previewUrls.splice(0)) URL.revokeObjectURL(url);
     for (const file of pendingPreviews.keys()) releasePreview(file);
   };
-  function renderHistoryPage(turns, reuseHeights = false) {
-    const page = document.createDocumentFragment();
-    const delivered = new Set();
+  function deferHistoryRunLayout(node, height) {
+    node.style.contentVisibility = "auto";
+    // Chromium retains the measured size after it lays out the reply near the viewport.
+    node.style.containIntrinsicBlockSize = `auto ${height ?? 480}px`;
+  }
+
+  function deferMountedHistoryLayout(nodes) {
+    // An older page is inserted above the current anchor. Keep its measured size.
+    const measured = [];
+    for (const node of nodes) {
+      const turn = historyRuns.get(node);
+      if (!turn || turn.recovery) continue;
+      const height = node.getBoundingClientRect().height;
+      if (height) measured.push({ node, height });
+    }
+    for (const { node, height } of measured) deferHistoryRunLayout(node, height);
+  }
+
+  function completedDialogueItems(items) {
+    // Stop showing activity without inventing a successful tool or image result.
+    return items.map(item => item.status === "inProgress" && item.type !== "agentMessage"
+      ? { ...item, status: undefined } : item);
+  }
+
+  function* renderHistoryTurns(turns, page, delivered, messages, reuseHeights, deferLayout = false) {
     const liveIds = new Set(active?.items?.map(item => item.id));
     let markdownCache = historyMarkup.get(turns);
     if (!markdownCache) {
@@ -3375,15 +3749,25 @@ function draftComposer() {
       historyMarkup.set(turns, markdownCache);
     }
     for (const turn of turns) {
+      const finished = turn.outcome?.status === "completed";
       for (const { text, files, clientId, at } of turn.messages) {
-        if (clientId && (active?.id === clientId || liveIds.has(clientId))) continue;
+        if (!finished && clientId && (active?.id === clientId || liveIds.has(clientId))) continue;
         page.append(chatMessage("user", text, files, false, false, clientId, at));
         if (clientId) delivered.add(clientId);
       }
       const container = element("div", undefined, "chat-run");
-      renderRunActivity(container, turn.items.filter(item => !liveIds.has(item.id)), true, turn.durationMs, undefined,
-        { dialogue: true, seenMessages, markdownCache, managerIncomplete: Boolean(turn.recovery) });
-      if (turn.recovery && !(turn.outcome?.status === "running" && (active || managerBusy))) {
+      const items = finished ? completedDialogueItems(turn.items) : turn.items.filter(item => !liveIds.has(item.id));
+      renderRunActivity(container, items, true, turn.durationMs, undefined,
+        { dialogue: true, seenMessages: messages, markdownCache, managerIncomplete: Boolean(turn.recovery) });
+      const recovering = turn.outcome?.status === "recovering" &&
+        (active || managerBusy || queued.some(job => job.recovery === turn.recovery && job.retryAt));
+      if (recovering && turn.outcome?.reason) {
+        const status = element("div", undefined, "manager-recovery");
+        status.append(element("span", turn.outcome.reason));
+        container.append(status);
+        container.hidden = false;
+      }
+      if (turn.recovery && !recovering && !(turn.outcome?.status === "running" && (active || managerBusy))) {
         const status = element("div", undefined, "manager-recovery");
         status.append(element("span", turn.outcome?.reason || (() => t("ui.manager_recovery_unknown"))));
         const recover = button(() => t("ui.manager_recovery_action"), async () => {
@@ -3401,15 +3785,42 @@ function draftComposer() {
         container.append(status);
         container.hidden = false;
       }
-      rememberMessages(container);
+      rememberMessages(container, messages);
       if (!container.hidden) {
         historyRuns.set(container, turn);
         const height = reuseHeights ? historyRunHeights.get(turn) : undefined;
-        if (height) {
-          container.style.contentVisibility = "auto";
-          container.style.containIntrinsicBlockSize = "auto " + height + "px";
+        if (height || (deferLayout && !turn.recovery)) {
+          deferHistoryRunLayout(container, height);
         }
         page.append(container);
+      }
+      yield;
+    }
+  }
+
+  function renderHistoryPage(turns, reuseHeights = false) {
+    const page = document.createDocumentFragment();
+    const delivered = new Set();
+    for (const _ of renderHistoryTurns(turns, page, delivered, seenMessages, reuseHeights)) {
+      // Remounts restore the saved reading anchor in the current frame.
+    }
+    return { page, delivered };
+  }
+
+  async function prepareRecentHistory(turns, canInstall) {
+    const locale = localization.locale;
+    const page = document.createDocumentFragment();
+    const delivered = new Set();
+    const messages = new Set();
+    let deadline = performance.now() + 8;
+    for (const _ of renderHistoryTurns(turns, page, delivered, messages, false, true)) {
+      if (performance.now() >= deadline) {
+        await scheduler.yield();
+        if (!canInstall() || active || locale !== localization.locale) {
+          for (const tile of page.querySelectorAll(".chat-attachment")) chatPreviews.unobserve(tile);
+          return;
+        }
+        deadline = performance.now() + 8;
       }
     }
     return { page, delivered };
@@ -3439,16 +3850,19 @@ function draftComposer() {
       const result = await api.boardHistory(project, cursor);
       if (disposed || generation !== historyGeneration || !canBrowseHistory()) return;
       if (!result.ok) throw new Error(boardError(result.error));
+      const nodes = [];
       dialogueViewport.update(() => {
         const { page } = renderHistoryPage(result.data.turns);
+        nodes.push(...page.children);
         olderPages.push(result.data.turns);
-        olderNodes.push(...page.children);
+        olderNodes.push(...nodes);
         greeting.after(page);
         updateUnreadMessages();
         olderCursor = result.data.nextCursor === cursor ? null : result.data.nextCursor;
         updateOlderHistory();
         greeting.hidden = log.childElementCount > 2;
       });
+      deferMountedHistoryLayout(nodes);
       lastScrollTop = log.scrollTop;
     } catch (error) {
       if (!disposed && generation === historyGeneration) message(error.message);
@@ -3479,34 +3893,73 @@ function draftComposer() {
         if (disposed || reloadAfterHistory || !canBrowseHistory()) return;
         if (revision === goalRevision) editor.updateGoal(result.data.goal, result.data.goalRunning, result.data.goalResuming, result.data);
         void refreshGoalAvailability();
-        const oldImages = [...log.querySelectorAll(".chat-attachments img")];
-        let delivered;
-        dialogueViewport.update(() => {
-          const previousReplies = new Set([...log.querySelectorAll("[data-message-id], .board-manager-message[data-item]")].map(node =>
-            node.dataset.messageId ?? node.dataset.item.slice("message:".length)));
-          historyGeneration++;
-          olderNodes.length = 0;
-          olderPages.length = 0;
-          recentTurns = result.data.turns;
-          recentCursor = olderCursor = result.data.nextCursor;
-          seenMessages.clear();
-          const next = renderHistoryPage(recentTurns);
-          recentNodes = [...next.page.children];
-          historyUnmounted = false;
-          delivered = next.delivered;
-          if (hasDialogueHistory) for (const reply of next.page.querySelectorAll("[data-message-id]")) {
-            if (!previousReplies.has(reply.dataset.messageId)) reply.setAttribute("data-enter", "");
+        const turns = result.data.turns;
+        if (turns.some(turn => turn.outcome?.status === "recovering")) {
+          await restoreQueue().catch(() => {});
+          if (disposed || reloadAfterHistory || !canBrowseHistory()) return;
+        }
+        const needsLiveState = active || turns.some(turn => turn.recovery);
+        // A focus refresh still reads disk. Keep the mounted page and reading anchor
+        // when the stored dialogue and pagination boundary have not changed.
+        const unchanged = !needsLiveState && !historyUnmounted && recentDelivered &&
+          recentCursor === result.data.nextCursor && JSON.stringify(turns) === JSON.stringify(recentTurns);
+        let delivered = recentDelivered;
+        let oldImages = [];
+        if (!unchanged) {
+          const deferWhileReading = () => {
+            if (!hasDialogueHistory || atEndOfHistory()) return false;
+            if (recentCursor === result.data.nextCursor && !olderPages.length && !loadingOlder) return false;
+            // Keep the mounted rows and their cursor together until the reader returns to the end.
+            historyInvalidated = true;
+            historyLoaded = true;
+            return true;
+          };
+          if (deferWhileReading()) return;
+          const generation = historyGeneration;
+          const canInstall = () => !disposed && !reloadAfterHistory &&
+            generation === historyGeneration && canBrowseHistory();
+          // A large saved reply can monopolize the renderer while the user starts typing.
+          const prepared = needsLiveState ? undefined : await prepareRecentHistory(turns, canInstall);
+          if (!canInstall()) {
+            if (!disposed && generation !== historyGeneration && canBrowseHistory()) reloadAfterHistory = true;
+            return;
           }
-          log.replaceChildren(olderHistory, greeting, next.page);
-          if (active?.entry) log.append(active.entry);
-          if (active) log.append(active.container, active.thinking);
-          updateOlderHistory();
-          greeting.hidden = log.childElementCount > 2;
-          updateUnreadMessages();
-        });
+          if (deferWhileReading()) {
+            for (const tile of prepared?.page.querySelectorAll(".chat-attachment") ?? []) chatPreviews.unobserve(tile);
+            return;
+          }
+          oldImages = [...log.querySelectorAll(".chat-attachments img")];
+          dialogueViewport.update(() => {
+            const previousReplies = new Set([...log.querySelectorAll("[data-message-id], .board-manager-message[data-item]")].map(node =>
+              node.dataset.messageId ?? node.dataset.item.slice("message:".length)));
+            historyGeneration++;
+            olderNodes.length = 0;
+            olderPages.length = 0;
+            recentTurns = turns;
+            recentCursor = olderCursor = result.data.nextCursor;
+            seenMessages.clear();
+            const next = prepared ?? renderHistoryPage(recentTurns);
+            if (prepared) rememberMessages(next.page);
+            recentNodes = [...next.page.children];
+            historyUnmounted = false;
+            delivered = next.delivered;
+            recentDelivered = active || needsLiveState ? undefined : delivered;
+            if (hasDialogueHistory) for (const reply of next.page.querySelectorAll("[data-message-id]")) {
+              if (!previousReplies.has(reply.dataset.messageId)) reply.setAttribute("data-enter", "");
+            }
+            log.replaceChildren(olderHistory, greeting, next.page);
+            if (active && !useCompletedHistory(active)) {
+              if (active.entry) log.append(active.entry);
+              log.append(active.container, active.thinking);
+            }
+            updateOlderHistory();
+            greeting.hidden = log.childElementCount > 2;
+            updateUnreadMessages();
+          });
+        }
         await restoreQueue().catch(() => {});
         for (const job of [...queued]) {
-          if (!delivered.has(job.id) || job.sending) continue;
+          if (job.recovery || !delivered.has(job.id) || job.sending) continue;
           await queueStorage("remove", job.id);
           if (disposed || !queued.includes(job)) continue;
           queued.splice(queued.indexOf(job), 1);
@@ -3555,6 +4008,7 @@ function draftComposer() {
       const { page } = renderHistoryPage(recentTurns, reuseHeights);
       recentNodes = [...page.children];
       greeting.after(page);
+      if (active) useCompletedHistory(active);
       for (const turns of olderPages) {
         const { page } = renderHistoryPage(turns, reuseHeights);
         olderNodes.push(...page.children);
@@ -3568,7 +4022,6 @@ function draftComposer() {
       dialogueViewport.restore();
       dialogueViewport.update(updateUnreadMessages);
     }
-    void restoreQueue().catch(() => {});
     void loadHistory()?.catch(error => message(error.message));
     if (active?.shared && !active.items.length) refreshDialogue(active);
   };
@@ -3581,7 +4034,28 @@ function draftComposer() {
     workViewport.resume(() => {
       if (savedWork.length || liveWork.length || pendingWork.size) renderGoalTimeline();
     });
-    if (!work.hidden) editor.invalidateWork();
+    if (!workPanel.hidden) editor.invalidateWork();
+  };
+  let boardViewSuspended = false;
+  editor.suspendBoardView = () => {
+    if (!canBrowseHistory()) return;
+    boardViewSuspended = true;
+    dialogueViewport.suspend();
+    workViewport.suspend();
+    clearTimeout(readRetry);
+    cancelAnimationFrame(readFrame);
+    readFrame = undefined;
+    readObserver.disconnect();
+  };
+  editor.resumeBoardView = () => {
+    if (!boardViewSuspended || !canBrowseHistory()) return;
+    boardViewSuspended = false;
+    dialogueViewport.resume();
+    workViewport.resume();
+    lastScrollTop = log.scrollTop;
+    readObserver.observe(log);
+    editor.invalidateHistory();
+    if (!workPanel.hidden) editor.invalidateWork();
   };
   editor.closeChat = () => {
     if (pinned || !editor.hasAttribute("data-open")) return;
@@ -3595,7 +4069,6 @@ function draftComposer() {
       for (const tile of node.querySelectorAll(".chat-attachment")) chatPreviews.unobserve(tile);
       node.remove();
     };
-    const removed = [...recentNodes, ...olderNodes, ...workTimeline.children];
     if (!log.hidden) {
       savedLogWidth = log.clientWidth;
       for (const node of [...recentNodes, ...olderNodes]) {
@@ -3616,15 +4089,13 @@ function draftComposer() {
     workViewport.suspend(() => {
       for (const node of [...workTimeline.children]) removeHistory(node);
     });
-    for (const binding of localizedBindings) {
-      if (!binding.node.isConnected && removed.some(node => node.contains(binding.node))) localizedBindings.delete(binding);
-    }
     editor.removeAttribute("data-open");
     editor.removeAttribute("data-chat-remount");
     syncPrompt();
   };
   editor.revealPinned = () => { if (pinned && !loadingHistory && !historyLoaded) revealHistory(); };
   editor.invalidateHistory = () => {
+    if (queued.some(job => job.steerPending)) editor.refreshQueue();
     if (loadingHistory) {
       reloadAfterHistory = true;
       return;
@@ -3664,8 +4135,25 @@ function draftComposer() {
   input.addEventListener("input", syncAction);
   for (const event of ["input", "select", "click", "compositionend"]) input.addEventListener(event, syncMentions);
   input.addEventListener("blur", closeMentions);
+  function useCompletedHistory(turn) {
+    // History and live snapshots can arrive in either order. Keep the saved
+    // block in place even when a newer request is already visible below it.
+    if (turn.saved) return true;
+    const saved = recentTurns?.findLast(candidate => candidate.outcome?.status === "completed" &&
+      (candidate.runId === turn.id || turn.recovery?.endsWith("-" + candidate.runId + ".json") ||
+        candidate.messages.some(message => message.clientId === turn.id) ||
+        candidate.items.some(item => item.phase === "final_answer" && item.id === turn.id)));
+    if (!saved) return false;
+    turn.entry?.remove();
+    turn.container.remove();
+    turn.thinking.remove();
+    turn.saved = true;
+    return true;
+  }
+
   const renderTurn = (turn, items, completed, managerIncomplete = false) => {
     turn.items = items;
+    if (turn.saved) return;
     const timeline = turn.deliveries.size ? [...items] : items;
     // A delivery can replace the local bubble, but must follow activity already shown at send time.
     for (const [id, delivery] of turn.deliveries) {
@@ -3683,9 +4171,13 @@ function draftComposer() {
       }
     }
     turn.lastItem = timeline.at(-1)?.id;
-    renderActivity(turn.container, completed ? timeline :
-      timeline.filter(item => item.type !== "reasoning" || item.status !== "inProgress"), completed,
-      { dialogue: true, seenMessages, managerIncomplete });
+    let visible = timeline;
+    if (!completed) {
+      visible = timeline.filter(item => item.type !== "reasoning" || item.status !== "inProgress");
+    } else if (!managerIncomplete) {
+      visible = completedDialogueItems(timeline);
+    }
+    renderActivity(turn.container, visible, completed, { dialogue: true, seenMessages, managerIncomplete });
   };
   function runningLabel(running) {
     let status = thinkingLabel();
@@ -3758,7 +4250,8 @@ function draftComposer() {
   let movingQueue = false;
   let draggedJob;
   let dropRow;
-  const canMove = job => !job.goal && !job.editing && !job.sending && !job.inFlight && queued.includes(job);
+  const canMove = job => !job.goal && !job.dispatching && !job.steerNext && !job.steerPending &&
+    !job.retryAt && !job.editing && !job.sending && !job.inFlight && queued.includes(job);
   function clearQueueDrop() {
     dropRow?.removeAttribute("data-queue-drop");
     dropRow = undefined;
@@ -3824,27 +4317,36 @@ function draftComposer() {
       for (const job of [...queued]) {
         if (job.id && !ids.has(job.id) && !job.sending && !job.editing) removeWork(job);
       }
-      for (const { id, draft, quotedReferences, goal, files, failed = false, inFlight, recovery, historyPending } of jobs) {
+      for (const { id, draft, quotedReferences, goal, files, failed = false, inFlight, dispatching, recovery, historyPending, retryAt,
+        steerPending, steerNext } of jobs) {
         if (active?.id === id) continue;
         const job = queued.find(job => job.id === id);
         if (!job) {
           const submitted = files.map(file => file.link
             ? { ...file, size: file.link.size }
             : new File([file.bytes], file.name, { type: file.type }));
-          enqueue(id, draft, goal, submitted, failed, inFlight, quotedReferences, recovery, historyPending);
+          enqueue(id, draft, goal, submitted, quotedReferences, {
+            failed, inFlight, dispatching, recovery, historyPending, retryAt, steerPending, steerNext,
+          });
           continue;
         }
-        const changedFlight = job.inFlight !== inFlight;
+        const changedFlight = job.inFlight !== inFlight || job.steerPending !== steerPending || job.steerNext !== steerNext;
+        const changedDispatch = job.dispatching !== dispatching;
         const changedHistory = Boolean(job.historyPending) !== Boolean(historyPending);
+        const changedRetry = job.retryAt !== retryAt;
         job.inFlight = inFlight;
+        job.dispatching = dispatching;
+        job.steerPending = steerPending;
+        job.steerNext = steerNext;
         job.historyPending = historyPending;
+        job.retryAt = retryAt;
         if (!job.editing && !job.sending) {
           if (draft !== job.draft || quotedReferences !== job.quotedReferences) {
             job.draft = draft;
             job.quotedReferences = quotedReferences;
             updateQueuedPreview(job);
           }
-          if (failed !== job.failed || changedFlight || changedHistory) {
+          if (failed !== job.failed || changedFlight || changedDispatch || changedHistory || changedRetry) {
             job.failed = failed;
             renderQueuedActions(job);
           }
@@ -3856,7 +4358,11 @@ function draftComposer() {
       const focused = document.activeElement;
       let row = queue.firstElementChild;
       for (const job of queued) {
-        if (!job.row) continue;
+        if (job.dispatching && !job.editing) {
+          if (row === job.row) row = row.nextElementSibling;
+          job.row.remove();
+          continue;
+        }
         if (row === job.row) row = row.nextElementSibling;
         else queue.insertBefore(job.row, row);
       }
@@ -3874,14 +4380,19 @@ function draftComposer() {
     const { status } = job;
     status.replaceChildren();
     if (job.handle) {
-      job.handle.draggable = !job.inFlight;
-      job.handle.setAttribute("aria-disabled", String(Boolean(job.inFlight)));
+      job.handle.draggable = canMove(job);
+      job.handle.setAttribute("aria-disabled", String(!job.handle.draggable));
     }
+    const waitingForQuota = managerQuotaWaiting && !job.goal && !job.failed;
     if (job.inFlight) {
-      status.append(element("span", () => t("ui.sending_15dba7c5")));
+      status.append(element("span", () => t(waitingForQuota ? "task_chat.waiting_for_limit" : "ui.sending_15dba7c5")));
       return;
     }
-    if (job.waitForBudget) {
+    if (job.steerPending) {
+      status.append(element("span", () => t("ui.manager_steer_pending")));
+      return;
+    }
+    if (job.waitForBudget || waitingForQuota) {
       status.append(element("span", () => t("task_chat.waiting_for_limit")));
     }
     if (job.failed) {
@@ -3898,7 +4409,7 @@ function draftComposer() {
     }, "quiet"));
     if (!job.recovery && !job.historyPending) {
       status.append(button(() => t("ui.edit_086d59cf"), () => editQueuedMessage(job), "quiet"));
-      if (!job.goal) status.append(button(() => t("ui.send_now_84358b1c"), () => sendQueuedNow(job), "quiet"));
+      if (!job.goal && !job.steerNext) status.append(button(() => t("ui.send_now_84358b1c"), () => sendQueuedNow(job), "quiet"));
     }
     const remove = button("", async () => {
       if (!queued.includes(job) || job.sending || job.editing) return;
@@ -3919,7 +4430,7 @@ function draftComposer() {
       message("");
       sendNext();
     }, "quiet danger board-queued-remove");
-    controlLabelForIcon(remove, () => t("ui.remove_ddae809b"));
+    controlLabelForIcon(remove, () => t(job.retryAt ? "ui.manager_recovery_stop" : "ui.remove_ddae809b"));
     remove.append(icon("trash"));
     status.append(remove);
   }
@@ -3976,11 +4487,12 @@ function draftComposer() {
     edit.focus({ preventScroll: true });
   }
   async function sendQueuedNow(job) {
-    if (disposed || sendingQueuedMessage || job.sending || job.editing || !queued.includes(job)) return;
+    if (disposed || managerQuotaWaiting || sendingQueuedMessage || job.sending || job.inFlight || job.steerNext ||
+        job.editing || !queued.includes(job) || queued.some(candidate => candidate.steerPending || candidate.retryAt)) return;
     const turn = active;
     if (!turn) {
       await loadHistory()?.catch(() => {});
-      if (disposed || !queued.includes(job) || job.sending || job.editing) return;
+      if (disposed || managerQuotaWaiting || !queued.includes(job) || job.sending || job.editing) return;
       if (active) return sendQueuedNow(job);
       await moveQueueJob(job);
       return;
@@ -3996,6 +4508,16 @@ function draftComposer() {
       if (disposed) return;
       const result = await api.boardRequest(job.request, pasted, project, false, true, job.id);
       if (disposed) return;
+      if (!result.ok && result.error.code === "BOARD_QUEUE_QUOTA") {
+        turn.deliveries.delete(job.id);
+        renderQueuedActions(job);
+        return;
+      }
+      if (!result.ok && (result.error.code === "CHAT_TURN_ENDED" || result.error.code === "CHAT_DELIVERY_PENDING")) {
+        turn.deliveries.delete(job.id);
+        editor.refreshQueue();
+        return;
+      }
       if (!result.ok) throw new Error(boardError(result.error));
       const index = queued.indexOf(job);
       if (index >= 0) queued.splice(index, 1);
@@ -4011,22 +4533,23 @@ function draftComposer() {
     } catch (error) {
       if (turn && !turn.items.some(item => item.userMessage && item.id === job.id)) turn.deliveries.delete(job.id);
       if (!disposed) {
-        renderQueuedActions(job);
+        editor.refreshQueue();
         message(error.message);
       }
     } finally {
       job.sending = false;
       sendingQueuedMessage = false;
+      if (!disposed && queued.includes(job)) renderQueuedActions(job);
       sendNext();
     }
   }
-  function beginTurn(id, entry, shared = false) {
+  function beginTurn(id, entry, shared = false, recovery) {
     const container = element("div", undefined, "chat-run");
     const thinking = element("div", undefined, "chat-thinking");
     const label = element("span");
     label.append(element("span", thinkingLabel(), "chat-thinking-text"));
     thinking.append(label);
-    const turn = { id, entry, container, thinking, shared, deliveries: new Map(), items: [] };
+    const turn = { id, entry, container, thinking, shared, recovery, deliveries: new Map(), items: [] };
     active = turn;
     syncGoal();
     busy(true);
@@ -4034,6 +4557,7 @@ function draftComposer() {
     thinking.setAttribute("role", "status");
     thinking.setAttribute("data-enter", "");
     dialogueViewport.update(() => {
+      if (useCompletedHistory(turn)) return;
       if (entry) log.append(entry);
       greeting.hidden = true;
       log.append(container, thinking);
@@ -4069,9 +4593,31 @@ function draftComposer() {
     syncAction();
   };
   editor.updateManagerBusy = busy => {
-    if (managerBusy === Boolean(busy)) return;
-    managerBusy = Boolean(busy);
-    if (!managerBusy) sendNext();
+    if (disposed || managerBusy === busy) return;
+    managerBusy = busy;
+    if (busy) {
+      if (queued.some(job => job.dispatching)) editor.refreshQueue();
+      return;
+    }
+    if (queueRetryForBusy) {
+      clearTimeout(queueRetry);
+      queueRetry = undefined;
+      queueRetryForBusy = false;
+    }
+    // The released writer may have removed or deferred the in-flight entry.
+    editor.refreshQueue();
+  };
+  editor.acceptDialogue = id => {
+    if (startingDialogue?.id === id) startingDialogue.show();
+  };
+  editor.updateManagerQuota = waiting => {
+    if (disposed || managerQuotaWaiting === waiting) return;
+    managerQuotaWaiting = waiting;
+    for (const job of queued) {
+      if (!job.goal && !job.editing) renderQueuedActions(job);
+    }
+    if (queued.some(job => job.dispatching)) editor.refreshQueue();
+    else if (!waiting) sendNext();
   };
   editor.updateManagerWork = run => {
     if (disposed) return;
@@ -4079,11 +4625,12 @@ function draftComposer() {
     workToggle.classList.toggle("working", Boolean(managerWork));
     syncPrompt();
     syncGoal();
-    if (!managerWork) sendNext();
+    if (!managerWork) sendWorkNext();
   };
   function sendWorkNext() {
     const next = queued.find(job => job.goal);
-    if (disposed || refreshingQueue || movingQueue || queueRetry || workBudgetRetry || managerBusy || active || startingWork ||
+    if (disposed || refreshingQueue || movingQueue || workQueueRetry || managerQuotaWaiting ||
+        managerBusy || active || startingDialogue || startingWork ||
         !next || next.failed || next.editing || next.sending || next.inFlight) return;
     startingWork = true;
     syncViews();
@@ -4098,18 +4645,15 @@ function draftComposer() {
         editor.refreshQueue();
         return;
       }
-      if (!result.ok && result.error.code === "BOARD_REQUEST_IN_PROGRESS") {
+      if (!result.ok && ["BOARD_REQUEST_IN_PROGRESS", "BOARD_CODEX_BUDGET", "PROVIDER_QUOTA"].includes(result.error.code)) {
+        next.waitForBudget = result.error.code !== "BOARD_REQUEST_IN_PROGRESS";
         renderQueuedActions(next);
-        retryQueue();
-        return;
-      }
-      if (!result.ok && result.error.code === "BOARD_CODEX_BUDGET") {
-        next.waitForBudget = true;
-        renderQueuedActions(next);
-        workBudgetRetry = setTimeout(() => {
-          workBudgetRetry = undefined;
-          sendWorkNext();
-        }, 1000);
+        if (!disposed) {
+          workQueueRetry = setTimeout(() => {
+            workQueueRetry = undefined;
+            sendWorkNext();
+          }, 1000);
+        }
         return;
       }
       if (!result.ok) throw new Error(boardError(result.error));
@@ -4141,52 +4685,90 @@ function draftComposer() {
     const job = queued.find(job => job.goal && job.id === id);
     if (job) removeWork(job);
   };
-  function retryQueue() {
+  function retryQueue(busy) {
     if (disposed || queueRetry) return;
+    queueRetryForBusy = busy;
     queueRetry = setTimeout(() => {
       queueRetry = undefined;
+      queueRetryForBusy = false;
       sendNext();
     }, 1000);
   }
   function sendNext() {
     if (refreshingQueue || movingQueue) return;
+    clearTimeout(recoveryTimer);
     sendWorkNext();
+    if (queued.some(job => job.steerPending)) return;
+    const now = Date.now();
     const next = queued.find(job => !job.goal && !job.failed);
-    if (disposed || queueRetry || managerBusy || active || sendingQueuedMessage || !next || next.editing || next.sending || next.inFlight) return;
-    queued.splice(queued.indexOf(next), 1);
+    if (next?.retryAt > now) {
+      recoveryTimer = setTimeout(sendNext, next.retryAt - now);
+      return;
+    }
+    if (disposed || managerQuotaWaiting || queueRetry || managerBusy || active || startingDialogue ||
+        sendingQueuedMessage || !next || next.editing || next.sending || next.inFlight) return;
+    startDialogue(next);
+  }
+  function startDialogue(next, pastedFiles) {
     const { request, goal, submitted } = next;
-    next.row?.remove();
-    const entry = next.recovery || next.historyPending ? undefined :
-      next.entry ?? chatMessage("user", request, next.messageFiles, true, false, next.id);
-    const turn = beginTurn(next.id, entry);
-    const { container, thinking } = turn;
+    next.sending = true;
+    let turn;
+    let index;
+    let followingRow;
+    const show = () => {
+      if (!turn && !disposed) {
+        index = queued.indexOf(next);
+        queued.splice(index, 1);
+        followingRow = next.row.nextElementSibling;
+        next.row.remove();
+        const entry = next.recovery || next.historyPending ? undefined :
+          next.entry ?? chatMessage("user", request, next.messageFiles, true, false, next.id);
+        turn = beginTurn(next.id, entry, false, next.recovery);
+      }
+      return turn;
+    };
+    startingDialogue = { id: next.id, show };
+    if (next.recovery || next.historyPending) show();
     let accepted = false;
     let deferred = false;
     let orderChanged = false;
     let persistedError = false;
+    let recoveryDeferred = false;
     void (async () => {
       void loadHistory()?.catch(() => {});
-      const pasted = await pasteFiles(submitted);
+      const pasted = pastedFiles ?? await pasteFiles(submitted);
       if (disposed) return;
       const result = await api.boardRequest(request, pasted, project, goal, false, next.id);
+      if (disposed) return;
       if (!result.ok && result.error.code === "BOARD_QUEUE_CHANGED") {
         orderChanged = deferred = true;
         return;
       }
-      if (!result.ok && result.error.code === "BOARD_REQUEST_IN_PROGRESS") {
+      if (!result.ok && ["BOARD_REQUEST_IN_PROGRESS", "BOARD_BUSY", "BOARD_CODEX_BUDGET", "PROVIDER_QUOTA"].includes(result.error.code)) {
         deferred = true;
-        retryQueue();
+        next.waitForBudget = result.error.code === "BOARD_CODEX_BUDGET" || result.error.code === "PROVIDER_QUOTA";
+        retryQueue(result.error.code === "BOARD_REQUEST_IN_PROGRESS");
+        return;
+      }
+      if (!result.ok && result.error.code === "BOARD_QUEUE_QUOTA") {
+        deferred = true;
         return;
       }
       if (!result.ok && result.error.code === "BOARD_WAIT_CANCELLED") return;
       if (!result.ok) throw new Error(boardError(result.error));
       const { answer, error, items = [], keepQueued } = result.data;
       accepted = !keepQueued;
+      recoveryDeferred = Boolean(result.data.recoveryDeferred);
+      if (recoveryDeferred) return;
       persistedError = accepted && Boolean(error);
+      if (!turn && !answer && !error && !items.length) return;
+      const { container } = show();
       dialogueViewport.update(() => {
         renderTurn(turn, items, true, Boolean(error));
         updateUnreadMessages();
-        if (answer && !container.querySelector(".chat-run-final")) chatMessage("agent", answer, [], true, true, undefined, items.findLast(item => item.type === "agentMessage")?.at);
+        if (answer && !turn.saved && !container.querySelector(".chat-run-final")) {
+          chatMessage("agent", answer, [], true, true, undefined, items.findLast(item => item.type === "agentMessage")?.at);
+        }
         if (error) chatMessage("agent", error, [], true);
       });
       readVisibleMessages();
@@ -4196,30 +4778,39 @@ function draftComposer() {
     })().catch(error => {
       message(error.message);
     }).finally(() => {
-      dialogueViewport.update(() => {
-        thinking.remove();
-        if (!container.childElementCount) container.remove();
-      });
-      active = undefined;
-      busy(false);
-      syncGoal();
+      startingDialogue = undefined;
+      next.sending = false;
+      if (turn) {
+        const { thinking, container } = turn;
+        dialogueViewport.update(() => {
+          thinking.remove();
+          if (!container.childElementCount) container.remove();
+        });
+        active = undefined;
+        busy(false);
+        syncGoal();
+      }
       if (disposed) return;
       editor.updateManagerRun(managerRun);
       if (accepted) {
-        releaseSubmittedPreviews(submitted);
-        if (next.recovery || next.historyPending || persistedError || loadingHistory || !container.childElementCount || (historyInvalidated && atEndOfHistory()) ||
+        if (turn) releaseSubmittedPreviews(submitted);
+        else removeWork(next);
+        if (recoveryDeferred || next.recovery || next.historyPending || persistedError || loadingHistory || !turn?.container.childElementCount || (historyInvalidated && atEndOfHistory()) ||
             log.childElementCount - olderNodes.length - 2 > 120) {
           editor.invalidateHistory();
         }
-        sendNext();
+        if (recoveryDeferred || !turn) editor.refreshQueue();
+        else sendNext();
         return;
       }
       next.failed = !deferred;
-      queued.unshift(next);
+      if (turn) {
+        queued.splice(index, 0, next);
+        turn.entry?.remove();
+        queue.insertBefore(next.row, followingRow?.parentNode === queue ? followingRow : null);
+      }
       renderQueuedActions(next);
-      entry?.remove();
-      queue.prepend(next.row);
-      if (orderChanged || !deferred) editor.refreshQueue();
+      if (next.dispatching || orderChanged || !deferred) editor.refreshQueue();
       else sendNext();
     });
   }
@@ -4232,15 +4823,19 @@ function draftComposer() {
     const submitted = [...files];
     const replies = log.querySelectorAll(".board-manager-message[data-message-id]");
     const lastReply = replies[replies.length - 1];
-    const questionId = lastReply?.dataset.reviewModeCardQuestion;
+    const questionId = lastReply?.dataset.reviewModeQuestion;
     const reviewModeQuestionId = questionId && canBrowseHistory() && managerMessageInView(lastReply, log.getBoundingClientRect())
       ? questionId : undefined;
     let id;
+    let pasted;
+    let direct;
     savingQueuedMessage = true;
     quoteDraft.sync();
     try {
-      await restoreQueue();
-      id = await queueStorage("add", undefined, text, goal, await pasteFiles(submitted), reviewModeQuestionId, quotedReferences);
+      pasted = await pasteFiles(submitted);
+      direct = !goal && !managerQuotaWaiting && !active && !startingDialogue &&
+        !sendingQueuedMessage && !movingQueue && !queued.some(job => !job.goal);
+      id = await queueStorage(direct ? "add-direct" : "add", undefined, text, goal, pasted, reviewModeQuestionId, quotedReferences);
     } catch (error) {
       if (!disposed) message(error.message);
       return;
@@ -4262,23 +4857,34 @@ function draftComposer() {
     dismissedMention = undefined;
     attachments.hidden = !files.length;
     if (goalMode === goal) setGoalMode(false);
-    if (active?.id !== id && !queued.some(job => job.id === id)) {
-      enqueue(id, text, goal, submitted, false, false, quotedReferences);
-    }
     openChat();
     showWork(goal);
-    sendNext();
+    if (active?.id !== id) {
+      const job = queued.find(job => job.id === id) ??
+        enqueue(id, text, goal, submitted, quotedReferences, { dispatching: direct });
+      // The main process checks the saved order and owns the dialogue lock.
+      if (direct && !active && !startingDialogue && !sendingQueuedMessage && !movingQueue &&
+          !job.inFlight && !job.editing && !job.sending) {
+        startDialogue(job, pasted);
+      } else if (direct) {
+        editor.refreshQueue();
+      }
+    }
+    if (!startingDialogue) sendNext();
     syncAction();
   });
   function updateQueuedPreview(job) {
     const message = [job.draft, job.quotedReferences].filter(Boolean).join("\n\n");
     job.request = job.goal ? message : message.trim();
-    job.preview.textContent = job.request.replace(/\s+/g, " ") || job.messageFiles.map(file => file.name).join(", ");
+    if (job.retryAt) bindLocalized(job.preview, "textContent", () => t("ui.manager_recovery_wait"));
+    else job.preview.textContent = job.request.replace(/\s+/g, " ") || job.messageFiles.map(file => file.name).join(", ");
     job.preview.title = job.preview.textContent.slice(0, 180);
     if (job.handle) controlLabelForIcon(job.handle, () => t("ui.reorder_queued_message", { message: job.preview.title }));
   }
-  function enqueue(id, draft, goal, submitted, failed = false, inFlight = false, quotedReferences, recovery, historyPending) {
-    const messageFiles = submitted.map(file => {
+  function enqueue(id, draft, goal, submitted, quotedReferences, {
+    failed = false, inFlight = false, recovery, historyPending, retryAt, steerPending, steerNext, dispatching = false,
+  }) {
+    const messageFiles = (retryAt ? [] : submitted).map(file => {
       if (!previewSource(file)) return { name: file.name, size: file.size, link: file.link };
       const url = URL.createObjectURL(file);
       previewUrls.push(url);
@@ -4286,8 +4892,10 @@ function draftComposer() {
     });
     const row = element("div", undefined, "board-queued-row");
     row.setAttribute("role", "listitem");
-    const handle = goal ? undefined : reorderHandle();
-    row.append(handle ?? icon("target"));
+    const handle = goal || retryAt ? undefined : reorderHandle();
+    const preview = element("span", undefined, "board-queued-preview");
+    if (handle || goal) row.append(handle ?? icon("target"));
+    row.append(preview);
     const images = messageFiles.filter(file => file.url);
     if (images.length) {
       const thumbnail = button("", () => previewImages(images, images[0]), "quiet board-queued-thumbnail");
@@ -4301,12 +4909,11 @@ function draftComposer() {
       row.append(icon("file"));
     }
     if (messageFiles.length) row.title = messageFiles.map(file => file.name).join("\n");
-    const preview = element("span", undefined, "board-queued-preview");
     const status = element("div", undefined, "board-queued-status");
-    row.append(preview, status);
-    queue.append(row);
+    row.append(status);
+    if (!dispatching) queue.append(row);
     const job = { id, row, preview, status, handle, draft, quotedReferences, goal, submitted, messageFiles,
-      failed, inFlight, recovery, historyPending };
+      failed, inFlight, recovery, historyPending, retryAt, steerPending, steerNext, dispatching };
     queued.push(job);
     if (handle) {
       handle.addEventListener("dragstart", event => {
@@ -4327,6 +4934,7 @@ function draftComposer() {
     }
     updateQueuedPreview(job);
     renderQueuedActions(job);
+    return job;
   }
   function addFiles(pasted) {
     message("");
@@ -4414,6 +5022,7 @@ function draftComposer() {
       else editor.requestSubmit();
     }
   });
+  editor.refreshQueue();
   return editor;
 }
 
@@ -4526,6 +5135,16 @@ function taskEditor(task) {
   showFields();
 }
 
+function taskAgentAssignment(task, role) {
+  const assigned = task.agents?.[role] ?? (role === "executor" ? task.execution : undefined) ?? frame.board?.settings[role];
+  if (!assigned) return;
+  const provider = assigned.provider === "kimi" ? "Kimi" : "Codex";
+  const model = assigned.model || t("agents.provider_default");
+  const override = task.agents?.[role] ? " · " + t("agents.override") : "";
+  return { role, text: t("agents.role." + role) + ": " + provider + " · " + model +
+    (assigned.effort ? " · " + assigned.effort : "") + override };
+}
+
 function openTaskSheet(task) {
   openSheet("task", task.id + (task.title ? " · " + task.title : ""));
   const runStatus = element("span", undefined, "task-agent-run muted");
@@ -4536,6 +5155,14 @@ function openTaskSheet(task) {
   const status = manualBoard() ? manualColumns().find(c => c.id === task.status)?.name ?? task.status : lane ? t(lane[1]) : task.status;
   const metadata = [status, task.priority && priorityName(task.priority), task.updatedAt && shortDate(task.updatedAt)].filter(Boolean);
   if (metadata.length) body.append(element("p", metadata.join(" · "), "muted"));
+  if (!manualBoard()) {
+    const assignments = element("div", undefined, "task-agent-assignments");
+    for (const role of ["manager", "executor", "reviewer"]) {
+      const assignment = taskAgentAssignment(task, role);
+      if (assignment) assignments.append(element("span", assignment.text, "task-agent-assignment"));
+    }
+    if (assignments.childNodes.length) body.append(assignments);
+  }
 }
 
 function stateLabel(done, text, taskId = taskInSheet?.id) {
@@ -4556,41 +5183,140 @@ function taskBriefSections(task) {
   section(() => t("ui.acceptance_criteria_7e3779c2"), criteria);
 }
 
-async function showTask(id, dialogue = false) {
+function reviewAttemptsDetails(id, open) {
+  const details = element("details", undefined, "task-details");
+  details.id = "task-review-attempts";
+  const content = element("div");
+  details.append(element("summary", () => t("ui.review_attempts")), content);
+  details.addEventListener("toggle", async () => {
+    if (!details.open || content.childNodes.length) return;
+    const status = element("p", () => t("ui.loading_2ad65fd8"), "muted");
+    status.setAttribute("role", "status");
+    content.append(status);
+    const result = await api.command("metrics", id).catch(error => ({ ok: false, error }));
+    if (!details.isConnected) return;
+    if (!result.ok) {
+      bindLocalized(status, "textContent", () => t("ui.could_not_load_statistics_f6605b49") + boardError(result.error));
+      content.append(button(() => t("ui.retry_loading_d44dbc69"), () => {
+        content.replaceChildren();
+        details.dispatchEvent(new Event("toggle"));
+      }, "quiet"));
+      return;
+    }
+    const rounds = result.data.reviews.filter(round => round.reviewerAttempts.length);
+    content.replaceChildren();
+    if (!rounds.length) {
+      content.append(element("p", () => t("ui.no_data_24fdb418"), "muted"));
+      return;
+    }
+    for (const round of rounds) {
+      content.append(element("h4", () => t("ui.submission_1577a02d") + " · " + shortDate(round.submittedAt)));
+      const list = element("ol");
+      for (const attempt of round.reviewerAttempts) {
+        const row = element("li");
+        row.append(element("span", () => t("ui.review_attempt_duration", {
+          duration: (attempt.durationMs / 1000).toLocaleString(localization.locale, { maximumFractionDigits: 3 }),
+        })));
+        if (attempt.tokens !== null) {
+          row.append(element("span", () => " · " + t("ui.review_attempt_tokens", {
+            tokens: attempt.tokens.toLocaleString(localization.locale),
+          })));
+        }
+        if (attempt.tokensIncomplete) {
+          row.append(element("span", () => " · " + t("ui.partial_accounting_3e4cdf56"), "muted"));
+        }
+        if (attempt.tokensConflict) {
+          row.append(element("span", () => " · " + t("ui.token_usage_conflict"), "muted"));
+        }
+        if (attempt.tokensAttributionUncertain) {
+          row.append(element("span", () => " · " + t("ui.review_attempt_tokens_uncertain"), "muted"));
+        }
+        list.append(row);
+      }
+      content.append(list);
+    }
+  });
+  details.open = open;
+  return details;
+}
+
+async function showBoardTask(board, id) {
+  const result = await api.followBoardReference(frame.project, board);
+  if (!result.ok) {
+    notice(boardError(result.error));
+  } else if (frame.project === result.data.project) {
+    await showTask(id);
+  }
+}
+
+async function showTask(id, dialogue = false, source, retryStale = true) {
   const request = ++taskSheetRequest;
   const project = frame.project;
+  const isCurrentRequest = () => request === taskSheetRequest && project === frame.project && sheet.open && sheetKind === "task";
+  const activeAtRequest = frame.board?.tasks.find(card => card.id === id);
+  const archivedAtRequest = frame.board?.archived?.find(card => card.id === id);
   const refresh = sheet.open && sheetKind === "task" && taskInSheet?.id === id;
-  let loading;
   if (!refresh) {
-    const preview = frame.board?.tasks.find(task => task.id === id) ??
-      frame.board?.archived?.find(task => task.id === id) ?? { id };
+    const card = activeAtRequest ?? archivedAtRequest;
+    const preview = card && (!source?.task.createdAt || source.task.createdAt === card.createdAt) ? card : { id };
     taskInSheet = undefined;
     openTaskSheet(preview);
     taskBriefSections(preview);
-    loading = element("p", () => t("ui.loading_task_details_35f0b01e"), "muted");
-    loading.setAttribute("role", "status");
-    body.append(loading);
     body.scrollTop = 0;
   }
-  const result = await api.command("show", id).catch(error => ({ ok: false, error }));
-  if (request !== taskSheetRequest || project !== frame.project || !sheet.open) return;
-  if (!result.ok) {
-    notice(boardError(result.error));
-    if (loading) {
-      loading.replaceWith(button(() => t("ui.retry_loading_d44dbc69"), () => showTask(id, dialogue)));
-    } else if (!byId("task-retry-load")) {
-      const retry = button(() => t("ui.retry_loading_d44dbc69"), async () => {
-        if (retry.disabled) return;
-        retry.disabled = true;
-        try {
-          await showTask(id, dialogue);
-        } finally {
-          retry.disabled = false;
-        }
-      }, "quiet");
-      retry.id = "task-retry-load";
-      byId("close-sheet").before(retry);
+  const oldRetry = byId("task-retry-load");
+  const close = byId("close-sheet");
+  if (oldRetry && document.activeElement === oldRetry) close.focus({ preventScroll: true });
+  oldRetry?.remove();
+  byId("task-details-load-error")?.remove();
+  byId("task-details-loading")?.remove();
+  const loading = element("span", () => t("ui.loading_task_details_35f0b01e"), "muted");
+  loading.id = "task-details-loading";
+  loading.setAttribute("role", "status");
+  close.before(loading);
+
+  let result;
+  for (let delay = 150; ; delay = Math.min(delay * 2, 2000)) {
+    result = await api.command("show", id).catch(error => ({
+      ok: false, error: { code: "IO_ERROR", message: error.message ?? String(error) },
+    }));
+    if (!isCurrentRequest()) return;
+    if (result.ok || result.error.code !== "BOARD_BUSY") break;
+    await new Promise(resolve => setTimeout(resolve, delay));
+    if (!isCurrentRequest()) return;
+  }
+  loading.remove();
+  if (source && ((!result.ok && result.error.code === "TASK_NOT_FOUND") ||
+      (result.ok && source.task.createdAt && result.data.createdAt !== source.task.createdAt))) {
+    sheet.close();
+    windowNotice(t("notifications.taskUnavailable", { id }), "AI Taskboard");
+    return;
+  }
+  if (result.ok) {
+    const task = result.data;
+    const current = frame.board?.tasks.find(card => card.id === id);
+    const archived = frame.board?.archived?.find(card => card.id === id);
+    const archiveChanged = archived && (
+      archived.updatedAt !== archivedAtRequest?.updatedAt ||
+      JSON.stringify(archived.tags) !== JSON.stringify(archivedAtRequest?.tags)
+    );
+    const activeChanged = current && (
+      current.createdAt !== task.createdAt || current.revision > task.revision ||
+      (current !== activeAtRequest && (current.historyLength ?? current.history?.length) > task.history.length)
+    );
+    if (activeChanged || archiveChanged || (refresh && task.revision < taskInSheet.revision)) {
+      if (retryStale) return showTask(id, dialogue, source, false);
+      result = { ok: false, error: { code: "REVISION_CONFLICT", message: "The task changed. Read it again before retrying." } };
     }
+  }
+  if (!result.ok) {
+    const error = element("div", () => [boardError(result.error), result.error.code].filter(Boolean).join(" · "), "notice");
+    error.id = "task-details-load-error";
+    error.setAttribute("role", "status");
+    byId("sheet-notice").after(error);
+    const retry = button(() => t("ui.retry_loading_d44dbc69"), () => showTask(id, dialogue, source), "quiet");
+    retry.id = "task-retry-load";
+    close.before(retry);
     return;
   }
   const task = result.data;
@@ -4628,8 +5354,10 @@ async function showTask(id, dialogue = false) {
       () => api.openLink("https://github.com/" + repository + "/milestone/" + number), "quiet task-milestone-link"));
   }
   taskBriefSections(task);
-  const stagePanels = !manualBoard() && !task.expertStage ? expertTeamSection(task, previousMail?.open ?? false) : undefined;
-  const renderStageWork = stageWork(task, stagePanels);
+  if (task.tokenUsage?.reports.some(report => report.reviewTiming)) {
+    body.append(reviewAttemptsDetails(task.id, openDetails.has("task-review-attempts")));
+  }
+  if (!manualBoard() && !task.expertStage) expertTeamSection(task, previousMail?.open ?? false);
   if (!manualBoard()) {
     if (task.expertStage) body.append(button(task.expertStage.parentId, () => showTask(task.expertStage.parentId), "quiet"));
   }
@@ -4658,7 +5386,6 @@ async function showTask(id, dialogue = false) {
     section(() => (t("ui.schedule_dadf83ce")), schedule);
   }
   showSubmissionResult(task.result);
-  const hasReviewStages = stagePanels && [...stagePanels.keys()].some(key => key.startsWith("review:"));
   showTaskArtifacts(task, body, openDetails.has("task-review-files"));
   if (task.git) showTaskGit(task.git, openDetails.has("task-git"));
   if (task.attachments.length) {
@@ -4707,7 +5434,7 @@ async function showTask(id, dialogue = false) {
   const actions = element("div", undefined, "sheet-actions");
   const act = async (name, input) => {
     const result = await command(name, task.id, { revision: task.revision, ...input });
-    if (result) await showTask(task.id);
+    if (result && sheet.open && sheetKind === "task" && taskInSheet?.id === task.id) await showTask(task.id);
   };
   if (task.schedule && !["done", "cancelled"].includes(task.status)) {
     actions.append(button(() => t(task.schedule.paused ? "ui.resume_schedule" : "ui.pause_schedule"),
@@ -4715,16 +5442,26 @@ async function showTask(id, dialogue = false) {
   }
   if (task.status === "draft") {
     if (task.questionAudience || task.awaitingAnswer === true || !manualBoard() && !hasDraftConfirmation(task)) {
-      const phase = task.draftDiscussion?.phase;
+      const phase = draftDiscussionPhase(task.draftDiscussion);
       const label = task.questionAudience === "manager" ? "task_question.approval_waiting_for_manager" :
         task.questionAudience === "owner" ? "task_question.approval_blocked" :
+        phase === "recovering" ? "draft_discussion.recovering_" + task.draftDiscussion.reason :
         phase ? "draft_discussion." + phase : "draft_discussion.confirmation_required";
       body.append(element("p", () => t(label, { reason: task.draftDiscussion?.reason }), "muted"));
+      if (task.questionAudience === "manager" && task.draftManagerQuestionText) {
+        body.append(element("p", task.draftManagerQuestionText));
+      }
       if (task.questionAudience !== "manager") {
         actions.append(button(() => t("task_question.open_dialogue_button"), () => showTask(task.id, true)));
       }
     } else if (!task.approvalRequirements?.length) {
-      actions.append(button(() => t("ui.approve_535c27a7"), () => act("approve"), "primary"));
+      const approve = button(() => t("ui.approve_535c27a7"), async () => {
+        if (approve.disabled) return;
+        approve.disabled = true;
+        try { await act("approve"); }
+        finally { approve.disabled = false; }
+      }, "primary");
+      actions.append(approve);
     }
   }
   if (["ready", "in_progress", "blocked", "review", "cancelled"].includes(task.status) ||
@@ -4775,11 +5512,16 @@ async function showTask(id, dialogue = false) {
   if (codexAction) actions.append(codexAction);
   body.append(actions);
   const side = byId("task-side");
-  replaceTaskSide(taskChat(task, renderStageWork, discussionHandoff, previousWork, hasReviewStages));
+  const questionSource = source?.kind === "taskQuestion";
+  const sequence = questionSource ? source.questionSequence : undefined;
+  replaceTaskSide(taskChat(task, discussionHandoff, previousWork, sequence));
   side.hidden = false;
   if (dialogue) {
-    side.firstChild.openDialogue();
-    side.querySelector(".task-dialogue").focus({ preventScroll: true });
+    const found = side.firstChild.openDialogue(questionSource);
+    if (!found) {
+      side.querySelector(".task-dialogue").focus({ preventScroll: true });
+      if (questionSource) notice(t("notifications.questionUnavailable"));
+    }
   }
   body.scrollTop = scroll;
   if (focusedMail && !dialogue) {
@@ -4937,8 +5679,7 @@ function acceptanceWaitDetails(wait, open = false) {
   return section;
 }
 
-function acceptanceRepairStatus(id, repair) {
-  if (frame.quotaTasks?.includes(id)) return quotaLabel();
+function acceptanceRepairStatus(repair) {
   if (repair.reason) return repair.reason;
   const label = {
     queued: "ui.waiting_for_a_reviewer_slot_8918dd95",
@@ -4948,6 +5689,29 @@ function acceptanceRepairStatus(id, repair) {
   return label ? t(label) : "";
 }
 
+function expertReassessmentStatus(id, revision, missing) {
+  const section = element("section", undefined, "sheet-section");
+  section.id = "expert-reassessment-status";
+  const status = element("p", () => t(missing ? "ui.expert_reassessment_blocked" : "ui.expert_reassessment_waiting"), "muted");
+  status.setAttribute("role", "status");
+  const help = missing ? "ui.expert_reassessment_blocked_help" : "ui.expert_reassessment_auto_help";
+  section.append(status, element("p", () => t(help), "muted"));
+  if (missing) section.append(element("p", missing, "muted"));
+  if (missing) {
+    const retry = button(() => t("ui.retry_expert_reassessment"), async () => {
+      retry.disabled = true;
+      try {
+        const result = await api.retryExpertReassessment(id, revision);
+        status.textContent = result.ok ? t("ui.expert_reassessment_queued") : boardError(result.error);
+      } finally {
+        retry.disabled = false;
+      }
+    });
+    section.append(retry);
+  }
+  return section;
+}
+
 async function showReview(task, messageDraft, acceptanceError) {
   if (task.acceptanceRepair) {
     taskInSheet = task;
@@ -4955,19 +5719,41 @@ async function showReview(task, messageDraft, acceptanceError) {
       const cancelled = await command("accept", task.id, { revision: task.revision, cancelRepair: true });
       if (cancelled) sheet.close();
     });
-    const status = element("p", acceptanceRepairStatus(task.id, task.acceptanceRepair), "muted");
+    const status = element("p", acceptanceRepairStatus(task.acceptanceRepair), "muted");
     status.id = "acceptance-repair-status";
+    const card = frame.board?.tasks.find(entry => entry.id === task.id) ?? task;
+    if (card.expertPlanPending) {
+      editor.before(expertReassessmentStatus(task.id, card.revision, card.expertPlanMissing));
+    }
     editor.before(status);
     body.append(button(() => t("ui.work_activity_e01957b7"), () => showTask(task.id)));
     return;
   }
   const generation = projectGeneration;
-  const review = await command("review", task.id);
-  if (!review || generation !== projectGeneration) return;
+  let loading;
+  if (!sheet.open || sheetKind !== "review" || taskInSheet?.id !== task.id) {
+    taskInSheet = undefined;
+    openSheet("review", () => t("ui.review_result_29ed25fb"));
+    loading = element("p", () => t("ui.loading_2ad65fd8"), "muted");
+    loading.setAttribute("role", "status");
+    body.append(loading);
+    body.scrollTop = 0;
+  }
+  const request = ++taskSheetRequest;
+  const result = await api.command("review", task.id).catch(error => ({ ok: false, error }));
+  if (generation !== projectGeneration || request !== taskSheetRequest || !sheet.open) return;
+  if (!result.ok) {
+    notice(boardError(result.error), [t("ui.reviewing_task_2b6829f2"), task.id, projectName()].join(" · "));
+    loading?.replaceWith(button(() => t("ui.retry_loading_d44dbc69"), () => showReview(task, messageDraft, acceptanceError)));
+    return;
+  }
+  notice();
+  const review = result.data;
   task = { ...task, revision: review.revision, result: review.result };
   taskInSheet = task;
   const hybrid = review.reviewMode === "reviewer-human";
-  const canAccept = !review.pendingModeChanged && (!hybrid || review.pending || review.awaitingHumanAcceptance);
+  const canAccept = !review.expertPlanPending && !review.pendingModeChanged &&
+    (!hybrid || review.pending || review.awaitingHumanAcceptance);
   const decision = { revision: review.revision, targetHead: review.targetHead, reviewModeVersion: review.reviewModeVersion };
   const showReviewStatus = editor => {
     const card = frame.board?.tasks.find(entry => entry.id === task.id);
@@ -4975,6 +5761,10 @@ async function showReview(task, messageDraft, acceptanceError) {
       editor.before(acceptanceWaitDetails(card.acceptanceWait));
     }
     if (!canAccept) editor.querySelector("button[type=submit]").disabled = true;
+    if (review.expertPlanPending) {
+      editor.before(expertReassessmentStatus(task.id, review.revision, review.expertPlanMissing));
+      return;
+    }
     if (!hybrid || review.pendingModeChanged) return;
     editor.before(element("p", () => t(canAccept ? "ui.awaiting_human_acceptance" : "ui.awaiting_reviewer_approval"), "muted"));
   };
@@ -5068,7 +5858,9 @@ async function showReview(task, messageDraft, acceptanceError) {
   if (review.stale && !review.pending) {
     notice(t("ui.the_task_worktree_changed_submit_it_again_6605626c"));
     body.querySelector("button[type=submit]").disabled = true;
-  } else if (conflict || acceptanceError) notice(boardError(conflict ?? acceptanceError));
+  } else if (conflict || (acceptanceError && acceptanceError.code !== "EXPERT_PLAN_STALE")) {
+    notice(boardError(conflict ?? acceptanceError));
+  }
   if (canAccept) body.append(button(() => t("ui.use_an_existing_acceptance_commit_90cb1c90"), () => {
     form("review", () => (t("ui.existing_acceptance_commit_d9e22415")), [
       { name: "commit", label: () => (t("ui.full_commit_sha_79b43d04")), required: true },
@@ -5080,104 +5872,276 @@ async function showReview(task, messageDraft, acceptanceError) {
   }));
 }
 
-function codexSettings() {
-  const section = element("section", undefined, "provider-panel");
-  section.append(element("h3", () => t("ui.codex_model_provider_f3e6e4a2")));
-  const status = element("p", () => t("ui.checking_codex_cd8163c2"), "muted");
-  status.setAttribute("role", "status");
-  const details = element("p", undefined, "muted");
-  const actions = element("div", undefined, "sheet-actions");
-  const choose = button(() => t("ui.choose_executable_f8497481"), () => update(api.chooseCodex));
-  const auto = button(() => t("ui.detect_automatically_5e0e5b8a"), () => update(api.autoDetectCodex));
-  const refresh = button(() => t("ui.refresh_status_33d6f5e4"), () => update(api.codexStatus));
-  const sandboxLabel = element("label", () => t("ui.windows_sandbox_cf9271b6"));
-  const sandbox = element("select");
-  sandbox.append(localizedOption("MXC", "mxc"), localizedOption("Elevated", "elevated"));
-  sandboxLabel.append(sandbox);
-  sandboxLabel.hidden = true;
-  sandbox.addEventListener("change", () => update(() => api.setCodexWindowsSandbox(sandbox.value)));
-  actions.append(choose, auto, refresh);
-  const accountStatus = element("p", undefined, "muted");
-  accountStatus.setAttribute("role", "status");
-  const modeLabel = element("label", () => t("codexAuth.mode"));
+function providerAuthSettings(section, namespace, profileLabel, apiLabel, apply) {
+  const modeLabel = element("label", () => t(namespace + ".mode"));
   const mode = element("select");
-  mode.append(localizedOption(() => t("codexAuth.profile"), "profile"),
-    localizedOption(() => t("codexAuth.api"), "api"));
+  mode.append(localizedOption(profileLabel, "profile"), localizedOption(apiLabel, "api"));
   modeLabel.append(mode);
-  const keyLabel = element("label", () => t("codexAuth.key"));
+  const keyLabel = element("label", () => t(namespace + ".key"));
   const key = element("input");
   key.type = "password";
   key.autocomplete = "off";
   key.spellcheck = false;
   key.maxLength = 512;
   keyLabel.append(key);
-  const authFeedback = element("p", undefined, "muted");
-  authFeedback.setAttribute("role", "status");
-  const apply = button(() => t("codexAuth.apply"), async () => {
-    const credential = mode.value === "api" ? key.value : "";
-    key.value = "";
-    refreshApplyLabel();
-    await update(async () => {
-      const result = await api.setCodexAuth(mode.value, credential);
-      bindLocalized(authFeedback, "textContent", () => t("codexAuth." + result.outcome));
-      return result.status ?? api.codexStatus();
-    }, false);
-  });
-  const billing = element("p", () => t("codexAuth.billing"), "muted");
-  function refreshApplyLabel() {
-    const label = mode.value === "api" && key.value !== "" ? "codexAuth.checkAndApply" : "codexAuth.apply";
-    bindLocalized(apply, "textContent", () => t(label));
-  }
+  const feedback = element("p", undefined, "muted");
+  feedback.setAttribute("role", "status");
+  let applying = false;
   function showKey() {
     keyLabel.hidden = mode.value !== "api";
     if (keyLabel.hidden) key.value = "";
-    refreshApplyLabel();
   }
-  key.addEventListener("input", refreshApplyLabel);
+  async function submit() {
+    if (applying) return;
+    applying = true;
+    const credential = mode.value === "api" ? key.value : "";
+    key.value = "";
+    mode.disabled = key.disabled = true;
+    try {
+      const result = await apply(mode.value, credential);
+      bindLocalized(feedback, "textContent", () => t(namespace + "." + result.outcome));
+    } catch (error) {
+      feedback.textContent = error.message;
+    } finally {
+      applying = false;
+      mode.disabled = key.disabled = false;
+    }
+  }
   mode.addEventListener("change", () => {
-    authFeedback.textContent = "";
+    feedback.textContent = "";
     showKey();
+    void submit();
   });
+  key.addEventListener("change", () => void submit());
   showKey();
-  section.append(status, details, actions, sandboxLabel, accountStatus, modeLabel, keyLabel, billing, apply, authFeedback);
+  section.append(modeLabel, keyLabel, feedback);
+  return {
+    get value() { return mode.value; },
+    set value(value) { mode.value = value; showKey(); },
+    set disabled(value) { mode.disabled = key.disabled = value; },
+  };
+}
+
+function codexSettings() {
+  const section = element("section", undefined, "provider-panel");
+  section.append(element("h3", () => t("ui.codex_model_provider_f3e6e4a2")));
+  const sandboxLabel = element("label", () => t("ui.windows_sandbox_cf9271b6"));
+  const sandbox = element("select");
+  sandbox.append(localizedOption("MXC", "mxc"), localizedOption("Elevated", "elevated"));
+  sandboxLabel.append(sandbox);
+  sandboxLabel.hidden = true;
+  sandbox.addEventListener("change", () => update(() => api.setCodexWindowsSandbox(sandbox.value)));
+  section.append(sandboxLabel);
+  const auth = providerAuthSettings(section, "codexAuth", () => t("codexAuth.profile"), () => t("codexAuth.api"),
+    async (mode, key) => {
+      const result = await api.setCodexAuth(mode, key);
+      await update(() => result.status ?? api.codexStatus(), false);
+      return result;
+    });
   body.append(section);
 
   let savedSandbox;
   async function update(load, syncMode = true) {
-    for (const item of actions.children) item.disabled = true;
     sandbox.disabled = true;
-    for (const control of [mode, key, apply]) control.disabled = true;
-    bindLocalized(status, "textContent", () => t("ui.checking_codex_cd8163c2"));
+    auth.disabled = true;
     try {
       const result = await load();
-      const messages = {
-        unavailable: t("ui.codex_with_app_server_support_was_not_found_26b78d67"),
-        ready: t("ui.codex_executable_found_e0939b8c"),
-        error: t("ui.could_not_check_codex_a3675ed8"),
-      };
-      status.textContent = messages[result.state] || messages.error;
-      details.textContent = [result.clientPath ?? result.selectedPath, result.clientVersion ? "Codex " + result.clientVersion : "",
-        result.error].filter(Boolean).join(" · ");
-      auto.hidden = !result.selectedPath;
       savedSandbox = result.windowsSandbox;
       sandboxLabel.hidden = !savedSandbox;
-      if (syncMode || result.authMode === mode.value) {
-        mode.value = result.authMode ?? "profile";
-        showKey();
-      }
-      bindLocalized(accountStatus, "textContent", () => t("codexAuth.account." + (result.account ?? "unknown")));
+      if (syncMode || result.authMode === auth.value) auth.value = result.authMode ?? "profile";
     } catch (error) {
-      bindLocalized(status, "textContent", () => t("ui.could_not_check_codex_a3675ed8"));
-      details.textContent = error.message;
+      notice(error.message);
     } finally {
-      for (const item of actions.children) item.disabled = false;
       if (savedSandbox) sandbox.value = savedSandbox;
       sandbox.disabled = false;
-      for (const control of [mode, key, apply]) control.disabled = false;
+      auth.disabled = false;
     }
   }
 
   void update(api.codexStatus);
+}
+
+function kimiSettings() {
+  const section = element("section", undefined, "provider-panel");
+  section.append(element("h3", () => t("ui.kimi_model_provider_87a1c9d2")));
+  const auth = providerAuthSettings(section, "kimiAuth", () => t("kimiAuth.profile"), () => t("kimiAuth.api"),
+    async (mode, key) => {
+      const result = await api.setKimiAuth(mode, key);
+      await update(() => result.status ?? api.kimiStatus(), false);
+      return result;
+    });
+  body.append(section);
+
+  async function update(load, syncMode = true) {
+    auth.disabled = true;
+    try {
+      const result = await load();
+      if (syncMode || result.authMode === auth.value) auth.value = result.authMode ?? "profile";
+    } catch (error) {
+      notice(error.message);
+    } finally {
+      auth.disabled = false;
+    }
+  }
+
+  void update(api.kimiStatus);
+}
+
+function roleModelSettings(role) {
+  const section = element("section", undefined, "manager-model-settings");
+  section.dataset.role = role;
+  section.append(element("h3", () => t("agents.chain." + role)));
+  const list = element("div", undefined, "form");
+  list.setAttribute("role", "list");
+  const fields = element("fieldset", undefined, "form");
+  fields.disabled = true;
+  const add = button(() => t("agents.add_model"), () => {
+    appendEntry({ provider: "codex", model: "gpt-6.2-sol", effort: "medium" });
+    save();
+  });
+  fields.append(list, add);
+  section.append(fields);
+  body.append(section);
+  let dragged;
+  let dropRow;
+  const catalogs = { codex: [], kimi: [] };
+  let saving = false;
+  let dirty = false;
+  const clearDrop = () => {
+    if (dropRow) delete dropRow.dataset.queueDrop;
+    dropRow = undefined;
+  };
+  const entries = () => [...list.querySelectorAll(".manager-model-row")].map(row => ({
+    provider: row.querySelector('[name="provider"]').value,
+    model: row.querySelector('[name="model"]').value.trim(),
+    effort: row.querySelector('[name="effort"]').value,
+  }));
+  async function save() {
+    if (saving) {
+      dirty = true;
+      return;
+    }
+    saving = true;
+    try {
+      await api.setRoleModelChain(role, entries());
+    } catch (error) {
+      notice(t("agents.save_failed") + " " + error.message);
+    } finally {
+      saving = false;
+      if (dirty) {
+        dirty = false;
+        await save();
+      }
+    }
+  }
+  function move(row, target, after) {
+    if (!target || row === target) return;
+    if (after) target.after(row);
+    else target.before(row);
+    row.querySelector(".board-queue-handle").focus();
+    save();
+  }
+  const dropTarget = event => {
+    const row = event.target.closest(".manager-model-row");
+    if (!dragged || row !== dragged && !list.contains(row) || !row) return;
+    const bounds = row.getBoundingClientRect();
+    return { row, after: event.clientY >= bounds.top + bounds.height / 2 };
+  };
+  list.addEventListener("dragover", event => {
+    clearDrop();
+    const target = dropTarget(event);
+    if (!target || target.row === dragged) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "move";
+    dropRow = target.row;
+    dropRow.dataset.queueDrop = target.after ? "after" : "before";
+  });
+  list.addEventListener("dragleave", event => {
+    if (!list.contains(event.relatedTarget)) clearDrop();
+  });
+  list.addEventListener("drop", event => {
+    const target = dropTarget(event);
+    clearDrop();
+    if (!target) return;
+    event.preventDefault();
+    move(dragged, target.row, target.after);
+  });
+  function appendEntry(entry) {
+    const row = element("div", undefined, "manager-model-row");
+    row.setAttribute("role", "listitem");
+    const handle = reorderHandle();
+    handle.draggable = true;
+    controlLabelForIcon(handle, () => t("agents.reorder"));
+    handle.addEventListener("dragstart", event => {
+      dragged = row;
+      startReorderDrag(event, row, "manager-model");
+    });
+    handle.addEventListener("dragend", () => {
+      dragged = undefined;
+      clearDrop();
+    });
+    bindReorderKeys(handle, after => move(row, after ? row.nextElementSibling : row.previousElementSibling, after));
+    const provider = element("select");
+    provider.name = "provider";
+    provider.setAttribute("aria-label", t("agents.provider"));
+    provider.append(localizedOption("Codex", "codex"), localizedOption("Kimi", "kimi"));
+    provider.value = entry.provider;
+    const model = element("select");
+    model.name = "model";
+    model.required = true;
+    model.setAttribute("aria-label", t("agents.model"));
+    const effort = element("select");
+    effort.name = "effort";
+    effort.setAttribute("aria-label", t("agents.effort"));
+    function syncEffort(saved = "") {
+      const selected = catalogs[provider.value].find(candidate => candidate.id === model.value);
+      const options = [...new Set([...(selected?.efforts ?? []), selected?.effort].filter(Boolean))];
+      if (saved && !options.includes(saved)) options.push(saved);
+      effort.replaceChildren(...options.map(value => localizedOption(value, value)));
+      effort.value = saved || selected?.effort || options[0] || "";
+      effort.disabled = !selected || !options.length;
+    }
+    function syncModel(saved = "") {
+      const available = catalogs[provider.value];
+      model.replaceChildren(...available.map(candidate => localizedOption(candidate.name, candidate.id)));
+      if (saved && !available.some(candidate => candidate.id === saved)) {
+        model.append(localizedOption(saved + " · " + t("ui.unavailable_31fb3a55"), saved));
+        model.options[model.options.length - 1].disabled = true;
+      }
+      model.value = available.some(candidate => candidate.id === saved) ? saved : available[0]?.id ?? saved;
+      syncEffort(saved === entry.model ? entry.effort : "");
+    }
+    provider.addEventListener("change", () => {
+      syncModel();
+      save();
+    });
+    model.addEventListener("change", () => {
+      syncEffort();
+      save();
+    });
+    effort.addEventListener("change", save);
+    syncModel(entry.model);
+    const remove = button(() => t("agents.remove"), () => {
+      if (list.children.length === 1) return;
+      const next = row.nextElementSibling ?? row.previousElementSibling;
+      row.remove();
+      next?.querySelector(".board-queue-handle")?.focus();
+      save();
+    }, "quiet");
+    row.append(handle, provider, model, effort, remove);
+    list.append(row);
+    return row;
+  }
+  void Promise.all([
+    Promise.resolve().then(() => api.chatModels()).catch(() => ({ ok: false })),
+    Promise.resolve().then(() => api.kimiModels(frame.project)).catch(() => ({ ok: false })),
+    Promise.resolve().then(() => api.roleModelChain(role)),
+  ]).then(([codexResult, kimiResult, chain]) => {
+    catalogs.codex = codexResult.ok ? codexResult.data : [];
+    catalogs.kimi = kimiResult.ok ? kimiResult.data : [];
+    for (const entry of chain) appendEntry(entry);
+    fields.disabled = false;
+  }).catch(error => notice(error.message));
 }
 
 function tagColorInput(value, label) {
@@ -5207,6 +6171,82 @@ function tagColorInput(value, label) {
   return { control, hex, picker, set };
 }
 
+function renderTagMerge(tags) {
+  const form = element("form", undefined, "tag-merge");
+  const fields = element("fieldset");
+  const choice = key => {
+    const label = element("label");
+    const select = element("select");
+    select.required = true;
+    select.append(new Option(t("tagMerge.choose"), ""));
+    for (const { name } of tags) select.append(new Option(name, name));
+    label.append(element("span", () => t(key)), select);
+    fields.append(label);
+    return select;
+  };
+  fields.append(element("legend", () => t("tagMerge.title")));
+  const source = choice("tagMerge.source");
+  const target = choice("tagMerge.target");
+  const preview = element("button", () => t("tagMerge.preview"), "button");
+  preview.type = "submit";
+  fields.append(preview);
+
+  const confirmation = element("div", undefined, "tag-merge-confirmation");
+  confirmation.hidden = true;
+  const count = element("p");
+  count.setAttribute("role", "status");
+  const cancel = element("button", () => t("tagMerge.cancel"), "button");
+  const confirm = element("button", () => t("tagMerge.confirm"), "button");
+  cancel.type = confirm.type = "button";
+  confirmation.append(count, cancel, confirm);
+  form.append(fields, confirmation);
+  let plan;
+
+  const reset = () => {
+    plan = undefined;
+    confirmation.hidden = true;
+    fields.disabled = false;
+    preview.focus();
+  };
+  const validate = () => {
+    preview.disabled = !source.value || !target.value || source.value === target.value;
+  };
+  source.addEventListener("change", validate);
+  target.addEventListener("change", validate);
+  validate();
+  cancel.addEventListener("click", reset);
+  confirm.addEventListener("click", protect(async () => {
+    if (!plan) return;
+    confirm.disabled = cancel.disabled = true;
+    try {
+      await command("tag-merge", undefined, plan);
+    } finally {
+      confirm.disabled = cancel.disabled = false;
+      if (form.isConnected) reset();
+    }
+  }));
+  const prepare = protect(async () => {
+    if (fields.disabled || preview.disabled) return;
+    fields.disabled = true;
+    const pair = { source: source.value, target: target.value };
+    try {
+      const result = await command("tag-merge-preview", undefined, pair);
+      if (!result || !form.isConnected) return;
+      plan = { ...pair, token: result.token };
+      count.textContent = t("tagMerge.count", { count: result.count });
+      confirmation.hidden = false;
+      cancel.focus();
+    } finally {
+      if (!plan) fields.disabled = false;
+    }
+  });
+  form.addEventListener("submit", event => {
+    event.preventDefault();
+    prepare();
+  });
+  return form;
+}
+
 function renderTagSettings(panel) {
   const focusedTag = panel.contains(document.activeElement) ? document.activeElement.dataset.tag : undefined;
   const add = element("form", undefined, "tag-create");
@@ -5229,6 +6269,7 @@ function renderTagSettings(panel) {
   });
   panel.replaceChildren(element("h3", () => t("ui.board_tags_3fd0e833")), add);
   const tags = [...boardTags.values()].sort((a, b) => a.name.localeCompare(b.name));
+  if (tags.length > 1) panel.append(renderTagMerge(tags));
   for (const tag of tags) {
     const row = element("div", undefined, "tag-setting");
     const badge = tagBadge(tag.name, tag.color);
@@ -5357,8 +6398,13 @@ function expertAvatar(id, name) {
 function expertTeamSection(task, mailOpen) {
   const area = element("section", undefined, "expert-team");
   const project = frame.project;
-  const panels = new Map();
   area.append(element("h3", () => t("experts.plan_title")));
+  if (task.expertPlanReview) {
+    area.append(element("p", () => t("experts.plan_reassessment"), "muted"));
+    if (task.expertPlanReview.missing) {
+      area.append(element("p", task.expertPlanReview.missing, "muted"));
+    }
+  }
   if (task.approvalRequirements?.length) {
     const reason = element("p", () => t("experts.approval_incomplete") + " " +
       task.approvalRequirements.map(field => t("experts.missing_" + field)).join(", ") + ".", "muted");
@@ -5366,8 +6412,6 @@ function expertTeamSection(task, mailOpen) {
     area.append(reason);
   }
   const labels = new Map();
-  const keyForTask = frame.project + "\0" + task.id;
-  const openStages = chatDrafts.get(keyForTask)?.openStages;
   const role = id => {
     const label = element("span", id?.replaceAll("-", " "));
     if (id) {
@@ -5395,35 +6439,16 @@ function expertTeamSection(task, mailOpen) {
     }
     for (const stage of plan?.stages ?? []) {
       const state = task.expertStageStatus?.[phase]?.find(item => item.key === stage.key);
-      const details = element("details", undefined, "expert-stage");
-      const key = phase + ":" + stage.key;
-      details.open = openStages?.has(key) ?? false;
-      details.addEventListener("toggle", () => {
-        const draft = chatDrafts.get(keyForTask);
-        if (!draft || !details.isConnected) return;
-        const expanded = draft.openStages ??= new Set();
-        if (details.open) expanded.add(key);
-        else expanded.delete(key);
-      });
-      const title = element("summary", undefined, "expert-stage-row");
+      const title = element("div", undefined, "expert-stage-row");
       const copy = element("span", undefined, "expert-stage-copy");
       copy.append(element("strong", stage.title), role(stage.expertId));
-      title.append(icon("chevron-right"), expertAvatar(stage.expertId, stage.expertId), copy);
+      title.append(expertAvatar(stage.expertId, stage.expertId), copy);
       if (state) {
         const status = element("span", () => t("experts.stage_" + state.state), "expert-stage-status");
         status.dataset.state = state.state;
         title.append(status);
       }
-      details.append(title);
-      const work = element("div", undefined, "expert-stage-work");
-      const log = element("div", undefined, "chat-log expert-stage-log");
-      log.tabIndex = 0;
-      log.setAttribute("role", "region");
-      bindLocalized(log, "aria-label", () => t("ui.work_activity_e01957b7"), true);
-      work.append(element("h5", () => t("ui.work_activity_e01957b7")), log);
-      details.append(work);
-      panels.set(key, log);
-      phaseArea.append(details);
+      phaseArea.append(title);
     }
     const legacy = phase === "work" ? task.expertStages ?? [] : [];
     for (const stage of legacy) {
@@ -5460,7 +6485,6 @@ function expertTeamSection(task, mailOpen) {
     };
     void area.refreshRoleNames();
   }
-  return panels;
 }
 
 function expertTeamMail(task) {
@@ -5647,10 +6671,55 @@ function settings() {
     }
     save.disabled = false;
   }).catch(error => { if (editor.isConnected) notice(error.message); });
+  budgetSetting(body, "quota-reset-time", "limits.quota.reset_time", api.quotaResetTime, "time");
+  budgetSetting(body, "common-codex-budget", "limits.common.setting", api.codexBudget);
+  budgetSetting(body, "default-board-codex-budget", "limits.default.setting", api.defaultBoardBudget);
   appearanceSettings();
   body.append(button(() => t("backup.title"), backupSettings));
   codexSettings();
+  kimiSettings();
+  for (const role of ["manager", "executor", "reviewer"]) roleModelSettings(role);
   if (frame.board) body.append(button(() => t("experts.title"), () => expertSettings()));
+}
+
+function budgetSetting(body, id, label, saveLimit, type = "text") {
+  const budget = element("form", undefined, "form");
+  budget.id = id;
+  const budgetLabel = element("label", () => t(label));
+  const budgetInput = element("input");
+  const schedule = type === "time";
+  budgetInput.type = type;
+  budgetInput.name = schedule ? "quotaResetTime" : "codexDailyTokens";
+  if (schedule) budgetInput.required = true;
+  else budgetInput.inputMode = "numeric";
+  const budgetSave = element("button", () => schedule ? t("ui.save_settings_2173b7d7") : t("limits.common.save"), "button primary");
+  budgetSave.type = "submit";
+  budgetInput.disabled = budgetSave.disabled = true;
+  budgetLabel.append(budgetInput);
+  budget.append(budgetLabel, budgetSave);
+  body.append(budget);
+  const saveBudget = protect(async () => {
+    if (budgetSave.disabled) return;
+    budgetSave.disabled = true;
+    try {
+      const result = await saveLimit(budgetInput.value);
+      if (schedule && result === false) return notice(t("limits.board.reset_time_invalid"));
+      if (!schedule && !result.ok) return notice(boardError(result.error));
+      if (budget.isConnected) sheet.close();
+    } finally {
+      budgetSave.disabled = false;
+    }
+  });
+  budget.addEventListener("submit", event => {
+    event.preventDefault();
+    saveBudget();
+  });
+  void saveLimit().then(result => {
+    if (!budget.isConnected) return;
+    if (!schedule && !result.ok) return notice(boardError(result.error));
+    budgetInput.value = schedule ? result : result.data ?? "";
+    budgetInput.disabled = budgetSave.disabled = false;
+  }).catch(error => { if (budget.isConnected) notice(error.message); });
 }
 
 function reorderHandle() {
@@ -5845,7 +6914,7 @@ function boardSettings() {
     const effort = current[role]?.effort ?? "";
     return [
       { name: role + "Provider", label: () => (t("ui.provider_b1139466")), value: current[role]?.provider ?? "codex",
-        options: [["codex", "Codex"]] },
+        options: [["codex", "Codex"], ["kimi", "Kimi"]] },
       { name: role + "Model", label: () => (t("ui.model_a909c227")), value: model,
         options: model ? [[model, model]] : [["", defaultModel]] },
       { name: role + "Effort", label: () => (t("ui.reasoning_effort_f0ee1b26")), value: effort,
@@ -5853,6 +6922,7 @@ function boardSettings() {
     ];
   });
   let models = [];
+  let kimiModels = [];
   const editor = form("board-settings", () => (t("ui.board_settings_780b5083") + " · " + projectName()), [
     { name: "name", label: () => (t("ui.board_name_blank_uses_folder_name_1c570f41")), value: current.name },
     { name: "archive", label: () => (t("ui.archive_after_days_blank_disables_8e341281")),
@@ -5872,7 +6942,6 @@ function boardSettings() {
     { name: "executorLimit", type: "number", label: () => t("limits.work"), value: current.taskLimits?.executor },
     { name: "reviewerLimit", type: "number", label: () => t("limits.review"), value: current.taskLimits?.reviewer },
     { name: "codexDailyTokens", label: () => t("limits.board.setting"), value: current.codexDailyTokens },
-    { name: "codexDailyResetTime", label: () => t("limits.board.reset_time"), value: current.codexDailyResetTime ?? "09:00" },
     { name: "managerAccess", label: () => (t("ui.access_mode_on_this_computer_d6a20a28")),
       value: managerAccess, options: [
         ["ask", t("ui.ask_for_approval_cc8bdc3b")],
@@ -5886,11 +6955,6 @@ function boardSettings() {
       return;
     }
     const codexDailyTokens = daily === "" ? null : Number(daily);
-    const codexDailyResetTime = values.codexDailyResetTime;
-    if (!/^(?:[01][0-9]|2[0-3]):[0-5][0-9]$/.test(codexDailyResetTime)) {
-      notice(t("limits.board.reset_time_invalid"));
-      return;
-    }
     const agents = {};
     const taskLimits = {};
     for (const [role, title] of roles) {
@@ -5898,7 +6962,12 @@ function boardSettings() {
       const { [role + "Provider"]: provider, [role + "Model"]: model, [role + "Effort"]: effort } = values;
       if (provider === (current[role]?.provider ?? "codex") && model === (current[role]?.model ?? "") &&
           effort === (current[role]?.effort ?? "")) continue;
-      if (model && !models.some(entry => entry.id === model && (entry.effort === effort || entry.efforts.includes(effort)))) {
+      if (provider === "kimi" && !model) {
+        notice(title + " · " + t("ui.enter_a_kimi_model_alias_4f2c8d25"));
+        return;
+      }
+      const catalog = provider === "kimi" ? kimiModels : models;
+      if (model && !catalog.some(entry => entry.id === model && (entry.effort === effort || entry.efforts.includes(effort)))) {
         notice(title + " · " + t("ui.choose_an_available_model_and_reasoning_effort_a7381192"));
         return;
       }
@@ -5911,7 +6980,6 @@ function boardSettings() {
       ...(values.reviewMode !== reviewMode ? { reviewMode: values.reviewMode } : {}),
       ...(roles.some(([role]) => taskLimits[role] !== current.taskLimits?.[role]) ? { taskLimits } : {}),
       ...(codexDailyTokens !== (current.codexDailyTokens ?? null) ? { codexDailyTokens } : {}),
-      ...(codexDailyResetTime !== (current.codexDailyResetTime ?? "09:00") ? { codexDailyResetTime } : {}),
       ...agents,
     })) {
       if (values.managerAccess !== managerAccess) {
@@ -5954,8 +7022,9 @@ function boardSettings() {
     if (role === "manager") group.append(editor.elements.namedItem("managerAccess").parentElement);
     const savedModel = current[role]?.model ?? "";
     const savedEffort = current[role]?.effort ?? "";
+    const catalog = () => provider.value === "kimi" ? kimiModels : models;
     const showEfforts = (saved = "") => {
-      const selected = models.find(entry => entry.id === model.value);
+      const selected = catalog().find(entry => entry.id === model.value);
       const options = [...new Set([...(selected?.efforts ?? []), selected?.effort].filter(Boolean))];
       if (saved && !options.includes(saved)) options.push(saved);
       effort.replaceChildren(...(options.length ? options.map(value => localizedOption(reasoningName(value), value)) :
@@ -5965,28 +7034,43 @@ function boardSettings() {
     };
     model.disabled = effort.disabled = true;
     model.addEventListener("change", () => showEfforts(model.value === savedModel ? savedEffort : ""));
-    return () => {
-      model.replaceChildren(localizedOption(defaultModel, ""), ...models.map(entry => localizedOption(entry.name, entry.id)));
-      if (savedModel && !models.some(entry => entry.id === savedModel)) {
+    const syncProvider = () => {
+      const available = catalog();
+      model.replaceChildren(localizedOption(defaultModel, ""), ...available.map(entry => localizedOption(entry.name, entry.id)));
+      if (savedModel && !available.some(entry => entry.id === savedModel)) {
         model.append(localizedOption(savedModel + " · " + t("ui.unavailable_31fb3a55"), savedModel));
       }
-      model.value = savedModel;
-      model.disabled = !models.length && !savedModel;
-      showEfforts(savedEffort);
+      const canUseSaved = savedModel && (available.some(entry => entry.id === savedModel) ||
+        provider.value === (current[role]?.provider ?? "codex"));
+      model.value = canUseSaved ? savedModel : available[0]?.id ?? savedModel;
+      model.hidden = false;
+      model.disabled = !available.length && !savedModel;
+      showEfforts(model.value === savedModel ? savedEffort : "");
     };
+    provider.addEventListener("change", syncProvider);
+    return syncProvider;
   });
   const modelStatus = element("p", () => t("ui.loading_codex_models_284f7ca2"), "muted");
   modelStatus.setAttribute("role", "status");
   editor.lastElementChild.before(modelStatus);
-  void Promise.resolve().then(() => api.chatModels()).catch(error => ({ ok: false, error: { message: error.message } })).then(result => {
+  void Promise.all([
+    Promise.resolve().then(() => api.chatModels()).catch(error => ({ ok: false, error: { message: error.message } })),
+    Promise.resolve().then(() => api.kimiModels(project)).catch(error => ({ ok: false, error: { message: error.message } })),
+  ]).then(([codexResult, kimiResult]) => {
     if (!editor.isConnected) return;
-    models = result.ok ? result.data : [];
+    models = codexResult.ok ? codexResult.data : [];
+    kimiModels = kimiResult.ok ? kimiResult.data : [];
     roleControls.forEach(refresh => refresh());
-    bindLocalized(modelStatus, "textContent", () => !result.ok ? boardError(result.error) : !models.length ?
-      t("ui.no_codex_models_available_97612bb5") : "");
+    bindLocalized(modelStatus, "textContent", () => !codexResult.ok ? boardError(codexResult.error) :
+      !kimiResult.ok ? boardError(kimiResult.error) : !models.length && !kimiModels.length ?
+        t("ui.no_codex_models_available_97612bb5") : "");
     modelStatus.hidden = !modelStatus.textContent;
   });
   body.append(button(() => t("ui.check_archives_now_511c7ff2"), () => command("archive")));
+  appendTagSettings();
+}
+
+function appendTagSettings() {
   const tags = element("section", undefined, "tag-settings");
   tags.id = "tag-settings";
   renderTagSettings(tags);
@@ -6029,9 +7113,50 @@ reducedMotion.addEventListener("change", () => {
   }
 });
 
+function windowsLoginSetting(panel) {
+  const label = element("label", () => t("settings.windows_login"));
+  const checkbox = element("input");
+  const status = element("p", () => t("settings.windows_login_failed"), "muted");
+  status.setAttribute("role", "status");
+  checkbox.id = "windows-login";
+  checkbox.type = "checkbox";
+  label.hidden = true;
+  status.hidden = true;
+
+  async function sync(requested) {
+    if (checkbox.disabled) return;
+    checkbox.disabled = true;
+    try {
+      const result = await api.windowsLogin(requested);
+      if (!checkbox.isConnected) return;
+      label.hidden = result === null;
+      checkbox.indeterminate = false;
+      checkbox.checked = result?.enabled === true;
+      status.hidden = !result?.failed;
+    } catch {
+      if (!checkbox.isConnected) return;
+      checkbox.indeterminate = true;
+      status.hidden = false;
+    } finally {
+      checkbox.disabled = false;
+    }
+  }
+
+  checkbox.addEventListener("change", () => void sync(checkbox.checked));
+  checkbox.addEventListener("refresh-login-state", () => void sync());
+  label.append(checkbox);
+  panel.append(label, status);
+  void sync();
+}
+
+window.addEventListener("focus", () => {
+  byId("windows-login")?.dispatchEvent(new Event("refresh-login-state"));
+});
+
 function appearanceSettings() {
   const panel = element("section", undefined, "appearance-panel");
   panel.append(element("h3", () => t("ui.appearance_0dc18b20")));
+  if (api.isWindows) windowsLoginSetting(panel);
   const label = element("label", () => t("ui.theme_9b54a012"));
   const select = element("select");
   select.id = "theme-select";
@@ -6049,6 +7174,25 @@ function appearanceSettings() {
   }));
   languageLabel.append(languageSelect);
   panel.append(languageLabel);
+  if (api.isWindows) {
+    const trayLabel = element("label", () => t("tray.close_to_tray"));
+    const trayCheckbox = element("input");
+    trayCheckbox.id = "close-to-tray";
+    trayCheckbox.type = "checkbox";
+    trayCheckbox.checked = Boolean(frame.closeToTray);
+    trayCheckbox.addEventListener("change", protect(async () => {
+      trayCheckbox.disabled = true;
+      try {
+        const result = await api.setCloseToTray(trayCheckbox.checked);
+        if (!result.ok) notice(boardError(result.error));
+      } finally {
+        trayCheckbox.checked = Boolean(frame.closeToTray);
+        trayCheckbox.disabled = false;
+      }
+    }));
+    trayLabel.append(trayCheckbox);
+    panel.append(trayLabel);
+  }
   body.prepend(panel);
   api.themes().then(themes => {
     const translated = {
@@ -6093,8 +7237,10 @@ async function gitCommand(action, input, project) {
     return;
   }
   notice();
-  if (result.data?.gitInfo && frame.board) {
-    frame.board.gitInfo = result.data.gitInfo;
+  const summary = result.data?.gitInfo;
+  const current = frame.board?.gitInfo;
+  if (summary && frame.board && summary.branch === current?.branch && summary.head === current?.head) {
+    frame.board.gitInfo = summary;
     renderStatusBar(false);
   }
   return result.data;
@@ -6102,11 +7248,9 @@ async function gitCommand(action, input, project) {
 
 function updateGitRevision(data) {
   const git = frame.board.gitInfo;
-  const tracking = git?.branch === data.branch && git?.head === data.head ? git?.tracking : undefined;
-  const sameBranch = git?.branch === data.branch;
-  frame.board.gitInfo = { ...git, branch: data.branch, head: data.head, tracking,
-    pushTarget: sameBranch ? git?.pushTarget : undefined,
-    pushError: sameBranch ? git?.pushError : "destination" };
+  if (git?.branch !== data.branch || git?.head !== data.head) {
+    frame.board.gitInfo = { branch: data.branch, head: data.head, loading: true };
+  }
   renderStatusBar(false);
 }
 
@@ -6280,61 +7424,79 @@ async function publishToGitHub() {
   editor.querySelector("input").focus();
 }
 
-let reviewNotifications = [];
-let reviewNotificationKey = "";
-let reviewNotificationRequest = 0;
+let notificationRenderKey;
 
-function renderReviewNotifications(results = [], message = "") {
+function openNotificationSource({ source, project, boardUnavailable, question }) {
   const menu = byId("notifications");
-  const statuses = new Map(results.map(entry => [entry.id, entry]));
-  const labels = {
-    clean: ["ui.no_git_conflicts_f66aeb42"],
-    conflict: ["ui.git_conflict_48a68f12"],
-    integrated: ["ui.already_integrated_in_git_ee75b991"],
-    noChanges: ["ui.submitted_without_git_changes_8fe2f6e6"],
-    pending: ["ui.git_operation_pending_2ff48571"],
-    stale: ["ui.submission_changed_f579fee3"],
-    unchecked: ["ui.git_compatibility_unchecked_12f6c4b4"],
-  };
-  const rows = reviewNotifications.map(task => {
-    const result = statuses.get(task.id);
-    const status = result?.revision === task.revision ? result.status : undefined;
-    const running = frame.runningTasks?.includes(task.id);
-    return { ...task, status, running,
-      rank: !running && ["clean", "noChanges"].includes(status) ? 0 : ["conflict", "stale", "pending"].includes(status) ? 2 : 1 };
-  }).sort((a, b) => a.rank - b.rank || (a.at ?? "").localeCompare(b.at ?? ""));
-  const focusedTask = menu.contains(document.activeElement) ? document.activeElement.dataset.reviewTask : undefined;
-  const items = rows.map(task => {
-    const open = button("", () => {
-      menu.hidePopover();
-      return showTask(task.id);
-    }, "quiet notification-entry");
-    open.dataset.reviewTask = task.id;
-    const details = [task.status && Object.hasOwn(labels, task.status) && t(...labels[task.status]),
-      task.reviewApproved && t("ui.approved_by_reviewer_cb27fd26"),
-      task.running && t("ui.executor_still_running_e4f5841e"), task.at && relativeCommitDate(task.at)];
-    const detail = element("span", details.filter(Boolean).join(" · "));
-    if (task.at) detail.title = shortDate(task.at);
-    open.append(element("strong", task.id + " · " + task.title), detail);
-    return open;
-  });
-  if (message || !items.length) {
-    const status = element("p", () => message || t("ui.no_tasks_in_review_a697a250"), "muted");
-    status.setAttribute("role", "status");
-    items.unshift(status);
+  if (menu.matches(":popover-open")) menu.hidePopover();
+  if (boardUnavailable) {
+    notice(t("notifications.boardUnavailable"));
+    return;
   }
-  menu.replaceChildren(...items);
-  if (focusedTask) items.find(item => item.dataset.reviewTask === focusedTask)?.focus({ preventScroll: true });
+  if (project !== frame.project) return;
+  if (source.task) {
+    void showTask(source.task.id, source.kind === "taskQuestion", source);
+    return;
+  }
+  if (sheet.open) sheet.close();
+  if (source.kind === "codexReset") {
+    byId("provider-limits").showPopover({ source: byId("status-limits") });
+  } else if (source.kind === "boardQuestion") {
+    if (archiveView) {
+      archiveView = false;
+      render();
+    }
+    byId("board-composer").firstChild?.openNotificationQuestion(question, source.boardQuestionText);
+    if (!question && !source.boardQuestionText) notice(t("notifications.questionUnavailable"));
+  }
 }
 
-async function refreshReviewNotifications() {
-  const request = ++reviewNotificationRequest;
-  if (!reviewNotifications.length) return renderReviewNotifications();
-  renderReviewNotifications([], t("ui.checking_git_compatibility_6eaa5008"));
-  const result = await api.command("review-queue").catch(error => ({ ok: false, error }));
-  if (request !== reviewNotificationRequest || !byId("notifications").matches(":popover-open")) return;
-  if (result.ok) renderReviewNotifications(result.data);
-  else renderReviewNotifications([], boardError(result.error));
+function renderNotifications() {
+  const menu = byId("notifications");
+  const bell = byId("status-notifications");
+  const notices = frame.notifications ?? [];
+  const label = t("notifications.label");
+  const count = bell.querySelector(".count");
+  bell.title = label;
+  bell.setAttribute("aria-label", notices.length ? label + " · " + notices.length : label);
+  count.textContent = notices.length;
+  count.hidden = !notices.length;
+  menu.setAttribute("aria-label", label);
+  const key = JSON.stringify([frame.localization?.locale, notices]);
+  if (!menu.matches(":popover-open") || notificationRenderKey === key) return;
+  notificationRenderKey = key;
+
+  const previousRows = [...menu.querySelectorAll("button")];
+  const focusedIndex = previousRows.indexOf(document.activeElement);
+  const focusedId = previousRows[focusedIndex]?.dataset.noticeId;
+  const rows = notices.map(notice => {
+    const label = t("notifications." + notice.kind);
+    const title = notice.task ? notice.task.id + " · " + notice.task.title : notice.board ?? label;
+    const detail = notice.task ? notice.board + " · " + label : notice.board ? label : "";
+    const row = button("", () => {
+      menu.hidePopover();
+      return api.openNotification(notice.id);
+    }, "quiet notification-entry");
+    row.dataset.noticeId = notice.id;
+    row.setAttribute("aria-label", t("notifications.openSource") + ". " + [title, detail].filter(Boolean).join(". "));
+    row.append(element("strong", title));
+    if (detail) row.append(element("span", detail));
+    row.append(element("span", t("notifications.openSource")));
+    return row;
+  });
+
+  if (!rows.length) {
+    const empty = element("p", t("notifications.empty"), "muted");
+    empty.setAttribute("role", "status");
+    menu.replaceChildren(empty);
+  } else {
+    menu.replaceChildren(...rows);
+  }
+  if (focusedIndex >= 0) {
+    const next = rows.find(row => row.dataset.noticeId === focusedId) ??
+      rows[Math.min(focusedIndex, rows.length - 1)] ?? bell;
+    next.focus({ preventScroll: true });
+  }
 }
 
 function renderActiveAgents() {
@@ -6394,7 +7556,7 @@ function renderActiveAgents() {
 
 function renderStatusBar(projectChanged) {
   renderActiveAgents();
-  const { branch, head, tracking, remotes, pushTarget, pushError, trackingError, gitError } = frame.board?.gitInfo ?? {};
+  const { branch, head, tracking, remotes, pushTarget, pushError, trackingError, gitError, loading } = frame.board?.gitInfo ?? {};
   const revision = head ? branch ?? head.slice(0, 8) : branch && t("ui.before_the_first_commit_7e00a15b");
   const item = byId("status-branch");
   const branchLabel = head && branch ? t("ui.git_branch_5fc2f4ee") : "Git";
@@ -6402,17 +7564,18 @@ function renderStatusBar(projectChanged) {
   item.title = revision ? branchLabel + " · " + revision : "";
   item.querySelector("span").textContent = revision ?? "";
   const status = byId("status-tracking");
-  status.hidden = !gitError && (!branch || !head || !remotes?.length);
+  status.hidden = !gitError && !loading && (!branch || !head || !remotes?.length);
   const pushingBranch = gitPushes.get(frame.project);
-  status.disabled = pushingBranch !== undefined || !pushTarget;
-  const pushing = !status.hidden && pushingBranch === branch;
-  status.setAttribute("aria-busy", String(pushing));
+  status.disabled = Boolean(loading || gitError) || pushingBranch !== undefined || !pushTarget;
+  const pushing = pushingBranch !== undefined && pushingBranch === branch;
+  status.setAttribute("aria-busy", String(Boolean(loading || pushing)));
   if (!status.hidden) {
     const { behind, ahead } = tracking ?? {};
-    status.querySelector("span").textContent = tracking ? behind + "↓ " + ahead + "↑" : "?↓ ?↑";
+    const message = loading ? t("ui.loading_2ad65fd8") : gitError ? t("ui.git_state_unavailable") : undefined;
+    status.querySelector("span").textContent = message ?? (tracking ? behind + "↓ " + ahead + "↑" : "?↓ ?↑");
     bindLocalized(status, "title", () => {
-      const reason = gitError ? t("ui.git_state_unavailable") :
-        pushError ? t("ui.configure_git_upstream") :
+      if (message) return message;
+      const reason = pushError ? t("ui.configure_git_upstream") :
         trackingError ? t("ui.git_counts_unavailable") : t("ui.git_upstream_missing");
       if (!tracking || !pushTarget) return reason + (pushTarget ? " · " +
         t("ui.push_branch_destination") + pushTarget.remote + "/" + pushTarget.remoteRef.slice(11) : "");
@@ -6431,25 +7594,7 @@ function renderStatusBar(projectChanged) {
     const branches = byId("git-branches");
     if (branches.matches(":popover-open")) branches.hidePopover();
   }
-  const menu = byId("notifications");
-  if (projectChanged && menu.matches(":popover-open")) menu.hidePopover();
-  const bell = byId("status-notifications");
-  const label = t("ui.review_queue_df5dcbe5");
-  const submitted = (frame.board?.tasks ?? []).filter(task => task.status === "review").map(task => {
-    const at = task.submittedAt ?? task.history?.findLast(entry => entry.action === "submit" && entry.actor === "agent" && entry.to === "review")?.at;
-    return { id: task.id, title: task.title, revision: task.revision, reviewApproved: task.reviewApproved, at };
-  });
-  bell.title = label;
-  bell.setAttribute("aria-label", submitted.length ? label + " · " + submitted.length : label);
-  const count = bell.querySelector(".count");
-  count.textContent = submitted.length;
-  count.hidden = !submitted.length;
-  menu.setAttribute("aria-label", label);
-  const key = JSON.stringify([frame.project, frame.localization?.locale, head, submitted, submitted.map(task => frame.runningTasks?.includes(task.id))]);
-  if (reviewNotificationKey === key) return;
-  reviewNotificationKey = key;
-  reviewNotifications = submitted;
-  if (menu.matches(":popover-open")) void refreshReviewNotifications();
+  renderNotifications();
 }
 
 let tabsSignature = "";
@@ -6585,20 +7730,32 @@ function renderProjectTabs() {
 }
 
 function update(next) {
-  for (const binding of localizedBindings) if (!binding.node.isConnected) localizedBindings.delete(binding);
   const languageChanged = frame.localization?.locale !== next.localization?.locale;
   const previousProject = frame.project;
+  const previousBoard = frame.board;
   const projectChanged = frame.project !== next.project;
-  const previousBoard = projectChanged ? undefined : frame.board;
+  const referenceNamesChanged = JSON.stringify(frame.boardReferenceNames) !== JSON.stringify(next.boardReferenceNames);
+  if (projectChanged) byId("board-composer").firstChild?.suspendBoardView?.();
+  let cardLayout;
+  if (!projectChanged && frame.board && next.board && !archiveView && !reducedMotion.matches && !document.hidden) {
+    cardLayout = cardLayoutChanges(frame, next);
+    // Read old card positions before status, chat, and board updates change the DOM.
+    cardLayout.moves = captureCardMoves(cardLayout.affectedLanes);
+  }
   const tagsChanged = JSON.stringify(frame.board?.tags) !== JSON.stringify(next.board?.tags);
   if (projectChanged && byId("auto-mode-panel").matches(":popover-open")) byId("auto-mode-panel").hidePopover();
   if ((projectChanged || frame.localization?.locale !== next.localization?.locale || Boolean(frame.board) !== Boolean(next.board)) &&
       byId("settings-menu").matches(":popover-open")) byId("settings-menu").hidePopover();
   if (next.localization) localization.install(next.localization);
+  if (referenceNamesChanged) rememberBoardReferenceNames(next.boardReferenceNames ?? []);
+  const quotaChanged = frame.managerQuotaWaiting !== next.managerQuotaWaiting;
+  rememberQueuePause(next.project, next.board?.settings.autoQueue);
   frame = next;
-  window.renderProviderLimits?.(frame.dailyBudget, frame.project);
+  window.renderProviderLimits?.(frame.dailyBudget, frame.project, frame.commonBudget, frame.quotaWait, frame.quotaPlan, frame.kimiQuotaPlan);
   const languageSelect = byId("language-select");
   if (languageSelect) languageSelect.value = next.localization?.preference ?? "system";
+  const trayCheckbox = byId("close-to-tray");
+  if (trayCheckbox) trayCheckbox.checked = Boolean(next.closeToTray);
   if (languageChanged) {
     refreshLocalizedBindings();
     for (const node of document.querySelectorAll("[data-i18n-text]")) node.textContent = t(node.dataset.i18nText);
@@ -6625,10 +7782,25 @@ function update(next) {
   }
   if (Array.isArray(next.tabs)) {
     const openProjects = new Map(next.tabs.map(tab => [tab.path, tab.expertCatalogVersion]));
+    for (const project of queuePauses.keys()) {
+      if (!openProjects.has(project) && project !== next.project) {
+        queuePauses.delete(project);
+      }
+    }
+    const dialogueBusyByProject = new Map(next.activeAgents?.details?.map(board => [board.path, board.managerBusy]));
     for (const [project, view] of boardViews) {
-      if (openProjects.has(project)) continue;
-      view.composer[0]?.dispose?.();
-      boardViews.delete(project);
+      const composer = view.composer[0];
+      if (!openProjects.has(project)) {
+        composer?.dispose?.();
+        boardViews.delete(project);
+        continue;
+      }
+      if (project === next.project) continue;
+      const busy = dialogueBusyByProject.get(project);
+      if (busy === undefined || !composer) continue;
+      // A writer in another process may release the dialogue while this tab is hidden.
+      composer.updateManagerBusy(busy);
+      if (!busy) composer.updateManagerRun(null);
     }
     let refreshExpertNames = false;
     for (const [project, catalog] of taskExpertCatalog) {
@@ -6641,18 +7813,30 @@ function update(next) {
       void body.querySelector(".expert-team")?.refreshRoleNames?.();
     }
   }
-  render(previousBoard);
+  if (quotaChanged) {
+    const waiting = Boolean(frame.managerQuotaWaiting);
+    byId("board-composer").firstChild?.updateManagerQuota(waiting);
+    for (const view of boardViews.values()) view.composer[0]?.updateManagerQuota(waiting);
+  }
+  render(cardLayout);
+  byId("board-composer").firstChild?.clearReassessmentNotice?.();
   syncBoardNotice(projectChanged);
+  if (projectChanged || referenceNamesChanged) {
+    syncBoardReferenceLinks(document, frame.boardReferenceNames ?? []);
+  }
   const tagSettings = byId("tag-settings");
   if (tagsChanged && sheet.open && tagSettings) renderTagSettings(tagSettings);
   if (sheetKind === "review" && sheet.open && taskInSheet?.acceptanceRepair) {
     const current = frame.board?.tasks.find(task => task.id === taskInSheet.id);
-    if (current && (current.revision !== taskInSheet.revision || JSON.stringify(current.acceptanceRepair) !== JSON.stringify(taskInSheet.acceptanceRepair))) {
+    const previous = previousBoard?.tasks.find(task => task.id === current?.id);
+    if (current && (current.revision !== taskInSheet.revision || current.expertPlanPending !== previous?.expertPlanPending ||
+        current.expertPlanMissing !== previous?.expertPlanMissing ||
+        JSON.stringify(current.acceptanceRepair) !== JSON.stringify(taskInSheet.acceptanceRepair))) {
       if (current.acceptanceRepair) void showReview({ ...taskInSheet, ...current });
       else void showTask(current.id);
     } else if (current?.acceptanceRepair) {
       const status = byId("acceptance-repair-status");
-      const label = acceptanceRepairStatus(current.id, current.acceptanceRepair);
+      const label = acceptanceRepairStatus(current.acceptanceRepair);
       if (status && status.textContent !== label) status.textContent = label;
     }
   }
@@ -6664,6 +7848,8 @@ function update(next) {
     const previousVersion = previous?.reviewModeOverride?.version ?? previousBoard?.settings.reviewModeVersion;
     const currentVersion = current?.reviewModeOverride?.version ?? frame.board?.settings.reviewModeVersion;
     if (current && (previousMode !== currentMode || current.acceptanceWaitUnchanged !== previous?.acceptanceWaitUnchanged ||
+        current.expertPlanPending !== previous?.expertPlanPending || current.expertPlanMissing !== previous?.expertPlanMissing ||
+        ((current.expertPlanPending || previous?.expertPlanPending) && current.revision !== previous?.revision) ||
         current.acceptanceWait?.fingerprint !== previous?.acceptanceWait?.fingerprint ||
         ((previousMode === "reviewer-human" || currentMode === "reviewer-human") &&
         (current.revision !== previous?.revision || current.reviewApproved !== previous?.reviewApproved ||
@@ -6679,19 +7865,21 @@ function update(next) {
     const launch = byId("task-launch");
     if (launch) {
       launch.hidden = frame.runningTasks?.includes(taskInSheet.id) ?? false;
-      launch.disabled = Boolean(frame.quotaWait || frame.dailyBudget?.reason || taskInSheet.unfinishedDependencies?.length);
+      launch.disabled = launchWaitsForLimit(taskInSheet) || Boolean(taskInSheet.unfinishedDependencies?.length);
     }
     if (tagsChanged) byId("task-sheet-tags")?.replaceChildren(...tagBadges(taskInSheet.tags));
     const task = frame.board?.tasks.find(entry => entry.id === taskInSheet.id);
     const archived = frame.board?.archived.find(entry => entry.id === taskInSheet.id);
     const cleaned = taskInSheet.cleanupAvailable && frame.board?.cleanedTasks?.includes(taskInSheet.id);
+    if (byId("task-details-loading") || byId("task-details-load-error")) return;
     if (Boolean(byId("task-unconfirmed-launch")) !== showUnconfirmedLaunch(taskInSheet) ||
         Boolean(byId("acceptance-local-wait")) !== (task?.acceptanceWaitUnchanged === true) ||
         (task?.acceptanceWaitUnchanged === true && task.acceptanceWait?.fingerprint !== taskInSheet.acceptanceWait?.fingerprint) ||
         Boolean(byId("task-stop-waiting")) !== Boolean(frame.waitingTasks?.includes(taskInSheet.id)) ||
         previousBoard?.settings.reviewMode !== frame.board?.settings.reviewMode ||
-        JSON.stringify(previousBoard?.settings.manualColumns) !== JSON.stringify(frame.board?.settings.manualColumns) || cleaned || (task && (task.revision !== taskInSheet.revision ||
-        (task.historyLength ?? task.history?.length) !== taskInSheet.history.length ||
+        JSON.stringify(previousBoard?.settings.manualColumns) !== JSON.stringify(frame.board?.settings.manualColumns) || cleaned || (task && (
+        task.revision > taskInSheet.revision ||
+        (task.revision === taskInSheet.revision && (task.historyLength ?? task.history?.length) !== taskInSheet.history.length) ||
         String(task.unfinishedDependencies) !== String(taskInSheet.unfinishedDependencies))) ||
         (archived && !task && (archived.status !== taskInSheet.status ||
           (archived.tags && JSON.stringify(archived.tags) !== JSON.stringify(taskInSheet.tags))))) {
@@ -6711,6 +7899,16 @@ byId("status-publish").addEventListener("click", protect(publishToGitHub));
 byId("status-tracking").addEventListener("click", protect(pushTrackedBranch));
 let savingAutoMode = false;
 const autoModeSwitch = byId("auto-mode-switch");
+const autoQueuePauseSwitch = byId("auto-queue-pause-switch");
+const savingQueuePauses = new Set();
+const queuePauses = new Map();
+
+function rememberQueuePause(project, queue) {
+  if (project && queue && queue.revision > (queuePauses.get(project)?.revision ?? -1)) {
+    queuePauses.set(project, { revision: queue.revision, paused: queue.paused });
+  }
+}
+
 const goalHint = byId("iterative-goal-hint");
 const goalRule = byId("iterative-goal-rule");
 const goalEvents = byId("iterative-goal-events");
@@ -6719,8 +7917,27 @@ const goalLastRun = byId("iterative-goal-last-run");
 function renderAutoMode() {
   const settings = frame.board?.settings;
   const goal = frame.goalIteration;
+  const queue = queuePauses.get(frame.project);
+  const autoMode = byId("status-auto-mode");
+  autoMode.hidden = !frame.board || manualBoard();
+  const enabled = settings?.autoMode === true;
+  const queuePaused = queue?.paused === true;
+  const limitPaused = enabled && boardPausedByLimit();
+  const pauseLabel = queuePaused ? t("autoMode.queuePaused") :
+    limitPaused ? (frame.quotaWait ? t("autoMode.quota") : quotaPlanPauseLabel() || t("task_chat.waiting_for_limit")) : "";
+  autoMode.title = pauseLabel;
+  if (pauseLabel) {
+    autoMode.setAttribute("aria-description", pauseLabel);
+  } else {
+    autoMode.removeAttribute("aria-description");
+  }
+  autoMode.dataset.enabled = String(enabled);
+  const glyph = pauseLabel ? "debug-pause" : enabled ? "sync" : "play";
+  autoMode.querySelector("i").className = `icon codicon codicon-${glyph}`;
   autoModeSwitch.checked = settings?.autoMode === true;
   autoModeSwitch.disabled = savingAutoMode;
+  autoQueuePauseSwitch.checked = queuePaused;
+  autoQueuePauseSwitch.disabled = !frame.project || savingQueuePauses.has(frame.project);
   let rule = "";
   let hint;
   const events = [];
@@ -6773,8 +7990,14 @@ function renderAutoMode() {
       hint = t(goal.running ? "autoMode.running" : "autoMode.manual");
     } else if (!settings?.autoMode) {
       hint = t("autoMode.autoOff");
-    } else if (frame.quotaWait || frame.dailyBudget?.reason) {
-      hint = frame.quotaWait ? t("autoMode.quota") : quotaLabel();
+    } else if (frame.quotaWait) {
+      hint = t("autoMode.quota");
+    } else if (frame.commonBudget?.reason) {
+      hint = t("limits.common." + frame.commonBudget.reason);
+    } else if (frame.dailyBudget?.reason) {
+      hint = t("limits.board." + frame.dailyBudget.reason);
+    } else if (quotaPlanPauseLabel()) {
+      hint = quotaPlanPauseLabel();
     } else if (goal.status !== "active") {
       hint = t("autoMode.manual");
     } else if (goal.running) {
@@ -6817,6 +8040,20 @@ async function saveAutoMode(input) {
 }
 
 autoModeSwitch.addEventListener("change", protect(() => saveAutoMode({ autoMode: autoModeSwitch.checked })));
+autoQueuePauseSwitch.addEventListener("change", protect(async () => {
+  const project = frame.project;
+  if (!project || savingQueuePauses.has(project)) return;
+  const paused = autoQueuePauseSwitch.checked;
+  const revision = queuePauses.get(project)?.revision ?? 0;
+  savingQueuePauses.add(project);
+  renderAutoMode();
+  try {
+    await command("auto-queue-pause", undefined, { project, revision, paused });
+  } finally {
+    savingQueuePauses.delete(project);
+    renderAutoMode();
+  }
+}));
 byId("app-settings").setAttribute("aria-haspopup", "menu");
 byId("app-settings").setAttribute("aria-controls", "settings-menu");
 byId("app-settings").setAttribute("aria-expanded", "false");
@@ -6856,10 +8093,10 @@ window.addEventListener("resize", () => {
   if (menu.matches(":popover-open")) menu.hidePopover();
 });
 byId("notifications").addEventListener("toggle", event => {
-  if (event.newState === "open") void refreshReviewNotifications();
-  else reviewNotificationRequest++;
+  if (event.newState === "open") renderNotifications();
 });
 byId("welcome-open").addEventListener("click", protect(() => api.open()));
+byId("welcome-server").addEventListener("click", protect(() => api.openServerBoards()));
 byId("welcome-restore").addEventListener("click", protect(backupSettings));
 byId("notice-close").addEventListener("click", () => {
   if (displayedBoardError) dismissedBoardErrors.set(frame.project, displayedBoardError);
@@ -6880,8 +8117,15 @@ document.addEventListener("keydown", event => {
 });
 sheet.addEventListener("close", () => {
   if (sheet.open) return;
+  disposeStatistics?.();
   chatPreviews.disconnect();
   replaceTaskSide();
+  if (sheetKind === "task") {
+    releaseLocalizedTree(body);
+    body.replaceChildren();
+  }
+  byId("task-details-loading")?.remove();
+  byId("task-details-load-error")?.remove();
   byId("task-retry-load")?.remove();
   taskSheetRequest++;
   sheetKind = "";
@@ -6891,7 +8135,35 @@ sheet.addEventListener("close", () => {
   if (document.activeElement === document.body || sheet.contains(document.activeElement)) focusBeforeSheet?.focus({ preventScroll: true });
   focusBeforeSheet = undefined;
 });
-api.subscribe(update);
+function loadBoardFrames() {
+  let pending;
+  let board;
+  function receive(next) {
+    if (!next.boardUnchanged) board = next.board;
+    const language = next.localization;
+    if ((next.boardUnchanged && !board) || (language && !language.messages && !localization.catalogs[language.locale])) {
+      if (language?.messages) localization.install(language);
+      pending = next;
+      return;
+    }
+    pending = undefined;
+    // Keep the IPC snapshot intact when Git commands update the displayed gitInfo.
+    update(board ? { ...next, board: { ...board } } : next);
+  }
+  api.subscribe(receive);
+  return api.bootstrap().then(initial => {
+    if (!frame.localization && pending) {
+      if (pending.boardUnchanged && pending.project === initial.project) board ??= initial.board;
+      if (initial.localization && !pending.localization?.messages && pending.localization?.locale === initial.localization.locale) {
+        localization.install(initial.localization);
+      }
+      receive(pending);
+    }
+    if (!frame.localization) receive(initial);
+  });
+}
+const initialBoard = loadBoardFrames();
+api.onNotificationSource?.(openNotificationSource);
 api.onChatUpdate(updateChat);
 window.addEventListener("focus", () => {
   const composer = byId("board-composer").firstChild;
@@ -6917,23 +8189,22 @@ byId("update-release").addEventListener("click", event => {
   event.preventDefault();
   void api.openLink(event.currentTarget.href);
 });
-async function closeUpdateDialog(event) {
+function closeUpdateDialog(event) {
   event.preventDefault();
-  const { phase, candidate } = appUpdate;
-  if (phase === "discarding") return;
-  if (phase === "ready" || phase === "error" || phase === "cleanup-error") {
-    if (!await api.discardUpdate(candidate.version)) {
-      if (updateDialog.open) byId("update-later").focus();
-      return;
-    }
-  }
   updateDialog.close();
 }
-byId("update-later").addEventListener("click", event => {
-  void closeUpdateDialog(event).catch(error => notice(error.message));
-});
-updateDialog.addEventListener("cancel", event => {
-  void closeUpdateDialog(event).catch(error => notice(error.message));
+byId("update-later").addEventListener("click", closeUpdateDialog);
+updateDialog.addEventListener("cancel", closeUpdateDialog);
+byId("update-cancel").addEventListener("click", async () => {
+  try {
+    if (await api.discardUpdate(appUpdate.candidate.version)) {
+      updateDialog.close();
+    } else if (updateDialog.open) {
+      byId("update-later").focus();
+    }
+  } catch (error) {
+    notice(error.message);
+  }
 });
 byId("update-action").addEventListener("click", () => {
   const version = appUpdate.candidate.version;
@@ -6948,8 +8219,7 @@ function receiveAppUpdate(state) {
   if (frame.localization) renderAppUpdate();
 }
 api.onUpdateChanged?.(receiveAppUpdate);
-api.bootstrap().then(initial => {
-  update(initial);
+initialBoard.then(() => {
   return api.updateState?.().then(state => {
     if (!appUpdate) receiveAppUpdate(state);
   });
@@ -7043,6 +8313,7 @@ function manualBoardSettings() {
     }, "primary"));
     if (projectRules) body.append(projectRules);
     else projectRules = appendProjectRules(project);
+    appendTagSettings();
   }
   render();
 }

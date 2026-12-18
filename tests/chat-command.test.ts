@@ -20,6 +20,16 @@ class Element {
   text: string;
   className: string;
   constructor(tag: string, text = "", className = "") { this.tag = tag; this.text = typeof text === "function" ? (text as () => string)() : text; this.className = className; }
+  get firstChild(): Element | null { return this.children[0] ?? null; }
+  insertBefore(child: Element, reference: Element | null): Element {
+    if (child === reference) return child;
+    const previous = this.children.indexOf(child);
+    if (previous >= 0) this.children.splice(previous, 1);
+    const index = reference ? this.children.indexOf(reference) : this.children.length;
+    assert.ok(index >= 0, "The reference must belong to the parent");
+    this.children.splice(index, 0, child);
+    return child;
+  }
   append(...children: Element[]) { this.children.push(...children); }
   replaceChildren(...children: Element[]) { this.children = children; }
   querySelectorAll(selector: string): Element[] {
@@ -47,7 +57,7 @@ test("the screenshot command renders readable Russian and Windows paths live and
   // Captured commandExecution from the T-0032 log shown in T-0037/image.png.
   const entry: RunActivity = JSON.parse(readFileSync(new URL("fixtures/T-0032-unicode-command.json", import.meta.url), "utf8"));
   const original = JSON.stringify(entry);
-  const saved = JSON.parse(JSON.stringify(recordRunLog(createTask("T-0037", { title: "Unicode" }), { entries: [entry] })));
+  const saved = JSON.parse(JSON.stringify(recordRunLog(createTask("T-0037", { actor: "user", title: "Unicode" }), { entries: [entry] })));
   for (const items of [[entry], saved.history.at(-1).run]) {
     const container = new Element("li");
     renderRunActivity(container, items);

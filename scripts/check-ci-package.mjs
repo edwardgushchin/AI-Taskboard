@@ -29,7 +29,7 @@ const resources = join(bundle, mac ? "Resources" : "resources");
 const desktop = join(bundle, mac ? "MacOS/AI Taskboard" : windows ? "AI Taskboard.exe" : "ai-taskboard-desktop");
 const cli = join(resources, "bin", windows ? "ai-taskboard.exe" : "ai-taskboard");
 const builderRequire = createRequire(createRequire(import.meta.url).resolve("app-builder-lib"));
-const { extractFile } = builderRequire("@electron/asar");
+const { extractFile, listPackage } = builderRequire("@electron/asar");
 
 function checkAppVersion(resourcesPath) {
   const packaged = JSON.parse(extractFile(join(resourcesPath, "app.asar"), "package.json"));
@@ -178,6 +178,15 @@ try {
     if (signedRelease && (windows || mac)) evidence.signature = verifySignature(path);
     const packagedResources = extractResources(path, extension, destination);
     evidence.desktopVersion = checkAppVersion(packagedResources);
+    if (windows) {
+      const entries = listPackage(join(packagedResources, "app.asar"))
+        .map(entry => entry.replaceAll("\\", "/"));
+      assert.ok(!entries.includes("/dist/cli"), "Standalone CLI must only be shipped in resources/bin");
+      const bindingRoot = "/node_modules/onnxruntime-node/bin/napi-v6/";
+      const bindings = entries.filter(entry => entry.startsWith(bindingRoot) && entry.endsWith(".node"));
+      assert.deepEqual(bindings, [bindingRoot + `win32/${arch}/onnxruntime_binding.node`]);
+      evidence.onnxRuntimeArch = arch;
+    }
     if (signedRelease && mac) {
       execFileSync("codesign", ["--verify", "--deep", "--strict", resolve(packagedResources, "../..")],
         { timeout: 60_000 });
@@ -191,7 +200,7 @@ try {
   }
   delete report.checkingPackage;
 
-  const env = { ...process.env };
+  const env = { ...process.env, TASKBOARD_CHECK_WINDOW_MODE: "hidden" };
   delete env.ELECTRON_RUN_AS_NODE;
   if (windows) env.APPDATA = env.LOCALAPPDATA = profile;
   if (!windows && !mac) env.XDG_CONFIG_HOME = env.XDG_CACHE_HOME = profile;
@@ -199,7 +208,7 @@ try {
   child = spawn(desktop, [
     `--user-data-dir=${profile}`, "--remote-debugging-address=127.0.0.1",
     "--remote-debugging-port=0", "--enable-logging=stderr",
-  ], { cwd: tmpdir(), env, detached: !windows, stdio: ["ignore", "inherit", "inherit"] });
+  ], { cwd: tmpdir(), env, detached: !windows, windowsHide: true, stdio: ["ignore", "inherit", "inherit"] });
   child.on("error", error => { launchError = error; });
   exited = new Promise(done => child.once("close", done));
 

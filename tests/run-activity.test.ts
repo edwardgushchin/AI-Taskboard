@@ -1,7 +1,26 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import type { RunActivity } from "../src/cli/model.ts";
 import { createTask, recordRunLog } from "../src/cli/tasks.ts";
 import { runActivity, runLog } from "../src/desktop/run-activity.ts";
+
+test("a reviewer tool keeps its turn, error status, arguments and result after completion", () => {
+  const entries = new Map<string, RunActivity>();
+  const item = {
+    id: "diff",
+    type: "mcpToolCall",
+    server: "ai_taskboard",
+    tool: "task_review_diff",
+    arguments: { offset: 20 },
+  };
+  const started = runActivity(entries, "item/started", { item, turnId: "turn-1" }, undefined, true)!;
+  entries.set(started.id, started);
+  const result = { isError: true, content: [{ type: "text", text: "Diff page failed" }] };
+  const completed = runActivity(entries, "item/completed", { item: { ...item, result } }, undefined, true)!;
+  assert.equal(completed.providerTurnId, "turn-1");
+  assert.equal(completed.status, "failed");
+  assert.deepEqual(JSON.parse(completed.text), { server: item.server, tool: item.tool, arguments: item.arguments, result });
+});
 
 test("nonzero command exit codes remain visible as failures in collapsed activity groups", () => {
   const item = { id: "command", type: "commandExecution", command: "npm test", status: "completed", aggregatedOutput: "failed", exitCode: 1 };
@@ -74,7 +93,7 @@ test("streamed reasoning keeps new summary sections on separate lines", () => {
 });
 
 
-test("review logs retain provider summaries in order across the activity limit", () => {
+test("bounded activity previews mark older omitted events", () => {
   const entries = new Map();
   const add = (id: string, type: string, text: string) =>
     entries.set(id, { id, type, title: "", text, status: "completed" });
@@ -82,10 +101,18 @@ test("review logs retain provider summaries in order across the activity limit",
   add("summary", "reasoning", "Provider summary");
   for (let index = 0; index < 6; index++) add("tool" + index, "dynamicToolCall", "x".repeat(200));
   add("final", "agentMessage", "Review outcome");
-  assert.deepEqual(runLog(entries, 700, true).map(item => item.id), ["truncated", "summary", "truncated", "tool5", "final"]);
   assert.deepEqual(runLog(entries, 700).map(item => item.id), ["truncated", "tool4", "tool5", "final"]);
-  entries.delete("summary");
-  assert.deepEqual(runLog(entries, 700, true), runLog(entries, 700));
+});
+
+test("a late running snapshot adds output without changing a completed command's status", () => {
+  const entries = new Map<string, RunActivity>();
+  const completed = { id: "check", type: "commandExecution", command: "check", aggregatedOutput: "first", exitCode: 0 };
+  const item = runActivity(entries, "item/completed", { item: completed }, undefined, true)!;
+  entries.set(item.id, item);
+  const late = { ...completed, status: "inProgress", aggregatedOutput: "second", exitCode: undefined };
+  const merged = runActivity(entries, "item/started", { item: late }, undefined, true);
+  assert.equal(merged?.status, "completed");
+  assert.match(merged?.text ?? "", /first[\s\S]+second\nExit code: 0$/);
 });
 
 test("first event time survives deltas, completion and journal validation", () => {
@@ -100,7 +127,7 @@ test("first event time survives deltas, completion and journal validation", () =
   assert.equal(update("item/agentMessage/delta", { itemId: "message", delta: "Part" }, "2026-11-14T22:00:00.000Z").at, at);
   const completed = update("item/completed", { item: { id: "message", type: "agentMessage", text: "Done" } }, "2026-11-14T22:01:00.000Z");
   assert.equal(completed.at, at);
-  const task = createTask("T-0001", { title: "Timestamp" });
+  const task = createTask("T-0001", { actor: "user", title: "Timestamp" });
   const saved = JSON.parse(JSON.stringify(recordRunLog(task, { entries: [completed] })));
   assert.equal(saved.history.at(-1).run[0].at, at);
   const deltaFirst = runActivity(new Map(), "item/agentMessage/delta", { itemId: "delta-first", delta: "First" }, at)!;

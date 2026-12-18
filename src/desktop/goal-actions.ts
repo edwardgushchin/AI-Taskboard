@@ -34,7 +34,7 @@ export function goalActionTools(tools: BoardMcpTool[]): BoardMcpTool[] {
     }
     const schema = tool.inputSchema as { properties?: object };
     return { ...tool,
-      description: tool.description + " For goal_inbox actions, pass goalMessageId and goalActionKey.",
+      description: tool.description + " When acting on a goal_inbox instruction, supply its goalMessageId and a stable goalActionKey for this one action. Reuse both on retries, including after compaction; the application returns the saved result. Do not change the key to retry an uncertain effect.",
       inputSchema: { ...schema, properties: { ...schema.properties,
         goalMessageId: { type: "string", pattern: codexThreadPattern.source },
         goalActionKey: { type: "string", pattern: "^[A-Za-z0-9._:-]{1,120}$" },

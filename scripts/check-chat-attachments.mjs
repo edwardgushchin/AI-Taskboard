@@ -13,7 +13,7 @@ import { electronCheck, localizationFixture } from "./electron-check.mjs";
 const script = fileURLToPath(import.meta.url);
 const root = resolve(dirname(script), "..");
 const require = createRequire(import.meta.url);
-const { scratch, artifacts, keepArtifacts } = electronCheck(import.meta.url, "chat-attachments", 90_000);
+const { scratch, artifacts, keepArtifacts } = await electronCheck(import.meta.url, "chat-attachments", 90_000);
 const { app, BrowserWindow } = await import("electron");
 const option = name => { const at = process.argv.indexOf(name); return at < 0 ? undefined : process.argv[at + 1]; };
 const project = resolve(option("--project") ?? root);
@@ -49,7 +49,7 @@ app.whenReady().then(async () => {
     return [file.file, "data:image/" + (/\.jpe?g$/i.test(file.name) ? "jpeg" : file.name.split(".").pop().toLowerCase()) + ";base64," + saved.base64];
   }));
   window = new BrowserWindow({ width: 1384, height: 1000, show: false,
-    webPreferences: { sandbox: true, contextIsolation: true, backgroundThrottling: false } });
+    webPreferences: { sandbox: true, contextIsolation: true, backgroundThrottling: false, offscreen: true } });
   window.webContents.on("console-message", details => {
     if (details.level === "error") console.error(details.message);
   });
@@ -98,7 +98,6 @@ app.whenReady().then(async () => {
     document.querySelector('#welcome').hidden = true;
     void 0;
   `);
-  window.showInactive();
   await evaluate("openAttachmentCard()");
   const chatTile = file => `byId('task-chat-work').querySelector('.chat-attachment[data-file="${file.file}"]')`;
   for (const theme of ["dark", "light"]) {

@@ -1,6 +1,7 @@
 import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-draft.ts";
 // Run the desktop review queue against an isolated Git board and a test provider.
 import assert from "node:assert/strict";
+import { defaultBoardAgents, defaultKimiBoardAgents } from "../src/cli/model.ts";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
@@ -12,15 +13,21 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { electronCheck } from "./electron-check.mjs";
 
-const checks = ["push-review", "push-accept", "approval", "advanced-target", "human", "note",
+const checks = ["quota", "push-review", "push-accept", "approval", "advanced-target", "human", "note",
   "busy-approval", "busy-return", "busy-target", "busy-revision", "busy-mode", "busy-reopen",
-  "busy-failure", "busy-failure-observed", "busy-failure-reopen", "owner-requirements"];
+  "busy-failure", "busy-failure-observed", "busy-failure-reopen", "owner-requirements",
+  "report-note", "report-exhausted", "report-return", "report-target", "report-revision", "report-mode",
+  "report-recovered-invalid", "report-recovered-valid"];
 const requested = process.argv.find(arg => arg.startsWith("--scenario="))?.slice("--scenario=".length);
-if (requested && !checks.includes(requested)) throw new Error("Unknown review queue scenario: " + requested);
-const { scratch, artifacts } = electronCheck(import.meta.url, "reviewer-queue", 120_000,
+if (requested && ![...checks, "report-baseline"].includes(requested)) throw new Error("Unknown review queue scenario: " + requested);
+const { scratch, artifacts } = await electronCheck(import.meta.url, "reviewer-queue", requested?.startsWith("report-") ? 360_000 : 240_000,
   (requested ? [requested] : checks).map(name => [name]));
 const scenario = process.argv.at(-1);
+const quotaScenario = scenario === "quota";
 const ownerScenario = scenario === "owner-requirements";
+const reportScenario = scenario.startsWith("report-");
+const recoveryScenario = scenario.startsWith("report-recovered-");
+const invalidRecovery = scenario === "report-recovered-invalid";
 const busyScenario = scenario.startsWith("busy-");
 const failureScenario = scenario.startsWith("busy-failure");
 const reopensBoard = scenario === "busy-reopen" || scenario === "busy-failure-reopen";
@@ -67,11 +74,14 @@ async function run() {
   }
   cli(["init"]);
   cli(["settings"], {
+    ...(quotaScenario ? { taskLimits: { reviewer: 1, executor: 1 } } : {}),
     reviewMode: ownerScenario ? "reviewer-human" : "reviewer",
-    autoMode: !ownerScenario && !busyScenario && scenario !== "note",
+    autoMode: !ownerScenario && !busyScenario && scenario !== "note" &&
+      (!reportScenario || scenario === "report-exhausted"),
   });
   const initialCriterion = ownerScenario ? "Панель показывает количество доступных сбросов, включая ноль." : "Result is present";
-  const task = cli(["create"], plannedDraft({ title: "Review a submitted change", criteria: [initialCriterion] }));
+  const criteria = reportScenario ? [initialCriterion, "Second criterion is confirmed", "Third criterion is confirmed"] : [initialCriterion];
+  const task = cli(["create"], plannedDraft({ title: "Review a submitted change", criteria }));
   confirmFixtureDraft(project, task.id);
   const ready = cli(["approve", task.id]);
   const started = cli(["start", task.id], { revision: ready.revision });
@@ -119,7 +129,7 @@ async function run() {
   // Leave a second submission for the dispatcher to process after the first
   // changes. It uses a different file so it can integrate independently.
   let independent;
-  if (racedCommand) {
+  if (racedCommand || quotaScenario) {
     const card = cli(["create"], plannedDraft({ title: "Independent submission", criteria: ["Result is present"] }));
     confirmFixtureDraft(project, card.id);
     const ready = cli(["approve", card.id]);
@@ -129,13 +139,20 @@ async function run() {
     independent = cli(["submit", card.id, "--compact"], {
       token: preview.token, message: "fix: supply independent result", summary: "Result saved", checks: ["Read independent.txt"],
     });
-    cli(["review-approve", card.id, "--compact"], {
-      targetHead: initialHead, revision: independent.revision, summary: report.summary, evidence: report.evidence,
-    });
+    if (!quotaScenario) {
+      cli(["review-approve", card.id, "--compact"], {
+        targetHead: initialHead, revision: independent.revision, summary: report.summary, evidence: report.evidence,
+      });
+    }
   }
   const integrationBase = head();
 
-  app.setPath("userData", join(scratch, "profile-" + scenario));
+  const profile = join(scratch, "profile-" + scenario);
+  app.setPath("userData", profile);
+  if (reportScenario || quotaScenario) {
+    mkdirSync(profile);
+    writeFileSync(join(profile, "appearance.json"), JSON.stringify({ language: "ru" }));
+  }
   app.setPath("appData", join(scratch, "app-data-" + scenario));
   app.disableHardwareAcceleration();
   app.requestSingleInstanceLock = () => true;
@@ -159,6 +176,35 @@ const replyToTask = globalThis.ownerDiscussionProvider;
 const startCodexRun = globalThis.ownerExecutorProvider;
 `;
   }
+  if (quotaScenario) {
+    source += `
+configuredKimiProfile = async () => ({});
+refreshQuota = async () => latestProviderLimits;
+boardCodexBudget = () => globalThis.dailyFixture;
+// Keep both timeouts in backoff while we check their initial labels.
+managerRecoveryDelays[0] = 30000;
+globalThis.reviewQuota = {
+  CodexResponseTimeout, reserveAgent, scheduleAgentWork,
+  limits(project, reason, resetsAt) {
+    const observedAt = Date.now();
+    latestProviderLimits = ["Codex", "Kimi"].map(provider => ({
+      provider, state: "ready", observedAt,
+      windows: [{ name: provider, remaining: reason === provider + "Limit" ? 0 : 90, resetsAt }],
+    }));
+    quotaWait = reason === "quotaWait" ? { resetsAt } : undefined;
+    globalThis.dailyFixture = reason === "daily" ?
+      { limit: 1, spent: 1, remaining: 0, reason: "exhausted", resetsAt } : undefined;
+    for (const provider of ["Codex", "Kimi"]) {
+      const enabled = reason === provider;
+      quotaPlanSettings(provider).enabled = enabled;
+      quotaPlanStatus[provider] = enabled ?
+        { enabled, reason: "exhausted", observedAt, nextAt: resetsAt } : undefined;
+    }
+    publishReviewActivity(project);
+  },
+};
+`;
+  }
   const entry = join(scratch, "main-under-test.mjs");
   writeFileSync(entry, transformSync(`const reviewWithCodex = globalThis.reviewQueueProvider;
 const callCli = (...args) => globalThis.reviewQueueCli(realCallCli, ...args);
@@ -180,7 +226,7 @@ globalThis.reviewPendingInWatch = (project, id) =>
     new Map(JSON.parse(readFileSync(pendingFile, "utf8"))).get(task.id)?.pendingDecision;
   const interruptGitOperation = () => writeFileSync(join(project, ".tasks", "pending", task.id + ".json"), "{}");
   globalThis.reviewQueueCli = async (call, board, args, input, options) => {
-    if (scenario === "busy-return" && board === project && args[0] === "start" && args[1] === task.id) {
+    if (["busy-return", "report-return"].includes(scenario) && board === project && args[0] === "start" && args[1] === task.id) {
       // Verify the saved return and queue without starting an external executor.
       return { ok: false, error: { code: "EXECUTOR_LIMIT", message: "Test executor slot is occupied." } };
     }
@@ -233,6 +279,20 @@ globalThis.reviewPendingInWatch = (project, id) =>
     return result;
   };
   const calls = [];
+  const reportInputs = [];
+  const releaseReport = Promise.withResolvers();
+  const recoveryThreadId = "20000000-0000-0000-0000-000000000002";
+  const recoveryTurn = { clientId: "report-correction-request", turnId: "report-correction-turn" };
+  let freshReportTurns = 0;
+  let recoveredReportTurns = 0;
+  const finding = "The second criterion is not satisfied.";
+  const partialReport = {
+    ...report,
+    findings: ["report-baseline", "report-return"].includes(scenario) ? [finding] : [],
+    evidence: ["Evidence for criterion one", "", "Evidence for criterion three"],
+  };
+  const correctedReport = { ...partialReport, evidence: [partialReport.evidence[0], null, partialReport.evidence[2]] };
+  const completeReport = { ...partialReport, evidence: [partialReport.evidence[0], "Evidence for criterion two", partialReport.evidence[2]] };
   const ownerMessage = "Сбросы нужно писать под полосой лимитов и нужно перечислить их со сроком экспирации";
   const ownerCriterion = "Под полосой лимитов есть список сбросов со сроком каждого.";
   const zeroDefect = "При нулевом остатке пропадает счётчик.";
@@ -285,7 +345,67 @@ globalThis.reviewPendingInWatch = (project, id) =>
       return { threadId, completion, interrupt: async () => {} };
     };
   }
-  globalThis.reviewQueueProvider = async (_profile, board, _settings, context, _tools, _call, _signal, _usage, id, publish) => {
+  globalThis.reviewQueueProvider = async (_profile, board, _settings, context, _tools, _call, _signal, _usage, id,
+    publish, _plan, _targetHead, _submissionSequence, reviewThread) => {
+    if (quotaScenario) {
+      calls.push(id);
+      if (calls.length <= 2) {
+        throw new globalThis.reviewQuota.CodexResponseTimeout();
+      }
+      return releaseReport.promise;
+    }
+    if (reportScenario) {
+      const input = JSON.parse(context);
+      const attempt = reportInputs.push(input);
+      assert.equal(board, project);
+      assert.equal(id, task.id);
+      assert.deepEqual(input.criteria, criteria);
+      if (!reviewThread?.turn) freshReportTurns++;
+      if (attempt === 2 || recoveryScenario && attempt === 4) {
+        assert.match(input.reportCorrection, /evidence\[1\].*criterion 2/i);
+        assert.match(input.reportCorrection, /null/);
+        assert.equal(input.submitted, reportInputs[0].submitted);
+        assert.equal(input.targetHead, reportInputs[0].targetHead);
+        assert.equal(input.revision, reportInputs[0].revision);
+        assert.equal(input.reviewModeVersion, reportInputs[0].reviewModeVersion);
+        await releaseReport.promise;
+      } else if (!recoveryScenario || attempt < 5) {
+        assert.equal(input.reportCorrection, undefined);
+      }
+      if (recoveryScenario && attempt === 4) {
+        assert.equal(reviewThread.turn, undefined);
+        reviewThread.save(recoveryThreadId);
+        reviewThread.saveTurn({ clientId: recoveryTurn.clientId });
+        reviewThread.saveTurn(recoveryTurn);
+        throw Object.assign(new Error("Fixture lost the connection during report correction."), {
+          code: "CODEX_START_UNCONFIRMED",
+        });
+      }
+      if (recoveryScenario && attempt === 5) {
+        assert.equal(reviewThread.id, recoveryThreadId);
+        assert.deepEqual(reviewThread.turn, recoveryTurn);
+        assert.equal(input.submitted, reportInputs[0].submitted);
+        assert.equal(input.revision, reportInputs[0].revision);
+        recoveredReportTurns++;
+      }
+      const remainsInvalid = attempt === 1 || scenario === "report-exhausted" && attempt === 2 ||
+        recoveryScenario && (attempt === 2 || attempt === 3 || invalidRecovery && attempt === 5);
+      const output = remainsInvalid ? partialReport :
+        ["report-note", "report-return"].includes(scenario) ? correctedReport : completeReport;
+      if (input.candidateReview) {
+        assert.equal(scenario, "report-return");
+        assert.deepEqual(input.candidateReview, correctedReport);
+      }
+      publish([{
+        id: "fixture-report-" + attempt,
+        type: "agentMessage",
+        phase: "final_answer",
+        title: "",
+        text: JSON.stringify(output),
+        status: "completed",
+      }]);
+      return output;
+    }
     if (ownerScenario) {
       const input = JSON.parse(context);
       if (!input.feedback) {
@@ -350,7 +470,241 @@ globalThis.reviewPendingInWatch = (project, id) =>
     const win = BrowserWindow.getAllWindows()[0];
     return win && !win.webContents.isLoading() && await win.webContents.executeJavaScript(
       "window.taskboard?.bootstrap().then(frame => Boolean(frame.board) && !frame.loading)") && win;
-  }, "the isolated board");
+  }, "the isolated board", reportScenario ? 90_000 : 30_000);
+  if (quotaScenario) {
+    window.setContentSize(1280, 800);
+    window.webContents.setZoomFactor(1);
+    const evaluate = code => window.webContents.executeJavaScript(code).catch(error => {
+      throw new Error(code, { cause: error });
+    });
+    const fixture = globalThis.reviewQuota;
+    const setReviewer = async reviewer => {
+      writeFileSync(join(profile, "agents.json"), JSON.stringify({ chains: { reviewer: [reviewer] } }));
+      cli(["settings"], { reviewer });
+      await waitFor(() => evaluate(`frame.board.settings.reviewer?.provider === ${JSON.stringify(reviewer.provider)}`),
+        reviewer.provider + " reviewer");
+    };
+    const kimi = defaultKimiBoardAgents.reviewer;
+    const slotIndicators = () => evaluate("document.querySelectorAll('.task-queue-indicator').length === 2");
+    const hold = await waitFor(() => fixture.reserveAgent(project, "reviewer", "fixture"), "review slot");
+    submitted = submit();
+    fixture.limits(project);
+    await waitFor(slotIndicators, "two waiting reviews");
+    const codex = defaultBoardAgents.reviewer;
+    fixture.limits(project, "daily", Date.now() + 3600000);
+    await waitFor(() => evaluate("document.querySelectorAll('.task-budget-pause').length === 2"), "pause before retries");
+    await setReviewer(kimi);
+    await waitFor(slotIndicators, "Kimi unaffected by Codex budget");
+    await setReviewer(codex);
+    await waitFor(() => evaluate("document.querySelectorAll('.task-budget-pause').length === 2"), "Codex budget restored");
+    fixture.limits(project);
+    await waitFor(slotIndicators, "slot restored after reset");
+    assert.equal(calls.length, 0);
+    hold();
+    fixture.scheduleAgentWork();
+    const timedOut = await waitFor(() => evaluate(`(() => {
+      const retries = Object.keys(frame.routingRetries ?? {});
+      const labels = [...document.querySelectorAll(".task-card .task-run-status")];
+      return retries.length === 2 && labels.length === 2 &&
+        labels.every(label => label.textContent === t("ui.waiting_for_codex_retry")) && retries[0];
+    })()`), "ordinary timeout without quota pause");
+    const journal = () => evaluate(`window.taskboard.reviewerChat(${JSON.stringify(timedOut)})`);
+    const snapshot = () => evaluate("frame.board.tasks.map(card => [card.id, card.status, card.revision, card.reviewDecision])");
+    const previous = await snapshot();
+    assert.ok(previous.every(([, status]) => status === "review"));
+    const limits = ["quotaWait", "daily", "Codex", "Kimi", "KimiLimit"];
+    for (const [index, reason] of limits.entries()) {
+      const resetsAt = Date.now() + (index + 1) * 3600000;
+      if (reason === "Kimi") {
+        await setReviewer(kimi);
+      }
+      fixture.limits(project, reason, resetsAt);
+      await waitFor(() => evaluate(`(() => {
+        const pauses = [...document.querySelectorAll(".task-card .task-budget-pause")];
+        return pauses.length === 2 && pauses.every(icon => icon.checkVisibility() &&
+          icon.title.includes(shortDate(${resetsAt})) && icon.getAttribute("aria-label") === icon.title);
+      })()`), reason);
+      assert.deepEqual(await snapshot(), previous);
+      assert.equal(await evaluate("frame.board.settings.autoMode && !frame.board.settings.autoQueue?.paused"), true);
+      assert.ok((await journal()).data.attempts.some(attempt => attempt.error === fixture.CodexResponseTimeout.reason));
+      if (reason === "quotaWait") {
+        assert.deepEqual(await evaluate("[innerWidth, innerHeight]"), [1280, 800]);
+        await window.webContents.capturePage();
+        await delay(200);
+        const image = await window.webContents.capturePage();
+        assert.ok(!image.isEmpty());
+        writeFileSync(join(artifacts, "review-quota.png"), image.toPNG());
+      }
+      console.log("PASS review pause", reason);
+    }
+    assert.equal(calls.length, 2);
+    fixture.limits(project);
+    fixture.scheduleAgentWork();
+    await waitFor(() => calls.length > 2, "review after reset", 60000);
+    console.log("PASS review resumed", calls);
+    return;
+  }
+  if (reportScenario) {
+    submitted = submit();
+    const evaluate = code => window.webContents.executeJavaScript(code);
+    const taskId = JSON.stringify(task.id);
+    const reviewFinished = () => evaluate(`window.taskboard.bootstrap().then(frame => !frame.reviewingTasks?.[${taskId}])`);
+    const journalContainsRawReport = async () => {
+      const result = await evaluate(`window.taskboard.reviewerChat(${taskId})`);
+      assert.ok(result.ok, JSON.stringify(result));
+      return result.data.attempts.some(attempt =>
+        attempt.items.some(item => item.text === JSON.stringify(partialReport)));
+    };
+    const readFixtureCard = () => JSON.parse(readFileSync(join(project, ".tasks", "tasks", task.id + ".json"), "utf8"));
+    const actions = (...names) => readFixtureCard().history.filter(event => names.includes(event.action));
+    const decisions = ["review-approve", "review-note", "request-changes", "accept"];
+    if (scenario === "report-baseline") {
+      await waitFor(() => autoErrors.length, "the original manager chat error");
+      assert.deepEqual(autoErrors, [task.id + " · The reviewer returned an invalid report."]);
+      assert.equal(reportInputs.length, 1);
+      assert.equal(actions(...decisions).length, 0);
+      assert.equal(head(), initialHead);
+      assert.ok(await journalContainsRawReport());
+      console.log("PASS baseline: an empty evidence item produces the manager chat error and no decision.");
+      return;
+    }
+    await waitFor(() => reportInputs.length === 2, "the correcting reviewer turn", 60_000).catch(async error => {
+      console.error(JSON.stringify({
+        attempts: reportInputs.length,
+        managerErrors: autoErrors,
+        history: await evaluate(`window.taskboard.reviewerChat(${taskId})`),
+      }));
+      throw error;
+    });
+    assert.equal(actions(...decisions).length, 0);
+    if (scenario === "report-target") {
+      git("commit", "--allow-empty", "-m", "Advance the target during report correction");
+    } else if (scenario === "report-revision") {
+      const revised = cli(["update", task.id, "--compact"], {
+        revision: submitted.revision, priority: "high", preserveStatus: true,
+      });
+      assert.ok(revised.revision > submitted.revision);
+    } else if (scenario === "report-mode") {
+      cli(["settings"], { reviewMode: "human" });
+    }
+    releaseReport.resolve();
+
+    if (scenario === "report-exhausted" || recoveryScenario) {
+      const retryLabel = "Повторить ревью";
+      const reason = "Ревьюер дважды прислал неполный или неверно оформленный отчёт.";
+      window.setContentSize(1280, 800);
+      window.webContents.setZoomFactor(1);
+      await evaluate(`showTask(${taskId})`);
+      const visibleRetry = () => evaluate(`(() => {
+        const retry = [...document.querySelectorAll("button")].find(button => button.textContent === ${JSON.stringify(retryLabel)});
+        return retry?.checkVisibility() && !retry.disabled && retry.parentElement.innerText.includes(${JSON.stringify(reason)}) &&
+          innerWidth === 1280 && innerHeight === 800;
+      })()`);
+      await waitFor(visibleRetry, "the localized exhausted state and enabled retry button", 60_000);
+      assert.equal(reportInputs.length, 2);
+      assert.equal(readFixtureCard().status, "review");
+      assert.equal(actions(...decisions).length, 0);
+      assert.equal(head(), initialHead);
+      assert.ok(await journalContainsRawReport());
+      assert.deepEqual(autoErrors, []);
+      if (!recoveryScenario) {
+        const screenshot = await window.webContents.capturePage();
+        writeFileSync(join(artifacts, "review-report-exhausted.png"), screenshot.toPNG());
+      }
+      await evaluate(`[...document.querySelectorAll("button")].find(button => button.textContent === ${JSON.stringify(retryLabel)}).click()`);
+      const retryFinished = async () => {
+        if (!recoveryScenario) return readFixtureCard().status === "done";
+        if (actions("review-approve").length > 0) return true;
+        return invalidRecovery && recoveredReportTurns === 1 && await visibleRetry();
+      };
+      await waitFor(retryFinished, "the result after clicking Retry review", 90_000).catch(async error => {
+        const frame = await evaluate(`window.taskboard.bootstrap().then(frame => ({
+          review: frame.reviewingTasks?.[${taskId}], retry: frame.routingRetries?.[${taskId}],
+        }))`);
+        console.error(JSON.stringify({
+          attempts: reportInputs.length,
+          freshReportTurns,
+          recoveredReportTurns,
+          status: readFixtureCard().status,
+          actions: actions(...decisions).map(event => event.action),
+          managerErrors: autoErrors,
+          frame,
+        }));
+        throw error;
+      });
+      assert.equal(reportInputs[2].submitted, reportInputs[0].submitted);
+      assert.equal(reportInputs[2].revision, reportInputs[0].revision);
+      if (recoveryScenario) {
+        await waitFor(reviewFinished, "the recovered review to release its slot");
+        assert.equal(recoveredReportTurns, 1);
+        assert.equal(freshReportTurns, 4, "the recovered corrective turn must not start another correction");
+        assert.equal(reportInputs.length, 5);
+        assert.deepEqual(actions(...decisions).map(event => event.action), invalidRecovery ? [] : ["review-approve"]);
+        assert.equal(readFixtureCard().status, "review");
+        assert.equal(head(), initialHead);
+      } else {
+        assert.equal(reportInputs.length, 3);
+        assert.equal(actions("review-approve").length, 1);
+        assert.equal(actions("accept").length, 1);
+        assert.equal(git("rev-list", "--count", "--first-parent", initialHead + "..HEAD"), "1");
+      }
+    } else if (scenario === "report-note") {
+      await waitFor(() => actions("review-note").length === 1, "the saved note with missing evidence");
+      assert.equal(reportInputs.length, 2);
+      assert.equal(actions(...decisions).length, 1);
+      assert.equal(readFixtureCard().status, "review");
+      assert.equal(head(), initialHead);
+      assert.ok(await journalContainsRawReport());
+    } else if (scenario === "report-return") {
+      await waitFor(() => actions("request-changes").length === 1, "the return with the confirmed finding");
+      assert.ok(reportInputs.length === 2 || reportInputs.length === 3 && reportInputs[2].candidateReview);
+      assert.equal(actions(...decisions).length, 1);
+      assert.equal(actions("request-changes")[0].text, finding);
+      assert.equal(readFixtureCard().status, "in_progress");
+      assert.equal(head(), initialHead);
+      assert.ok(await journalContainsRawReport());
+    } else if (scenario === "report-mode") {
+      await waitFor(() => evaluate(`window.taskboard.bootstrap().then(frame =>
+        frame.board?.settings.reviewMode === "human" && !frame.reviewingTasks?.[${taskId}])`), "the board in human review mode");
+      assert.equal(reportInputs.length, 2);
+      assert.equal(actions(...decisions).length, 0);
+      assert.equal(head(), initialHead);
+    } else {
+      await waitFor(() => actions("review-approve").length === 1, "approval from a fresh review", 90_000).catch(async error => {
+        const { reviewingTasks, waitingReviewTasks } = await evaluate("window.taskboard.bootstrap()");
+        console.error(JSON.stringify({
+          attempts: reportInputs.length,
+          status: readFixtureCard().status,
+          revision: readFixtureCard().revision,
+          actions: actions(...decisions).map(event => event.action),
+          managerErrors: autoErrors,
+          reviewingTasks,
+          waitingReviewTasks,
+        }));
+        throw error;
+      });
+      assert.equal(reportInputs.length, 3);
+      assert.equal(reportInputs[2].submitted, reportInputs[0].submitted);
+      assert.equal(actions(...decisions).length, 1);
+      if (scenario === "report-target") {
+        assert.notEqual(reportInputs[2].targetHead, reportInputs[0].targetHead);
+        assert.equal(actions("review-approve")[0].reviewApproval.targetHead, head());
+      } else {
+        assert.notEqual(reportInputs[2].revision, reportInputs[0].revision);
+        assert.equal(actions("review-approve")[0].reviewApproval.revision, readFixtureCard().revision);
+      }
+    }
+    await waitFor(reviewFinished, "the reviewer slot to be released");
+    assert.equal(actions("start").length, 1);
+    assert.equal(actions("submit").length, 1);
+    assert.deepEqual(autoErrors, []);
+    console.log(JSON.stringify({
+      scenario, attempts: reportInputs.length, reviewDecisions: actions(...decisions).map(event => event.action),
+      ...(recoveryScenario ? { freshReportTurns, recoveredReportTurns } : {}),
+      starts: actions("start").length, submissions: actions("submit").length, managerErrors: autoErrors.length,
+    }));
+    return;
+  }
   if (ownerScenario) {
     const inspect = () => cli(["review", task.id, "--compact"]);
     const send = text => window.webContents.executeJavaScript(

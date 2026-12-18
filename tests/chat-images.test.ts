@@ -36,7 +36,7 @@ test("five generated images stay ordered after reopening and archiving the chat"
     ...(index === 2 ? { savedPath } : { result: (index === 1 ? "data:image/png;base64," : "") + data.toString("base64") }),
   })), scratch, maxAttachmentBytes);
   assert.deepEqual(sources.map(source => source.name), [1, 2, 3, 4, 5].map(index => "generated-" + index + ".png"));
-  const task = store.create(createTask("T-0001", { title: "Images" }));
+  const task = store.create(createTask("T-0001", { actor: "user", title: "Images" }));
   const sent = addChatMessage(store, task, { ...settings, text: "Show five variants." });
   const reply = { ...settings, actor: "agent", text: "", replyTo: sent.history.length - 1,
     attachmentSources: sources, commentary: ["Prepared the variants."], usage: { used: 10, limit: 100 } };
@@ -70,13 +70,14 @@ test("five generated images stay ordered after reopening and archiving the chat"
 
 test("image failures and stale replies do not save part of an agent reply", async t => {
   const { root, store } = fixture(t);
-  const task = store.create(createTask("T-0001", { title: "Images" }));
+  const task = store.create(createTask("T-0001", { actor: "user", title: "Images" }));
   const sent = addChatMessage(store, task, { ...settings, text: "Show images." });
   const source = join(root, "source.png");
   writeFileSync(source, png);
   const reply = { ...settings, actor: "agent", text: "Variants", replyTo: sent.history.length - 1 };
+  const savedMessage = store.card(task.id);
   const unchanged = () => {
-    assert.deepEqual(store.card(task.id), sent);
+    assert.deepEqual(store.card(task.id), savedMessage);
     assert.deepEqual(store.card(task.id).attachments, []);
   };
   assert.throws(() => addChatMessage(store, sent, { ...reply, attachmentSources: [{ path: source }, { path: root }] }),
@@ -97,8 +98,9 @@ test("image failures and stale replies do not save part of an agent reply", asyn
   unchanged();
   assert.deepEqual(readdirSync(join(store.location.directory, "attachments", task.id)), []);
   const answered = addChatMessage(store, sent, { ...reply, attachmentSources: [{ path: source }] });
+  const savedReply = store.card(task.id);
   assert.throws(() => addChatMessage(store, answered, { ...reply, attachmentSources: [{ path: source }] }), { code: "CHAT_CHANGED" });
-  assert.deepEqual(store.card(task.id), answered);
+  assert.deepEqual(store.card(task.id), savedReply);
 
   let attempt = 0;
   const output = () => { const folder = join(root, "attempt-" + attempt++); mkdirSync(folder); return folder; };
@@ -113,7 +115,7 @@ test("image failures and stale replies do not save part of an agent reply", asyn
 
 test("known image files restore an existing reply without changing the conversation", t => {
   const { root, store } = fixture(t);
-  const task = store.create(createTask("T-0001", { title: "Images" }));
+  const task = store.create(createTask("T-0001", { actor: "user", title: "Images" }));
   const sent = addChatMessage(store, task, { ...settings, text: "Show images." });
   const answered = addChatMessage(store, sent, { ...settings, actor: "agent", text: "Here they are.", replyTo: sent.history.length - 1 });
   const source = join(root, "source.png");
@@ -136,12 +138,12 @@ test("standalone attachments keep exact event references after reopening and arc
   const { root, store } = fixture(t);
   const source = join(root, "source.png");
   writeFileSync(source, png);
-  let task = store.create(createTask("T-0001", { title: "Standalone images" }));
+  let task = store.create(createTask("T-0001", { actor: "user", title: "Standalone images" }));
   task = addAttachment(store, task, { path: source, name: "same.png", actor: "agent" });
   task = addAttachment(store, task, { path: source, name: "same.png", actor: "user" });
   const expected = task.attachments.map(file => file.file);
   assert.deepEqual(task.history.filter(event => event.action === "attach").map(event => event.attachment), expected);
-  assert.deepEqual(readTask(new BoardStore(store.location), task.id), task);
+  assert.deepEqual(readTask(new BoardStore(store.location), task.id), JSON.parse(JSON.stringify(task)));
   const invalid = structuredClone(task);
   invalid.history.at(-1)!.attachment = "missing";
   assert.throws(() => validateCard(invalid, task.id), { code: "CORRUPT_STORAGE" });
@@ -154,7 +156,7 @@ test("standalone attachments keep exact event references after reopening and arc
   store.index.settings.archiveAfterDays = 0;
   store.saveIndex();
   assert.deepEqual(sweepArchives(store).archived, [task.id]);
-  assert.deepEqual(readTask(new BoardStore(store.location), task.id), closed);
+  assert.deepEqual(readTask(new BoardStore(store.location), task.id), JSON.parse(JSON.stringify(closed)));
   expected.forEach(file => {
     const saved = readAttachment(store, task.id, { file });
     assert.ok("base64" in saved);

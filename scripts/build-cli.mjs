@@ -1,6 +1,6 @@
 import { build } from "esbuild";
 import { execFileSync } from "node:child_process";
-import { chmodSync, copyFileSync, cpSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -18,7 +18,9 @@ function run(command, args) {
 }
 
 mkdirSync(directory, { recursive: true });
-cpSync(join(root, "src", "experts"), join(directory, "experts"), { recursive: true });
+const bundledExperts = join(directory, "experts");
+rmSync(bundledExperts, { recursive: true, force: true });
+cpSync(join(root, "src", "experts"), bundledExperts, { recursive: true });
 // Ship the terms alongside the standalone executable, including its Node runtime.
 for (const name of ["LICENSE", "NOTICE", "README.md", "THIRD_PARTY_NOTICES.md"]) {
   copyFileSync(join(root, name), join(directory, name));

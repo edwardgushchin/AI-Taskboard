@@ -11,7 +11,7 @@ import { electronCheck } from "./electron-check.mjs";
 import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-draft.ts";
 import { registerRuntime } from "../src/desktop/board-runtime.ts";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "manager-auto-mode", 90_000, [["switch"], ["restart"]]);
+const { scratch, artifacts } = await electronCheck(import.meta.url, "manager-auto-mode", 90_000, [["switch"], ["restart"]]);
 const restart = process.argv.at(-1) === "restart";
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow } = require("electron");
@@ -147,7 +147,6 @@ try {
     assert.equal(data(project, ["show", waiting.id]).status, "ready");
     assert.equal(data(project, ["show", held.id]).status, "ready");
     assert.deepEqual(data(project, ["auto-queue"]), queue);
-    window.focus();
     window.webContents.focus();
     await evaluate(window, "document.querySelector('#status-auto-mode').focus()");
     for (const type of ["keyDown", "char", "keyUp"]) window.webContents.sendInputEvent({ type, keyCode: "Return" });

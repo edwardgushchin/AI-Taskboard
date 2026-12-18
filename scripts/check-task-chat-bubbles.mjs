@@ -10,24 +10,32 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-draft.ts";
 import { electronCheck } from "./electron-check.mjs";
+import { checkTaskChatSend } from "./check-task-chat-send.mjs";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "task-bubbles", 120000, [["--first"], ["--restart"]]);
+const sendCheck = process.argv.includes("--send-check");
+const restoredImageCheck = process.argv.includes("--restored-image");
+const { scratch, artifacts } = await electronCheck(import.meta.url, "task-bubbles", 120000,
+  sendCheck || restoredImageCheck ? [[]] : [["--first"], ["--restart"]]);
 const require = createRequire(import.meta.url);
-const { app, BrowserWindow, dialog, nativeTheme } = require("electron");
+const { app, BrowserWindow, dialog, nativeImage, nativeTheme } = require("electron");
 const restart = process.argv.includes("--restart");
 const root = fileURLToPath(new URL("../", import.meta.url));
 const project = join(scratch, "board");
 const staging = join(scratch, "staging");
 if (!restart) mkdirSync(staging);
 process.env.TMPDIR = process.env.TEMP = process.env.TMP = staging;
-const reportPath = join(artifacts, "card-reply-activity-check.txt");
+const reportName = restoredImageCheck ? "restored-image-ipc.json" :
+  sendCheck ? "card-chat-send-check.txt" : "card-reply-activity-check.txt";
+const reportPath = join(artifacts, reportName);
 const statePath = join(scratch, "saved.json");
 const settings = { model: "fixture", effort: "low" };
 const question = "Если карточку отменили через CLI при закрытом Electron и без запущенного watch, должна ли рабочая копия удалиться автоматически после завершения сеанса или достаточно убрать её при следующем открытии доски или запуске watch?";
 const answer = "должна удаляться";
 const reply = "Рабочая копия должна удалиться автоматически после отмены карточки. Уточнение записано.";
 const report = restart ? JSON.parse(readFileSync(statePath, "utf8")).report : {
-  command: "node scripts/check-task-chat-bubbles.mjs --artifacts .tasks/qa/T-0255",
+  command: restoredImageCheck ? "node scripts/check-task-chat-bubbles.mjs --restored-image --artifacts .tasks/qa/T-0415" :
+    sendCheck ? "node scripts/check-task-chat-bubbles.mjs --send-check --artifacts .tasks/qa/T-0344"
+    : "node scripts/check-task-chat-bubbles.mjs --artifacts .tasks/qa/T-0255",
   revision: execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8", windowsHide: true }).trim(),
   representation: "SHA-256 of UTF-8 source with CRLF normalized to LF (Git text representation)",
   sources: Object.fromEntries([
@@ -36,6 +44,11 @@ const report = restart ? JSON.parse(readFileSync(statePath, "utf8")).report : {
     "src/desktop/codex-run.ts",
     "src/cli/archive.ts", "scripts/check-task-chat-bubbles.mjs", "scripts/electron-check.mjs",
     "tests/task-question.test.ts", "docs/explanation/architecture.md",
+    ...(sendCheck ? [
+      "scripts/check-task-chat-send.mjs", "docs/reference/board.md",
+      "src/desktop/locales/ru.json", "src/desktop/locales/en.json",
+    ] : []),
+    ...(restoredImageCheck ? ["src/desktop/run-images.ts"] : []),
   ].map(path => [path, createHash("sha256").update(readFileSync(join(root, path), "utf8").replaceAll("\r\n", "\n")).digest("hex")])),
   environment: { platform: process.platform, node: process.versions.node, electron: process.versions.electron, chromium: process.versions.chrome },
   matrix: { Windows: "Electron runtime checked", Linux: "Not run; shared renderer, no process/path/packaging changes", macOS: "Not run; shared renderer, no process/path/packaging changes" },
@@ -72,12 +85,33 @@ dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [project] });
 
 let provider;
 let executor;
+const control = { calls: [], steering: [] };
+globalThis.taskBubbleCli = async (call, project, args, input, options) => {
+  if (sendCheck && args[0] === "chat" && input?.requestId) {
+    control.calls.push({ id: args[1], requestId: input.requestId });
+    await control.write?.promise;
+  }
+  if (sendCheck && args[0] === "show" && args[1] === control.delayShow?.id) {
+    await control.delayShow.gate.promise;
+  }
+  return call(project, args, input, options);
+};
 globalThis.taskBubbleProvider = async (options, mode) => {
-  options.onControl({ interrupt: async () => provider?.finish.resolve({ interrupted: true }), steer: async () => {} });
-  if (mode === "initial") return { text: JSON.stringify({ questions: question }) };
   const finish = Promise.withResolvers();
-  provider = { publish: options.onActivity, finish, at: new Date().toISOString() };
+  options.onControl({
+    interrupt: async () => finish.resolve({ interrupted: true }),
+    steer: async prompt => { control.steering.push(JSON.parse(prompt).latestUserMessage); },
+  });
+  if (mode === "initial" && !control.holdAnalysis) return { text: JSON.stringify({ questions: question }) };
+  provider = { publish: options.onActivity, finish, mode, at: new Date().toISOString() };
   return finish.promise;
+};
+globalThis.taskBubbleReadDetails = async (read, project, id) => {
+  const pending = control.delayShow;
+  if (sendCheck && pending?.background && pending.id === id) {
+    await pending.gate.promise;
+  }
+  return read(project, id);
 };
 globalThis.taskBubbleExecutor = async (_client, _project, _cwd, task, onActivity, _onUsage, signal, beforeTurn,
   _profile, _recoveringThread, _strict, onUserMessage) => {
@@ -117,7 +151,8 @@ void (async () => {
       symlinkSync(dirname(dirname(require.resolve("electron/package.json"))), join(scratch, "node_modules"),
         process.platform === "win32" ? "junction" : "dir");
     }
-    const readSource = url => readFileSync(url, "utf8").replaceAll("import.meta.url", JSON.stringify(url.href))
+    const readSource = url => readFileSync(url, "utf8").replaceAll("\r\n", "\n")
+      .replaceAll("import.meta.url", JSON.stringify(url.href))
       .replace(/from "(\.\.?\/[^"\n]+)"/g, (_, path) => "from " + JSON.stringify(new URL(path, url).href));
     const compile = source => require("esbuild").transformSync(source, { loader: "ts", format: "esm" }).code;
     const mainUrl = new URL("../src/desktop/main.ts", import.meta.url);
@@ -126,15 +161,25 @@ void (async () => {
     const chatSource = readSource(chatUrl);
     assert.equal(chatSource.split(providerCall).length, 2);
     const chatEntry = join(scratch, "chat-under-test.mjs");
-    writeFileSync(chatEntry, compile(chatSource.replace(providerCall, "globalThis.taskBubbleProvider(options, mode)")));
+    let chatFixture = chatSource.replace(providerCall, "globalThis.taskBubbleProvider(options, mode)");
+    if (restoredImageCheck) {
+      const openHistory = "return withServer(profile, project, async ({ request, refreshTimeout }) => {\n    const restored:";
+      assert.equal(chatFixture.split(openHistory).length, 2);
+      chatFixture = chatFixture.replace(openHistory, openHistory.replace("withServer(", "globalThis.restoreFixtureServer("));
+    }
+    writeFileSync(chatEntry, compile(chatFixture));
     const entry = join(scratch, "main-under-test.mjs");
     const mainSource = readSource(mainUrl)
       .replace(chatUrl.href, pathToFileURL(chatEntry).href)
       .replace("missingCodexThread, startCodexRun", "missingCodexThread")
-      .replace("codexStatus, configuredCodex,", "codexStatus,");
+      .replace("codexStatus, configuredCodex,", "codexStatus,")
+      .replace(/import \{ callCli(?=,)/, "import { callCli as realCallCli")
+      .replace("import { backgroundTaskDetails }", "import { backgroundTaskDetails as realBackgroundTaskDetails }");
     writeFileSync(entry, compile(`
       const configuredCodex = async () => ({});
       const startCodexRun = globalThis.taskBubbleExecutor;
+      const callCli = (...args) => globalThis.taskBubbleCli(realCallCli, ...args);
+      const backgroundTaskDetails = (project, id) => globalThis.taskBubbleReadDetails(realBackgroundTaskDetails, project, id);
       ${mainSource}
     `));
     app.on("web-contents-created", (_event, contents) => contents.setBackgroundThrottling(false));
@@ -148,8 +193,146 @@ void (async () => {
     assert.equal(preferences.contextIsolation, true);
     await evaluate("window.taskboard.setLanguage('ru')");
     await until(() => evaluate("localization.locale === 'ru'"), "Russian localization");
-    await evaluate("window.taskboard.menuAction('open-project')");
-    await until(() => evaluate(`window.taskboard.bootstrap().then(f => !f.loading && f.board?.project === ${JSON.stringify(project)})`), "board");
+    const openBoard = async () => {
+      await evaluate("window.taskboard.menuAction('open-project')");
+      await until(() => evaluate(`window.taskboard.bootstrap().then(f => !f.loading && f.board?.project === ${JSON.stringify(project)})`), "board");
+    };
+    if (restoredImageCheck) {
+      const threadId = "00000000-0000-4000-8000-000000000415";
+      const file = "restored evidence.png";
+      const localInput = "restored input.png";
+      const unlisted = "unlisted.png";
+      const pixel = nativeImage.createFromBitmap(Buffer.from([0, 0, 255, 255]), { width: 1, height: 1 }).toPNG();
+      const expected = "data:image/png;base64," + pixel.toString("base64");
+      cli(["start", activeCard.id], { revision: activeCard.revision });
+      const task = cli(["update", activeCard.id], { actor: "agent", codexThreadId: threadId });
+      const runtimeDirectory = task.git?.worktree ?? project;
+      for (const name of [file, localInput, unlisted]) {
+        writeFileSync(join(runtimeDirectory, name), pixel);
+      }
+      const activity = {
+        id: "answer", type: "agentMessage", title: "", text: "Сохранённый фрагмент", status: "completed",
+      };
+      const progress = {
+        id: "progress", type: "agentMessage", title: "", text: "Начал проверку", status: "completed",
+      };
+      const error = {
+        id: "local-error", type: "error", title: "", text: "Ошибка между сообщениями", status: "failed",
+      };
+      cli(["run-log", activeCard.id], { entries: [progress, error, activity], durationMs: 10000, runThreadId: threadId });
+      const log = cli(["show", activeCard.id]).history.at(-1);
+      assert.ok(!log.run.some(item => item.type === "imageView" || item.inputImages));
+      const at = Date.parse(log.at) - 5000;
+      const turnId = "00000000-0000-4000-8000-000000000416";
+      const calls = ["first-call", "second-call"].map((id, index) => ({
+        turnId,
+        item: {
+          id, type: "mcpToolCall", server: "fixture", tool: id, arguments: { index },
+          result: { content: [{ type: "text", text: "Result " + index }] },
+        },
+      }));
+      let requests = 0;
+      globalThis.restoreFixtureServer = async (_profile, _project, collect) => collect({
+        refreshTimeout() {},
+        async request(method, args) {
+          assert.equal(method, "thread/items/list");
+          assert.equal(args.threadId, threadId);
+          requests++;
+          if (args.cursor === null) {
+            return {
+              data: [
+                {
+                  turnId,
+                  item: {
+                    id: "assignment",
+                    type: "userMessage",
+                    content: [
+                      { type: "text", text: "Восстановленное задание" },
+                      { type: "localImage", path: localInput },
+                    ],
+                  },
+                },
+                calls[0],
+              ],
+              nextCursor: "second-page",
+            };
+          }
+          assert.equal(args.cursor, "second-page");
+          return {
+            data: [
+              { ...calls[1], startedAtMs: at },
+              { turnId, item: { id: "view", type: "imageView", path: file } },
+              { turnId, item: { id: "progress", type: "agentMessage", text: progress.text } },
+              { turnId, item: { id: "answer", type: "agentMessage", text: "Восстановленный ответ" } },
+            ],
+            nextCursor: null,
+          };
+        },
+      });
+      const otherCard = cli(["create"], plannedDraft({
+        title: "Другая карточка",
+        description: "Контроль доступа к восстановленному изображению.",
+        execution: settings,
+      }));
+      await openBoard();
+      const id = JSON.stringify(activeCard.id);
+      const preview = (name, task = id, isReviewer) => evaluate(
+        "window.taskboard.runImagePreview(" + task + "," + JSON.stringify(name) + "," + Boolean(isReviewer) + ")",
+      );
+      assert.equal(await preview(file), null);
+      await evaluate("showTask(" + id + ")");
+      await evaluate("document.querySelector('[aria-controls=task-chat-work]').click()");
+      await evaluate("document.querySelector('.task-work-controls:not([hidden]) button:not([hidden])').click()");
+      try {
+        await until(() => evaluate("Boolean(document.querySelector('.task-work .chat-run-images button'))"), "restored image tile");
+      } catch (error) {
+        const visible = await evaluate("document.querySelector('.task-work')?.innerText");
+        throw new Error("Could not render recovered history. Provider pages: " + requests + "\n" + visible, { cause: error });
+      }
+      assert.equal(requests, 2, "the real history IPC must request both source pages");
+      const records = await evaluate(`(() => {
+        const prompt = document.querySelector('.task-work [data-item="message:assignment"]');
+        const block = prompt.closest('.chat-run');
+        const group = block.querySelector(':scope > .chat-run-group');
+        group.querySelector('summary').click();
+        return {
+          records: [...block.children].map(node => node.dataset.item).filter(item =>
+            item?.startsWith("message:") || item === "item:local-error"),
+          error: block.querySelector('[data-item="item:local-error"]')?.textContent,
+          answer: block.querySelector('[data-item="message:answer"] p')?.textContent,
+          calls: [...group.querySelectorAll('.chat-run-children > [data-item]')].map(node => node.dataset.item),
+          open: group.open,
+        };
+      })()`);
+      assert.deepEqual(records, {
+        records: ["message:assignment", "message:progress", "item:local-error", "message:answer"],
+        error: error.text,
+        answer: "Восстановленный ответ",
+        calls: ["item:first-call", "item:second-call"],
+        open: true,
+      });
+      report.restoredRecords = records;
+      assert.equal(await preview(file), expected, "the real preview IPC must authorize the restored image");
+      await evaluate("document.querySelector('.task-work .chat-run-images button').click()");
+      await until(() => evaluate("document.querySelector('dialog.image-preview[open] .image-preview-stage img')?.naturalWidth === 1"), "restored image shown");
+      assert.equal(await preview(localInput), expected);
+      assert.equal(await preview(unlisted), null);
+      assert.equal(await preview(file, JSON.stringify(otherCard.id)), null);
+      assert.equal(await preview(file, id, true), null);
+      assert.equal(requests, 2);
+      report.fixture = "Electron renderer, preload, IPC and CLI are real. The Codex app-server page is deterministic.";
+      check("Restored executor history opens local images through normal preload and main-process IPC. Unlisted paths, other cards and review remain denied.");
+      check("Both provider pages preserve undated messages and group both neighboring tool calls in their original order and turn.");
+      check("The saved local error stays between its two recovered messages.");
+      return;
+    }
+    await openBoard();
+    if (sendCheck) {
+      await checkTaskChatSend({
+        window, evaluate, artifacts, cli, until, check, report, settings, control, activeCard, getProvider: () => provider,
+      });
+      return;
+    }
     const saved = restart ? JSON.parse(readFileSync(statePath, "utf8")) : {};
     let card = restart ? cli(["show", saved.id]) : cli(["create"], plannedDraft({
       title: "Диалог карточки: пузыри и время", description: "Уточнить отображение истории.", execution: settings,
@@ -166,7 +349,7 @@ void (async () => {
       const input = document.querySelector('#task-chat-input');
       input.value = ${JSON.stringify(text)};
       input.dispatchEvent(new Event('input'));
-      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true }));
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
     }`);
     const paint = () => evaluate("document.fonts.ready.then(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))))");
     const capture = async (file, selector) => {
@@ -227,25 +410,14 @@ void (async () => {
         project: frame.project, id: ${JSON.stringify(card.id)}, type: 'run',
         items: [{ id: 'foreign', type: 'mcpToolCall', title: 'Foreign executor event', text: '', status: 'completed' }]
       })`);
-      const encoded = JSON.stringify({ text: reply, awaitingAnswer: false, confirmsDraft: false });
-      const publish = text => {
-        provider.publish([...activity, {
-          id: "reply", type: "agentMessage", phase: "final_answer", text, at: provider.at, status: "inProgress",
-        }]);
-      };
-      for (const length of [35, 60, encoded.length]) {
-        publish(encoded.slice(0, length));
-        await until(async () => (await snapshot()).length === 3, "stream bubble");
-        const rows = await snapshot();
-        assert.equal(rows[2].actor, "agent");
-        assert.equal(rows[2].radius, "14px 14px 14px 5px");
-        assert.equal(rows[2].at, provider.at);
-        assert.ok(reply.startsWith(rows[2].text.trim()), JSON.stringify(rows[2]));
-        assert.ok(rows[2].text.length > 0);
-        assert.doesNotMatch(rows[2].text, /awaitingAnswer|\{"text"/);
-      }
+      const encoded = JSON.stringify({ text: reply, awaitingAnswer: false, confirmsDraft: false, dialogueAudience: "owner" });
+      provider.publish([...activity, {
+        id: "reply", type: "agentMessage", phase: "final_answer", text: encoded, at: provider.at, status: "inProgress",
+      }]);
+      await until(() => evaluate("Boolean(document.querySelector('.chat-turn [data-item=\"item:reply-check\"]'))"), "updated tools");
+      assert.equal((await snapshot()).length, 2);
       assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('.chat-turn [data-item^="item:"], .chat-turn .chat-entry'),
-        node => node.dataset.item)`), ["item:reply-update", "item:reply-check", "message:reply"]);
+        node => node.dataset.item)`), ["item:reply-update", "item:reply-check"]);
       assert.equal(await evaluate(`document.querySelector(${JSON.stringify(action)}).open`), true);
       check("Live tool calls retain their order and expansion. The executor event stays out of the reply");
 
@@ -268,16 +440,16 @@ void (async () => {
         assert.equal(await evaluate("Boolean(document.querySelector('.task-work [data-item=\"item:reviewer-foreign\"]'))"), false);
         await evaluate("byId('task-side').firstElementChild.openDialogue()");
         assert.equal(await evaluate("Boolean(document.querySelector('.chat-turn [data-item=\"item:reviewer-foreign\"]'))"), false);
-        assert.equal((await snapshot()).length, 3);
+        assert.equal((await snapshot()).length, 2);
         check("The reviewer tool stays out of both tabs of the task dialogue");
       } finally {
         reviewDone.resolve();
         await review;
       }
       await reopen();
-      await until(async () => (await snapshot()).length === 3, "stream after reopening");
-      assert.equal((await snapshot())[2].at, provider.at);
-      check("Incremental provider JSON renders text inside one agent bubble and survives reopening during the stream");
+      await until(() => evaluate("Boolean(document.querySelector('.chat-turn [data-item=\"item:reply-check\"]'))"), "tools after reopening");
+      assert.equal((await snapshot()).length, 2);
+      check("A card discussion keeps the unclassified reply out of the dialogue after reopening");
       provider.finish.resolve({ text: encoded, run: activity });
       await until(() => messages().length === 3, "saved reply");
       await until(() => evaluate(`window.taskboard.bootstrap().then(f => !f.replyingTasks?.includes(${JSON.stringify(card.id)}))`), "writer released");
@@ -392,14 +564,15 @@ void (async () => {
       await until(() => provider, "interruptible provider");
       provider.publish([{ id: "interrupted", type: "agentMessage", phase: "final_answer", text: '{"text":"Незавершённый ответ',
         at: provider.at, status: "inProgress" }]);
-      await until(() => evaluate("document.querySelector('.chat-turn .chat-text')?.textContent.includes('Незавершённый ответ')"), "partial reply");
+      await until(() => evaluate("Boolean(document.querySelector('.chat-turn .chat-thinking'))"), "reply pending");
+      assert.equal(await evaluate("document.querySelector('.task-dialogue').textContent.includes('Незавершённый ответ')"), false);
       assert.equal((await evaluate(`window.taskboard.chatStop(${JSON.stringify(interrupted.id)})`)).ok, true);
       await until(() => evaluate(`window.taskboard.bootstrap().then(f => !f.replyingTasks?.includes(${JSON.stringify(interrupted.id)}))`), "stopped writer");
       await evaluate(`showTask(${JSON.stringify(interrupted.id)})`);
       assert.equal(await evaluate("document.querySelector('.task-dialogue').textContent.includes('Незавершённый ответ')"), false);
       assert.equal(await evaluate("document.querySelector('.chat-turn').childElementCount"), 0);
       assert.equal(cli(["show", interrupted.id]).history.filter(event => event.chat && event.actor === "agent").length, 1);
-      check("Stopping a partial reply removes its live bubble without saving an unfinished agent message");
+      check("Stopping a pending reply clears the activity without saving an unfinished agent message");
 
       provider = undefined;
       await until(() => evaluate("document.querySelector('.chat-retry-reply')?.disabled === false"), "retry enabled after stop");

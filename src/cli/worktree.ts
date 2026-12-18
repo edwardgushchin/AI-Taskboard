@@ -1,11 +1,12 @@
 import { beginBoardOperation } from "../desktop/board-worklog.ts";
-import { migrateWorklog, removeMigratedWorklog } from "./worklog-migration.ts";
+import { confirmedWorklogDeletions, removeMigratedWorklog } from "./worklog-migration.ts";
+import { cleanBuildOutputs } from "./build-output.ts";
 import { maintenanceFailure, maintenanceSuccess } from "./maintenance-state.ts";
 import { inspectLocalChanges, isRestoreAttemptId, restoredForStart, restoreChangesOnStart, saveLocalChanges } from "./saved-changes.ts";
 import { randomUUID } from "node:crypto";
-import { lstatSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, unlinkSync } from "node:fs";
+import { lstatSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync } from "node:fs";
 import { availableParallelism } from "node:os";
-import { artifactFiles, removeSavedSource, saveArtifacts } from "./artifacts.ts";
+import { artifactFiles, isQaArtifact, removeSavedSource, saveArtifacts, submittedQaSources } from "./artifacts.ts";
 import { dependencyStatus, unfinishedDependencies } from "./dependencies.ts";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import {
@@ -15,7 +16,7 @@ import {
 import type { Repository, Worktree } from "./git.ts";
 import { taskReviewMode, object, record, requireRevision, requireState, taskIdPattern, TaskboardError, text } from "./model.ts";
 import { isManual } from "./manual-board.ts";
-import { requireExpertPlan, skillProofScope } from "./expert-team.ts";
+import { expertPlanHistory, requireCurrentExpertPlan, requireExpertPlan, skillProofScope } from "./expert-team.ts";
 import { boardActor } from "./tasks.ts";
 import type { Task, TaskGit } from "./model.ts";
 import { directory, exists, locateBoard, readBinary, readJson, removeFile, taskStartInProgress, taskWorkingDirectory, writeJson } from "./storage.ts";
@@ -108,6 +109,13 @@ export function gitStatus(path: string, files: "unignored" | "tracked" | "all" =
   ], { GIT_OPTIONAL_LOCKS: "0" });
 }
 
+export function hasTrackedSubmissionChanges(project: string, path: string): boolean {
+  const status = gitStatus(path, "tracked");
+  if (!status) return false;
+  const migrated = confirmedWorklogDeletions(project, path, status);
+  return status.split("\0").some(entry => entry && !migrated.has(entry));
+}
+
 export function collidingPaths(path: string, changed: string[], local: string[]): string[] {
   const ignoreCase = invokeGit(path, ["config", "--bool", "core.ignorecase"]).stdout.trim();
   const normalize = (name: string) => ignoreCase === "true" || (!ignoreCase && process.platform === "win32")
@@ -141,7 +149,7 @@ export function checkProtectedPaths(path: string, changed: string[]): void {
   }
 }
 
-export function requireNoGitOperation(path: string): void {
+export function requireNoGitOperation(path: string): string {
   const gitDir = git(path, ["rev-parse", "--absolute-git-dir"]).trimEnd();
   const operation = [
     "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge",
@@ -150,6 +158,7 @@ export function requireNoGitOperation(path: string): void {
   if (operation) {
     throw new TaskboardError("GIT_OPERATION_IN_PROGRESS", "Finish the current Git operation first.", { path, operation });
   }
+  return gitDir;
 }
 
 function worktreeBranch(task: Task): string {
@@ -159,6 +168,19 @@ function worktreeBranch(task: Task): string {
 function insideDirectory(parent: string, path: string): boolean {
   const inside = relative(parent, path);
   return Boolean(inside && inside !== ".." && !inside.startsWith(".." + sep) && !isAbsolute(inside));
+}
+
+export function buildWorktree(store: BoardStore, task: Task) {
+  requireState(task, ["in_progress", "review"]);
+  const repo = requireRepository(store.location.repository);
+  const item = task.git?.branch === worktreeBranch(task) ? findWorktree(repo, task.git.branch) : undefined;
+  const path = usableWorktree(item);
+  const root = isolatedRoot(repo);
+  directory(root);
+  if (relative(join(realpathSync(root), task.id), path)) {
+    throw new TaskboardError("UNMANAGED_WORKTREE", "Run builds in the assigned task worktree.");
+  }
+  return { path, gitDir: requireNoGitOperation(path) };
 }
 
 function isolatedRoot(repo: Repository, create = false): string {
@@ -242,7 +264,14 @@ type TaskCheckout = {
 
 function saveStart(store: BoardStore, task: Task, lockWaitMs: number, prepareMs: number, gitWorktreeAddMs?: number, actor: "user" | "agent" | "manager" = "agent",
   beforeSave?: (task: Task) => void) {
-  const updated = record({ ...task, discussionReturn: undefined }, "start", actor, "in_progress");
+  const work = task.nextExpertWork;
+  const planned = work ? {
+    ...task, expertTeam: { ...task.expertTeam, work },
+    history: [...task.history, { at: new Date().toISOString(), action: "expert-plan", actor: "manager" as const,
+      ...expertPlanHistory(task, "work"), text: work.reason }],
+  } : task;
+  const updated = record({ ...planned, blocked: undefined, discussionReturn: undefined, expertLaunchRequested: undefined, nextExpertWork: undefined },
+    "start", actor, "in_progress");
   updated.history.at(-1)!.startTiming = {
     lockWaitMs, prepareMs, ...(gitWorktreeAddMs !== undefined ? { gitWorktreeAddMs } : {}),
   };
@@ -254,25 +283,28 @@ export function prepareTaskStart(store: BoardStore, task: Task, input: Record<st
   beforeSave?: (task: Task) => void, restartCwd?: string): StartedTask | TaskCheckout {
   const preparing = performance.now();
   const save = (card: Task) => saveStart(store, card, lockWaitMs, Math.round(performance.now() - preparing), undefined, boardActor(input), beforeSave);
-  requireState(task, ["ready", "in_progress"]);
-  skillProofScope(store, task, "work");
-  for (const stage of task.expertTeam?.work?.stages ?? []) {
-    if (stage.skills?.length) skillProofScope(store, task, "work", stage.key);
+  requireState(task, input.retryExecutor === true ? ["blocked"] : ["ready", "in_progress"]);
+  requireRevision(task, input.revision);
+  const ready = task.status === "ready" || (task.status === "blocked" && task.blocked?.previousStatus === "ready");
+  requireCurrentExpertPlan(task);
+  const planned = task.nextExpertWork ? { ...task, expertTeam: { ...task.expertTeam, work: task.nextExpertWork } } : task;
+  skillProofScope(store, planned, "work");
+  for (const stage of planned.expertTeam?.work?.stages ?? []) {
+    if (stage.skills?.length) skillProofScope(store, planned, "work", stage.key);
   }
   if (!isManual(store.index.settings) && !task.expertStage) {
-    requireExpertPlan(task, "work");
+    requireExpertPlan(planned, "work");
     if (!task.schedule && taskReviewMode(task, store.index.settings) !== "human") requireExpertPlan(task, "review");
   }
-  if (task.status === "ready" || input.actor === "user") {
+  if (ready || input.actor === "user" || input.actor === "manager") {
     const dependencies = unfinishedDependencies(task, id => dependencyStatus(store, id));
     if (dependencies.length) {
       throw new TaskboardError("DEPENDENCIES_INCOMPLETE", "Complete the task dependencies before starting.", { dependencies });
     }
-    if (task.status === "ready" && task.schedule && !(Date.parse(task.schedule.nextAt) <= Date.now())) {
+    if (ready && task.schedule && !(Date.parse(task.schedule.nextAt) <= Date.now())) {
       throw new TaskboardError("INVALID_TRANSITION", "The task is not due to run.", { nextAt: task.schedule.nextAt });
     }
   }
-  requireRevision(task, input.revision);
   if (input.discussionReturn !== undefined && input.discussionReturn !== task.discussionReturn) {
     throw new TaskboardError("INVALID_TRANSITION", "This discussion return is no longer waiting to launch.");
   }
@@ -287,7 +319,7 @@ export function prepareTaskStart(store: BoardStore, task: Task, input: Record<st
     if (restartCwd && relative(restartCwd, cwd)) {
       throw new TaskboardError("WORKTREE_MISSING", "The previous execution directory is no longer assigned: " + restartCwd);
     }
-    return { task: task.status === "in_progress" && task.discussionReturn === undefined ? task : save(task), cwd };
+    return { task: task.status === "in_progress" && task.discussionReturn === undefined && !task.nextExpertWork && !task.expertLaunchRequested ? task : save(task), cwd };
   }
   const branch = worktreeBranch(task);
   const pendingPath = store.pendingPath(task.id);
@@ -300,7 +332,7 @@ export function prepareTaskStart(store: BoardStore, task: Task, input: Record<st
       throw new TaskboardError("CORRUPT_STORAGE", "The task has no matching Git branch.");
     }
     const repo = requireRepository(store.location.repository);
-    if (task.status === "ready") {
+    if (ready) {
       if (input.target !== undefined && localBranch(repo, text(input.target, "target", true)) !== task.git.target) {
         throw new TaskboardError("INVALID_INPUT", "Resume the task on its original target branch.");
       }
@@ -348,12 +380,14 @@ export function prepareTaskStart(store: BoardStore, task: Task, input: Record<st
       return { id: task.id, repo, branch, managedPath, intent, preparing, lockWaitMs };
     }
     const worktree = isolateTaskWorktree(store, repo, task.id, usableWorktree(existing));
-    if (task.status === "ready" && !relative(join(isolatedRoot(repo), task.id), worktree)) {
+    if (ready && !relative(join(isolatedRoot(repo), task.id), worktree)) {
       restoreChangesOnStart(store, task, worktree);
     }
     const updated = { ...task, git: { ...task.git, worktree } };
     if (pending) removeFile(pendingPath);
-    if (task.status === "in_progress" && task.discussionReturn === undefined) return { task: worktree === task.git.worktree ? task : store.save(updated), worktree };
+    if (task.status === "in_progress" && task.discussionReturn === undefined && !task.nextExpertWork && !task.expertLaunchRequested) {
+      return { task: worktree === task.git.worktree ? task : store.save(updated), worktree };
+    }
     return { task: save(updated), worktree };
   }
 
@@ -427,10 +461,10 @@ export function checkoutTaskWorktree({ id, repo, branch, managedPath, intent: { 
 }
 
 export function finishTaskStart(store: BoardStore, plan: TaskCheckout, checkout: ReturnType<typeof checkoutTaskWorktree>,
-  finalLockWaitMs: number, isolate: boolean, beforeSave?: (task: Task) => void) {
+  finalLockWaitMs: number, isolate: boolean, beforeSave?: (task: Task) => void, retry = false) {
   const { id, branch, intent, preparing, lockWaitMs } = plan;
   const task = store.card(id);
-  requireState(task, intent.restore ? ["ready", "in_progress"] : ["ready"]);
+  requireState(task, retry ? ["blocked"] : intent.restore ? ["ready", "in_progress"] : ["ready"]);
   requireRevision(task, intent.revision, true);
   const dependencies = unfinishedDependencies(task, id => dependencyStatus(store, id));
   if (dependencies.length) throw new TaskboardError("DEPENDENCIES_INCOMPLETE", "Complete the task dependencies before starting.", { dependencies });
@@ -482,13 +516,14 @@ export function taskResourcesInUse(store: BoardStore, id: string): boolean {
     try { process.kill(pid, 0); return true; }
     catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
   };
-  if (entries.some(entry => entry.task === id && entry.kind !== "queue" && alive(entry.pid ?? entry.owner))) return true;
+  const matchesTask = (entry: { task?: string }) => entry.task === id || entry.task === "review:" + id || entry.task === "draft:" + id;
+  if (entries.some(entry => matchesTask(entry) && entry.kind !== "queue" && alive(entry.pid ?? entry.owner))) return true;
   return entries.some(provider => {
     if (provider.kind !== "provider" || !alive(provider.pid)) return false;
     let entry = provider;
     const seen = new Set<string>();
     while (entry && !seen.has(entry.id)) {
-      if (entry.task === id) return true;
+      if (matchesTask(entry)) return true;
       seen.add(entry.id);
       entry = entries.find(candidate => candidate.id === entry.parent);
     }
@@ -527,7 +562,9 @@ export function inspectCleanup(store: BoardStore, task: Task) {
   const repo = store.location.repository;
   const item = repo && current.git ? findWorktree(repo, current.git.branch) : undefined;
   const submitted = task.git?.submission?.sha ?? task.result?.noChanges?.head;
-  const entries = path ? cleanupEntries(path) : [];
+  const entries = path ? cleanupEntries(path, [...confirmedWorklogDeletions(
+    store.location.root, path, gitStatus(path, "tracked"),
+  ).values()].map(source => source.name)) : [];
   const reason = !current.cleanupAvailable ? undefined
     : item?.locked ? "WORKTREE_LOCKED"
     : item && submitted && item.head !== submitted ? "TASK_BRANCH_CHANGED"
@@ -538,9 +575,18 @@ export function inspectCleanup(store: BoardStore, task: Task) {
   };
 }
 
-function cleanupEntries(path: string): string[] {
+function cleanupEntries(path: string, migrated: string[] = []): string[] {
+  const deletions = new Set(migrated.map(name => " D " + name));
   return git(path, ["-c", "core.quotepath=false", "status", "--short", "--no-renames",
-    "--untracked-files=normal", "--ignored=traditional", "--ignore-submodules=none"]).trimEnd().split("\n").filter(Boolean);
+    "--untracked-files=normal", "--ignored=traditional", "--ignore-submodules=none"])
+    .trimEnd().split("\n").filter(entry => entry && !deletions.has(entry));
+}
+
+function dirtyWorktree(path: string, entries: string[], migrated: string[] = []) {
+  return new TaskboardError("DIRTY_WORKTREE", "The task worktree still contains local files or changes.", {
+    path, changes: entries.slice(0, 30), count: entries.length,
+    output: cleanupEntries(path, migrated).slice(0, 30).join("\n"),
+  });
 }
 
 export function cleanTaskWorktree(store: BoardStore, task: Task, artifacts?: unknown) {
@@ -636,13 +682,7 @@ function clearEmptyQa(path: string): void {
   directory(path);
   for (const entry of readdirSync(path, { withFileTypes: true })) {
     const child = join(path, entry.name);
-    if (entry.isSymbolicLink()) {
-      try { unlinkSync(child); }
-      catch (error) {
-        if (process.platform !== "win32") throw error;
-        rmdirSync(child); // A junction entry, never its target.
-      }
-    } else if (entry.isDirectory()) clearEmptyQa(child);
+    if (entry.isDirectory()) clearEmptyQa(child);
   }
   try { rmdirSync(path); }
   catch (error) {
@@ -695,7 +735,15 @@ function removeTaskWorktree(store: BoardStore, task: Task, repo: Repository, ite
     throw new TaskboardError("UNMANAGED_WORKTREE", "Only worktrees in the managed directory can be removed.");
   }
   directory(managedRoot);
-  requireNoGitOperation(path);
+  const gitDir = requireNoGitOperation(path);
+  try {
+    cleanBuildOutputs(path, gitDir, accepted);
+  } catch (error) {
+    if (["EACCES", "EPERM", "EBUSY"].includes((error as NodeJS.ErrnoException).code ?? "")) {
+      throw worktreeAccessDenied(path, String(error));
+    }
+    throw error;
+  }
   if (task.status === "cancelled" && process.platform === "win32") {
     // Git for Windows can drop the registration even when an open handle blocks
     // removal. A same-path rename checks for existing locks without moving files.
@@ -710,8 +758,7 @@ function removeTaskWorktree(store: BoardStore, task: Task, repo: Repository, ite
     }
   }
   if (exists(join(path, ".dev-diary"))) {
-    if (git(path, ["ls-files", "-z", "--", ".dev-diary"])) migrateWorklog(store.location.root, [join(path, ".dev-diary")]);
-    else removeMigratedWorklog(store.location.root, join(path, ".dev-diary"));
+    removeMigratedWorklog(store.location.root, join(path, ".dev-diary"));
   }
   if (task.status === "cancelled") {
     const head = resolveCommit(path, "HEAD")!;
@@ -723,21 +770,12 @@ function removeTaskWorktree(store: BoardStore, task: Task, repo: Repository, ite
     directory(legacyAttachments);
     rmSync(legacyAttachments, { recursive: true });
   }
-  const qa = git(path, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", ".tasks/qa"])
-    .split("\0").filter(source => {
-      if (!source) return false;
-      let cursor = path;
-      for (const part of source.split("/")) {
-        cursor = join(cursor, part);
-        if (lstatSync(cursor).isSymbolicLink()) return false;
-      }
-      return lstatSync(cursor).isFile();
-    });
-  const previouslySaved = new Set(artifactFiles(store, task.id).map(artifact => artifact.source));
-  const newQa = qa.filter(source => !previouslySaved.has(source));
-  if (newQa.length) saveArtifacts(store, task.id, path, newQa, true);
-  if (artifacts !== undefined) saveArtifacts(store, task.id, path, artifacts, true);
-  const saved = artifactFiles(store, task.id);
+  if (artifacts !== undefined) saveArtifacts(store, task.id, path, artifacts, true, undefined, "saved-artifacts");
+  const submitted = submittedQaSources(task);
+  const saved = [
+    ...artifactFiles(store, task.id).filter(({ source, sha256 }) => !isQaArtifact(source) || submitted.get(source) === sha256),
+    ...artifactFiles(store, task.id, "saved-artifacts"),
+  ];
   const retainedArtifacts = new Set<string>();
   if (saved.length) {
     const ignored = new Set(git(path, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard"]).split("\0"));
@@ -749,28 +787,69 @@ function removeTaskWorktree(store: BoardStore, task: Task, repo: Repository, ite
     }
   }
   const qaRoot = join(path, ".tasks", "qa");
-  if (exists(qaRoot) && !retainedArtifacts.size) clearEmptyQa(qaRoot);
+  if (exists(qaRoot) && !retainedArtifacts.size) {
+    directory(dirname(qaRoot));
+    clearEmptyQa(qaRoot);
+  }
   let changes = gitStatus(path, "all");
   if (accepted && changes.split("\0").some(entry => entry === "? debug.log" || entry === "! debug.log") &&
       removeCrashpadDebugLog(path)) {
     changes = gitStatus(path, "all");
   }
-  if (accepted && changes && !retainedArtifacts.size && removeTaskOutput(path, task.id, changes.split("\0").filter(Boolean))) {
+  let migrated = confirmedWorklogDeletions(store.location.root, path, changes);
+  let entries = changes.split("\0").filter(entry => entry && !migrated.has(entry));
+  if (accepted && entries.length && !retainedArtifacts.size && removeTaskOutput(path, task.id, entries)) {
     changes = gitStatus(path, "all");
+    migrated = confirmedWorklogDeletions(store.location.root, path, changes);
+    entries = changes.split("\0").filter(entry => entry && !migrated.has(entry));
   }
-  if (changes.length) {
-    const entries = changes.split("\0").filter(Boolean);
-    throw new TaskboardError("DIRTY_WORKTREE", "The task worktree still contains local files or changes.", {
-      path, changes: entries.slice(0, 30), count: entries.length,
-      output: cleanupEntries(path).slice(0, 30).join("\n"),
-    });
+  if (entries.length) {
+    throw dirtyWorktree(path, entries, [...migrated.values()].map(source => source.name));
   }
   try {
-    git(repo.root, ["worktree", "remove", path]);
+    removeCleanWorktree(repo, path, [...migrated.values()]);
   } catch (error) {
     const details = error instanceof TaskboardError ? error.details as { output?: string } | undefined : undefined;
     if (process.platform === "win32" && details?.output && /permission denied|access is denied/i.test(details.output)) {
       throw worktreeAccessDenied(path, details.output);
+    }
+    throw error;
+  }
+}
+
+function removeCleanWorktree(repo: Repository, path: string, migrated: { name: string; bytes: Buffer }[]) {
+  const restored: { path: string; bytes: Buffer }[] = [];
+  const createdFolders = new Set<string>();
+  try {
+    // Recreate only the archived index contents. The normal, non-forced Git
+    // removal still checks the real index and rejects concurrent local changes.
+    for (const { name, bytes } of migrated) {
+      const file = join(path, name);
+      for (let folder = dirname(file); !exists(folder); folder = dirname(folder)) {
+        createdFolders.add(folder);
+      }
+      // Refresh only cached file stats. Checkout may convert an LF original to
+      // CRLF, so the old size must not make the recreated file look modified.
+      git(path, ["--literal-pathspecs", "checkout-index", "-u", "--", name]);
+      restored.push({ path: file, bytes });
+    }
+    if (restored.length) {
+      const changes = gitStatus(path, "all").split("\0").filter(Boolean);
+      if (changes.length) throw dirtyWorktree(path, changes);
+    }
+    git(repo.root, ["worktree", "remove", path]);
+  } catch (error) {
+    for (const source of restored) {
+      if (lstatSync(source.path, { throwIfNoEntry: false })?.isFile() && readBinary(source.path).equals(source.bytes)) {
+        removeFile(source.path);
+      }
+    }
+    for (const folder of [...createdFolders].sort((first, second) => second.length - first.length)) {
+      try {
+        rmdirSync(folder);
+      } catch (failure) {
+        if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes((failure as NodeJS.ErrnoException).code ?? "")) throw failure;
+      }
     }
     throw error;
   }

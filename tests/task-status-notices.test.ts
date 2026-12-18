@@ -37,6 +37,11 @@ test("CLI transitions replay in order without goals, windows or a running manage
   const messages = () => work().map(item => item.text);
   cli(["update", task.id], { title: "Доступ к SSH" });
   assert.equal(syncTaskStatusNotices(root), false);
+  cli(["expert-reassess", task.id], {
+    revision: cli(["show", task.id]).revision,
+    outcome: "editorial",
+    reason: "Изменился заголовок. Требования к проверке доступа остались прежними.",
+  });
   cli(["start", task.id]);
   cli(["block", task.id], { reason: "нужен доступ к серверу", condition: "доступ выдан" });
   cli(["resume", task.id], { reason: "доступ выдан" });

@@ -5,26 +5,37 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { settingsDelivery, syncSettingsNotices } from "../src/desktop/settings-notices.ts";
+import { setTimeout as wait } from "node:timers/promises";
+import { readSettingsNotices, reconcileSettingsDefaults, settingsDelivery, syncSettingsNotices } from "../src/desktop/settings-notices.ts";
 import { inheritedLimits, recordSettings, settingsContext } from "../src/cli/settings-notices.ts";
-import { createAgentSlots } from "../src/desktop/agent-limits.ts";
-import { TaskboardError } from "../src/cli/model.ts";
+import { createAgentSlots, savedDefaults } from "../src/desktop/agent-limits.ts";
+import { initializeBoard, locateBoard, withLock } from "../src/cli/storage.ts";
+import { runtimeEntries, runtimeLocation, runtimeTransaction } from "../src/desktop/board-runtime.ts";
 
 process.env.GIT_CEILING_DIRECTORIES = tmpdir();
 process.env.GIT_CONFIG_NOSYSTEM = "1";
 process.env.GIT_CONFIG_GLOBAL = process.platform === "win32" ? "NUL" : "/dev/null";
 
+function cli(project: string, args: string[], input?: unknown, expectedError?: string) {
+  const result = spawnSync(process.execPath, [
+    "--disable-warning=ExperimentalWarning", fileURLToPath(new URL("../src/cli/main.ts", import.meta.url)),
+    "--project", project, "--json", ...args, ...(input === undefined ? [] : ["--stdin"]),
+  ], {
+    encoding: "utf8", windowsHide: true,
+    input: input === undefined ? undefined : JSON.stringify(input),
+  });
+  if (expectedError) {
+    assert.equal(result.status, 1, result.stdout + result.stderr);
+    assert.equal(JSON.parse(result.stdout).error.code, expectedError);
+    return;
+  }
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  return JSON.parse(result.stdout).data;
+}
+
 test("settings writes survive coalesced watches, inactive manager and restart; lanes and boards stay isolated", async t => {
   const root = mkdtempSync(join(tmpdir(), "taskboard-settings-"));
   t.after(() => { rmSync(root, { recursive: true, force: true }); assert.equal(existsSync(root), false); });
-  const cli = (project: string, args: string[], input?: unknown) => {
-    const result = spawnSync(process.execPath, ["--disable-warning=ExperimentalWarning",
-      fileURLToPath(new URL("../src/cli/main.ts", import.meta.url)), "--project", project, "--json", ...args,
-      ...(input === undefined ? [] : ["--stdin"])], { encoding: "utf8", windowsHide: true,
-      input: input === undefined ? undefined : JSON.stringify(input) });
-    assert.equal(result.status, 0, result.stdout + result.stderr);
-    return JSON.parse(result.stdout).data;
-  };
   const a = join(root, "a"), b = join(root, "b");
   mkdirSync(a); mkdirSync(b);
   cli(a, ["init"]); cli(b, ["init"]);
@@ -84,20 +95,132 @@ test("settings writes survive coalesced watches, inactive manager and restart; l
   assert.match(received.at(-2)!, /без ограничений → 2/);
   assert.match(received.at(-1)!, /2 → 3/);
 
-  let reads = 0;
-  const busy = settingsDelivery(a, "background", () => {
-    if (reads++ === 0) throw new TaskboardError("BOARD_BUSY", "Board is temporarily busy.");
-    return current();
+  cli(a, ["settings"], { taskLimits: {} });
+  const background = settingsDelivery(a, "background", () => readSettingsNotices(a));
+  background.acknowledge(background.initial().sequence);
+  const errors: unknown[] = [];
+  const reconcile = reconcileSettingsDefaults(a, error => errors.push(error));
+  reconcile(defaults);
+  const changed = { ...defaults, executor: 5 };
+  const before = received.length;
+  t.mock.timers.enable({ apis: ["Date"] });
+  await withLock(runtimeLocation(a).directory, async () => {
+    assert.deepEqual(syncSettingsNotices(a, defaults), readSettingsNotices(a));
+    reconcile(changed);
+    await wait(550);
+    reconcile(changed);
+    await background.flush(send);
+    assert.equal(received.length, before);
+    assert.equal(readSettingsNotices(a).effective["Лимит задач в работе"], 8);
+    assert.deepEqual(errors, []);
+    t.mock.timers.tick(5000);
+    reconcile(changed);
+    reconcile(changed);
+    assert.equal(errors.length, 1);
+    assert.equal((errors[0] as { code: string }).code, "BOARD_BUSY");
   });
-  const beforeRetry = received.length;
-  await busy.flush(send);
-  assert.equal(reads, 2);
-  assert.equal(received.length, beforeRetry + 1);
-  await busy.flush(send);
-  assert.equal(received.length, beforeRetry + 1);
-  const stopped = AbortSignal.abort();
-  await assert.rejects(busy.flush(send, stopped), { name: "AbortError" });
-  assert.equal(reads, 3);
+  reconcile(changed);
+  await Promise.all([background.flush(send), background.flush(send)]);
+  assert.equal(received.length, before + 1);
+  assert.match(received.at(-1)!, /Лимит задач в работе: 8 → 5/);
+  let readsAfterStop = 0;
+  const stopped = settingsDelivery(a, "background", () => {
+    readsAfterStop++;
+    return readSettingsNotices(a);
+  });
+  const controller = new AbortController();
+  const queued = stopped.flush(send, controller.signal);
+  controller.abort();
+  await assert.rejects(queued, { name: "AbortError" });
+  assert.equal(readsAfterStop, 0);
+  assert.equal(received.length, before + 1);
+});
+
+test("shared inherited limits retain a round trip through contention and restart without replaying a committed batch", async t => {
+  const project = mkdtempSync(join(tmpdir(), "taskboard-inherited-settings-"));
+  t.after(() => {
+    rmSync(project, { recursive: true, force: true });
+    assert.equal(existsSync(project), false);
+  });
+  const location = locateBoard(project, true);
+  initializeBoard(location, store => {
+    store.index.settings.taskLimits = {};
+    store.saveIndex();
+  });
+  const slots = createAgentSlots(true);
+  slots.remember(project);
+  syncSettingsNotices(project, inheritedLimits);
+  const reconcile = reconcileSettingsDefaults(project, error => assert.fail(String(error)));
+  await withLock(location.directory, async () => {
+    slots.configure({ ...inheritedLimits, executor: 7 }, 1);
+    reconcile(slots.inherited(project));
+    slots.configure(inheritedLimits, 2);
+    reconcile(slots.inherited(project));
+    assert.equal(readSettingsNotices(project).events.length, 0);
+  });
+  const pending = savedDefaults(runtimeEntries(project))?.pendingLimits;
+  assert.deepEqual(pending?.map(change => change.limits.executor), [7, 3]);
+
+  const restarted = createAgentSlots(true);
+  restarted.remember(project);
+  const defaults = restarted.inherited(project);
+  const journal = syncSettingsNotices(project, defaults);
+  const label = "Лимит задач в работе";
+  assert.deepEqual(journal.events.map(event => [event.previous[label], event.changes[label]]), [[3, 7], [7, 3]]);
+  assert.equal(savedDefaults(runtimeEntries(project))?.pendingLimits, undefined);
+
+  // Model an interruption after the journal write and before clearing the runtime queue.
+  runtimeTransaction(project, entries => {
+    savedDefaults(entries)!.pendingLimits = pending;
+  });
+  assert.deepEqual(syncSettingsNotices(project, defaults), journal);
+  assert.equal(savedDefaults(runtimeEntries(project))?.pendingLimits, undefined);
+});
+
+test("CLI journals pending inherited limits before setting or removing an explicit override", async t => {
+  const project = mkdtempSync(join(tmpdir(), "taskboard-override-settings-"));
+  t.after(() => {
+    rmSync(project, { recursive: true, force: true });
+    assert.equal(existsSync(project), false);
+  });
+  const location = locateBoard(project, true);
+  initializeBoard(location, store => {
+    store.index.settings.taskLimits = {};
+    store.saveIndex();
+  });
+  const slots = createAgentSlots(true);
+  slots.remember(project);
+  const initial = syncSettingsNotices(project, inheritedLimits);
+  const label = "Лимит задач в работе";
+  const transitions = (journal: typeof initial) =>
+    journal.events.map(event => [event.previous[label], event.changes[label]]);
+  const reconcile = reconcileSettingsDefaults(project, error => assert.fail(String(error)));
+  await withLock(location.directory, async () => {
+    slots.configure({ ...inheritedLimits, executor: 7 }, 1);
+    reconcile(slots.inherited(project));
+    slots.configure(inheritedLimits, 2);
+    reconcile(slots.inherited(project));
+  });
+  assert.deepEqual(readSettingsNotices(project), initial);
+  for (const invalid of ["4tail", "0x4"]) {
+    cli(project, ["settings"], { taskLimits: { executor: invalid } }, "INVALID_INPUT");
+    assert.deepEqual(readSettingsNotices(project), initial);
+  }
+
+  cli(project, ["settings"], { taskLimits: { executor: 4 } });
+  const explicit = readSettingsNotices(project);
+  assert.deepEqual(transitions(explicit), [[3, 7], [7, 3], [3, 4]]);
+  assert.equal(explicit.effective[label], 4);
+  assert.equal(savedDefaults(runtimeEntries(project))?.pendingLimits?.length, 2);
+
+  // A new transition can arrive while the already acknowledged prefix still occupies the queue.
+  slots.configure({ ...inheritedLimits, executor: 9 }, 3);
+  cli(project, ["settings"], { taskLimits: {} });
+  const restored = readSettingsNotices(project);
+  assert.deepEqual(transitions(restored), [[3, 7], [7, 3], [3, 4], [4, 9]]);
+  assert.equal(restored.effective[label], 9);
+  assert.deepEqual(syncSettingsNotices(project, slots.inherited(project)), restored);
+  assert.equal(savedDefaults(runtimeEntries(project))?.pendingLimits, undefined);
 });
 
 test("effective projection omits unknown fields, normalizes aliases and tracks all supported fields", () => {

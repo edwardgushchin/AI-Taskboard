@@ -1,31 +1,37 @@
-import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
+import { confirmFixtureDraft, plannedDraft, plannedFields } from "./fixtures/planned-draft.ts";
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import childProcess, { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { chmodSync, existsSync, globSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import fs from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { basename, delimiter, dirname, join } from "node:path";
 import { syncBuiltinESMExports } from "node:module";
 import { promisify } from "node:util";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
-import { fileURLToPath } from "node:url";
-import { nextScheduledRun, record } from "../src/cli/model.ts";
-import { locateBoard, onBoard } from "../src/cli/storage.ts";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { nextScheduledRun, record, taskAgentSettings } from "../src/cli/model.ts";
+import { locateBoard, onBoard, writeAtomic } from "../src/cli/storage.ts";
 import { writeBoardProjectRules } from "../src/cli/board-agents.ts";
 import { applyDesktopAcceptance } from "../src/cli/acceptance.ts";
 import { restoreChangesOnStart, saveLocalChanges, inspectLocalChanges } from "../src/cli/saved-changes.ts";
-import { maxWorklogPartBytes } from "../src/cli/worklog-files.ts";
+import { readWorklogBlocks } from "../src/cli/worklog-sqlite.ts";
 import { maintenanceFailure } from "../src/cli/maintenance-state.ts";
 import { TaskboardError } from "../src/cli/model.ts";
-import type { Task } from "../src/cli/model.ts";
+import type { Task, TaskEvent } from "../src/cli/model.ts";
 import { boardToolContent } from "../src/desktop/board-mcp.ts";
+import { boardActions } from "../src/desktop/board-actions.ts";
 import { setReviewModeFromChat, taskChatActions } from "../src/desktop/chat-actions.ts";
+import { skillEvidence } from "../src/desktop/skill-evidence.ts";
 import { matchesQueuedExecutor, registerRuntime, rememberExecutor, runtimeEntries, runtimeTransaction } from "../src/desktop/board-runtime.ts";
 
 const entry = fileURLToPath(new URL("../src/cli/main.ts", import.meta.url));
+function worklogText(root: string) {
+  return readWorklogBlocks(join(root, ".tasks", "worklog")).map(block => block.text).join("");
+}
 const env = {
   ...process.env,
   GIT_CEILING_DIRECTORIES: realpathSync(tmpdir()),
@@ -39,13 +45,19 @@ function git(cwd: string, ...args: string[]): string {
   return result.stdout.trim();
 }
 
-function fixture(t: TestContext, repository = false): string {
+function fixture(t: TestContext, repository = false, waitForWindowsHandles = false): string {
   const parent = realpathSync(tmpdir());
   const root = mkdtempSync(join(parent, "ai-taskboard-test-"));
-  t.after(() => {
+  t.after(async () => {
     if (!existsSync(root)) return;
     assert.equal(dirname(realpathSync(root)), parent);
-    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    if (waitForWindowsHandles) {
+      // Watch aborts asynchronous Git requests on shutdown. Windows can keep
+      // their directory handles briefly after the watch process has exited.
+      await fs.promises.rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+    } else {
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
   });
   if (repository) {
     git(root, "init", "-b", "main");
@@ -60,6 +72,26 @@ function fixture(t: TestContext, repository = false): string {
   }
   return root;
 }
+
+test("atomic writes remove only an unpublished temporary file", t => {
+  const root = fixture(t);
+  const target = join(root, "state.json");
+  const unlink = t.mock.method(fs, "unlinkSync");
+  syncBuiltinESMExports();
+  try {
+    writeAtomic(target, "first");
+    writeAtomic(target, "second");
+    assert.equal(unlink.mock.callCount(), 0);
+    const interrupted = new Error("interrupted before replacement");
+    assert.throws(() => writeAtomic(target, "partial", () => { throw interrupted; }), error => error === interrupted);
+    assert.equal(unlink.mock.callCount(), 1);
+    assert.deepEqual(fs.readdirSync(root), ["state.json"]);
+    assert.equal(readFileSync(target, "utf8"), "second");
+  } finally {
+    unlink.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
 
 function approveFixture(root: string, args: string[], input?: unknown) {
   confirmFixtureDraft(root, args[1]);
@@ -126,6 +158,256 @@ test("draft dependency reads and writes require the owner's decision for the nam
     assert.equal(saved.dependencyId, expected.id);
     assert.deepEqual(cli(root, ["show", source.id]).dependencies, [expected.id]);
   }
+});
+
+test("a natural owner command preserves the selected ID and rejects ambiguous or quoted requests", async t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const expected = cli(root, ["create"], { title: "Migrate local profiles" });
+  const prior = cli(root, ["create"], { title: "Ship the package" });
+  const source = cli(root, ["create"], { title: "Check profile availability", dependencies: [prior.id] });
+  const chat = { model: "fixture", effort: "low" };
+  const command = ["draft-dependency", source.id];
+  const request = `Обязательная зависимость: ${expected.id}`;
+  const askManager = () => cli(root, ["expert-message", source.id], {
+    actor: "agent", to: "manager", kind: "question", text: request,
+  });
+  const rejected = [
+    `Сделать ${expected.id} или ${prior.id} обязательной зависимостью`,
+    `Сделать ${expected.id}x обязательной зависимостью`,
+    `Сделать ${expected.id} обязательной зависимостью?`,
+    `> Сделать ${expected.id} обязательной зависимостью`,
+    `«Сделать ${expected.id} обязательной зависимостью»`,
+  ];
+  for (const ownerText of rejected) {
+    const owner = cli(root, ["chat", source.id], { ...chat, text: ownerText });
+    const { sequence } = askManager();
+    cli(root, command, {
+      revision: owner.revision, replyTo: sequence, ownerSequence: owner.history.length, ownerText,
+      authorizeOnly: true,
+    }, "USER_DIRECTION_REQUIRED");
+  }
+  const unconfirmed = [
+    `${expected.id} или ${prior.id}`,
+    `${expected.id}, либо ${prior.id}`,
+    `${expected.id} (миграция) или ${prior.id} (документация)`,
+    `миграция (${expected.id}) или документация (${prior.id})`,
+    `миграция (${expected.id}), документация (${prior.id})`,
+    `миграция (${expected.id}) и документация (${prior.id})`,
+    `миграция (${expected.id}), документация (API) (${prior.id})`,
+    `миграция ${expected.id} (профили) и документация ${prior.id} (API)`,
+    "миграция или документация",
+    "миграция профилей, обновление справки",
+    "миграция профилей; обновление справки",
+    "миграция профилей и обновление справки",
+    "Обновить справку и затем перенести профили",
+    `${expected.id}?`,
+  ];
+  for (const title of unconfirmed) {
+    const ownerText = `Обязательная зависимость: ${title}`;
+    const owner = cli(root, ["chat", source.id], { ...chat, text: ownerText });
+    const question = cli(root, ["expert-message", source.id], {
+      actor: "agent", to: "manager", kind: "question", text: ownerText,
+    });
+    const reference = { revision: owner.revision, replyTo: question.sequence, ownerSequence: owner.history.length, ownerText };
+    cli(root, command, { ...reference, authorizeOnly: true }, "USER_DIRECTION_REQUIRED");
+    cli(root, command, { ...reference, draft: plannedDraft({ title, tags: ["Profiles"] }) }, "USER_DIRECTION_REQUIRED");
+  }
+  assert.equal(cli(root, ["list"]).tasks.some((card: Task) => unconfirmed.includes(card.title)), false);
+  assert.deepEqual(cli(root, ["show", source.id]).dependencies, [prior.id]);
+
+  const mixedText = `Обязательная зависимость: миграция профилей, обновление справки (${expected.id})`;
+  const mixed = cli(root, ["chat", source.id], { ...chat, text: mixedText });
+  const mixedReference = {
+    revision: mixed.revision,
+    replyTo: askManager().sequence,
+    ownerSequence: mixed.history.length,
+    ownerText: mixedText,
+  };
+  cli(root, command, { ...mixedReference, authorizeOnly: true }, "USER_DIRECTION_REQUIRED");
+  cli(root, command, { ...mixedReference, existingId: expected.id }, "USER_DIRECTION_REQUIRED");
+  assert.deepEqual(cli(root, ["show", source.id]).dependencies, [prior.id]);
+
+  const directText = `Сделать \`#${expected.id}\` обязательной зависимостью.`;
+  const direct = cli(root, ["chat", source.id], { ...chat, text: directText });
+  cli(root, command, {
+    revision: direct.revision, replyTo: askManager().sequence, ownerSequence: direct.history.length,
+    ownerText: directText, authorizeOnly: true,
+  });
+
+  const ownerText = `Обязательная зависимость: миграция (${expected.id}).`;
+  const owner = cli(root, ["chat", source.id], { ...chat, text: ownerText });
+  const chatAction = taskChatActions(root, owner, ownerText, () => assert.fail("Draft link bypassed the manager"));
+  const bypass = await chatAction("task_update", { authorization: ownerText, dependencies: [expected.id] });
+  assert.equal(bypass.ok, false);
+  const { sequence } = askManager();
+  assert.equal(askManager().sequence, sequence);
+  const reference = { revision: owner.revision, replyTo: sequence, ownerSequence: owner.history.length, ownerText };
+  assert.deepEqual(cli(root, command, { ...reference, authorizeOnly: true }), { subject: expected.id });
+  cli(root, command, {
+    ...reference, draft: plannedDraft({ title: `миграция (${expected.id}).`, tags: ["Profiles"] }),
+  }, "USER_DIRECTION_REQUIRED");
+  cli(root, command, { ...reference, existingId: prior.id }, "USER_DIRECTION_REQUIRED");
+  cli(root, ["update", expected.id], { revision: expected.revision, dependencies: [source.id] });
+  cli(root, command, { ...reference, existingId: expected.id }, "DEPENDENCY_CYCLE");
+  const blockedTarget = cli(root, ["show", expected.id]);
+  cli(root, ["update", expected.id], { revision: blockedTarget.revision, dependencies: [] });
+  const saved = cli(root, command, { ...reference, existingId: expected.id });
+  assert.deepEqual(cli(root, command, { replyTo: sequence }), saved);
+  assert.equal(askManager().sequence, sequence);
+  const resolved = cli(root, ["show", source.id]);
+  assert.deepEqual(resolved.dependencies, [prior.id, expected.id]);
+  assert.equal(resolved.status, "draft");
+  assert.equal(resolved.draftDiscussion.managerReply, saved.sequence);
+  cli(root, ["approve", source.id], { revision: resolved.revision }, "TASK_AWAITING_ANSWER");
+});
+
+test("a clear answer about named separate work creates one draft after contradictory choices are corrected", t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const source = cli(root, ["create"], { title: "Check profile availability" });
+  const title = "Миграция локальных профилей";
+  const chat = { model: "fixture", effort: "low" };
+  const command = ["draft-dependency", source.id];
+  const question = `Вынести «${title}» в отдельную обязательную зависимость?`;
+  const request = `Обязательная зависимость: ${title}`;
+  const prepare = (ownerText: string, prompt = question, managerRequest = request) => {
+    const opener = cli(root, ["chat", source.id], { ...chat, text: "Уточните порядок работ." });
+    cli(root, ["chat", source.id], {
+      ...chat, actor: "agent", text: prompt, replyTo: opener.history.length - 1,
+      revision: opener.revision, awaitingAnswer: true, awaitingOwnerAnswer: true,
+    });
+    const owner = cli(root, ["chat", source.id], { ...chat, text: ownerText });
+    const mail = cli(root, ["expert-message", source.id], {
+      actor: "agent", to: "manager", kind: "question", text: managerRequest,
+    });
+    return { revision: owner.revision, replyTo: mail.sequence, ownerSequence: owner.history.length, ownerText };
+  };
+  for (const ownerText of [
+    "в этой задаче",
+    "отдельной карточкой\nв этой задаче",
+    "отдельной карточкой\nМиграцию не выносить.",
+    "отдельной карточкой\nОставим миграцию в текущей задаче.",
+    "> отдельной карточкой",
+  ]) {
+    cli(root, command, { ...prepare(ownerText), authorizeOnly: true }, "USER_DIRECTION_REQUIRED");
+  }
+  const ambiguous = `«отдельной карточкой» означает дождаться T-1234 (миграция) или T-5678 (документация).\n\n${question}`;
+  const ambiguousReference = prepare("отдельной карточкой", ambiguous);
+  cli(root, command, { ...ambiguousReference, authorizeOnly: true }, "USER_DIRECTION_REQUIRED");
+  const existing = cli(root, ["create"], { title: "Load the built-in profiles" });
+  const mixedOptions = [
+    `дождаться миграции ${existing.id} и обновления справки`,
+    `обновить справку и дождаться миграции ${existing.id}`,
+    `обновить справку, затем дождаться миграции ${existing.id}`,
+    `после проверки API, обновить справку, дождаться миграции ${existing.id}`,
+    `после проверки API обновить справку, дождаться миграции ${existing.id}`,
+    `учесть замечания, дождаться миграции ${existing.id}`,
+    `после проверки API учесть замечания, дождаться миграции ${existing.id}`,
+    `после проверки API соблюсти требования лицензии, дождаться миграции ${existing.id}`,
+    `после проверки API приобрести лицензию, дождаться миграции ${existing.id}`,
+  ];
+  for (const option of mixedOptions) {
+    const prompt = `«отдельной карточкой» означает «${option}».\n\n${question}`;
+    const mixedReference = prepare("отдельной карточкой", prompt, `Обязательная зависимость: ${existing.id}`);
+    cli(root, command, { ...mixedReference, authorizeOnly: true }, "USER_DIRECTION_REQUIRED");
+    cli(root, command, { ...mixedReference, existingId: existing.id }, "USER_DIRECTION_REQUIRED");
+  }
+  const idQuestion = `Вынести «${existing.id}» в отдельную обязательную зависимость?`;
+  const idRequest = `Обязательная зависимость: ${existing.id}`;
+  for (const option of [
+    `дождаться миграции ${existing.id}, а также обновить справку`,
+    `после проверки API v2.0 приобрести лицензию, дождаться миграции ${existing.id}`,
+    `дождаться миграции ${existing.id}. Затем обновить справку`,
+    `дождаться миграции ${existing.id}.\n\nЗатем обновить справку`,
+  ]) {
+    const prompt = `«отдельной карточкой» означает ${option}. ${idQuestion}`;
+    const reference = prepare("отдельной карточкой", prompt, idRequest);
+    cli(root, command, { ...reference, authorizeOnly: true }, "USER_DIRECTION_REQUIRED");
+    cli(root, command, { ...reference, existingId: existing.id }, "USER_DIRECTION_REQUIRED");
+  }
+  const versionedOption = `«отдельной карточкой» означает после проверки API v2.0 дождаться миграции ${existing.id}. ${idQuestion}`;
+  const versionedReference = prepare("отдельной карточкой", versionedOption, idRequest);
+  assert.deepEqual(cli(root, command, { ...versionedReference, authorizeOnly: true }), { subject: existing.id });
+  for (const followUp of ["Когда миграция завершится, разбор продолжится", "После миграции продолжим разбор"]) {
+    const continuation = `«отдельной карточкой» означает дождаться миграции ${existing.id}.\n\n${followUp}. ${idQuestion}`;
+    const continuationReference = prepare("отдельной карточкой", continuation, idRequest);
+    assert.deepEqual(cli(root, command, { ...continuationReference, authorizeOnly: true }), { subject: existing.id });
+  }
+  for (const option of [
+    "обновить справку, затем перенести профили",
+    "миграция профилей и обновление справки",
+    "обновить справку, после чего перенести профили",
+  ]) {
+    const prompt = `«отдельной карточкой» означает «${option}».\n\n${question}`;
+    const namedReference = prepare("отдельной карточкой", prompt);
+    cli(root, command, { ...namedReference, authorizeOnly: true }, "USER_DIRECTION_REQUIRED");
+    cli(root, command, { ...namedReference, draft: plannedDraft({ title }) }, "USER_DIRECTION_REQUIRED");
+  }
+  assert.equal(cli(root, ["list"]).tasks.some((task: Task) => task.title === title), false);
+  assert.deepEqual(cli(root, ["show", source.id]).dependencies ?? [], []);
+  for (const preamble of ["после проверки API,", "после проверки API"]) {
+    const prompt = `«отдельной карточкой» означает «${preamble} дождаться миграции ${existing.id}».\n\n${question}`;
+    const preambleReference = prepare("отдельной карточкой", prompt, `Обязательная зависимость: ${existing.id}`);
+    assert.deepEqual(cli(root, command, { ...preambleReference, authorizeOnly: true }), { subject: existing.id });
+  }
+  const namedWithPreamble = `«отдельной карточкой» означает «после проверки API и отчёта, перенести профили».\n\n${question}`;
+  const namedPreambleReference = prepare("отдельной карточкой", namedWithPreamble);
+  assert.deepEqual(cli(root, command, { ...namedPreambleReference, authorizeOnly: true }), { subject: title });
+  const newWork = `«отдельной карточкой» означает вынести миграцию из T-1234 в новый черновик.\n\n${question}`;
+  const reference = prepare("должны появиться в этом выпуске\nотдельной карточкой", newWork);
+  const draft = plannedFields({
+    title,
+    description: "Перенести сохранённые профили.",
+    criteria: ["Изменения владельца сохраняются."],
+    tags: ["Профили"],
+  });
+  assert.deepEqual(cli(root, command, { ...reference, authorizeOnly: true }), { subject: title });
+  for (const tags of [undefined, [], [" "]]) {
+    cli(root, command, { ...reference, draft: { ...draft, tags } }, "INVALID_INPUT");
+  }
+  const saved = cli(root, command, { ...reference, draft });
+  assert.deepEqual(cli(root, ["show", saved.dependencyId]).tags, ["Профили"]);
+  assert.deepEqual(cli(root, command, { replyTo: reference.replyTo }), saved);
+  assert.equal(cli(root, ["show", saved.dependencyId]).status, "draft");
+  assert.deepEqual(cli(root, ["show", source.id]).dependencies, [saved.dependencyId]);
+  assert.equal(cli(root, ["list"]).tasks.filter((card: Task) => card.title === title).length, 1);
+});
+
+test("cancellation by the original title stops a pending ID handoff", t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const target = cli(root, ["create"], { title: "Load built-in profiles" });
+  const prior = cli(root, ["create"], { title: "Ship the package" });
+  const source = cli(root, ["create"], { title: "Update profiles", dependencies: [prior.id] });
+  const title = "Миграция профилей";
+  const chat = { model: "fixture", effort: "low" };
+  const opener = cli(root, ["chat", source.id], { ...chat, text: "Уточните порядок работ." });
+  const explanation = `«отдельной карточкой» означает, что ${source.id} дождётся миграции ${target.id}.`;
+  cli(root, ["chat", source.id], {
+    ...chat, actor: "agent", text: `${explanation}\n\nВынести «${title}» в отдельную обязательную зависимость?`,
+    replyTo: opener.history.length - 1, revision: opener.revision, awaitingAnswer: true, awaitingOwnerAnswer: true,
+  });
+  const ownerText = `Отчёт уже включён в ${prior.id}.\nотдельной карточкой`;
+  const owner = cli(root, ["chat", source.id], { ...chat, text: ownerText });
+  const question = cli(root, ["expert-message", source.id], {
+    actor: "agent", to: "manager", kind: "question", text: `Обязательная зависимость: ${target.id}`,
+  });
+  const command = ["draft-dependency", source.id];
+  const replyTo = question.sequence;
+  const ownerSequence = owner.history.length;
+  const reference = { replyTo, ownerSequence, ownerText, revision: owner.revision };
+  assert.deepEqual(cli(root, command, { ...reference, authorizeOnly: true }), { subject: target.id });
+  onBoard(locateBoard(root), store => {
+    const pending = record(store.card(source.id), "draft-dependency-request", "manager");
+    pending.history.at(-1)!.draftDependency = { subject: target.id, question: replyTo, ownerMessage: ownerSequence, existingId: target.id };
+    store.save(pending);
+  });
+  cli(root, ["chat", source.id], { ...chat, text: `Отменить обязательную зависимость: ${title}` });
+  const cancelled = cli(root, command, { replyTo });
+  assert.equal(cancelled.cancelled, true);
+  assert.deepEqual(cli(root, command, { replyTo }), cancelled);
+  assert.deepEqual(cli(root, ["show", source.id]).dependencies, [prior.id]);
 });
 
 test("a named cancellation ends a saved draft dependency request after unrelated owner chat", t => {
@@ -545,6 +827,99 @@ test("manual boards move tasks without draft discussion", t => {
   assert.equal(moved.draftDiscussion, undefined);
 });
 
+test("a draft reply survives a brief change and a manager decision preserves the owner question", t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const chat = { model: "fixture", effort: "low" };
+  const draft = cli(root, ["create"], { title: "Reactor sizes" });
+  const id = draft.id;
+  const user = cli(root, ["chat", id], { ...chat, text: "Use the documented reactor sizes." });
+  const revised = cli(root, ["update", id], { revision: user.revision, description: "Use the new size matrix." });
+  const question = cli(root, ["expert-message", id], {
+    actor: "agent", to: "manager", kind: "question", text: "Which matrix version applies?",
+  });
+  const decision = cli(root, ["expert-message", id], {
+    actor: "manager", to: id, kind: "decision", replyTo: question.sequence, text: "Use the current matrix.",
+  });
+
+  const originalTime = "2026-12-01T12:41:18.055Z";
+  const reply = {
+    ...chat,
+    actor: "agent",
+    revision: user.revision,
+    replyTo: user.history.length - 1,
+    text: "Updated the sizes. Which limit should apply in overdrive?",
+    at: originalTime,
+    awaitingAnswer: true,
+    awaitingOwnerAnswer: true,
+    dialogueAudience: "owner",
+  };
+  const saved = cli(root, ["chat", id], reply);
+  assert.equal(saved.revision, revised.revision + 1);
+  assert.equal(saved.draftDiscussion.managerReply, decision.sequence);
+  assert.equal(saved.history.at(-1).at, originalTime);
+  assert.equal(saved.history.at(-1).ownerQuestion, true);
+  cli(root, ["chat", id], reply, "CHAT_CHANGED");
+
+  const running = cli(root, ["draft-discussion", id], { phase: "running", revision: saved.revision });
+  const outcome = cli(root, ["chat", id], {
+    ...chat,
+    actor: "agent",
+    draftDiscussion: true,
+    revision: running.revision,
+    managerReply: decision.sequence,
+    text: "The latest size matrix applies.",
+    dialogueAudience: "owner",
+    awaitingAnswer: false,
+    awaitingOwnerAnswer: false,
+  });
+  assert.equal(outcome.history.at(-1).text, "The latest size matrix applies.");
+  assert.equal(outcome.history.at(-1).ownerQuestion, undefined);
+  assert.equal(outcome.awaitingOwnerAnswer, true);
+  assert.equal(outcome.draftConfirmed, false);
+  assert.equal(outcome.draftDiscussion, undefined);
+  cli(root, ["approve", id], { revision: outcome.revision }, "TASK_AWAITING_ANSWER");
+});
+
+test("a manager decision arriving during initial draft review is explained before readiness", t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const draft = cli(root, ["create"], { title: "Reactor sizes" });
+  const id = draft.id;
+  const run = cli(root, ["draft-discussion", id], { phase: "running", revision: draft.revision });
+  const question = cli(root, ["expert-message", id], {
+    actor: "agent", to: "manager", kind: "question", text: "Which matrix version applies?",
+  });
+  const decision = cli(root, ["expert-message", id], {
+    actor: "manager", to: id, kind: "decision", replyTo: question.sequence, text: "Use the current matrix.",
+  });
+  const result = {
+    model: "fixture",
+    effort: "low",
+    actor: "agent",
+    draftDiscussion: true,
+    awaitingAnswer: false,
+    awaitingOwnerAnswer: false,
+    dialogueAudience: "owner",
+  };
+  const queued: Task = cli(root, ["chat", id], { ...result, revision: run.revision, text: "Ready for approval." });
+  assert.equal(queued.history.some(event => event.text === "Ready for approval."), false);
+  assert.equal(queued.draftDiscussion?.managerReply, decision.sequence);
+  cli(root, ["approve", id], { revision: queued.revision }, "TASK_AWAITING_ANSWER");
+
+  const handoff = cli(root, ["draft-discussion", id], { phase: "running", revision: queued.revision });
+  const explained = cli(root, ["chat", id], {
+    ...result,
+    revision: handoff.revision,
+    managerReply: decision.sequence,
+    text: "The latest size matrix applies. The draft is ready for approval.",
+  });
+  assert.equal(explained.status, "draft");
+  assert.equal(explained.draftConfirmed, true);
+  assert.equal(explained.draftManagerReplyThrough, decision.sequence);
+  assert.equal(cli(root, ["approve", id], { revision: explained.revision }).status, "ready");
+});
+
 test("legacy draft confirmation survives metadata edits and expires on a brief change", t => {
   const root = fixture(t);
   cli(root, ["init"]);
@@ -596,7 +971,10 @@ test("a neutral dialogue preserves confirmation only for the unchanged draft", t
     const draft = cli(root, ["create"], { title: legacy ? "Legacy export" : "Reviewed export" });
     const id = draft.id;
     if (legacy) {
-      confirmFixtureDraft(root, id);
+      onBoard(locateBoard(root), store => {
+        const task = store.card(id);
+        store.save({ ...task, awaitingAnswer: false, draftConfirmed: undefined, draftDiscussion: undefined });
+      });
       assert.equal(cli(root, ["show", id]).draftConfirmed, undefined);
     } else {
       const running = cli(root, ["draft-discussion", id], { revision: draft.revision, phase: "running" });
@@ -634,10 +1012,12 @@ test("a neutral dialogue preserves confirmation only for the unchanged draft", t
     assert.equal(returned.draftConfirmed, true);
     const newRequest = send("Use XLSX instead of CSV.");
     const edited = cli(root, ["update", id], { revision: newRequest.revision, description: "Export as XLSX." });
-    neutral(newRequest, newRequest.revision, "REVISION_CONFLICT");
-    const afterEdit = neutral(newRequest, edited.revision);
+    neutral(newRequest, edited.revision + 1, "REVISION_CONFLICT");
+    const afterEdit = neutral(newRequest);
+    assert.equal(afterEdit.history.at(-1).text, "You're welcome.");
     assert.equal(afterEdit.draftConfirmed, false);
     assert.equal(afterEdit.draftDiscussion?.phase, "queued");
+    neutral(newRequest, edited.revision, "CHAT_CHANGED");
     cli(root, ["approve", id], { revision: afterEdit.revision }, "DRAFT_DISCUSSION_REQUIRED");
   }
 });
@@ -652,10 +1032,12 @@ test("edits and attachments preserve an open question outside draft", t => {
 
   const settings = { model: "fixture", effort: "low" };
   const prompt = cli(root, ["chat", id], { ...settings, text: "What do you need?" });
-  cli(root, ["chat", id], {
+  const reply = cli(root, ["chat", id], {
     ...settings, actor: "agent", text: "Which locale should the export use?",
-    replyTo: prompt.history.length - 1, awaitingAnswer: true,
+    replyTo: prompt.history.length - 1, awaitingAnswer: true, awaitingOwnerAnswer: true,
   });
+  assert.deepEqual(cli(root, ["list", "--compact"]).tasks[0].ownerNoticeHistory,
+    [{ kind: "taskQuestion", sequence: reply.history.length }]);
 
   const path = join(root, "sample.csv");
   writeFileSync(path, "id,name\n1,example\n");
@@ -669,6 +1051,12 @@ test("edits and attachments preserve an open question outside draft", t => {
     assert.equal(attached.awaitingAnswer, true);
   };
   checkQuestion("in_progress");
+  const renamed = cli(root, ["show", id]);
+  cli(root, ["expert-reassess", id], {
+    revision: renamed.revision,
+    outcome: "editorial",
+    reason: "Only the fixture title changed. The export requirements are the same.",
+  });
 
   const token = cli(root, ["preview", id]).token;
   cli(root, ["submit", id], { token, noChanges: true, summary: "Export ready", checks: ["Checked"] });
@@ -774,6 +1162,71 @@ test("draft edits recheck open questions without a new chat message", t => {
   assert.equal(complete.draftDiscussion, undefined);
   assert.ok(!complete.history.some(event => event.chat && event.actor === "user"));
   assert.equal(cli(root, ["approve", id], { revision: complete.revision }).status, "ready");
+});
+
+test("an incomplete draft reply queues one read-only retry against the latest revision", t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const draft: Task = cli(root, ["create"], { title: "Recover draft" });
+  const transition = (card: Task, phase: string, reason?: string, error?: string): Task =>
+    cli(root, ["draft-discussion", card.id], { revision: card.revision, phase, reason }, error);
+  const reason = "Codex did not complete the reply.";
+  const running = transition(draft, "running");
+  const recovery = transition(running, "recovering", "unconfirmed");
+  const updated = cli(root, ["update", draft.id], { actor: "user", revision: recovery.revision,
+    title: "Updated brief", note: "New title" });
+  transition(recovery, "failed", reason, "REVISION_CONFLICT");
+  const retry = transition(updated, "failed", reason);
+  assert.equal(retry.title, "Updated brief");
+  assert.deepEqual(retry.draftDiscussion, { phase: "queued", readOnlyReplay: true });
+  assert.equal(retry.draftConfirmed, false);
+  const repeated = transition(transition(retry, "running"), "failed", reason);
+  assert.equal(repeated.draftDiscussion?.phase, "failed");
+  transition(repeated, "queued", undefined, "CHAT_CHANGED");
+  const other = cli(root, ["create"], { title: "Stop draft" });
+  const stopped = transition(transition(other, "running"), "failed", "Stopped by owner");
+  assert.equal(stopped.draftDiscussion?.phase, "failed");
+});
+
+test("a timed-out draft can queue one retry while keeping saved plans", t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const draft: Task = cli(root, ["create"], { title: "Draft recovery" });
+  const { id } = draft;
+  const lifecycle = (task: Task, input: object, error?: string): Task =>
+    cli(root, ["draft-discussion", id], { revision: task.revision, ...input }, error);
+  const reason = "Codex did not respond in time. (tool)";
+  const checkpoint = (task: Task, clientId: string): Task => lifecycle(task, {
+    request: { threadId: "00000000-0000-4000-8000-000000000001", clientId, model: "fixture", effort: "low" },
+    snapshot: { prompt: "Review the current draft.", files: [], images: [] },
+  });
+  const firstId = "00000000-0000-4000-8000-000000000002";
+  const running = lifecycle(draft, { phase: "running", checkpoints: true });
+  const sent = checkpoint(running, firstId);
+  const { parent: planned } = cli(root, ["expert-plan", id], {
+    revision: sent.revision, phase: "work", lead: "independent-reviewer", reason: "Saved work plan",
+    stages: [{ key: "verify", expertId: "independent-reviewer", title: "Verify the draft",
+      criteria: ["Inspect the draft"], inputs: [], outputs: ["evidence"], dependsOn: [] }],
+  });
+  const recovering = lifecycle(planned, { phase: "recovering", reason });
+  lifecycle(recovering, { phase: "queued", timeoutRequestId: "unrelated" }, "CHAT_CHANGED");
+  const queued = lifecycle(recovering, { phase: "queued", timeoutRequestId: firstId });
+  assert.equal(queued.draftDiscussion?.timeoutReplay, true);
+  assert.deepEqual(queued.expertTeam?.work, planned.expertTeam.work);
+  assert.deepEqual(queued.history.filter(event => event.action === "expert-plan"),
+    planned.history.filter((event: Task["history"][number]) => event.action === "expert-plan"));
+  const secondId = "00000000-0000-4000-8000-000000000003";
+  const replay = checkpoint(lifecycle(queued, { phase: "running", checkpoints: true }), secondId);
+  const exhausted = lifecycle(replay, { phase: "recovering", reason });
+  lifecycle(exhausted, { phase: "queued", timeoutRequestId: secondId }, "CHAT_CHANGED");
+  const failed = lifecycle(exhausted, { phase: "failed", reason });
+  assert.equal(failed.draftDiscussion?.phase === "failed" && failed.draftDiscussion.reason, reason);
+  const manualId = "00000000-0000-4000-8000-000000000004";
+  const manual = checkpoint(lifecycle(failed, { phase: "running", checkpoints: true }), manualId);
+  assert.equal(manual.draftDiscussion?.timeoutReplay, undefined);
+  const changed = cli(root, ["update", id], { revision: manual.revision, title: "New draft requirements" });
+  const stale = lifecycle(changed, { phase: "recovering", reason });
+  lifecycle(stale, { phase: "queued", timeoutRequestId: manualId }, "CHAT_CHANGED");
 });
 
 test("ordinary replies outside draft leave approval tied to the last confirmed brief", t => {
@@ -1599,6 +2052,70 @@ test("GitHub milestone edits and confirmed deletion use current remote and board
   assert.equal(cli(root, ["list"]).archived[0].milestone.number, 1);
 });
 
+test("new boards use provider presets and one slot per role", t => {
+  const root = fixture(t, true);
+  cli(root, ["init"]);
+  const codex = cli(root, ["settings"]);
+  assert.deepEqual(codex.taskLimits, { executor: 1, reviewer: 1 });
+  for (const role of ["manager", "executor", "reviewer"]) {
+    assert.deepEqual(codex[role], { provider: "codex", model: "gpt-6.2-sol", effort: "medium" });
+  }
+  const kimiRoot = fixture(t, true);
+  cli(kimiRoot, ["init"], { provider: "kimi" });
+  const kimi = cli(kimiRoot, ["settings"]);
+  assert.deepEqual(kimi.taskLimits, { executor: 1, reviewer: 1 });
+  for (const role of ["manager", "executor", "reviewer"]) {
+    assert.deepEqual(kimi[role], { provider: "kimi", model: "kimi-code/k3.1-pro", effort: "high" });
+  }
+});
+
+test("per-card agent assignments override board defaults and survive launch", t => {
+  const root = fixture(t, true);
+  cli(root, ["init"]);
+  const task = cli(root, ["create"], {
+    title: "Documentation",
+    criteria: ["Verified"],
+    agents: {
+      manager: { provider: "codex", model: "manager-model", effort: "medium" },
+      executor: { provider: "kimi", model: "kimi-code/k3.1-pro", effort: "high" },
+    },
+  });
+  cli(root, ["update", task.id], {
+    revision: task.revision,
+    agents: { manager: null, reviewer: { provider: "kimi", model: "kimi-code/k3.1-pro", effort: "max" } },
+  });
+  const updated = cli(root, ["show", task.id]);
+  assert.equal(updated.agents.manager, undefined);
+  assert.deepEqual(updated.agents.executor, { provider: "kimi", model: "kimi-code/k3.1-pro", effort: "high" });
+  assert.deepEqual(updated.agents.reviewer, { provider: "kimi", model: "kimi-code/k3.1-pro", effort: "max" });
+  const settings = cli(root, ["settings"]);
+  assert.equal(taskAgentSettings(updated, "manager", settings)?.model, settings.manager.model);
+  assert.equal(taskAgentSettings(updated, "reviewer", settings)?.model, "kimi-code/k3.1-pro");
+  cli(root, ["update", task.id], { revision: updated.revision, agents: { executor: { provider: "other", model: "x", effort: "high" } } }, "INVALID_INPUT");
+  approveFixture(root, ["approve", task.id]);
+  const started = cli(root, ["start", task.id, "--compact"], { launchDetails: true });
+  assert.deepEqual(started.task.execution, updated.agents.executor);
+});
+
+test("manager assigns matching cards by tag without changing the others", async t => {
+  const root = fixture(t, true);
+  cli(root, ["init"]);
+  const documentation = cli(root, ["create"], { title: "Guide", criteria: ["Verified"], tags: ["documentation"] });
+  const other = cli(root, ["create"], { title: "Feature", criteria: ["Verified"], tags: ["feature"] });
+  const signal = new AbortController().signal;
+  const act = boardActions(root, [], [], signal, async () => assert.fail("Unexpected launch"),
+    () => undefined, () => false, () => () => {}, async () => false, undefined, () => signal);
+  const result = await act("task_assign_agents", {
+    tags: ["documentation"],
+    agents: { executor: { provider: "kimi", model: "kimi-code/k3.1-pro", effort: "high" } },
+  });
+  assert.equal(result.ok, true);
+  assert.deepEqual((result.data as { updated: string[] }).updated, [documentation.id]);
+  assert.deepEqual(cli(root, ["show", documentation.id]).agents.executor,
+    { provider: "kimi", model: "kimi-code/k3.1-pro", effort: "high" });
+  assert.equal(cli(root, ["show", other.id]).agents, undefined);
+});
+
 test("dependencies prevent worktree creation until every dependency is completed", t => {
   const root = fixture(t, true);
   cli(root, ["init"]);
@@ -1648,6 +2165,18 @@ test("dependencies prevent worktree creation until every dependency is completed
   assert.equal(started.task.status, "in_progress");
   assert.deepEqual(started.task.execution, { model: "test-model", effort: "high" });
   assert.ok(existsSync(started.worktree));
+
+  const third = cli(root, ["create"], { ...fields, title: "Discovered prerequisite" });
+  const pause = { revision: started.task.revision, reason: "Wait for the new prerequisite" };
+  cli(root, ["pause", task.id], { ...pause, dependencies: [task.id] }, "DEPENDENCY_CYCLE");
+  assert.equal(cli(root, ["show", task.id]).status, "in_progress");
+  const paused = cli(root, ["pause", task.id], { ...pause, dependencies: [first.id, third.id] });
+  assert.equal(paused.status, "ready");
+  assert.equal(paused.blocked, undefined);
+  assert.deepEqual(paused.dependencies, [first.id, second.id, third.id]);
+  assert.deepEqual(blocked(), [third.id]);
+  complete(third.id, "third.txt");
+  assert.equal(cli(root, ["start", task.id]).worktree, started.worktree);
 });
 
 test("cancelled dependencies keep an existing-directory task ready and unavailable, including after archival", t => {
@@ -1684,10 +2213,21 @@ test("manual start respects the next scheduled time for both worktrees and exist
       title: "Scheduled task", criteria: ["Verified"], schedule: { everyMinutes: 60 },
       ...(existingDirectory ? { workingDirectory: root } : {}),
     });
-    const ready = approveFixture(root, ["approve", task.id]);
+    let ready = approveFixture(root, ["approve", task.id]);
     cli(root, ["start", task.id], { revision: ready.revision }, "INVALID_TRANSITION");
     assert.equal(cli(root, ["show", task.id]).status, "ready");
     assert.ok(!existsSync(join(root, ".worktrees", task.id)));
+
+    const blocked = cli(root, ["block", task.id], {
+      reason: "Previous launch error", condition: "Retry after the scheduled time",
+      allowUnstarted: true, retryExecutor: true,
+    });
+    cli(root, ["start", task.id], {
+      revision: blocked.revision, actor: "user", queueExecutor: true, retryExecutor: true,
+    }, "INVALID_TRANSITION");
+    assert.equal(cli(root, ["show", task.id]).status, "blocked");
+    assert.ok(!existsSync(join(root, ".worktrees", task.id)));
+    ready = cli(root, ["unblock", task.id], { reason: "Resume the schedule" });
     ready.schedule.nextAt = "2000-01-01T00:00:00.000Z";
     writeFileSync(join(root, ".tasks", "tasks", task.id + ".json"), JSON.stringify(ready));
     const started = cli(root, ["start", task.id], { revision: ready.revision });
@@ -1903,22 +2443,47 @@ test("board settings can be read while an unrelated command holds the board lock
 
 test("board agent defaults apply to new and unset roles while explicit choices keep priority", t => {
   const root = fixture(t);
-  cli(root, ["init"]);
-  const roles = {
+  const initial = { provider: "codex", model: "gpt-6.2-sol", effort: "medium" };
+  const expected = {
+    boardType: "agent",
+    archiveAfterDays: 90,
+    integrationMode: "merge",
+    reviewMode: "reviewer",
+    codexDailyResetTime: "09:00",
+    manager: initial,
+    executor: initial,
+    reviewer: initial,
+    taskLimits: { executor: 1, reviewer: 1 },
+  };
+  assert.deepEqual(cli(root, ["init"]).settings, expected);
+  assert.deepEqual(cli(root, ["settings"]), expected);
+  for (const invalid of ["2x", "1e1", "0x2"]) {
+    cli(root, ["settings"], { taskLimits: { executor: invalid } }, "INVALID_INPUT");
+  }
+  const editedLimits = { executor: 0, reviewer: 3 };
+  assert.deepEqual(cli(root, ["settings"], { taskLimits: editedLimits }).taskLimits, editedLimits);
+  assert.deepEqual(cli(root, ["settings"], { taskLimits: expected.taskLimits }), expected);
+  const legacyRoles = {
     manager: { provider: "codex", model: "gpt-6.2-sol", effort: "medium" },
     executor: { provider: "codex", model: "gpt-6.1-sol", effort: "high" },
     reviewer: { provider: "codex", model: "gpt-6.1-terra", effort: "high" },
   };
-  assert.deepEqual(cli(root, ["settings"]), {
-    boardType: "agent", archiveAfterDays: 90, integrationMode: "merge", reviewMode: "reviewer", ...roles,
-  });
   const path = join(root, ".tasks", "board.json");
   const index = JSON.parse(readFileSync(path, "utf8"));
+  index.settings = { ...expected, ...legacyRoles, taskLimits: { executor: 0, reviewer: 4 }, codexDailyTokens: 20000 };
+  const explicit = JSON.stringify(index);
+  writeFileSync(path, explicit);
+  assert.deepEqual(cli(root, ["init"]).settings, index.settings);
+  assert.deepEqual(cli(root, ["list"]).settings, index.settings);
+  assert.equal(readFileSync(path, "utf8"), explicit);
   index.settings = { archiveAfterDays: 90, integrationMode: "merge", manager: null,
     reviewer: { model: "gpt-6.1-sol", effort: "xhigh" } };
-  writeFileSync(path, JSON.stringify(index));
-  assert.deepEqual(cli(root, ["settings"]), { ...index.settings, executor: roles.executor });
-  assert.deepEqual(cli(root, ["list"]).settings, { ...index.settings, executor: roles.executor });
+  const inherited = JSON.stringify(index);
+  writeFileSync(path, inherited);
+  const effective = { ...index.settings, codexDailyResetTime: "09:00", executor: legacyRoles.executor };
+  assert.deepEqual(cli(root, ["init"]).settings, effective);
+  assert.deepEqual(cli(root, ["list"]).settings, effective);
+  assert.equal(readFileSync(path, "utf8"), inherited);
 });
 
 test("normal commands enforce task state, criteria, and revisions", t => {
@@ -2088,7 +2653,12 @@ test("task chat records a clarification once, with its sources and lifecycle int
   const first = await edit("task_update", update);
   assert.ok(first.ok && (first.data as { changed: boolean }).changed);
   const edited = show();
-  const { draftDiscussion, ...editedBrief } = edited;
+  const { draftDiscussion, expertPlanReview, ...editedBrief } = edited;
+  assert.deepEqual(expertPlanReview?.previous, {
+    title: sent.title,
+    description: sent.description,
+    criteria: sent.criteria,
+  });
   assert.deepEqual({ ...editedBrief, description: sent.description, history: sent.history,
     revision: sent.revision, updatedAt: sent.updatedAt }, sent);
   assert.equal(edited.description, description);
@@ -2133,8 +2703,14 @@ test("task chat records a clarification once, with its sources and lifecycle int
     awaitingAnswer: false,
     confirmsDraft: true,
   });
-  cli(root, ["approve", draft.id]);
-  cli(root, ["start", draft.id]);
+  const approved: Task = cli(root, ["approve", draft.id]);
+  cli(root, ["start", draft.id], { revision: approved.revision }, "EXPERT_PLAN_STALE");
+  const reassessed: Task = cli(root, ["expert-reassess", draft.id], {
+    revision: approved.revision,
+    outcome: "reviewed",
+    reason: "The same roles can verify the clarified column widths and layout.",
+  });
+  cli(root, ["start", draft.id], { revision: reassessed.revision });
   const token = cli(root, ["preview", draft.id]).token;
   cli(root, ["submit", draft.id], { token, noChanges: true, summary: "Layout checked", checks: ["Checked"] });
   for (const status of ["review", "done"]) {
@@ -2240,7 +2816,33 @@ test("the exact reset-list clarification updates the brief in draft, work and re
         assert.ok((await apply(send(replacement), replacement, replacement, [replacement])).ok);
         assert.deepEqual(review().criteria, [replacement]);
         assert.deepEqual(show().history.find(event => event.action === "submit"), snapshot);
+        const changed = show();
+        const obsolete = review();
+        assert.equal(obsolete.expertPlanPending, true);
+        assert.equal(obsolete.awaitingHumanAcceptance, false);
+        cli(root, ["review-approve", id], {
+          revision: obsolete.revision, targetHead: null, reviewDecision: obsolete.reviewDecision,
+          reviewMode: obsolete.reviewMode, reviewModeVersion: obsolete.reviewModeVersion,
+          summary: "Счётчик показан.", evidence: [replacement],
+        }, "EXPERT_PLAN_STALE");
+        const returned: Task = cli(root, ["expert-reassess", id], {
+          revision: changed.revision, outcome: "reviewed", reason: "The QA assignment covers the updated display requirements.",
+        });
+        assert.equal(returned.status, "in_progress");
+        assert.equal(returned.history.at(-1)?.action, "request-changes");
+        assert.deepEqual(returned.result, initial.result);
+        assert.deepEqual(returned.history.find(event => event.action === "submit"), snapshot);
+        const restarted = cli(root, ["start", id], { revision: returned.revision, discussionReturn: returned.discussionReturn });
+        assert.deepEqual(restarted.task.criteria, [replacement]);
+        cli(root, ["submit", id], {
+          token: cli(root, ["preview", id]).token,
+          noChanges: true,
+          summary: "Счётчик показан после доработки.",
+          checks: [replacement],
+        });
         const current = review();
+        assert.equal(current.expertPlanPending, undefined);
+        assert.equal(current.awaitingHumanAcceptance, false);
         const approval = {
           revision: current.revision, targetHead: null, reviewDecision: current.reviewDecision,
           reviewMode: current.reviewMode, reviewModeVersion: current.reviewModeVersion,
@@ -2248,16 +2850,354 @@ test("the exact reset-list clarification updates the brief in draft, work and re
           ownerQuestion: "Счётчик соответствует постановке. Хотите вернуть список со сроками?",
         };
         cli(root, ["review-approve", id], approval);
+        assert.equal(review().awaitingHumanAcceptance, true);
+        const approved = show();
+        const questions = approved.history.filter(event => event.expertMessage?.to === "owner" &&
+          event.text === approval.ownerQuestion);
+        assert.equal(questions.length, 1);
+        assert.equal(approved.history.filter(event => event.reviewApproval?.revision === current.revision).length, 1);
         cli(root, ["review-approve", id], approval);
-        assert.equal(show().history.filter(event => event.expertMessage?.to === "owner" &&
-          event.text === approval.ownerQuestion).length, 1);
+        assert.deepEqual(show().history, approved.history);
         assert.equal(review().awaitingHumanAcceptance, true);
         cli(root, ["accept", id], {
           revision: current.revision, targetHead: null, reviewModeVersion: current.reviewModeVersion, actor: "user",
         }, "HUMAN_ACCEPTANCE_REQUIRED");
+        cli(root, ["chat", id], {
+          ...chat, text: "Да, верните список со сроками.",
+          ownerQuestionSequence: approved.history.indexOf(questions[0]) + 1,
+        });
+        assert.equal(review().awaitingHumanAcceptance, false);
       }
     });
   }
+});
+
+test("a draft plan wait survives an incomplete reassessment and queues a fresh confirmation after success", t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const draft: Task = cli(root, ["create"], { title: "Export report" });
+  const id = draft.id;
+  const edited: Task = cli(root, ["update", id], { description: "Export the weekly report." });
+  const question = {
+    actor: "agent",
+    to: "manager",
+    kind: "question",
+    text: "Please reassess the expert plan for the weekly report.",
+  };
+  const ask = ["expert-message", id];
+  cli(root, ask, { ...question, expertPlanQuestion: "true" }, "INVALID_INPUT");
+  const linked = cli(root, ask, { ...question, expertPlanQuestion: true });
+  assert.deepEqual(cli(root, ask, { ...question, expertPlanQuestion: true }), linked);
+  const start = (task: Task): Task => cli(root, ["draft-discussion", id], {
+    revision: task.revision,
+    phase: "running",
+  });
+  const reply = {
+    actor: "agent",
+    model: "fixture",
+    effort: "low",
+    text: "Waiting for the expert plan.",
+    draftDiscussion: true,
+    awaitingAnswer: true,
+    awaitingOwnerAnswer: false,
+  };
+  const running = start(edited);
+  cli(root, ["chat", id], {
+    ...reply,
+    revision: running.revision,
+    awaitingExpertPlan: "true",
+  }, "INVALID_INPUT");
+  const waiting: Task = cli(root, ["chat", id], {
+    ...reply,
+    revision: running.revision,
+    awaitingExpertPlan: true,
+  });
+  assert.equal(waiting.expertPlanReview?.awaitingDraftDiscussion, true);
+  assert.equal(waiting.expertPlanReview?.question, linked.sequence);
+  assert.equal(waiting.draftDiscussion, undefined);
+  assert.equal(cli(root, ["show", id, "--compact"]).questionAudience, "manager");
+  const reassess = ["expert-reassess", id];
+  const missing: Task = cli(root, reassess, {
+    revision: waiting.revision,
+    outcome: "missing",
+    reason: "Still waiting for a reviewer.",
+  });
+  assert.equal(missing.expertPlanReview?.awaitingDraftDiscussion, true);
+  assert.equal(missing.expertPlanReview?.question, linked.sequence);
+  assert.equal(missing.history.some(event => event.expertMessage?.replyTo === linked.sequence), false);
+  assert.equal(missing.draftDiscussion, undefined);
+
+  const decision = { outcome: "editorial", reason: "The existing plans already cover the weekly report." };
+  cli(root, reassess, { ...decision, revision: waiting.revision }, "REVISION_CONFLICT");
+  const queued: Task = cli(root, reassess, { ...decision, revision: missing.revision });
+  assert.equal(queued.expertPlanReview, undefined);
+  assert.equal(queued.draftDiscussion?.phase, "queued");
+  const resolution = queued.history.filter(event => event.expertMessage?.replyTo === linked.sequence);
+  assert.equal(resolution.length, 1);
+  assert.equal(resolution[0].messageKind, "decision");
+  assert.deepEqual(resolution[0].expertMessage, { from: "manager", to: id, replyTo: linked.sequence });
+  cli(root, ["approve", id], { revision: queued.revision }, "TASK_AWAITING_ANSWER");
+  cli(root, reassess, { ...decision, revision: queued.revision }, "INVALID_TRANSITION");
+  const current = start(queued);
+  const confirmed: Task = cli(root, ["chat", id], {
+    ...reply,
+    revision: current.revision,
+    text: "Ready to approve the weekly report.",
+    awaitingAnswer: false,
+  });
+  assert.equal(confirmed.status, "draft");
+  assert.equal(confirmed.draftConfirmed, true);
+  assert.equal(confirmed.draftDiscussion, undefined);
+  assert.equal(cli(root, ["approve", id], { revision: confirmed.revision }).status, "ready");
+});
+
+test("a manager acknowledgement leaves plan review pending and an unrelated question still blocks approval", t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const draft: Task = cli(root, ["create"], { title: "Export report" });
+  const id = draft.id;
+  const edited: Task = cli(root, ["update", id], { description: "Export the weekly report." });
+  const discuss = ["draft-discussion", id];
+  const running: Task = cli(root, discuss, { revision: edited.revision, phase: "running" });
+  const mail = ["expert-message", id];
+  const question = { actor: "agent", to: "manager", kind: "question" };
+  const other = cli(root, mail, { ...question, text: "Which report format is already supported?" });
+  cli(root, mail, {
+    ...question,
+    to: "owner",
+    text: "Please reassess the plan.",
+    expertPlanQuestion: true,
+  }, "INVALID_INPUT");
+  const linked = cli(root, mail, {
+    ...question,
+    text: "Please reassess the plan.",
+    expertPlanQuestion: true,
+  });
+  const acknowledged = cli(root, mail, {
+    actor: "manager",
+    to: id,
+    kind: "update",
+    text: "I will review it.",
+    replyTo: linked.sequence,
+  });
+  const waiting: Task = cli(root, ["show", id]);
+  assert.equal(waiting.expertPlanReview?.question, linked.sequence);
+  assert.equal(waiting.draftDiscussion?.phase, "running");
+  assert.equal(waiting.draftDiscussion?.managerReply, undefined);
+  const queued: Task = cli(root, ["expert-reassess", id], {
+    revision: waiting.revision,
+    outcome: "editorial",
+    reason: "The current plan covers the weekly report.",
+  });
+  assert.equal(queued.draftDiscussion?.phase, "queued");
+  assert.equal(queued.history.filter(event => event.expertMessage?.replyTo === linked.sequence).length, 1);
+  assert.equal(queued.history[acknowledged.sequence - 1].text, "I will review it.");
+  const reply = {
+    actor: "agent",
+    model: "fixture",
+    effort: "low",
+    text: "Reviewed the report brief.",
+    draftDiscussion: true,
+    awaitingAnswer: false,
+    awaitingOwnerAnswer: false,
+  };
+  cli(root, ["chat", id], { ...reply, revision: running.revision }, "CHAT_CHANGED");
+  const current: Task = cli(root, discuss, { revision: queued.revision, phase: "running" });
+  const confirmed: Task = cli(root, ["chat", id], { ...reply, revision: current.revision });
+  assert.equal(confirmed.draftConfirmed, true);
+  assert.equal(confirmed.history.some(event => event.expertMessage?.replyTo === other.sequence), false);
+  assert.equal(cli(root, ["show", id, "--compact"]).questionAudience, "manager");
+  cli(root, ["approve", id], { revision: confirmed.revision }, "TASK_AWAITING_ANSWER");
+});
+
+test("expert reassessment waits for the current brief and applies new assignments at the next start", async t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const local = "Synchronize local Git branches.";
+  const card = cli(root, ["create"], {
+    title: "Synchronize changes", description: local, criteria: [local], workingDirectory: root,
+  });
+  const id = card.id;
+  const show = () => cli(root, ["show", id]);
+  const edit = (value: string) => cli(root, ["update", id], {
+    revision: show().revision, actor: "user", description: value, criteria: [value], note: value, preserveStatus: true,
+  });
+  const decide = (revision: number, outcome: string, reason: string, fields = {}, error?: string) =>
+    cli(root, ["expert-reassess", id], { revision, outcome, reason, ...fields }, error);
+  const draft = edit("Synchronize local Git brances.");
+  assert.equal(draft.status, "draft");
+  assert.deepEqual(draft.expertPlanReview.previous.criteria, [local]);
+  const corrected = edit(local);
+  const kept = decide(corrected.revision, "editorial", "The typo changes no requirement.");
+  assert.deepEqual(kept.expertTeam, card.expertTeam);
+  assert.equal(kept.expertPlanReview, undefined);
+  approveFixture(root, ["approve", id]);
+  const server = edit("Synchronize branches through the server API.");
+  assert.equal(server.status, "ready");
+  cli(root, ["start", id], { revision: server.revision }, "EXPERT_PLAN_STALE");
+  const queued = cli(root, ["start", id], { revision: server.revision, actor: "manager", queueExpertPlan: true });
+  assert.equal(queued.task.status, "ready");
+  const latest = edit("Synchronize branches through the server API and report conflicts.");
+  decide(queued.task.revision, "reviewed", "An obsolete result", {}, "REVISION_CONFLICT");
+  const missing = decide(latest.revision, "missing", "Assign an expert in server API authentication.");
+  assert.match(missing.expertPlanReview.missing, /server API authentication/);
+  assert.deepEqual(decide(missing.revision, "missing", missing.expertPlanReview.missing), missing);
+  const checkCommand = "node check-api.mjs";
+  const stage = {
+    key: "verify-conflicts",
+    expertId: "backend-developer",
+    title: "Verify API conflicts",
+    criteria: ["The conflict response matches the agreed API format."],
+    outputs: ["Conflict report"],
+  };
+  const work = {
+    lead: stage.expertId,
+    reason: "Implement synchronization in the server API.",
+    skills: ["workflow"],
+    skillChecks: { workflow: { command: checkCommand } },
+    stages: [stage],
+  };
+  const reviewer = { lead: "api-qa", reason: "Verify API conflicts.", stages: [] };
+  const assessed = decide(missing.revision, "reviewed", "The backend specialist covers the API.", { work, review: reviewer });
+  assert.equal(assessed.expertLaunchRequested, true);
+  assert.equal(assessed.expertPlanReview, undefined);
+  const started = cli(root, ["start", id, "--compact"], { revision: assessed.revision, launchDetails: true });
+  assert.equal(started.task.expertTeam.work.lead, work.lead);
+  assert.equal(started.task.expertTeam.review.lead, reviewer.lead);
+  assert.deepEqual(started.task.criteria, latest.criteria);
+  assert.equal(show().expertLaunchRequested, undefined);
+
+  const evidence = skillEvidence(root, "work", randomUUID(), id);
+  const threadId = randomUUID();
+  const observeCheck = (itemId: string, method: "item/started" | "item/completed" = "item/completed") => {
+    const item = { id: itemId, type: "commandExecution", command: checkCommand };
+    evidence.observe({
+      method,
+      params: {
+        threadId,
+        item: method === "item/started" ? { ...item, status: "inProgress" } : { ...item, status: "completed", exitCode: 0 },
+      },
+    }, threadId);
+  };
+  const finishStage = (revision: number, result: string) => {
+    const assignment = { revision, actor: "agent", phase: "work", key: stage.key };
+    cli(root, ["expert-stage", id], { ...assignment, state: "running" });
+    cli(root, ["expert-stage", id], {
+      ...assignment, state: "done", result, outputs: { "Conflict report": result },
+    });
+  };
+  observeCheck("initial-check", "item/started");
+  observeCheck("initial-check");
+  assert.ok((await evidence.verify({ revision: started.task.revision })).ok);
+  finishStage(started.task.revision, "The API reports a plain-text conflict.");
+  const completed = show();
+  assert.equal(completed.expertStageStatus.work[0].state, "done");
+  const priorResult = completed.history.findLast((event: Task["history"][number]) => event.expertStageRun?.state === "done");
+
+  const priority = cli(root, ["update", id], { revision: started.task.revision, priority: "high", tags: ["api"] });
+  assert.equal(priority.expertPlanReview, undefined);
+  assert.deepEqual(priority.expertTeam, assessed.expertTeam);
+  const typo = edit("Synchronize brances through the server API and report conflicts.");
+  decide(typo.revision, "editorial", "The typo changes no requirement.");
+  assert.equal(show().expertStageStatus.work[0].state, "done");
+
+  const sameTeam = edit("Synchronize branches through the server API and report conflicts in JSON.");
+  observeCheck("pre-assessment-check", "item/started");
+  observeCheck("pre-assessment-check");
+  assert.ok((await evidence.verify({ revision: sameTeam.revision })).ok);
+  observeCheck("still-running-old-check", "item/started");
+  const confirmed = decide(sameTeam.revision, "reviewed", "The same team covers the JSON error format.");
+  assert.deepEqual(confirmed.expertTeam, assessed.expertTeam);
+  assert.equal(confirmed.discussionReturn, undefined);
+  assert.equal(confirmed.nextExpertWork, undefined);
+  const reopenedStage = show();
+  assert.equal(reopenedStage.expertStageStatus.work[0].state, "ready");
+  assert.deepEqual(reopenedStage.history.findLast((event: Task["history"][number]) => event.expertStageRun?.state === "done"),
+    priorResult);
+
+  const report = { summary: "Prepared changes", checks: ["API responds"], noChanges: true };
+  const submit = (error?: string) => cli(root, ["submit", id], {
+    ...report, token: cli(root, ["preview", id]).token,
+  }, error);
+  submit("SKILL_USE_REQUIRED");
+  observeCheck("still-running-old-check", "item/started");
+  observeCheck("still-running-old-check");
+  const oldProof = await evidence.verify({ revision: confirmed.revision });
+  assert.ok(!oldProof.ok && oldProof.error.code === "SKILL_USE_REQUIRED");
+  observeCheck("completion-without-start");
+  observeCheck("completion-without-start", "item/started");
+  const unknownStart = await evidence.verify({ revision: confirmed.revision });
+  assert.ok(!unknownStart.ok && unknownStart.error.code === "SKILL_USE_REQUIRED");
+  observeCheck("json-check", "item/started");
+  observeCheck("json-check");
+  const freshProof = await evidence.verify({ revision: confirmed.revision });
+  assert.ok(freshProof.ok && "skillItems" in freshProof.data);
+  assert.deepEqual(freshProof.data.skillItems, { workflow: "json-check" });
+  submit("EXPERT_STAGES_INCOMPLETE");
+  finishStage(confirmed.revision, "The API reports a JSON conflict.");
+  const submitted = submit();
+  assert.equal(submitted.status, "review");
+  cli(root, ["request-changes", id], { revision: submitted.revision, reason: "Continue work on the requested access check." });
+
+  const incident = edit("Synchronize through the API and perform an independent security check.");
+  const inbox = cli(root, ["expert-inbox", id], { actor: "agent" });
+  assert.match(inbox.messages.at(-1).text, /current description and criteria/);
+  const changedWork = { lead: work.lead, reason: "Implement the API and add an independent check.", stages: [{
+    key: "security-check", expertId: "qa-engineer", title: "Verify API access", criteria: ["Access rules are checked."],
+    outputs: ["Access report"],
+  }] };
+  const deferred = decide(incident.revision, "reviewed", "The new check requires a work stage.", { work: changedWork });
+  assert.deepEqual(deferred.expertTeam.work, assessed.expertTeam.work);
+  assert.equal(deferred.nextExpertWork.stages[0].key, "security-check");
+  submit("EXPERT_RESTART_REQUIRED");
+  writeFileSync(join(root, "work.txt"), "Saved during the previous run.");
+  const next = cli(root, ["start", id], { revision: deferred.revision, discussionReturn: deferred.discussionReturn });
+  assert.equal(next.cwd, started.cwd);
+  assert.equal(readFileSync(join(next.cwd, "work.txt"), "utf8"), "Saved during the previous run.");
+  assert.equal(next.task.expertTeam.work.stages[0].key, "security-check");
+  const previousStage = assessed.expertTeam.work.stages[0];
+  const reopened: Task = cli(root, ["show", id]);
+  const appliedPlan = reopened.history.findLast(event => event.action === "expert-plan");
+  assert.deepEqual(appliedPlan?.previousStageOutputs, {
+    [previousStage.key]: { names: previousStage.outputs, artifacts: [] },
+  });
+  assert.deepEqual(next.task.criteria, incident.criteria);
+  assert.equal(next.task.nextExpertWork, undefined);
+});
+
+test("run-log preserves a budget-interrupted turn in the history of a cancelled task", t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const task = cli(root, ["create"], { title: "Save an interrupted run" });
+  const previousThreadId = "10000000-0000-0000-0000-000000000001";
+  const currentThreadId = "10000000-0000-0000-0000-000000000002";
+  cli(root, ["update", task.id], { codexThreadId: previousThreadId });
+  cli(root, ["update", task.id], { actor: "user", previousCodexThreadId: previousThreadId, codexThreadId: currentThreadId });
+  const cancelled = cli(root, ["cancel", task.id], { reason: "No longer needed" });
+  const log = {
+    entries: [{ id: "interrupted", type: "agentMessage", title: "", text: "Saved action", status: "completed" }],
+    durationMs: 100,
+    runThreadId: previousThreadId,
+    budgetInterrupted: true,
+  };
+  for (const input of [
+    { ...log, budgetInterrupted: undefined },
+    { ...log, budgetInterrupted: "true" },
+    { ...log, runThreadId: undefined },
+    { ...log, runThreadId: previousThreadId + " " },
+    { ...log, runThreadId: "10000000-0000-0000-0000-000000000003" },
+  ]) {
+    assert.equal(cli(root, ["run-log", task.id, "--compact"], input).runLogSequence, undefined);
+  }
+  const receipt = cli(root, ["run-log", task.id, "--compact"], log);
+  assert.equal(receipt.runLogSequence, cancelled.history.length + 1);
+  const saved = cli(root, ["show", task.id]);
+  assert.equal(saved.status, "cancelled");
+  assert.equal(saved.revision, cancelled.revision);
+  assert.equal(saved.closedAt, cancelled.closedAt);
+  assert.deepEqual(saved.history.slice(0, -1), cancelled.history);
+  assert.deepEqual(saved.history.at(-1).run, log.entries);
+  assert.equal(saved.history.at(-1).runThreadId, previousThreadId);
 });
 
 test("task chat stores messages and attachments together and archives the conversation", t => {
@@ -2346,7 +3286,9 @@ test("creating a board can initialize Git in the selected folder without changin
   const task = cli(selected, ["create"], { title: "Keep this task" });
   assert.equal(cli(selected, ["init"], { git: true }).tasks[0].id, task.id);
   assert.equal(git(selected, "status", "--porcelain"), "?? AGENTS.md");
-  assert.match(readFileSync(join(selected, "AGENTS.md"), "utf8"), /## AI Taskboard workflow/);
+  const instructions = readFileSync(join(selected, "AGENTS.md"), "utf8");
+  assert.match(instructions, /## Project rules/);
+  assert.doesNotMatch(instructions, /ai-taskboard:workflow|AI Taskboard workflow/);
 });
 
 test("doctor restores an unindexed task with its tags and numbering does not reuse it", t => {
@@ -2400,7 +3342,7 @@ test("the board tag catalog migrates older tasks and shares names and colors acr
   cli(root, ["update", active.id], { tags: ["Stale tag"], revision: active.revision }, "REVISION_CONFLICT");
   cli(root, ["tag", "set"], { name: "ошибки", color: "#91B6F9" });
   assert.deepEqual(cli(root, ["show", active.id]), { ...updated, artifacts: [],
-    approvalRequirements: [], expertStageStatus: { work: [], review: [] } });
+    approvalRequirements: [], openOwnerQuestionSequences: [], expertStageStatus: { work: [], review: [] } });
   cli(root, ["update", active.id], { tags: [], revision: updated.revision });
   const empty = cli(root, ["list", "--tag", name]);
   assert.deepEqual(empty.tasks, []);
@@ -2434,6 +3376,129 @@ test("the board tag catalog migrates older tasks and shares names and colors acr
   assert.equal(readFileSync(indexPath, "utf8"), legacyCatalog);
   cli(root, ["tag", "set"], { name, color: "#12AB34" });
   assert.deepEqual(JSON.parse(readFileSync(indexPath, "utf8")).tags, migrated);
+});
+
+test("automated creation requires topic tags before saving", t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  for (const actor of ["agent", undefined, "manager"]) {
+    const draft = { title: "Verify backups", actor };
+    for (const tags of [undefined, [], [" "], ["Backups", "\t"]]) {
+      const error = cli(root, ["create"], { ...draft, tags }, "TASK_TAGS_REQUIRED");
+      assert.match(error.message, /non-blank tag/);
+    }
+  }
+  const empty = cli(root, ["list"]);
+  assert.deepEqual(empty.tasks, []);
+  assert.deepEqual(empty.tags, []);
+  for (const actor of ["agent", undefined, "manager"]) {
+    const card = cli(root, ["create"], { title: "Verify backups", actor, tags: ["Backups", "backups"] });
+    assert.deepEqual(card.tags, ["Backups"]);
+    assert.equal(card.history[0].actor, actor ?? "agent");
+  }
+  assert.equal(cli(root, ["list"]).tags.length, 1);
+  const manual = cli(root, ["create"], { title: "Personal notes", actor: "user" });
+  const path = join(root, ".tasks", "tasks", manual.id + ".json");
+  const legacy = JSON.parse(readFileSync(path, "utf8"));
+  legacy.history[0].actor = "agent";
+  const saved = JSON.stringify(legacy);
+  writeFileSync(path, saved);
+  assert.deepEqual(cli(root, ["show", manual.id]).tags, []);
+  assert.equal(readFileSync(path, "utf8"), saved);
+});
+
+test("manager tags reuse exactly the known Russian names and preserve explicit names", t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const tags = ["Performance", "Tests", "Codex", "storage"];
+  const english = cli(root, ["create"], plannedDraft({ title: "English board", actor: "manager", tags }));
+  assert.deepEqual(english.tags, tags);
+  for (const name of ["Производительность", "Автоматические тесты"]) {
+    cli(root, ["tag", "ensure"], { name, color: "#123456" });
+  }
+  const created = cli(root, ["create"], plannedDraft({
+    title: "Russian catalog",
+    actor: "manager",
+    tags: [...tags, "автоматические тесты"],
+  }));
+  assert.deepEqual(created.tags, ["Производительность", "Автоматические тесты", "Codex", "storage"]);
+  const updated = cli(root, ["update", created.id], {
+    actor: "manager",
+    revision: created.revision,
+    tags,
+    exactTags: ["Tests"],
+    note: "Keep the owner's exact name.",
+  });
+  assert.deepEqual(updated.tags, ["Производительность", "Tests", "Codex", "storage"]);
+  const manual = cli(root, ["create"], { title: "Explicit UI assignment", actor: "user", tags });
+  assert.deepEqual(manual.tags, tags);
+
+  const ordinary = fixture(t);
+  cli(ordinary, ["init"], { boardType: "manual" });
+  cli(ordinary, ["tag", "ensure"], { name: "Автоматические тесты", color: "#123456" });
+  // Omit the agent plan injected by the fixture, and let the board choose its default column.
+  const item = cli(ordinary, ["create"], {
+    title: "Manual board",
+    actor: "manager",
+    tags: ["Tests"],
+    initialStatus: undefined,
+  });
+  assert.deepEqual(item.tags, ["Автоматические тесты"]);
+  const edited = cli(ordinary, ["update", item.id], {
+    revision: item.revision,
+    actor: "manager",
+    tags: ["Tests", "Runtime"],
+  });
+  assert.deepEqual(edited.tags, ["Автоматические тесты", "Runtime"]);
+  assert.equal(edited.status, item.status);
+});
+
+test("tag merge preview protects board scope and revisions and updates persisted filters", t => {
+  const root = fixture(t);
+  const other = fixture(t);
+  const pair = { source: "tests", target: "Автотесты" };
+  for (const board of [root, other]) {
+    cli(board, ["init"]);
+    cli(board, ["tag", "ensure"], { name: pair.target, color: "#123456" });
+    cli(board, ["tag", "ensure"], { name: pair.source, color: "#ABCDEF" });
+  }
+  const foreign = cli(other, ["tag", "merge-preview"], pair);
+  assert.equal(foreign.count, 0);
+  cli(root, ["tag", "merge"], { ...pair, token: foreign.token }, "REVISION_CONFLICT");
+  cli(root, ["tag", "merge-preview"], { ...pair, target: " TESTS " }, "INVALID_INPUT");
+  const draft = cli(root, ["create"], { title: "Both tags", tags: [pair.source, pair.target, "Codex"] });
+  const archived = cli(root, ["create"], { title: "Archived", tags: [pair.source] });
+  cli(root, ["cancel", archived.id], { reason: "Archive fixture" });
+  cli(root, ["archive", "cancelled"]);
+  const cancelled = cli(root, ["create"], { title: "Cancelled", tags: [pair.source] });
+  const closed = cli(root, ["cancel", cancelled.id], { reason: "Keep on board" });
+
+  const before = cli(root, ["list"]);
+  const preview = cli(root, ["tag", "merge-preview"], pair);
+  assert.equal(preview.count, 3);
+  assert.deepEqual(cli(root, ["list"]), before);
+  cli(root, ["tag", "merge"], { ...pair, token: foreign.token }, "REVISION_CONFLICT");
+
+  cli(root, ["update", draft.id], { revision: draft.revision, tags: [...draft.tags, "CLI"] });
+  cli(root, ["tag", "merge"], { ...pair, token: preview.token }, "REVISION_CONFLICT");
+  assert.equal(cli(root, ["list", "--tag", pair.source]).tasks.length, 2);
+  const current = cli(root, ["tag", "merge-preview"], pair);
+  assert.deepEqual(cli(root, ["tag", "merge"], { ...pair, token: current.token }), { count: 3 });
+  cli(root, ["tag", "merge"], { ...pair, token: current.token }, "INVALID_INPUT");
+
+  const result = cli(root, ["list", "--tag", pair.target]);
+  assert.deepEqual(result.tags.find((tag: { name: string }) => tag.name === pair.target), {
+    name: pair.target,
+    color: "#123456",
+  });
+  assert.ok(!result.tags.some((tag: { name: string }) => tag.name === pair.source));
+  assert.deepEqual(result.tasks.find((task: Task) => task.id === draft.id).tags, [pair.target, "Codex", "CLI"]);
+  assert.deepEqual(cli(root, ["show", archived.id]).tags, [pair.target]);
+  assert.equal(cli(root, ["show", cancelled.id]).closedAt, closed.closedAt);
+  assert.deepEqual(cli(root, ["list", "--archived", "--tag", pair.target]).archived[0].tags, [pair.target]);
+  assert.deepEqual(cli(root, ["list", "--archived", "--tag", pair.source]).archived, []);
+  assert.deepEqual(cli(root, ["list", "--tag", pair.source]).tasks, []);
+  assert.deepEqual(cli(other, ["tag", "merge-preview"], pair), foreign);
 });
 
 for (const legacyRoot of [".taskboard-worktrees", ".tasks/worktrees"]) test("worktree migration preserves files, isolates siblings and supports cleanup: " + legacyRoot, t => {
@@ -2840,6 +3905,105 @@ test("a recurring card starts only when due and approved and keeps its history f
   assert.equal(cli(root, ["update", task.id], { schedule: null }).schedule, undefined);
 });
 
+test("compact snapshots report an indexed missing card as corrupt storage", { timeout: 20000 }, t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const task = cli(root, ["create"], { title: "Indexed card", criteria: ["Read the saved card."] });
+  rmSync(join(root, ".tasks", "tasks", task.id + ".json"));
+  for (const args of [["list"], ["list", "--compact"], ["watch", "--compact"]]) {
+    const error = cli(root, args, undefined, "CORRUPT_STORAGE");
+    assert.deepEqual(error.details, { id: task.id });
+  }
+});
+
+test("compact snapshots check the task directory once, including cache misses", { timeout: 45000 }, async t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const cards = [];
+  for (let number = 1; number <= 4; number++) {
+    cards.push(cli(root, ["create"], { title: "Indexed card " + number }));
+  }
+  const card = cards[0];
+  const cardPath = join(root, ".tasks", "tasks", card.id + ".json");
+  const preload = `
+    import { BoardStore } from ${JSON.stringify(new URL("../src/cli/storage.ts", import.meta.url).href)};
+    const { archivedCards, subdirectory } = BoardStore.prototype;
+    let snapshotStore;
+    let directoryChecks;
+    // A snapshot reads the archive before it visits active cards. Watch maintenance
+    // uses other stores and may do its own directory checks before emitting a frame.
+    BoardStore.prototype.archivedCards = function () {
+      snapshotStore = this;
+      directoryChecks = 0;
+      return archivedCards.call(this);
+    };
+    BoardStore.prototype.subdirectory = function (name, create) {
+      if (this === snapshotStore && name === "tasks") directoryChecks++;
+      return subdirectory.call(this, name, create);
+    };
+    const write = process.stdout.write.bind(process.stdout);
+    process.stdout.write = function (line, ...options) {
+      const frame = JSON.parse(line);
+      frame.directoryChecks = directoryChecks;
+      return write(JSON.stringify(frame) + "\\n", ...options);
+    };
+  `;
+  const probe = "--import=data:text/javascript;base64," + Buffer.from(preload).toString("base64");
+  const listed = spawnSync(process.execPath, [probe, ...commandArgs(root, ["list", "--compact"])], {
+    env, encoding: "utf8", windowsHide: true, timeout: 15_000,
+  });
+  assert.ifError(listed.error);
+  assert.equal(listed.status, 0, listed.stderr);
+  const list = JSON.parse(listed.stdout);
+  assert.equal(list.ok, true, listed.stdout);
+  assert.equal(list.data.tasks.length, cards.length);
+
+  const child = spawn(process.execPath, [probe, ...commandArgs(root, ["watch", "--compact"])], {
+    env, stdio: ["ignore", "pipe", "inherit"], windowsHide: true,
+  });
+  const closed = once(child, "close");
+  const reader = createInterface({ input: child.stdout });
+  t.signal.addEventListener("abort", () => child.kill(), { once: true });
+  const lines = reader[Symbol.asyncIterator]();
+  const frame = async () => {
+    const { value } = await lines.next();
+    assert.ok(value, "watch exited before sending the expected frame");
+    return JSON.parse(value);
+  };
+  try {
+    const initial = await frame();
+    assert.equal(initial.ok, true, JSON.stringify(initial.error));
+    assert.equal(initial.data.tasks.length, cards.length);
+    const changed = cli(root, ["update", card.id], { title: "Updated indexed card" });
+    const updated = await frame();
+    assert.equal(updated.ok, true, JSON.stringify(updated.error));
+    assert.equal(updated.data.tasks.find((task: Task) => task.id === card.id)?.title, changed.title);
+    assert.equal(updated.data.tasks.length, cards.length);
+    const saved = readFileSync(cardPath);
+    rmSync(cardPath);
+    const missing = await frame();
+    assert.equal(missing.ok, false);
+    assert.equal(missing.error.code, "CORRUPT_STORAGE");
+    assert.deepEqual(missing.error.details, { id: card.id });
+    writeFileSync(cardPath, saved);
+    const restored = await frame();
+    assert.equal(restored.ok, true, JSON.stringify(restored.error));
+    assert.equal(restored.data.tasks.find((task: Task) => task.id === card.id)?.title, changed.title);
+
+    const counts = {
+      list: list.directoryChecks,
+      initial: initial.directoryChecks,
+      updated: updated.directoryChecks,
+    };
+    t.diagnostic(JSON.stringify({ cards: cards.length, directoryChecks: counts }));
+    assert.deepEqual(counts, { list: 1, initial: 1, updated: 1 });
+  } finally {
+    reader.close();
+    child.kill();
+    await closed;
+  }
+});
+
 test("watch streams compact cards and sees new messages without a revision change", { timeout: 45000 }, async t => {
   const root = fixture(t);
   cli(root, ["init"]);
@@ -2875,7 +4039,7 @@ test("watch streams compact cards and sees new messages without a revision chang
     cli(root, ["settings"], { name: "   " });
     assert.deepEqual((await frame()).data.settings, initial.settings);
     assert.equal(initial.settings.showCardPreviews, undefined);
-    assert.equal(initial.settings.taskLimits, undefined);
+    assert.deepEqual(initial.settings.taskLimits, { executor: 1, reviewer: 1 });
     const taskLimits = { executor: 0, reviewer: 2 };
     cli(root, ["settings"], { taskLimits });
     assert.deepEqual((await frame()).data.settings.taskLimits, taskLimits);
@@ -2885,6 +4049,8 @@ test("watch streams compact cards and sees new messages without a revision chang
     assert.deepEqual(cli(root, ["list"]).settings.taskLimits, taskLimits);
     cli(root, ["settings"], { taskLimits: {} });
     assert.equal((await frame()).data.settings.taskLimits, undefined);
+    cli(root, ["settings"], { taskLimits: initial.settings.taskLimits });
+    assert.deepEqual((await frame()).data.settings.taskLimits, initial.settings.taskLimits);
     cli(root, ["settings"], { showCardPreviews: false });
     assert.deepEqual((await frame()).data.settings, { ...initial.settings, showCardPreviews: false });
     cli(root, ["settings"], { showCardPreviews: "false" }, "INVALID_INPUT");
@@ -2907,7 +4073,11 @@ test("watch streams compact cards and sees new messages without a revision chang
     const recolored = cli(root, ["tag", "set"], { name: tag.name, color: "#91B6F9" });
     assert.deepEqual((await frame()).data.tags, [hexTag, recolored]);
     const ready = approveFixture(root, ["approve", task.id]);
-    assert.equal((await frame()).data.tasks[0].status, "ready");
+    let approved = (await frame()).data.tasks[0];
+    if (approved.status === "draft" && approved.draftConfirmed) {
+      approved = (await frame()).data.tasks[0];
+    }
+    assert.equal(approved.status, "ready");
     cli(root, ["start", task.id], { revision: ready.revision - 1 }, "REVISION_CONFLICT");
     assert.ok(!existsSync(join(root, ".git")));
     const started = cli(root, ["start", task.id]);
@@ -2951,45 +4121,166 @@ test("watch streams compact cards and sees new messages without a revision chang
   }
 });
 
+test("watch usage stamp changes only for inputs to project statistics", { timeout: 45_000 }, async t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  cli(root, ["settings"], { archiveAfterDays: 0 });
+  const child = spawn(process.execPath, commandArgs(root, ["watch", "--compact"]), {
+    env, stdio: ["ignore", "pipe", "ignore"], windowsHide: true,
+  });
+  const closed = once(child, "close");
+  const reader = createInterface({ input: child.stdout });
+  t.signal.addEventListener("abort", () => child.kill(), { once: true });
+  const lines = reader[Symbol.asyncIterator]();
+  const frame = async () => {
+    const { value } = await lines.next();
+    assert.ok(value, "watch exited before sending a snapshot");
+    return JSON.parse(value).data;
+  };
+  try {
+    const initial = await frame();
+    cli(root, ["settings"], { showCardPreviews: false });
+    assert.equal((await frame()).cardUsageStamp, initial.cardUsageStamp);
+    const task = cli(root, ["create"], { title: "Card without a token report" });
+    const added = await frame();
+    assert.notEqual(added.cardUsageStamp, initial.cardUsageStamp);
+    cli(root, ["update", task.id], { revision: task.revision, title: "Different card title" });
+    assert.equal((await frame()).cardUsageStamp, added.cardUsageStamp);
+    assert.equal(cli(root, ["project-usage"]).missingTasks, 1);
+    const record = {
+      threadId: "thread",
+      turnId: "turn",
+      model: null,
+      incomplete: true,
+      totalTokens: 7,
+      inputTokens: 7,
+      outputTokens: 0,
+      cachedInputTokens: null,
+      cacheWriteInputTokens: null,
+      reasoningOutputTokens: null,
+    };
+    cli(root, ["token-usage", task.id], { id: "usage", sequence: 1, records: [record] });
+    const reported = await frame();
+    assert.notEqual(reported.cardUsageStamp, added.cardUsageStamp);
+    const usage = cli(root, ["project-usage"]);
+    assert.equal(usage.missingTasks, 0);
+    const queue = cli(root, ["auto-queue"]);
+    cli(root, ["auto-queue"], { revision: queue.revision, paused: !queue.paused });
+    const changedQueue = await frame();
+    assert.equal(changedQueue.settings.autoQueue.paused, !queue.paused);
+    assert.equal(changedQueue.cardUsageStamp, reported.cardUsageStamp);
+    assert.deepEqual(cli(root, ["project-usage"]), usage);
+    cli(root, ["settings"], { name: "Renamed project" });
+    const renamed = await frame();
+    assert.notEqual(renamed.cardUsageStamp, reported.cardUsageStamp);
+    cli(root, ["cancel", task.id], { reason: "Archive fixture" });
+    assert.equal((await frame()).cardUsageStamp, renamed.cardUsageStamp);
+    cli(root, ["archive", "sweep"]);
+    const archived = await frame();
+    assert.equal(archived.archived[0].id, task.id);
+    assert.notEqual(archived.cardUsageStamp, renamed.cardUsageStamp);
+    assert.deepEqual(cli(root, ["project-usage"]), usage);
+    cli(root, ["token-usage", task.id], {
+      id: "usage",
+      sequence: 2,
+      records: [record, { ...record, turnId: "second" }],
+    });
+    assert.notEqual((await frame()).cardUsageStamp, archived.cardUsageStamp);
+    assert.equal(cli(root, ["project-usage"]).total, 14);
+  } finally {
+    reader.close();
+    child.kill();
+    await closed;
+  }
+});
+
 test("Git publication state and safe push are independent of tracking counts", async t => {
   const root = fixture(t, true);
   cli(root, ["init"]);
   const { boardGitInfo } = await import(new URL("../src/cli/repository.ts?git-info", import.meta.url).href);
   const info = () => boardGitInfo(locateBoard(root));
   const head = git(root, "rev-parse", "HEAD");
-  assert.deepEqual(info().remotes, []);
-  assert.equal(boardGitInfo({ ...locateBoard(root), root: join(root, "missing") }).gitError, true);
+  assert.deepEqual((await info()).remotes, []);
+  assert.equal((await boardGitInfo({ ...locateBoard(root), root: join(root, "missing") })).gitError, true);
   const remote = fixture(t);
   git(remote, "init", "--bare");
   git(root, "remote", "add", "origin", remote);
-  assert.equal(info().githubRepository, undefined);
-  assert.equal(info().tracking, undefined);
-  assert.deepEqual(info().pushTarget, { remote: "origin", remoteRef: "refs/heads/main" });
-  cli(root, ["git", "push"], { branch: "main", head });
+  assert.equal((await info()).githubRepository, undefined);
+  assert.equal((await info()).tracking, undefined);
+  assert.deepEqual((await info()).pushTarget, { remote: "origin", remoteRef: "refs/heads/main" });
+  const pushed = cli(root, ["git", "push"], { branch: "main", head });
+  assert.equal(pushed.gitInfo.head, head);
   assert.equal(git(remote, "rev-parse", "refs/heads/main"), head);
-  assert.equal(info().upstream, "refs/heads/main");
+  assert.equal((await info()).upstream, "refs/heads/main");
   assert.equal(git(root, "config", "branch.main.remote"), "origin");
   git(root, "branch", "--set-upstream-to", "origin/main");
-  assert.deepEqual(info().tracking, { ahead: 0, behind: 0 });
+  assert.deepEqual((await info()).tracking, { ahead: 0, behind: 0 });
   git(root, "commit", "--allow-empty", "-m", "Local advance");
-  assert.deepEqual(info().tracking, { ahead: 1, behind: 0 });
+  assert.deepEqual((await info()).tracking, { ahead: 1, behind: 0 });
   cli(root, ["git", "push"], { branch: "main", head }, "STALE_REPOSITORY");
   git(root, "update-ref", "-d", "refs/remotes/origin/main");
-  assert.equal(info().trackingError, true);
-  assert.ok(info().pushTarget);
+  assert.equal((await info()).trackingError, true);
+  assert.ok((await info()).pushTarget);
   git(root, "config", "--unset", "branch.main.merge");
-  assert.equal(info().pushError, "destination");
+  assert.equal((await info()).pushError, "destination");
   cli(root, ["git", "push"], { branch: "main", head: git(root, "rev-parse", "HEAD") }, "GIT_REMOTE_REQUIRED");
   git(root, "remote", "set-url", "origin", "https://github.com/example/published.git");
-  assert.equal(info().githubRepository, "example/published");
+  assert.equal((await info()).githubRepository, "example/published");
   cli(root, ["git", "publish"], { branch: "main", head: git(root, "rev-parse", "HEAD"), name: "duplicate", visibility: "private" }, "REMOTE_EXISTS");
   git(root, "switch", "--detach");
-  assert.equal(info().branch, undefined);
-  assert.equal(info().pushTarget, undefined);
+  assert.equal((await info()).branch, undefined);
+  assert.equal((await info()).pushTarget, undefined);
   git(root, "switch", "--orphan", "unborn");
-  assert.equal(info().branch, "unborn");
-  assert.equal(info().head, undefined);
-  assert.equal(info().pushTarget, undefined);
+  assert.equal((await info()).branch, "unborn");
+  assert.equal((await info()).head, undefined);
+  assert.equal((await info()).pushTarget, undefined);
+});
+
+test("Git summary follows the current branch and HEAD and distinguishes late failures", async t => {
+  const { boardGitInfo } = await import("../src/cli/repository.ts");
+  const { invokeGit } = await import("../src/cli/git.ts");
+  const root = fixture(t, true);
+  cli(root, ["init"]);
+  const location = locateBoard(root);
+  const head = git(root, "rev-parse", "HEAD");
+  git(root, "remote", "add", "origin", ".");
+  git(root, "update-ref", "refs/remotes/origin/main", head);
+  git(root, "branch", "--set-upstream-to", "origin/main");
+  const revisions: unknown[] = [];
+  const info = await boardGitInfo(location, undefined, async (cwd, args) => {
+    const result = invokeGit(cwd, args);
+    if (args[0] === "rev-list" && revisions.length === 1) {
+      git(root, "switch", "-c", "side", "--track", "origin/main");
+    } else if (args[0] === "rev-list" && revisions.length === 2) {
+      git(root, "commit", "--allow-empty", "-m", "Advance HEAD");
+    }
+    return result;
+  }, revision => revisions.push(revision));
+  const tip = git(root, "rev-parse", "HEAD");
+  assert.deepEqual(revisions, [
+    { branch: "main", head },
+    { branch: "side", head },
+    { branch: "side", head: tip },
+  ]);
+  assert.ok("tracking" in info);
+  assert.deepEqual(info.tracking, { ahead: 1, behind: 0 });
+  assert.deepEqual(info.pushTarget, { remote: "origin", remoteRef: "refs/heads/main" });
+  const fail = (command: string) => boardGitInfo(location, undefined, async (cwd, args) => {
+    if (args[0] === command) {
+      throw new Error("Git unavailable");
+    }
+    return invokeGit(cwd, args);
+  });
+  assert.deepEqual(await fail("symbolic-ref"), { gitError: true });
+  assert.deepEqual(await fail("remote"), { branch: "side", head: tip, gitError: true });
+  assert.deepEqual(await boardGitInfo(location), info);
+  git(root, "switch", "--detach");
+  const detached = await boardGitInfo(location);
+  assert.ok("head" in detached);
+  assert.equal(detached.head, tip);
+  assert.equal(detached.branch, undefined);
+  assert.equal(detached.pushTarget, undefined);
+  assert.deepEqual(await boardGitInfo({ ...location, repository: null }), {});
 });
 
 test("watch reports Git tracking counts when only the upstream reference moves", { timeout: 20000 }, async t => {
@@ -3021,6 +4312,7 @@ test("watch reports Git tracking counts when only the upstream reference moves",
     return result.data.gitInfo;
   };
   try {
+    assert.deepEqual(await gitInfo(), { branch: "main", head, loading: true });
     assert.deepEqual((await gitInfo()).tracking, { ahead: 1, behind: 2 });
     git(root, "update-ref", upstream, head);
     assert.deepEqual((await gitInfo()).tracking, { ahead: 0, behind: 0 });
@@ -3086,6 +4378,7 @@ test("submission commits the confirmed snapshot and rejects changed or incomplet
   assert.deepEqual(cli(root, ["review", task.id]).result, submitted.result);
   assert.equal(git(worktree, "rev-parse", "HEAD"), submitted.git.submission.sha);
   assert.equal(git(worktree, "log", "-1", "--format=%B"), "feat: update the source\n\nTask: " + task.id);
+  assert.deepEqual(readdirSync(join(root, ".tasks", "pending")).filter(name => name.startsWith(".index-")), []);
   assert.ok(!existsSync(join(root, "new [report].csv")));
   assert.equal(git(worktree, "ls-files", "--", "ignored.local"), "");
   const requirements = { actor: "user", criteria: ["Review the updated source and CSV."], note: "Add CSV to acceptance" };
@@ -3107,7 +4400,17 @@ test("submission commits the confirmed snapshot and rejects changed or incomplet
   });
   assert.equal(returned.status, "in_progress");
   assert.equal(returned.history, undefined);
-  const launched = cli(root, ["start", task.id, "--compact"], { revision: returned.revision, launchDetails: true });
+  const resumedStart = { revision: returned.revision, launchDetails: true };
+  cli(root, ["start", task.id, "--compact"], resumedStart, "EXPERT_PLAN_STALE");
+  const reassessed: Task = cli(root, ["expert-reassess", task.id], {
+    revision: returned.revision,
+    outcome: "editorial",
+    reason: "The title changed while the source and CSV requirements remained the same.",
+  });
+  const launched = cli(root, ["start", task.id, "--compact"], {
+    ...resumedStart,
+    revision: reassessed.revision,
+  });
   assert.equal(launched.worktree, worktree);
   assert.deepEqual(launched.task.criteria, task.criteria);
   assert.equal(launched.task.feedback, "Verify the CSV header");
@@ -3115,9 +4418,15 @@ test("submission commits the confirmed snapshot and rejects changed or incomplet
   assert.equal(launched.task.tokenUsage, undefined);
   const again = cli(worktree, ["preview", task.id, "--compact"]);
   cli(worktree, ["submit", task.id, "--compact"], { ...input, token: again.token, message: again.commitMessage });
-  const updated = cli(root, ["update", task.id], requirements);
+  const updated: Task = cli(root, ["update", task.id], requirements);
   assert.equal(updated.status, "ready");
-  assert.equal(cli(root, ["start", task.id]).worktree, worktree);
+  cli(root, ["start", task.id], { revision: updated.revision }, "EXPERT_PLAN_STALE");
+  const rechecked: Task = cli(root, ["expert-reassess", task.id], {
+    revision: updated.revision,
+    outcome: "reviewed",
+    reason: "The assigned roles can verify both the source and the CSV header.",
+  });
+  assert.equal(cli(root, ["start", task.id], { revision: rechecked.revision }).worktree, worktree);
 });
 
 test("submission preview pages reconstruct a long diff for an existing commit", t => {
@@ -3145,7 +4454,8 @@ test("submission preview pages reconstruct a long diff for an existing commit", 
     import { DatabaseSync } from "node:sqlite";
     const spawnSync = child.spawnSync;
     child.spawnSync = (command, args, options) => {
-      if (command === "git" && args[0] === "write-tree") {
+      const result = spawnSync(command, args, options);
+      if (args.includes("submission-index-worker")) {
         const lock = new DatabaseSync(${JSON.stringify(join(root, ".tasks", ".lock.sqlite"))});
         try { lock.exec("BEGIN IMMEDIATE"); }
         finally { lock.close(); }
@@ -3156,7 +4466,7 @@ test("submission preview pages reconstruct a long diff for an existing commit", 
           if (update.status !== 0) throw new Error(update.stdout + update.stderr);
         }
       }
-      return spawnSync(command, args, options);
+      return result;
     };
     syncBuiltinESMExports();
   `;
@@ -3170,6 +4480,428 @@ test("submission preview pages reconstruct a long diff for an existing commit", 
   });
   assert.equal(changed.status, 1, changed.stdout + changed.stderr);
   assert.equal(JSON.parse(changed.stdout).error.code, "REVISION_CONFLICT");
+});
+
+test("maintenance preserves a legacy index when given an unrelated exited PID", { timeout: 60_000 }, async t => {
+  const root = fixture(t, true);
+  cli(root, ["init"]);
+  const source = join(root, ".git", "index");
+  const temporary = join(root, ".tasks", "pending", ".index-" + randomUUID());
+  const writer = `
+    const { copyFileSync, utimesSync } = require("node:fs");
+    const [source, index] = process.argv.slice(1);
+    const lock = index + ".lock";
+    const old = new Date(Date.now() - 48 * 60 * 60 * 1000);
+    copyFileSync(source, index);
+    copyFileSync(source, lock);
+    utimesSync(index, old, old);
+    utimesSync(lock, old, old);
+    console.log("paused");
+    process.stdin.on("end", () => copyFileSync(index, lock));
+    process.stdin.resume();
+  `;
+  const child = spawn(process.execPath, ["-e", writer, source, temporary], {
+    env, stdio: ["pipe", "pipe", "inherit"], windowsHide: true,
+  });
+  const closed = once(child, "close");
+  const reader = createInterface({ input: child.stdout });
+  try {
+    const line = await reader[Symbol.asyncIterator]().next();
+    assert.equal(line.value, "paused");
+    const unrelated = spawnSync(process.execPath, ["-e", ""], { windowsHide: true });
+    assert.equal(unrelated.status, 0);
+    cli(root, ["maintain"]);
+    cli(root, ["maintain"], {
+      legacySubmissionIndex: { name: basename(temporary), writerPids: [unrelated.pid] },
+    }, "INVALID_INPUT");
+    const index = readFileSync(source);
+    assert.deepEqual(readFileSync(temporary), index);
+    assert.deepEqual(readFileSync(temporary + ".lock"), index);
+
+    child.stdin.end();
+    assert.deepEqual(await closed, [0, null]);
+    cli(root, ["maintain"]);
+    assert.deepEqual(readFileSync(temporary), index);
+    assert.deepEqual(readFileSync(temporary + ".lock"), index);
+  } finally {
+    reader.close();
+    child.kill();
+    await closed;
+  }
+});
+
+for (const { name, interruptGit, interruptedObserver, earlierBoot, sameBoot, backgroundWatch } of [
+  { name: "maintenance protects the submission index while Git outlives the CLI", interruptGit: false },
+  { name: "maintenance waits for a filter after Git dies with the submission index locked", interruptGit: true },
+  { name: "maintenance recovers a submission index after the job watcher dies", interruptGit: true, interruptedObserver: ".job-ready" },
+  { name: "maintenance recovers a submission index after the job guard dies", interruptGit: true, interruptedObserver: ".job-guard" },
+  { name: "maintenance recovers a submission index from an earlier Windows boot", interruptGit: true, earlierBoot: true },
+  { name: "maintenance recovers a submission index after both observers die in the same boot", interruptGit: true, sameBoot: true },
+  { name: "watch maintenance recovers a submission index after both observers die", interruptGit: true, sameBoot: true, backgroundWatch: true },
+]) test(
+  name,
+  { timeout: 300_000, skip: interruptGit && process.platform !== "win32" }, async t => {
+  const root = fixture(t, true, backgroundWatch);
+  cli(root, ["init"]);
+  const card = cli(root, ["create"], { title: "Exercise submission index cleanup" });
+  approveFixture(root, ["approve", card.id]);
+  const { worktree } = cli(root, ["start", card.id]);
+  const pending = join(root, ".tasks", "pending");
+  const index = readFileSync(join(root, ".git", "index"));
+  const old = new Date(Date.now() - 48 * 60 * 60 * 1000);
+  const marker = join(root, "filter-ready.local");
+  const release = join(root, "filter-release.local");
+  // With no shell metacharacters in the filter command, Git executes Node
+  // directly. Node reads this fixture program from Git's filter input.
+  const filter = `
+    const { existsSync, writeFileSync } = require("node:fs");
+    const marker = process.env.TASKBOARD_TEST_FILTER_STARTED;
+    const release = process.env.TASKBOARD_TEST_FILTER_RELEASE;
+    const index = process.env.GIT_INDEX_FILE;
+    if (index) {
+      writeFileSync(marker, JSON.stringify({ index, filter: process.pid, git: process.ppid }));
+      const limit = Date.now() + 120_000;
+      const gate = new Int32Array(new SharedArrayBuffer(4));
+      while (!existsSync(release) && Date.now() < limit) {
+        Atomics.wait(gate, 0, 0, 25);
+      }
+      if (!existsSync(release)) process.exit(1);
+    }
+    process.stdout.write("changed\\n");
+  `;
+  git(worktree, "config", "filter.taskboard-test.clean", "node");
+  git(worktree, "config", "filter.taskboard-test.required", "true");
+  writeFileSync(join(worktree, ".gitattributes"), "source.txt filter=taskboard-test\n");
+  writeFileSync(join(worktree, "source.txt"), filter);
+
+  const waitFor = async (predicate: () => boolean, message: string, timeout = 100_000) => {
+    const limit = Date.now() + timeout;
+    while (!predicate() && Date.now() < limit) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.ok(predicate(), message);
+  };
+  const checkedProcesses = join(root, "watch-checked-processes.local");
+  let stopWatcher: (() => Promise<void>) | undefined;
+  if (backgroundWatch) {
+    const preload = join(root, "watch-process-probe.mjs");
+    writeFileSync(preload, `
+      import childProcess from "node:child_process";
+      import { writeFileSync } from "node:fs";
+      import { syncBuiltinESMExports } from "node:module";
+      const spawnSync = childProcess.spawnSync;
+      childProcess.spawnSync = (...args) => {
+        const result = spawnSync(...args);
+        const command = args[1]?.at(-1);
+        if (result.status === 0 && result.stdout?.trim() && args[1]?.includes("-EncodedCommand") &&
+            Buffer.from(command, "base64").toString("utf16le").includes("[TaskboardWindowsProcesses]::Read(0)")) {
+          setImmediate(() => writeFileSync(${JSON.stringify(checkedProcesses)}, ""));
+        }
+        return result;
+      };
+      syncBuiltinESMExports();
+      process.once("message", () => {
+        process.emit("SIGTERM");
+        process.disconnect();
+      });
+    `);
+    const watcher = spawn(process.execPath, ["--import", pathToFileURL(preload).href, ...commandArgs(root, ["watch", "--compact"])], {
+      env, stdio: ["ignore", "pipe", "inherit", "ipc"], windowsHide: true,
+    });
+    const stopped = once(watcher, "close");
+    assert.ok(watcher.stdout);
+    const frames = createInterface({ input: watcher.stdout });
+    stopWatcher = async () => {
+      const deadline = setTimeout(() => watcher.kill(), 15_000).unref();
+      try {
+        if (watcher.connected) {
+          watcher.send("stop");
+        }
+        const [code] = await stopped;
+        assert.equal(code, 0, "watch should release its handles and exit normally");
+      } finally {
+        clearTimeout(deadline);
+        frames.close();
+      }
+    };
+    try {
+      const [initial] = await once(frames, "line");
+      assert.equal(JSON.parse(initial).ok, true);
+    } catch (error) {
+      await stopWatcher();
+      throw error;
+    }
+  }
+  const child = spawn(process.execPath, commandArgs(root, ["preview", card.id, "--compact"]), {
+    env: { ...env, TASKBOARD_TEST_FILTER_STARTED: marker, TASKBOARD_TEST_FILTER_RELEASE: release },
+    stdio: ["ignore", "pipe", "inherit"], windowsHide: true,
+  });
+  let output = "";
+  child.stdout.setEncoding("utf8").on("data", data => {
+    output += data;
+  });
+  const closed = once(child, "close");
+  let active: string | undefined;
+  let filterPid: number | undefined;
+  const exited = (pid: number): boolean => {
+    try {
+      process.kill(pid, 0);
+      return false;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "ESRCH";
+    }
+  };
+  try {
+    await waitFor(() => child.exitCode !== null || existsSync(marker) && readFileSync(marker, "utf8").endsWith("}"),
+      "git add did not start the filter");
+    assert.equal(child.exitCode, null, output);
+    const writer = JSON.parse(readFileSync(marker, "utf8")) as { index: string; filter: number; git: number };
+    active = writer.index;
+    filterPid = writer.filter;
+    const owner = JSON.parse(readFileSync(active + ".owner.json", "utf8"));
+    const lock = active + ".lock";
+    assert.equal(dirname(active), pending);
+    assert.ok(basename(active).startsWith(".index-" + child.pid + "-"));
+    const activeBytes = readFileSync(active);
+    const lockBytes = readFileSync(lock);
+    assert.equal(activeBytes.subarray(0, 4).toString(), "DIRC");
+
+    child.kill();
+    await closed;
+    if (interruptGit) {
+      assert.equal(owner.job, true, "The Windows job must be registered before Git starts");
+      const stoppedObservers = earlierBoot || sameBoot ? [".job-ready", ".job-guard"] :
+        interruptedObserver ? [interruptedObserver] : [];
+      for (const suffix of stoppedObservers) {
+        const registration = readFileSync(active + suffix, "utf8");
+        const observer = Number(/^pid: ([1-9][0-9]*)$/m.exec(registration)?.[1]);
+        assert.ok(Number.isSafeInteger(observer), "The registration must identify the process holding the handle");
+        process.kill(observer, "SIGKILL");
+        await waitFor(() => exited(observer), "The Windows job observer did not exit");
+      }
+      process.kill(owner.worker, "SIGKILL");
+      try {
+        process.kill(writer.git, "SIGKILL");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") {
+          throw error;
+        }
+      }
+      await new Promise(resolve => setTimeout(resolve, 250));
+      process.kill(writer.filter, 0);
+      assert.equal(existsSync(active + ".job-exited"), false, "The job ended while the filter was alive");
+    }
+    utimesSync(active, old, old);
+    utimesSync(lock, old, old);
+    const intent = join(pending, card.id + ".json");
+    const saved = join(pending, "T-9999.json.saved");
+    const unknown = join(pending, ".index-" + child.pid + "-" + randomUUID());
+    const legacy = join(pending, ".index-" + randomUUID());
+    const preserved = new Map([
+      [intent, Buffer.from(JSON.stringify({ action: "submit", revision: 1 }))],
+      [saved, Buffer.from("saved changes")],
+      [unknown, index],
+      [legacy, index],
+    ]);
+    for (const [path, bytes] of preserved) {
+      writeFileSync(path, bytes);
+      utimesSync(path, old, old);
+    }
+
+    if (backgroundWatch) {
+      await waitFor(() => existsSync(checkedProcesses), "watch did not check the live process tree");
+    } else {
+      cli(root, ["maintain"]);
+    }
+    assert.deepEqual(readFileSync(active), activeBytes);
+    assert.deepEqual(readFileSync(lock), lockBytes);
+    if (interruptedObserver || earlierBoot || sameBoot) {
+      process.kill(writer.filter, 0);
+      assert.equal(existsSync(active + ".job-exited"), false);
+    }
+
+    writeFileSync(release, "");
+    const receipt = active + ".finished";
+    if (earlierBoot) {
+      await waitFor(() => exited(writer.filter), "The Git filter did not exit");
+      assert.equal(existsSync(active + ".job-exited"), false);
+      const ready = active + ".job-ready";
+      const guard = active + ".job-guard";
+      const readyRecord = readFileSync(ready, "utf8");
+      const guardRecord = readFileSync(guard, "utf8");
+      const bootLine = /^boot: [a-f0-9-]{36}$/m;
+      const current = bootLine.exec(readyRecord)?.[0];
+      assert.ok(current, "Registration must contain the Windows boot identifier");
+      assert.equal(bootLine.exec(guardRecord)?.[0], current);
+      const prior = "boot: " + randomUUID();
+      // Simulate the same index on disk after a full restart of the current host.
+      writeFileSync(ready, readyRecord.replace(bootLine, prior));
+      cli(root, ["maintain"]);
+      assert.deepEqual(readFileSync(active), activeBytes);
+      assert.deepEqual(readFileSync(lock), lockBytes);
+      writeFileSync(guard, guardRecord.replace(bootLine, prior + "x"));
+      cli(root, ["maintain"]);
+      assert.deepEqual(readFileSync(active), activeBytes);
+      assert.deepEqual(readFileSync(lock), lockBytes);
+      writeFileSync(guard, guardRecord.replace(bootLine, prior));
+    } else if (sameBoot) {
+      await waitFor(() => exited(writer.filter), "The Git filter did not exit");
+      assert.equal(existsSync(active + ".job-exited"), false);
+    } else {
+      const evidence = interruptGit ? active + ".job-exited" : receipt;
+      await waitFor(() => existsSync(evidence) && readFileSync(evidence, "utf8").endsWith("\n"), "No exit record for the writer");
+      const mismatchedReceipt = unknown + (interruptGit ? ".job-exited" : ".finished");
+      const record = readFileSync(evidence);
+      writeFileSync(mismatchedReceipt, record);
+      preserved.set(mismatchedReceipt, record);
+    }
+    assert.equal(existsSync(lock), interruptGit, "Only interrupted Git should leave its lock");
+    if (interruptGit) {
+      assert.equal(existsSync(receipt), false);
+    } else if (owner.job) {
+      await waitFor(() => existsSync(active + ".job-exited"), "The Windows job still has live processes");
+    }
+    const leftovers = [active, lock, receipt, active + ".job-ready", active + ".job-guard", active + ".job-exited"];
+    for (let pass = 0; pass < 2; pass++) {
+      if (backgroundWatch) {
+        await waitFor(() => leftovers.every(path => !existsSync(path)), "watch did not clear the orphaned submission index", 45_000);
+      } else {
+        cli(root, ["maintain"]);
+      }
+      for (const path of leftovers) {
+        assert.equal(existsSync(path), false, path);
+      }
+      for (const [path, bytes] of preserved) {
+        assert.deepEqual(readFileSync(path), bytes, path);
+      }
+    }
+  } finally {
+    writeFileSync(release, "");
+    child.kill();
+    await closed;
+    await stopWatcher?.();
+    const pid = filterPid;
+    if ((earlierBoot || sameBoot) && pid !== undefined) {
+      await waitFor(() => exited(pid), "The Git filter did not release its process");
+    } else if (active) {
+      const lock = active + ".lock";
+      await waitFor(() => !existsSync(lock) || existsSync(active + ".finished") || existsSync(active + ".job-exited"),
+        "git add did not release its lock or exit");
+    }
+  }
+  assert.deepEqual(readFileSync(join(root, ".git", "index")), index);
+});
+
+test("maintenance removes a real Git index lock from a large trace after the snapshot process crashes", { timeout: 180_000 }, async t => {
+  const root = fixture(t, true);
+  cli(root, ["init"]);
+  const card = cli(root, ["create"], { title: "Exercise recovery after the snapshot process crashes" });
+  approveFixture(root, ["approve", card.id]);
+  const { worktree } = cli(root, ["start", card.id]);
+  writeFileSync(join(worktree, "source.txt"), "changed\n");
+  const request = join(root, "writer-request.local");
+  const preload = `
+    import child from "node:child_process";
+    import { writeFileSync } from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    const spawnSync = child.spawnSync;
+    const spawn = child.spawn;
+    child.spawn = (command, args, options) => {
+      // This case exercises Trace2 recovery without a Windows Job Object.
+      if (options?.env?.TASKBOARD_SUBMISSION_JOB) {
+        return spawn(process.execPath, ["-e", "process.exit(1)"], options);
+      }
+      return spawn(command, args, options);
+    };
+    child.spawnSync = (command, args, options) => {
+      if (command === "git" && args[0] === "add" && options.env.GIT_INDEX_FILE) {
+        writeFileSync(process.env.TASKBOARD_TEST_WRITER_REQUEST, JSON.stringify({
+          worker: process.pid,
+          index: options.env.GIT_INDEX_FILE,
+          flight: options.env.GIT_TRACE2_PARENT_SID,
+        }));
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60_000);
+        throw new Error("Test did not stop the snapshot worker");
+      }
+      return spawnSync(command, args, options);
+    };
+    syncBuiltinESMExports();
+  `;
+  const preview = spawn(process.execPath, commandArgs(root, ["preview", card.id, "--compact"]), {
+    env: { ...env, NODE_OPTIONS: "--import=data:text/javascript;base64," + Buffer.from(preload).toString("base64"),
+      TASKBOARD_TEST_WRITER_REQUEST: request },
+    stdio: ["ignore", "ignore", "inherit"], windowsHide: true,
+  });
+  const previewClosed = once(preview, "close");
+  const waitFor = async (predicate: () => boolean, message: string) => {
+    const limit = Date.now() + 40_000;
+    while (!predicate() && Date.now() < limit) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.ok(predicate(), message);
+  };
+  let workerPid: number | undefined;
+  let gitPid: number | undefined;
+  let writer: ReturnType<typeof spawn> | undefined;
+  let writerClosed: Promise<unknown> | undefined;
+  try {
+    await waitFor(() => existsSync(request) && readFileSync(request, "utf8").endsWith("}"), "Snapshot did not start a writer");
+    const { index, worker, flight } = JSON.parse(readFileSync(request, "utf8"));
+    workerPid = worker;
+    const trace = flight ? index + ".git-trace" : join(root, "test-git-trace.local");
+    // Give real Git an input pipe held by the test so it can keep its own
+    // lock open even after the snapshot worker that requested it has died.
+    writer = spawn("git", ["update-index", "--stdin"], {
+      cwd: worktree, env: { ...env, GIT_INDEX_FILE: index, GIT_TRACE2_EVENT: trace, GIT_TRACE2_PARENT_SID: flight },
+      stdio: ["pipe", "ignore", "inherit"], windowsHide: true,
+    });
+    writerClosed = once(writer, "close");
+    const lock = index + ".lock";
+    await waitFor(() => existsSync(lock), "git update-index did not create its lock");
+    const start = readFileSync(trace, "utf8").trim().split("\n").map(line => JSON.parse(line))
+      .find(event => event.event === "start" && event.argv.includes("--stdin"));
+    assert.ok(start);
+    gitPid = Number.parseInt(/-P([a-fA-F0-9]{8})$/.exec(start.sid)![1], 16);
+    process.kill(workerPid!, "SIGKILL");
+    await previewClosed;
+    workerPid = undefined;
+    assert.equal(existsSync(index + ".finished"), false);
+    cli(root, ["maintain"]);
+    assert.equal(readFileSync(index).subarray(0, 4).toString(), "DIRC");
+    assert.equal(existsSync(lock), true);
+
+    process.kill(gitPid, "SIGKILL");
+    await writerClosed;
+    gitPid = undefined;
+    assert.equal(existsSync(lock), true, "The interrupted Git must leave its own lock");
+    assert.equal(existsSync(index + ".finished"), false);
+    const padding = JSON.stringify({ event: "data", sid: start.sid, value: "x".repeat(4096) }) + "\n";
+    const traceBytes = readFileSync(trace, "utf8") + padding.repeat(300);
+    assert.ok(Buffer.byteLength(traceBytes) > 1024 * 1024);
+    if (flight) {
+      writeFileSync(trace, traceBytes.replaceAll(flight, randomUUID().replaceAll("-", "")));
+      cli(root, ["maintain"]);
+      assert.equal(existsSync(index), true);
+      assert.equal(existsSync(lock), true);
+      writeFileSync(trace, traceBytes);
+    }
+    cli(root, ["maintain"]);
+    for (const path of [index, lock, index + ".owner.json", index + ".git-trace"]) {
+      assert.equal(existsSync(path), false, path);
+    }
+  } finally {
+    writer?.stdin?.end();
+    for (const pid of [gitPid, workerPid]) {
+      if (pid !== undefined) {
+        try { process.kill(pid, "SIGKILL"); }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+        }
+      }
+    }
+    preview.kill();
+    await Promise.all([previewClosed, writerClosed]);
+  }
 });
 
 test("maintenance migrates idle legacy worktrees and repeatedly removes only project legacy attachments", t => {
@@ -3435,7 +5167,7 @@ test("Windows watch retries cancelled cleanup after a file lock is released", {
   assert.equal(registrations().includes("branch " + task.git.branch), false);
 });
 
-test("T-0138 cleanup retains QA and unknown files, queues dependency repair and closes its internal fault after retry", t => {
+test("cleanup preserves unregistered QA, queues dependency repair and closes its internal fault after retry", t => {
   const root = fixture(t, true);
   const { task, worktree } = submitFixture(root, path => writeFileSync(join(path, "result.txt"), "result\n"));
   const exclude = join(root, ".git", "info", "exclude");
@@ -3449,10 +5181,9 @@ test("T-0138 cleanup retains QA and unknown files, queues dependency repair and 
   assert.equal(done.status, "done"); assert.equal(done.cleanupWarning, undefined);
   const fault = join(root, ".tasks", "maintenance.json");
   assert.equal(JSON.parse(readFileSync(fault, "utf8")).filter((job: { operation: string }) => job.operation === "cleanup").length, 1);
-  const artifact = cli(root, ["show", task.id]).artifacts.find((item: { source: string }) => item.source === ".tasks/qa/required.png");
-  assert.equal(readFileSync(artifact.file, "utf8"), "review evidence");
-  const readCleanupFacts = () => globSync(".tasks/worklog/*/*/*.md", { cwd: root })
-    .flatMap(path => readFileSync(join(root, path), "utf8").match(/^  - worktree cleanup:.*$/gm) ?? []);
+  const qaSource = ".tasks/qa/required.png";
+  assert.equal(readFileSync(join(worktree, qaSource), "utf8"), "review evidence");
+  const readCleanupFacts = () => worklogText(root).match(/^  - worktree cleanup:.*$/gm) ?? [];
   const originalJobs = JSON.parse(readFileSync(fault, "utf8"));
   const cleanup = originalJobs.find((job: { operation: string }) => job.operation === "cleanup");
   const beforeRetry = readCleanupFacts();
@@ -3476,14 +5207,17 @@ test("T-0138 cleanup retains QA and unknown files, queues dependency repair and 
   assert.equal(readFileSync(join(worktree, "node_modules", "fixture-dependency", "index.js"), "utf8"), "export default 1;\n");
   rmSync(join(worktree, "node_modules"), { recursive: true });
   cli(root, ["cleanup", task.id], undefined, "DIRTY_WORKTREE");
-  cli(root, ["cleanup", task.id], { artifacts: ["unknown.local"] });
+  cli(root, ["cleanup", task.id], { artifacts: ["unknown.local", qaSource] });
   assert.ok(!existsSync(worktree));
   assert.deepEqual(JSON.parse(readFileSync(fault, "utf8")), []);
-  assert.equal(cli(root, ["show", task.id]).status, "done");
+  const closed = cli(root, ["show", task.id]);
+  assert.equal(closed.status, "done");
+  const artifact = closed.artifacts.find((item: { source: string }) => item.source === qaSource);
+  assert.match(artifact.file, /saved-artifacts/);
   assert.equal(readFileSync(artifact.file, "utf8"), "review evidence");
 });
 
-function submitFixture(root: string, edit: (worktree: string) => void, target?: string) {
+function submitFixture(root: string, edit: (worktree: string) => void, target?: string, artifacts?: string[]) {
   cli(root, ["init"]);
   const task = cli(root, ["create"], { title: "Deliver result", criteria: ["Result is delivered."] });
   approveFixture(root, ["approve", task.id]);
@@ -3491,10 +5225,181 @@ function submitFixture(root: string, edit: (worktree: string) => void, target?: 
   edit(worktree);
   const { token } = cli(worktree, ["preview", task.id]);
   const reviewed = cli(worktree, ["submit", task.id], {
-    token, message: "feat: deliver result", summary: "Delivered", checks: ["Read the result"],
+    token, message: "feat: deliver result", summary: "Delivered", checks: ["Read the result"], artifacts,
   });
   return { task: reviewed, worktree };
 }
+
+test("build output cleanup isolates sequential and parallel acceptance cycles", { timeout: 240_000 }, async t => {
+  const root = fixture(t, true);
+  const delay = promisify(setTimeout);
+  const buildBytes = 1024 * 1024;
+  const buildScript = `
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const [output, release] = process.argv.slice(1);
+    fs.mkdirSync(path.join(output, "bin"));
+    const manifest = {};
+    function produce(name, content) {
+      const file = path.join(output, name);
+      fs.writeFileSync(file, content, { flag: "wx" });
+      const s = fs.statSync(file, { bigint: true });
+      manifest[name] = [s.dev, s.ino, s.birthtimeNs, s.size, s.mtimeNs, s.ctimeNs].join(":");
+    }
+    if (release) {
+      produce("bin/edit.txt", "original");
+    }
+    produce("bin/result.bin", Buffer.alloc(${buildBytes}, 23));
+    fs.writeFileSync(process.env.AI_TASKBOARD_BUILD_MANIFEST, JSON.stringify(manifest), { flag: "wx" });
+    if (release) {
+      const timer = setInterval(() => {
+        if (fs.existsSync(release)) clearInterval(timer);
+      }, 20);
+    }
+  `;
+  const status = (id: string) => cli(root, ["cleanup-status", id]);
+  const prepare = (label: string) => submitFixture(root, worktree => {
+    writeFileSync(join(worktree, label + ".txt"), label);
+  });
+  const input = (release = "") => ({
+    executable: process.execPath,
+    args: ["-e", buildScript, "{output}", release],
+  });
+  const measure = (path: string) => existsSync(path) ? fs.statSync(path).size : 0;
+  const waitFor = async (predicate: () => boolean) => {
+    const deadline = Date.now() + 20_000;
+    while (!predicate()) {
+      assert.ok(Date.now() < deadline, "Timed out waiting for build output");
+      await delay(25);
+    }
+  };
+  const watchCleanup = async (id: string) => {
+    const watcher = spawn(process.execPath, commandArgs(root, ["watch"]), {
+      env, stdio: ["ignore", "pipe", "inherit"], windowsHide: true,
+    });
+    const exited = once(watcher, "close");
+    const reader = createInterface({ input: watcher.stdout });
+    const stop = () => watcher.kill();
+    t.signal.addEventListener("abort", stop, { once: true });
+    try {
+      for await (const line of reader) {
+        if (JSON.parse(line).data?.cleanedTasks.includes(id)) return;
+      }
+      assert.fail("Board watcher exited without cleaning " + id);
+    } finally {
+      t.signal.removeEventListener("abort", stop);
+      reader.close();
+      watcher.kill();
+      await exited;
+    }
+  };
+
+  // Two serial builds on the same board. The second cleanup encounters a temporary Git lock.
+  for (const locked of [false, true]) {
+    const { task, worktree } = prepare(locked ? "deferred" : "direct");
+    const before = cli(root, ["cleanup-status", task.id], undefined, "INVALID_TRANSITION");
+    assert.equal(existsSync(join(worktree, ".tasks", "build-outputs")), false);
+    if (!locked) {
+      cli(root, ["build", task.id], { ...input(), args: ["-v"] }, "INVALID_INPUT");
+      cli(root, ["build", task.id], { ...input(), executable: "node\0" }, "INVALID_INPUT");
+    }
+    const started = performance.now();
+    const { path } = cli(root, ["build", task.id], input());
+    const output = join(path, "bin", "result.bin");
+    assert.equal(measure(output), buildBytes);
+    const built = performance.now();
+    if (locked) git(root, "worktree", "lock", worktree);
+    const accepted = cli(root, ["accept", task.id], { revision: task.revision });
+    const afterAccept = status(task.id);
+    const acceptedBytes = measure(output);
+    assert.equal(accepted.status, "done");
+    assert.equal(afterAccept.pending, locked);
+    if (locked) {
+      assert.equal(afterAccept.reason, "WORKTREE_LOCKED");
+      assert.equal(acceptedBytes, buildBytes);
+      assert.deepEqual(cli(root, ["maintain"]).cleaned, []);
+      git(root, "worktree", "unlock", worktree);
+      await watchCleanup(task.id);
+    }
+    const afterCleanup = status(task.id);
+    assert.deepEqual(afterCleanup, { pending: false, entries: [] });
+    assert.equal(measure(output), 0);
+    assert.equal(existsSync(worktree), false);
+    t.diagnostic(JSON.stringify({
+      condition: locked ? "temporary Git lock" : "free at acceptance",
+      bytes: [0, buildBytes, acceptedBytes, 0],
+      before: before.code,
+      accepted: afterAccept,
+      cleaned: afterCleanup,
+      buildMs: Math.round(built - started),
+    }));
+  }
+
+  // Keep both producers live until both have written their respective output.
+  const parallel = [prepare("parallel-a"), prepare("parallel-b")].map(({ task, worktree }) => {
+    const release = join(root, ".git", task.id + ".release");
+    const child = spawn(process.execPath, commandArgs(root, ["build", task.id], input(release)), {
+      env, stdio: ["pipe", "pipe", "inherit"], windowsHide: true,
+    });
+    child.stdin.end(JSON.stringify(input(release)));
+    let stdout = "";
+    child.stdout.on("data", chunk => {
+      stdout += chunk;
+    });
+    const closed = once(child, "close");
+    const area = join(worktree, ".tasks", "build-outputs");
+    const run = () => join(area, fs.readdirSync(area)[0]!);
+    return { task, worktree, area, run, release, closed, response: () => JSON.parse(stdout) };
+  });
+  try {
+    for (const { area, run } of parallel) {
+      await waitFor(() => existsSync(area) && fs.readdirSync(area).length === 1 &&
+        measure(join(run(), "bin", "result.bin")) === buildBytes);
+    }
+    const [first, second] = parallel;
+    assert.ok(first && second);
+    const qa = join(second.worktree, ".tasks", "qa");
+    mkdirSync(qa);
+    writeFileSync(join(qa, "keep.txt"), "needed QA");
+    const outputFirst = join(first.run(), "bin", "result.bin");
+    const outputSecond = join(second.run(), "bin", "result.bin");
+    for (const { task } of parallel) {
+      assert.equal(cli(root, ["accept", task.id], { revision: task.revision }).status, "done");
+      assert.equal(status(task.id).reason, "DIRTY_WORKTREE");
+    }
+    assert.deepEqual(cli(root, ["maintain"]).cleaned, []);
+    assert.deepEqual([measure(outputFirst), measure(outputSecond)], [buildBytes, buildBytes]);
+    writeFileSync(first.release, "");
+    assert.equal((await first.closed)[0], 0, JSON.stringify(first.response()));
+    await watchCleanup(first.task.id);
+    assert.equal(measure(outputSecond), buildBytes);
+    const userFile = join(second.run(), "bin", "user-notes.txt");
+    const edited = join(second.run(), "bin", "edit.txt");
+    writeFileSync(edited, "changed by user");
+    writeFileSync(userFile, "keep handwritten notes");
+    assert.equal(readFileSync(userFile, "utf8"), "keep handwritten notes");
+    writeFileSync(second.release, "");
+    assert.equal((await second.closed)[0], 0, JSON.stringify(second.response()));
+    assert.deepEqual(cli(root, ["maintain"]).cleaned, []);
+    assert.deepEqual([measure(outputFirst), measure(outputSecond)], [0, 0]);
+    const residual = status(second.task.id);
+    assert.equal(residual.reason, "DIRTY_WORKTREE");
+    assert.equal(readFileSync(edited, "utf8"), "changed by user");
+    assert.equal(readFileSync(userFile, "utf8"), "keep handwritten notes");
+    assert.equal(readFileSync(join(qa, "keep.txt"), "utf8"), "needed QA");
+    assert.match(worklogText(root), /worktree cleanup: worktree removed/);
+    t.diagnostic(JSON.stringify({
+      condition: "two active builds",
+      perBuildBytes: [0, buildBytes, buildBytes, 0],
+      firstPending: status(first.task.id).pending,
+      secondPending: residual.pending,
+      secondReason: residual.reason,
+    }));
+  } finally {
+    for (const { release } of parallel) writeFileSync(release, "");
+    await Promise.allSettled(parallel.map(build => build.closed));
+  }
+});
 
 test("review return transfers link feedback to the same Git worktree", t => {
   const root = fixture(t, true);
@@ -3565,7 +5470,7 @@ test("discussion return does not decide the manager's independent review", t => 
   assert.equal(returned.history.at(-1).actor, "agent");
 });
 
-test("a full daily Worklog allows start, submit and accept", t => {
+test("a large Markdown Worklog stays separate from start, submit and accept", t => {
   const root = fixture(t, true);
   cli(root, ["init"]);
   const now = new Date();
@@ -3575,16 +5480,16 @@ test("a full daily Worklog allows start, submit and accept", t => {
   const folder = join(root, ".tasks", "worklog", year, month);
   mkdirSync(folder, { recursive: true });
   const header = "# Codex Worklog — " + day + "\n";
-  const full = Buffer.concat([Buffer.from(header), Buffer.alloc(maxWorklogPartBytes - Buffer.byteLength(header), 10)]);
+  const full = Buffer.concat([Buffer.from(header), Buffer.alloc(32 * 1024 * 1024 - Buffer.byteLength(header), 10)]);
   const original = join(folder, day + ".md");
   writeFileSync(original, full);
   const { task } = submitFixture(root, path => writeFileSync(join(path, "result.txt"), "result\n"));
   const done = cli(root, ["accept", task.id], { revision: task.revision });
   assert.equal(done.status, "done");
   assert.ok(readFileSync(original).equals(full));
-  const next = globSync("*.part-2.md", { cwd: folder });
-  assert.equal(next.length, 1);
-  assert.match(readFileSync(join(folder, next[0]!), "utf8"), /start: started[\s\S]*submit: started[\s\S]*accept: started/);
+  assert.match(worklogText(root), /start: started[\s\S]*submit: started[\s\S]*accept: started/);
+  assert.equal(cli(root, ["worklog-migrate"]).complete, true);
+  assert.equal(existsSync(original), false);
 });
 
 test("acceptance publishes completion and releases the board before worktree cleanup", t => {
@@ -3717,6 +5622,8 @@ test("an existing working directory supports start, resume, review and acceptanc
   assert.equal(review.artifacts[0].source, "report.txt");
   const done = cli(root, ["accept", task.id], { revision: review.revision });
   assert.equal(done.status, "done");
+  assert.deepEqual(cli(root, ["list", "--compact"]).tasks[0].ownerNoticeHistory,
+    [{ kind: "done", sequence: cli(root, ["show", task.id]).history.findIndex((event: TaskEvent) => event.to === "done") + 1 }]);
   assert.equal(done.git, undefined);
   assert.equal(done.cleanupWarning, undefined);
   assert.equal(readFileSync(join(cwd, "report.txt"), "utf8"), "Verified\n");
@@ -3728,6 +5635,7 @@ test("completed work outside Git can be submitted and accepted without a commit"
   const root = fixture(t, true);
   const head = git(root, "rev-parse", "HEAD");
   cli(root, ["init"]);
+  cli(root, ["settings"], { reviewMode: "human" });
   const task = cli(root, ["create"], { title: "Remove local data", criteria: ["The old local file is absent."] });
   approveFixture(root, ["approve", task.id]);
   const { worktree } = cli(root, ["start", task.id]);
@@ -3753,9 +5661,11 @@ test("completed work outside Git can be submitted and accepted without a commit"
   assert.equal(submitted.git.submission, undefined);
   assert.equal(git(worktree, "rev-parse", "HEAD"), head);
   const review = cli(root, ["review", task.id]);
+  const ownerReady = () => cli(root, ["list", "--compact"]).tasks[0].ownerAcceptanceReady;
   assert.equal(review.noChanges, true);
   assert.equal(review.targetHead, null);
   assert.equal(review.stale, false);
+  assert.equal(ownerReady(), true);
   assert.deepEqual(review.result.checks, input.checks);
 
   const log = join(worktree, "debug.log");
@@ -3763,8 +5673,10 @@ test("completed work outside Git can be submitted and accepted without a commit"
   assert.equal(cli(root, ["review", task.id]).stale, false);
   writeFileSync(source, "modified after submission\n");
   assert.equal(cli(root, ["review", task.id]).stale, true);
+  assert.equal(ownerReady(), undefined);
   cli(root, ["accept", task.id], { revision: review.revision }, "STALE_SUBMISSION");
   writeFileSync(source, "baseline\n");
+  assert.equal(ownerReady(), true);
   cli(root, ["accept", task.id], { revision: review.revision - 1 }, "REVISION_CONFLICT");
   const done = cli(root, ["accept", task.id], { revision: review.revision });
   assert.equal(done.status, "done");
@@ -3797,6 +5709,8 @@ test("interrupted start and submit recover the existing worktree and commit", t 
   const base = git(root, "rev-parse", "HEAD");
   writeFileSync(pending, JSON.stringify({ action: "start", revision: ready.revision, target: "refs/heads/main", base }));
   git(root, "worktree", "add", "-b", "ai-taskboard/" + ready.id, worktree, base);
+  cli(root, ["maintain"]);
+  assert.equal(JSON.parse(readFileSync(pending, "utf8")).action, "start");
   cli(root, ["cancel", ready.id], { reason: "Check that partial Git state is preserved" }, "PENDING_OPERATION");
 
   const started = cli(root, ["start", ready.id]);
@@ -3957,7 +5871,7 @@ test("an interrupted worktree recovery refuses a registered but incomplete check
 
   // Model an interruption after the index was written but before the file was fully populated.
   git(worktree, "read-tree", "HEAD");
-  git(worktree, "restore", "--source=HEAD", "--", ".gitignore");
+  git(worktree, "restore", "--source=HEAD", "--", ".gitignore", "AGENTS.md");
   writeFileSync(source, "partial");
   assert.equal(git(worktree, "status", "--porcelain", "--untracked-files=no"), "M source.txt");
   refuse();
@@ -4135,6 +6049,144 @@ test("resubmission verifies the actual Conventional Commit after an external reb
 });
 
 const crashpadOutput = "[1116/134653.421:ERROR:third_party\\crashpad\\crashpad\\util\\win\\registration_protocol_win.cc:108] CreateFile: Access is denied. (0x5)\r\n";
+
+test("noChanges review and acceptance discount only verified Worklog deletions", t => {
+  const root = fixture(t, true);
+  const diary = ".dev-diary/2025/02/2025-02-22.md";
+  const path = join(root, diary);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, [
+    "# Codex Worklog — 2025-02-22",
+    "",
+    "## 2025-02-22 10:18 +03:00 — Fixture",
+    "",
+    "Historical text.",
+    "",
+    "<!-- codex-worklog-entry:" + "a".repeat(24) + " -->",
+    "",
+  ].join("\n"));
+  git(root, "add", "-f", "--", diary);
+  git(root, "commit", "-m", "test: add legacy journal to the base");
+  cli(root, ["init"]);
+  cli(root, ["settings"], { reviewMode: "human" });
+  const draft = cli(root, ["create"], { title: "Verify an external result" });
+  approveFixture(root, ["approve", draft.id]);
+  const { worktree } = cli(root, ["start", draft.id]);
+  const index = git(worktree, "write-tree");
+  const head = git(worktree, "rev-parse", "HEAD");
+  const preview = cli(worktree, ["preview", draft.id, "--compact"]);
+  const submitted = cli(worktree, ["submit", draft.id], {
+    token: preview.token, noChanges: true, summary: "Verified", checks: ["Check the external result"],
+  });
+  const review = () => cli(root, ["review", draft.id, "--compact"]);
+  assert.equal(review().stale, false);
+  const migration = cli(root, ["worklog-migrate"]);
+  assert.deepEqual(migration.issues, []);
+  assert.equal(existsSync(join(worktree, diary)), false);
+  assert.equal(git(worktree, "write-tree"), index);
+  assert.equal(review().stale, false);
+  assert.notEqual(cli(root, ["review-queue"])[0].status, "stale");
+
+  const source = join(worktree, "source.txt");
+  writeFileSync(source, "unrelated local edit\n");
+  assert.equal(review().stale, true);
+  assert.equal(cli(root, ["review-queue"])[0].status, "stale");
+  cli(root, ["accept", draft.id], { revision: submitted.revision }, "STALE_SUBMISSION");
+  assert.equal(readFileSync(source, "utf8"), "unrelated local edit\n");
+  git(worktree, "restore", "--", "source.txt");
+  assert.equal(review().stale, false);
+  const done = cli(root, ["accept", draft.id], { revision: submitted.revision });
+  assert.equal(done.status, "done");
+  assert.equal(git(root, "rev-parse", "HEAD"), head);
+  assert.equal(existsSync(worktree), false);
+});
+
+test("review and cleanup discount only the verified Worklog deletion in a submitted worktree", t => {
+  const root = fixture(t, true);
+  git(root, "config", "core.autocrlf", "true");
+  const diary = ".dev-diary/2025/02/2025-02-22.md";
+  const diaryPart = ".dev-diary/2025/02/2025-02-22.part-2.md";
+  const history = (id: string) => [
+    "# Codex Worklog — 2025-02-22",
+    "",
+    "## 2025-02-22 10:18 +03:00 — Fixture",
+    "",
+    "Historical text.",
+    "",
+    "<!-- codex-worklog-entry:" + id + " -->",
+    "",
+  ].join("\n");
+  cli(root, ["init"]);
+  const draft = cli(root, ["create"], { title: "Deliver result with a historical journal" });
+  approveFixture(root, ["approve", draft.id]);
+  const { worktree } = cli(root, ["start", draft.id]);
+  const file = join(worktree, diary);
+  const part = join(worktree, diaryPart);
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, history("a".repeat(24)).replaceAll("\n", "\r\n"));
+  writeFileSync(part, history("b".repeat(24)));
+  writeFileSync(join(worktree, "result.txt"), "delivered\n");
+  git(worktree, "add", "-f", "--", diary, diaryPart, "result.txt");
+  git(worktree, "commit", "-m", "feat: include historical fixture", "-m", "Task: " + draft.id);
+  const preview = cli(worktree, ["preview", draft.id, "--compact"]);
+  const task = cli(worktree, ["submit", draft.id], {
+    token: preview.token, message: preview.commitMessage, summary: "Delivered", checks: ["Read the result"],
+  });
+  const blob = git(worktree, "rev-parse", ":" + diary);
+  const index = git(worktree, "write-tree");
+  const submitted = git(worktree, "rev-parse", "HEAD");
+  const review = () => cli(root, ["review", task.id, "--compact"]);
+  rmSync(file);
+  assert.equal(review().stale, true);
+  git(worktree, "checkout-index", "--", diary);
+  const result = cli(root, ["worklog-migrate"]);
+  assert.deepEqual(result.issues, []);
+  assert.equal(result.complete, true);
+  assert.equal(existsSync(file), false);
+  assert.equal(existsSync(part), false);
+  assert.equal(git(worktree, "rev-parse", ":" + diary), blob);
+  assert.equal(git(worktree, "write-tree"), index);
+  assert.equal(git(worktree, "rev-parse", "HEAD"), submitted);
+  assert.match(worklogText(root), /Historical text/);
+  assert.equal(review().stale, false);
+  assert.equal(cli(root, ["review-queue"])[0].status, "clean");
+
+  git(worktree, "add", "-u", "--", diary);
+  assert.equal(review().stale, true);
+  git(worktree, "reset", "HEAD", "--", diary);
+  assert.equal(git(worktree, "write-tree"), index);
+  assert.equal(review().stale, false);
+
+  const other = join(worktree, "result.txt");
+  writeFileSync(other, "local edit before acceptance\n");
+  assert.equal(review().stale, true);
+  cli(root, ["accept", task.id], { revision: task.revision }, "STALE_SUBMISSION");
+  assert.equal(readFileSync(other, "utf8"), "local edit before acceptance\n");
+  git(worktree, "restore", "--", "result.txt");
+
+  // Keep the accepted worktree available so a separate cleanup attempt sees the edit.
+  const retained = join(worktree, "retain.local");
+  writeFileSync(retained, "retain for a second cleanup\n");
+  const done = cli(root, ["accept", task.id], { revision: task.revision });
+  assert.equal(done.status, "done");
+  assert.equal(existsSync(file), false);
+  assert.equal(git(worktree, "write-tree"), index);
+  assert.match(readFileSync(join(root, "result.txt"), "utf8"), /^delivered\r?\n$/);
+  rmSync(retained);
+
+  writeFileSync(other, "local edit after acceptance\n");
+  const cleanupStatus = cli(root, ["cleanup-status", task.id]);
+  assert.equal(cleanupStatus.reason, "DIRTY_WORKTREE");
+  assert.deepEqual(cleanupStatus.entries, [" M result.txt"]);
+  const rejected = cli(root, ["cleanup", task.id], undefined, "DIRTY_WORKTREE");
+  assert.equal(rejected.details.count, 1);
+  assert.equal(readFileSync(other, "utf8"), "local edit after acceptance\n");
+  assert.equal(existsSync(file), false);
+  git(worktree, "restore", "--", "result.txt");
+  assert.deepEqual(cli(root, ["cleanup-status", task.id]).entries, []);
+  assert.equal(cli(root, ["cleanup", task.id]).removed, true);
+  assert.equal(existsSync(worktree), false);
+});
 
 test("review and acceptance preserve a local file that became untracked after submission", t => {
   const root = fixture(t, true);
@@ -4336,7 +6388,7 @@ test("review pages can omit unchanged context without losing edits", t => {
   assert.equal(JSON.parse(changed.stdout).error?.code, "REVISION_CONFLICT", changed.stdout + changed.stderr);
 });
 
-test("accepted task cleanup removes legacy attachments, saves QA and refuses to delete a changed branch", t => {
+test("accepted task cleanup removes legacy attachments, keeps unknown QA and refuses to delete a changed branch", t => {
   const root = fixture(t, true);
   const { task, worktree } = submitFixture(root, path => writeFileSync(join(path, "result.txt"), "delivered\n"));
   const exclude = join(root, ".git", "info", "exclude");
@@ -4353,8 +6405,9 @@ test("accepted task cleanup removes legacy attachments, saves QA and refuses to 
   assert.equal(done.cleanupWarning, undefined);
   assert.equal(readFileSync(ignored, "utf8"), "keep this file");
   assert.ok(!existsSync(join(worktree, ".codex-attachments")));
-  const retainedQa = cli(root, ["show", task.id]).artifacts.find((item: { source: string }) => item.source === ".tasks/qa/report.txt");
-  assert.equal(readFileSync(retainedQa.file, "utf8"), "keep this report");
+  const unregistered = join(worktree, ".tasks", "qa", "report.txt");
+  assert.equal(readFileSync(unregistered, "utf8"), "keep this report");
+  assert.deepEqual(cli(root, ["show", task.id]).artifacts, []);
   assert.equal(git(root, "rev-parse", task.git.branch), task.git.submission.sha);
 
   git(worktree, "commit", "--allow-empty", "-m", "chore: save further work");
@@ -4363,10 +6416,11 @@ test("accepted task cleanup removes legacy attachments, saves QA and refuses to 
   assert.equal(git(worktree, "rev-parse", "HEAD"), extra);
   git(worktree, "reset", "--hard", task.git.submission.sha);
   rmSync(ignored);
+  rmSync(unregistered);
   assert.equal(cli(root, ["cleanup", task.id]).branchRemoved, true);
   assert.equal(git(root, "branch", "--list", "ai-taskboard/" + task.id), "");
   assert.equal(existsSync(worktree), false);
-  assert.ok(existsSync(join(root, ".tasks", "artifacts")));
+  assert.equal(existsSync(join(root, ".tasks", "artifacts", task.id)), false);
   assert.equal(cli(root, ["cleanup", task.id]).removed, false);
 });
 
@@ -4386,10 +6440,19 @@ test("required stage artifacts are pinned to the submitted snapshot and availabl
   const { task: active, worktree } = cli(root, ["start", task.id]);
   const args = { revision: active.revision, key: stage.key, phase: "work", actor: "agent" };
   cli(root, ["expert-stage", task.id], { ...args, state: "running" });
-  const record = { ...args, state: "done", result: "Checked", outputs: { Screen: "screen.local", Scenario: "scenario.local" } };
+  const startedStage = cli(root, ["show", task.id]).history.at(-1).expertStageStart;
+  assert.deepEqual(startedStage.outputSchema, { names: stage.outputs, artifacts: stage.outputs });
+  const scenarioSource = "docs/proof.md";
+  const record = {
+    ...args,
+    state: "done",
+    result: "Checked",
+    outputs: { Screen: "screen.local", Scenario: "docs\\proof.md" },
+  };
   cli(root, ["expert-stage", task.id], { ...record, outputs: { ...record.outputs, Screen: "../screen.png" } }, "INVALID_ARTIFACT_PATH");
-  cli(root, ["expert-stage", task.id], { ...record, outputs: { ...record.outputs, Screen: "scenario.local" } }, "ARTIFACT_OUTPUT_CONFLICT");
+  cli(root, ["expert-stage", task.id], { ...record, outputs: { ...record.outputs, Screen: scenarioSource } }, "ARTIFACT_OUTPUT_CONFLICT");
   cli(root, ["expert-stage", task.id], record);
+  assert.equal(cli(root, ["show", task.id]).history.at(-1).expertStageRun.outputs.Scenario, scenarioSource);
   writeFileSync(join(worktree, "source.txt"), "Visible change\n");
   const preview = () => cli(root, ["preview", task.id]);
   cli(root, ["preview", task.id], undefined, "ARTIFACT_NOT_FOUND");
@@ -4397,9 +6460,10 @@ test("required stage artifacts are pinned to the submitted snapshot and availabl
   cli(root, ["preview", task.id], undefined, "ARTIFACT_NOT_PNG");
   const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64");
   writeFileSync(join(worktree, "screen.local"), png);
-  writeFileSync(join(worktree, "scenario.local"), "Action produced the expected state");
+  mkdirSync(join(worktree, "docs"));
+  writeFileSync(join(worktree, scenarioSource), "Action produced the expected state");
   const stale = preview();
-  writeFileSync(join(worktree, "scenario.local"), "Action still passes after rechecking");
+  writeFileSync(join(worktree, scenarioSource), "Action still passes after rechecking");
   const submission = { token: stale.token, message: "feat: change visible result", summary: "Verified UI", checks: ["Action passed"] };
   cli(root, ["submit", task.id], submission, "STALE_SNAPSHOT");
   const fresh = preview();
@@ -4425,6 +6489,244 @@ test("required stage artifacts are pinned to the submitted snapshot and availabl
   const metrics = cli(root, ["metrics", task.id]);
   assert.ok(metrics.readyToAcceptanceMs >= 0 && metrics.readyToAcceptanceMs <= metrics.cycleMs);
   assert.equal(metrics.acceptedOnFirstSubmission, true);
+});
+
+test("registered QA waits for a successful submission and the active writer, then remains readable in review", t => {
+  const root = fixture(t, true);
+  cli(root, ["init"]);
+  cli(root, ["settings"], { autoMode: false });
+  const task = cli(root, ["create"], { title: "Check transient QA" });
+  approveFixture(root, ["approve", task.id]);
+  const { worktree } = cli(root, ["start", task.id]);
+  const source = ".tasks/qa/report.txt";
+  mkdirSync(join(worktree, ".tasks", "qa"), { recursive: true });
+  const unknown = join(worktree, ".tasks", "qa", "personal.txt");
+  writeFileSync(unknown, "Personal notes");
+  writeFileSync(join(worktree, source), "QA evidence");
+  writeFileSync(join(worktree, "source.txt"), "Changed\n");
+  const { token } = cli(root, ["preview", task.id]);
+  const submission = { token, message: "feat: verify result", summary: "Verified", checks: ["Inspect results"], artifacts: [source] };
+  cli(root, ["submit", task.id], { ...submission, token: "stale" }, "STALE_SNAPSHOT");
+  assert.equal(readFileSync(join(worktree, source), "utf8"), "QA evidence");
+  const release = registerRuntime(root, { kind: "slot", role: "executor", task: task.id });
+  assert.ok(release);
+  let submitted;
+  try {
+    submitted = cli(root, ["submit", task.id], submission);
+    cli(root, ["maintain"]);
+    assert.equal(readFileSync(join(worktree, source), "utf8"), "QA evidence");
+  } finally {
+    release();
+  }
+  cli(root, ["maintain"]);
+  cli(root, ["maintain"]);
+  assert.equal(existsSync(join(worktree, source)), false);
+  assert.equal(readFileSync(unknown, "utf8"), "Personal notes");
+  const [saved] = cli(root, ["review", task.id, "--compact"]).artifacts;
+  const opened = cli(root, ["review-artifact", task.id], { source, sha256: saved.sha256, revision: submitted.revision });
+  assert.equal(opened.text, "QA evidence");
+  cli(root, ["accept", task.id], { revision: submitted.revision });
+  assert.equal(existsSync(saved.file), false);
+  assert.equal(readFileSync(unknown, "utf8"), "Personal notes");
+});
+
+test("closed artifacts respect live operations, cancelled-to-draft, unknown files and archive state", t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  cli(root, ["settings"], { autoMode: false, archiveAfterDays: null });
+  const report = "report.txt";
+  const attachment = join(root, "attachment.txt");
+  writeFileSync(join(root, report), "Review evidence");
+  writeFileSync(attachment, "Persistent attachment");
+  const submit = (title: string) => {
+    const task = cli(root, ["create"], { title, workingDirectory: root, attachmentSources: [{ path: attachment }] });
+    approveFixture(root, ["approve", task.id]);
+    cli(root, ["start", task.id]);
+    const { token } = cli(root, ["preview", task.id]);
+    const card = cli(root, ["submit", task.id], { token, noChanges: true, summary: title, checks: ["Read report"], artifacts: [report] });
+    return { id: card.id, file: cli(root, ["show", card.id]).artifacts[0].file as string };
+  };
+  const archived = submit("Archive evidence");
+  const reopened = submit("Preserve evidence after reopening");
+  const closed = submit("Clean immediately");
+  const unknown = join(dirname(archived.file), "personal.txt");
+  writeFileSync(unknown, "Personal storage");
+  const releaseArchive = registerRuntime(root, { kind: "slot", role: "reviewer", task: "review:" + archived.id });
+  const releaseReopen = registerRuntime(root, { kind: "slot", role: "executor", task: reopened.id });
+  assert.ok(releaseArchive && releaseReopen);
+  try {
+    for (const task of [archived, reopened, closed]) cli(root, ["cancel", task.id], { reason: "Close fixture" });
+    assert.equal(existsSync(closed.file), false);
+    const current = cli(root, ["show", reopened.id]);
+    releaseReopen();
+    assert.equal(cli(root, ["return-to-draft", reopened.id], { revision: current.revision }).status, "draft");
+    assert.ok(cli(root, ["archive", "cancelled"]).archived.includes(archived.id));
+    cli(root, ["maintain"]);
+    assert.equal(existsSync(archived.file), true);
+    assert.equal(existsSync(reopened.file), true);
+    const card = cli(root, ["show", archived.id]);
+    assert.ok(card.history.some((event: { action: string }) => event.action === "submit"));
+    assert.equal(cli(root, ["attachment", "read", archived.id], { file: card.attachments[0].file }).name, "attachment.txt");
+  } finally {
+    releaseArchive();
+    releaseReopen();
+  }
+  cli(root, ["maintain"]);
+  cli(root, ["maintain"]);
+  assert.equal(existsSync(archived.file), false);
+  assert.equal(readFileSync(unknown, "utf8"), "Personal storage");
+  assert.equal(readFileSync(reopened.file, "utf8"), "Review evidence");
+  assert.equal(readFileSync(join(root, report), "utf8"), "Review evidence");
+  assert.match(worklogText(root), /archive card/);
+});
+
+test("Windows artifact cleanup retries a blocked unlink and preserves a bucket junction", {
+  skip: process.platform !== "win32",
+  timeout: 60_000,
+}, async t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  cli(root, ["settings"], { autoMode: false, archiveAfterDays: null });
+  const source = "report.txt";
+  writeFileSync(join(root, source), "Review evidence");
+  const submit = (title: string) => {
+    const card = cli(root, ["create"], { title, workingDirectory: root });
+    approveFixture(root, ["approve", card.id]);
+    cli(root, ["start", card.id]);
+    const { token } = cli(root, ["preview", card.id]);
+    cli(root, ["submit", card.id], { token, noChanges: true, summary: title, checks: ["Read report"], artifacts: [source] });
+    return { id: card.id, file: cli(root, ["show", card.id]).artifacts[0].file as string };
+  };
+  const locked = submit("Locked copy");
+  const linked = submit("Linked bucket");
+  const outside = join(root, "external");
+  renameSync(dirname(linked.file), outside);
+  symlinkSync(outside, dirname(linked.file), "junction");
+  const script = [
+    "$file = [IO.File]::Open($env:TASKBOARD_TEST_LOCKED_FILE, 'Open', 'Read', 'Read')",
+    "try { [Console]::WriteLine('locked'); [Console]::ReadLine() } finally { $file.Dispose() }",
+  ].join("\n");
+  const holder = spawn("powershell.exe", ["-NoProfile", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], {
+    env: { ...env, TASKBOARD_TEST_LOCKED_FILE: locked.file },
+    windowsHide: true,
+    stdio: ["pipe", "pipe", "inherit"],
+  });
+  const released = once(holder, "close");
+  try {
+    const lock = await Promise.race([once(holder.stdout, "data"), released]);
+    assert.equal(String(lock[0]).trim(), "locked");
+    assert.equal(cli(root, ["cancel", locked.id], { reason: "Close while locked" }).status, "cancelled");
+    cli(root, ["maintain"]);
+    assert.equal(readFileSync(locked.file, "utf8"), "Review evidence");
+    const release = registerRuntime(root, { kind: "slot", role: "executor", task: linked.id });
+    assert.ok(release);
+    try {
+      cli(root, ["cancel", linked.id], { reason: "Archive before deleting" });
+    } finally {
+      release();
+    }
+    assert.ok(cli(root, ["archive", "cancelled"]).archived.includes(linked.id));
+    assert.equal(readFileSync(join(outside, source), "utf8"), "Review evidence");
+    assert.equal(realpathSync(dirname(linked.file)), realpathSync(outside));
+  } finally {
+    holder.stdin.end();
+    await released;
+  }
+  cli(root, ["maintain"]);
+  cli(root, ["maintain"]);
+  assert.equal(existsSync(locked.file), false);
+  assert.equal(readFileSync(join(outside, source), "utf8"), "Review evidence");
+});
+
+test("artifact cleanup preserves an old manifest record shared by a new submission", t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  cli(root, ["settings"], { autoMode: false, archiveAfterDays: null });
+  const task = cli(root, ["create"], { title: "Results saved before upgrade", workingDirectory: root });
+  approveFixture(root, ["approve", task.id]);
+  cli(root, ["start", task.id]);
+  const source = "report.txt";
+  const alias = "other/report.txt";
+  const fresh = "new-report.txt";
+  const contents = "Legacy result";
+  writeFileSync(join(root, source), contents);
+  mkdirSync(join(root, "other"));
+  writeFileSync(join(root, alias), contents);
+  writeFileSync(join(root, fresh), "Temporary evidence");
+  const sha256 = createHash("sha256").update(contents).digest("hex");
+  const folder = join(root, ".tasks", "artifacts", task.id);
+  const legacyFile = join(folder, sha256, source);
+  mkdirSync(dirname(legacyFile), { recursive: true });
+  writeFileSync(legacyFile, contents);
+  writeFileSync(join(folder, "manifest.json"), JSON.stringify([{ source, sha256 }]));
+
+  const { token } = cli(root, ["preview", task.id]);
+  cli(root, ["submit", task.id], {
+    token, noChanges: true, summary: "Check both formats", checks: ["Read results"], artifacts: [source, alias, fresh],
+  });
+  const evidence = cli(root, ["show", task.id]).artifacts;
+  const freshFile = evidence.find((entry: { source: string }) => entry.source === fresh).file;
+  cli(root, ["cancel", task.id], { reason: "Close fixture" });
+  cli(root, ["archive", "cancelled"]);
+  cli(root, ["maintain"]);
+  cli(root, ["maintain"]);
+
+  assert.equal(readFileSync(legacyFile, "utf8"), contents);
+  assert.equal(existsSync(freshFile), false);
+  const archived = cli(root, ["show", task.id]);
+  assert.ok(archived.artifacts.some((entry: { source: string; sha256: string }) =>
+    entry.source === source && entry.sha256 === sha256));
+  assert.ok(archived.artifacts.every((entry: { file: string }) => entry.file === legacyFile));
+});
+
+test("acceptance repair verifies missing QA copies and replaces the outputs of affected checks", t => {
+  const root = fixture(t, true);
+  const stable = ".tasks/qa/stable.txt";
+  const affected = ".tasks/qa/affected.txt";
+  const { task, worktree } = submitFixture(root, path => {
+    mkdirSync(join(path, ".tasks", "qa"), { recursive: true });
+    writeFileSync(join(path, stable), "Stable check");
+    writeFileSync(join(path, affected), "Before repair");
+    writeFileSync(join(path, "source.txt"), "Task change\n");
+  }, undefined, [stable, affected]);
+  const stored = cli(root, ["show", task.id]).artifacts;
+  const saved = stored.find((file: { source: string }) => file.source === stable);
+  assert.equal(existsSync(join(worktree, stable)), false);
+  assert.equal(existsSync(join(worktree, affected)), false);
+  cli(root, ["settings"], { autoMode: false, reviewMode: "human" });
+  writeFileSync(join(root, "source.txt"), "Target change\n");
+  git(root, "commit", "-am", "fix: update target");
+  const targetHead = git(root, "rev-parse", "HEAD");
+  const queued = cli(root, ["accept", task.id], {
+    actor: "user", revision: task.revision, targetHead, message: "fix: accept checked repair",
+  });
+  cli(root, ["start", task.id], { revision: queued.revision, resolveConflicts: true });
+  assert.throws(() => git(worktree, "merge", "--no-edit", targetHead));
+  writeFileSync(join(worktree, "source.txt"), "Combined\n");
+  git(worktree, "add", "source.txt");
+  git(worktree, "commit", "-m", "fix: combine versions\n\nTask: " + task.id);
+  const reuse = { reuseArtifacts: [stable] };
+  cli(root, ["preview", task.id], { reuseArtifacts: ["../stable.txt"] }, "INVALID_ARTIFACT_PATH");
+  writeFileSync(saved.file, "Altered copy");
+  cli(root, ["preview", task.id], reuse, "ARTIFACT_CHANGED");
+  writeFileSync(saved.file, "Stable check");
+  const preview = cli(root, ["preview", task.id], reuse);
+  const submit = { ...reuse, token: preview.token, message: preview.commitMessage, summary: "Combined", checks: ["Reran affected check"] };
+  cli(root, ["submit", task.id], submit, "ARTIFACT_NOT_FOUND");
+  writeFileSync(join(worktree, affected), "After repair");
+  cli(root, ["preview", task.id], { reuseArtifacts: [stable, affected] }, "INVALID_INPUT");
+  const checked = cli(root, ["submit", task.id], submit);
+  const refreshed = checked.result.qaArtifacts.find((file: { source: string }) => file.source === affected);
+  const reused = checked.result.qaArtifacts.find((file: { source: string }) => file.source === stable);
+  assert.equal(reused.sha256, saved.sha256);
+  assert.equal(reused.reused, true);
+  const opened = cli(root, ["review-artifact", task.id], { ...refreshed, revision: checked.revision });
+  assert.equal(opened.text, "After repair");
+  const outdated = stored.find((file: { source: string }) => file.source === affected);
+  cli(root, ["review-artifact", task.id], { ...outdated, revision: checked.revision }, "ARTIFACT_NOT_FOUND");
+  const current = cli(root, ["review", task.id, "--compact"]).artifacts;
+  assert.equal(current.find((file: { source: string }) => file.source === affected).sha256, refreshed.sha256);
+  assert.equal(existsSync(join(worktree, affected)), false);
 });
 
 test("confirmed findings can be reused from another card after archiving the source", t => {
@@ -4539,7 +6841,7 @@ test("artifact retention is bounded until cleanup and changed or unknown origina
   const accepted = cli(root, ["accept", draft.id], { revision: submitted.revision });
   assert.equal(accepted.status, "done");
   assert.equal(accepted.cleanupWarning, undefined);
-  assert.equal(existsSync(savedReport.file), true);
+  assert.equal(existsSync(savedReport.file), false);
   assert.equal(existsSync(report), false);
   assert.equal(readFileSync(packageFile, "utf8"), "new build");
   assert.equal(readFileSync(unknown, "utf8"), "keep this");
@@ -4556,9 +6858,10 @@ test("artifact retention is bounded until cleanup and changed or unknown origina
   assert.equal(cli(root, ["cleanup-status", draft.id]).pending, false);
   const final = cli(root, ["show", draft.id]);
   assert.equal(final.status, "done");
-  assert.ok(final.artifacts.length >= 3);
+  assert.deepEqual(final.artifacts.map((artifact: { source: string }) => artifact.source), ["build.local/package.bin", "unknown.local"]);
+  assert.ok(final.artifacts.every((artifact: { file: string }) => artifact.file.includes("saved-artifacts")));
   assert.deepEqual(final.result.checks, []);
-  assert.equal(existsSync(savedReport.file), true);
+  assert.equal(existsSync(savedReport.file), false);
   cli(root, ["settings"], { archiveAfterDays: 0 });
   cli(root, ["archive", "sweep"]);
   assert.equal(cli(root, ["list"], undefined).archived.some((task: { id: string }) => task.id === draft.id), true);
@@ -4595,11 +6898,16 @@ test("accept discards Crashpad and temporary worktree attachments and preserves 
   const done = cli(root, ["accept", task.id], { revision: attached.revision });
   assert.equal(done.status, "done");
   assert.equal(done.cleanupWarning, undefined);
-  assert.equal(existsSync(worktree), false, existsSync(join(root, ".tasks", "maintenance.json")) ? readFileSync(join(root, ".tasks", "maintenance.json"), "utf8") : "");
+  assert.equal(readFileSync(join(worktree, qa, "check.log"), "utf8"), "Temporary check output\n");
+  assert.equal(readFileSync(join(worktree, qa, "linked-diary", "2026-11-12.md"), "utf8"), "Project diary\n");
+  cli(root, ["cleanup", task.id], undefined, "DIRTY_WORKTREE");
+  rmSync(join(worktree, qa, "check.log"));
+  rmdirSync(join(worktree, qa, "linked-diary"));
+  cli(root, ["cleanup", task.id]);
+  assert.equal(existsSync(worktree), false);
   assert.equal(git(root, "branch", "--list", "ai-taskboard/" + task.id), "");
-  assert.ok(existsSync(join(root, ".tasks", "artifacts")));
   assert.equal(readFileSync(projectDiary, "utf8"), "Project diary\n");
-  assert.match(readFileSync(join(root, ".tasks", "worklog", "2026", "11", "2026-11-12.md"), "utf8"), /Task diary/);
+  assert.match(worklogText(root), /Task diary/);
   const file = done.attachments[0].file;
   assert.equal(cli(root, ["attachment", "read", task.id], { file }).base64, bytes.toString("base64"));
 });
@@ -5315,6 +7623,9 @@ test("reviewer-human requires fresh reviewer approval and desktop acceptance", a
     { code: "HUMAN_ACCEPTANCE_REQUIRED" });
   approve();
   assert.equal(review().awaitingHumanAcceptance, true);
+  const compact = cli(root, ["list", "--compact"]).tasks.find((card: Task) => card.id === task.id);
+  assert.equal(compact.reviewApproved, true);
+  assert.equal(compact.ownerNoticeHistory, undefined);
   assert.equal(cli(root, ["show", task.id]).status, "review");
   assert.deepEqual(cli(root, ["show", dependent.id]).unfinishedDependencies, [task.id]);
   cli(root, ["accept", task.id], { ...input(), userAcceptance: true }, "HUMAN_ACCEPTANCE_REQUIRED", true);
@@ -5347,7 +7658,20 @@ for (const recover of [false, true]) test("reviewer-human repeats approval after
   });
   const acceptance = { actor: "user", reviewModeVersion, revision: task.revision,
     targetHead: initial, message: "feat: integrate checked result" };
+  const compactReview = () => cli(root, ["list", "--compact"]).tasks.find((card: Task) => card.id === task.id);
+  assert.equal(compactReview().ownerAcceptanceReady, undefined);
   approve(task.revision, initial);
+  assert.equal(compactReview().ownerAcceptanceReady, true);
+  writeFileSync(join(worktree, "source.txt"), "local change after approval\n");
+  assert.equal(cli(root, ["review", task.id, "--compact"]).stale, true);
+  assert.equal(compactReview().reviewApproved, false);
+  assert.equal(compactReview().ownerAcceptanceReady, undefined);
+  writeFileSync(join(worktree, "source.txt"), "task version\n");
+  assert.equal(compactReview().ownerAcceptanceReady, true);
+  cli(root, ["request-changes", task.id], {
+    ...acceptance, actor: "reviewer", staleSubmission: true, submitted: task.git!.submission!.sha,
+    reason: "Return only if still stale",
+  }, "REVIEW_REQUIRED");
   onBoard(locateBoard(root), store => {
     const saved = store.card(task.id);
     store.save({ ...saved, expertTeam: { work: saved.expertTeam?.work } });
@@ -5616,10 +7940,17 @@ test("recurring child work deduplicates local and external occurrences and recov
   writeFileSync(localResult, JSON.stringify({ check: "local:check:file:event1", error: "Local check found a failure" }));
   const finding = JSON.parse(readFileSync(localResult, "utf8"));
   const scope = { title: "Repair finding", description: "Fix the observed problem", criteria: ["Check succeeds"], basis: finding.error, key: finding.check };
-  cli(root, ["spawn-child", p.id], scope, "EXPERT_PLAN_REQUIRED");
-  const brief = plannedDraft(scope);
+  for (const tags of [undefined, [], [" "]]) {
+    cli(root, ["spawn-child", p.id], { ...scope, tags }, "TASK_TAGS_REQUIRED");
+  }
+  assert.equal(cli(root, ["list"]).tasks.length, 1);
+  const tagged = { ...scope, tags: ["Diagnostics", "diagnostics"] };
+  cli(root, ["spawn-child", p.id], tagged, "EXPERT_PLAN_REQUIRED");
+  const brief = plannedFields(tagged);
   cli(root, ["spawn-child", p.id], { ...brief, criteria: [] }, "INVALID_INPUT");
   const first = cli(root, ["spawn-child", p.id], brief);
+  assert.deepEqual(first.tags, ["Diagnostics"]);
+  assert.deepEqual(cli(root, ["list"]).tags.map((tag: { name: string }) => tag.name), ["Diagnostics"]);
   assert.equal(first.status, "ready"); assert.equal(first.launchRequested, true);
   assert.equal(first.origin.parent, p.id); assert.deepEqual(first.dependencies, undefined);
   const repeat = cli(root, ["spawn-child", p.id], brief); assert.equal(repeat.id, first.id);
@@ -5646,9 +7977,9 @@ test("recurring child work deduplicates local and external occurrences and recov
   cli(root, ["spawn-child", p.id], { ...brief, key: "bad", dependencies: [p.id] }, "INVALID_INPUT");
   const intermediate = cli(root, ["create"], { title: "Wait for parent", criteria: ["Ready"], dependencies: [p.id] });
   cli(root, ["spawn-child", p.id], { ...brief, key: "transitive", dependencies: [intermediate.id] }, "INVALID_INPUT");
-  const match = cli(root, ["spawn-child", p.id], { ...brief, key: "semantic", existingId: first.id });
+  const match = cli(root, ["spawn-child", p.id], { ...brief, tags: undefined, key: "semantic", existingId: first.id });
   assert.equal(match.id, first.id);
-  assert.equal(cli(root, ["spawn-child", p.id], { ...brief, key: "semantic" }).id, first.id);
+  assert.equal(cli(root, ["spawn-child", p.id], { ...brief, tags: undefined, key: "semantic" }).id, first.id);
   const compactChild = cli(root, ["list", "--compact"]).tasks.find((task: any) => task.id === first.id);
   assert.equal(compactChild.origin.key, brief.key); assert.equal(compactChild.launchRequested, true);
   const firstPath = join(root, ".tasks", "tasks", first.id + ".json");
@@ -5682,7 +8013,7 @@ test("recurring children use independent Git worktrees and ordinary review modes
   const directories = new Set<string>();
   for (const mode of ["human", "reviewer"]) {
     cli(root, ["settings"], { reviewMode: mode, autoMode: false });
-    const child = cli(root, ["spawn-child", created.id], plannedDraft({ key: mode, basis: "Local finding " + mode, title: "Repair " + mode, description: "Fix local finding", criteria: ["Finding resolved"] }));
+    const child = cli(root, ["spawn-child", created.id], plannedDraft({ tags: ["Diagnostics"], key: mode, basis: "Local finding " + mode, title: "Repair " + mode, description: "Fix local finding", criteria: ["Finding resolved"] }));
     const started = cli(root, ["start", child.id], { revision: child.revision });
     assert.ok(started.worktree); assert.notEqual(started.worktree, root); directories.add(started.worktree);
     const current = cli(root, ["show", child.id]);
@@ -5710,8 +8041,8 @@ test("canonical journal survives cancellation, worktree cleanup, archival and ph
   log.start("interrupted", "before-cancel");
   log.fact("edit", "fileChange: completed; final report not submitted");
   log.finish();
-  const read = () => globSync(".tasks/worklog/*/*/*.md", { cwd: root }).map(file => readFileSync(join(root, file), "utf8")).join("");
-  assert.deepEqual(cli(root, ["worklog-migrate"]), []);
+  const read = () => worklogText(root);
+  assert.deepEqual(cli(root, ["worklog-migrate"]), { complete: true, issues: [], sources: [], months: [] });
   const before = read();
   assert.match(before, /fileChange: completed/);
   assert.equal(existsSync(join(worktree, ".dev-diary")), false);

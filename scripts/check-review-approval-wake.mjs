@@ -15,7 +15,7 @@ const baselinePhase = ["baseline"];
 const retryPhases = [["ack-retry"], ["later-approval"]];
 const phases = process.argv.includes("--retry-only") ? retryPhases :
   process.argv.includes("--baseline-only") ? [baselinePhase] : [baselinePhase, ...retryPhases];
-const { scratch } = electronCheck(import.meta.url, "review-approval-wake", 240_000, phases);
+const { scratch } = await electronCheck(import.meta.url, "review-approval-wake", 240_000, phases);
 const phase = process.argv.at(-1);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow } = require("electron");

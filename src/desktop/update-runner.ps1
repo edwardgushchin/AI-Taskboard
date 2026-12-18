@@ -25,8 +25,13 @@ try {
         throw 'Installer changed after verification.'
     }
     $processName = [IO.Path]::GetFileNameWithoutExtension($update.executable)
-    if (Get-Process -Name $processName -ErrorAction SilentlyContinue) {
-        throw 'Another application instance is still running; installation cancelled.'
+    # Electron's relauncher can still have the application's name after the main process exits.
+    $shutdownGrace = [Diagnostics.Stopwatch]::StartNew()
+    while (Get-Process -Name $processName -ErrorAction SilentlyContinue) {
+        if ($shutdownGrace.ElapsedMilliseconds -ge 5000) {
+            throw 'Another application instance is still running; installation cancelled.'
+        }
+        Start-Sleep -Milliseconds 100
     }
     # /D= must be last: NSIS consumes the remaining text as the directory, including spaces.
     $installer = Start-Process -FilePath $update.installer -ArgumentList @('/S', '--updated', '/currentuser', "/D=$($update.installDirectory)") -WindowStyle Hidden -PassThru -Wait

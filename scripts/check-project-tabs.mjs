@@ -6,6 +6,7 @@ import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
+import { keepCheckWindowsHidden } from "./electron-check.mjs";
 
 const require = createRequire(import.meta.url);
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -42,6 +43,7 @@ if (!process.versions.electron) {
     console.log("Temporary profile removed: " + artifacts);
   }
 } else void (async () => {
+  keepCheckWindowsHidden();
   const { app, BrowserWindow, dialog } = require("electron");
   const { transformSync } = require("esbuild");
   const [, , stage, artifacts] = process.argv;

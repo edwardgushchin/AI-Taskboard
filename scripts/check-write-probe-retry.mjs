@@ -12,7 +12,7 @@ import { runtimeEntries } from "../src/desktop/board-runtime.ts";
 import { electronCheck } from "./electron-check.mjs";
 
 const phases = [["--seed"], ["--restore"], ["--recover-turn"]];
-const { scratch, artifacts } = electronCheck(import.meta.url, "write-probe-retry", 240_000, phases);
+const { scratch, artifacts } = await electronCheck(import.meta.url, "write-probe-retry", 240_000, phases);
 const { app, BrowserWindow } = await import("electron");
 const require = createRequire(import.meta.url);
 const project = join(scratch, "board");

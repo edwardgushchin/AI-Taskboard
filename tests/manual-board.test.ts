@@ -1,4 +1,4 @@
-import { plannedDraft } from "./fixtures/planned-draft.ts";
+import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, mkdirSync, existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -10,6 +10,7 @@ import { createInterface } from "node:readline";
 import { manualContext } from "../src/cli/manual-board.ts";
 import { effectiveSettings, inheritedLimits } from "../src/cli/settings-notices.ts";
 import { taskChatActions } from "../src/desktop/chat-actions.ts";
+import { readSettingsNotices } from "../src/desktop/settings-notices.ts";
 
 test("weekly manual board: public CLI, reloads, transitions, columns and neighbouring agent board", async () => {
   const root = mkdtempSync(join(tmpdir(), "taskboard-manual-"));
@@ -34,12 +35,12 @@ test("weekly manual board: public CLI, reloads, transitions, columns and neighbo
       assert.equal(created.history.some((e: { action: string }) => e.action === "start"), false);
     }
     cli(manual, "create", undefined, { actor: "user", title: "Missing column", initialStatus: "manual:removed" }, "INVALID_INPUT");
-    cli(manual, "create", undefined, { actor: "manager", title: "Not a user move", initialStatus: work.id }, "MANUAL_BOARD");
+    cli(manual, "create", undefined, { actor: "manager", title: "Not a user move", tags: ["Week"], initialStatus: work.id }, "MANUAL_BOARD");
     const attachmentPath = join(root, "shopping.txt"); writeFileSync(attachmentPath, "Milk and bread");
-    let card = cli(manual, "create", undefined, { title: "Buy groceries", actor: "manager", attachmentSources: [{ path: attachmentPath }] });
+    let card = cli(manual, "create", undefined, { title: "Buy groceries", actor: "manager", tags: ["Week"], attachmentSources: [{ path: attachmentPath }] });
     const attachments = card.attachments;
     assert.equal(card.status, first.id);
-    const second = cli(manual, "create", undefined, { title: "Plan the week" });
+    const second = cli(manual, "create", undefined, { actor: "user", title: "Plan the week" });
     for (const to of [work.id, first.id, done.id, work.id]) {
       card = cli(manual, "manual-move", card.id, { actor: "user", revision: card.revision, to });
       assert.equal(card.status, to);
@@ -47,8 +48,10 @@ test("weekly manual board: public CLI, reloads, transitions, columns and neighbo
     card = cli(manual, "update", card.id, { actor: "manager", revision: card.revision, description: "Milk and bread" });
     card = cli(manual, "update", card.id, { actor: "user", revision: card.revision, criteria: ["For the week"] });
     assert.equal(card.status, work.id);
-    const chat = taskChatActions(manual, card, "Change the description", () => {});
-    const chatEdit = await chat("task_update", { authorization: "Change the description", description: "Milk, bread and fruit" });
+    const authorization = "Change the description";
+    card = cli(manual, "chat", card.id, { actor: "user", model: "fixture", effort: "low", text: authorization });
+    const chat = taskChatActions(manual, card, authorization, () => {});
+    const chatEdit = await chat("task_update", { authorization, description: "Milk, bread and fruit" });
     assert.equal(chatEdit.ok, true, JSON.stringify(chatEdit));
     card = cli(manual, "show", card.id);
     assert.equal(card.status, work.id);
@@ -66,6 +69,9 @@ test("weekly manual board: public CLI, reloads, transitions, columns and neighbo
     assert.deepEqual(board.settings.manualColumns, next);
     assert.ok(manualContext(board.settings).includes("All set"));
     assert.ok(String(effectiveSettings(board.settings, inheritedLimits)["Статусы"]).includes("This week"));
+    const columnChange = readSettingsNotices(manual).events.at(-1);
+    assert.equal(columnChange?.sequence, 1);
+    assert.equal(columnChange.changes["Статусы"], JSON.stringify(next));
     assert.equal(cli(manual, "show", second.id).status, work.id);
     card = cli(manual, "show", card.id);
     assert.equal(card.history.filter((e: {action: string}) => e.action === "manual-move").length, 4);
@@ -80,8 +86,9 @@ test("weekly manual board: public CLI, reloads, transitions, columns and neighbo
     cli(agent, "create", undefined, { actor: "user", title: "Wrong process", initialStatus: work.id }, "INVALID_INPUT");
     const legacyPath = join(agent, ".tasks", "board.json");
     const legacy = JSON.parse(readFileSync(legacyPath, "utf8")); delete legacy.settings.boardType; writeFileSync(legacyPath, JSON.stringify(legacy));
-    cli(agent, "create", undefined, { title: "Legacy missing plan" }, "EXPERT_PLAN_REQUIRED");
+    cli(agent, "create", undefined, { title: "Legacy missing plan", tags: ["Week"] }, "EXPERT_PLAN_REQUIRED");
     const task = cli(agent, "create", undefined, plannedDraft({ title: "Agent work", criteria: ["Works"] }));
+    confirmFixtureDraft(agent, task.id);
     assert.equal(cli(agent, "approve", task.id, { actor: "user" }).status, "ready");
     cli(agent, "settings", undefined, { boardType: "manual" }, "IMMUTABLE_BOARD_TYPE");
     assert.equal(cli(manual, "settings").autoMode, false);

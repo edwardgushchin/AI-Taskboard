@@ -6,16 +6,497 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import { addChatMessage, readTask } from "../src/cli/archive.ts";
-import { sendTeamMessage } from "../src/cli/expert-team.ts";
+import { reviewDecisionSequence, sendTeamMessage, teamInbox } from "../src/cli/expert-team.ts";
 import { TaskboardError } from "../src/cli/model.ts";
 import { BoardStore, initializeBoard, validateCard } from "../src/cli/storage.ts";
-import { managerInbox, sendTaskMessage, taskQuestionAudience, taskQuestionState } from "../src/cli/task-messages.ts";
+import { acknowledgeTaskMessages, draftDependencyDecision, draftDependencyRequest, draftDependencySubject, managerInbox,
+  currentReviewApproval, sendTaskMessage, taskQuestionAudience, taskQuestionState } from "../src/cli/task-messages.ts";
 import { changeTask, createTask } from "../src/cli/tasks.ts";
+import { boardAgentInstructions } from "../src/desktop/board-agent-hooks.ts";
 
 const source = readFileSync(new URL("../src/desktop/codex-chat.ts", import.meta.url), "utf8");
-const start = source.indexOf("export function replyToTask(");
+const start = source.indexOf("function parseTaskDiscussion(");
 const end = source.indexOf("\nexport async function requestExecutorAccess", start);
 assert.ok(start >= 0 && end > start);
+
+const migration = "Миграция профилей";
+const migrationQuestion = `Вынести «${migration}» в отдельную обязательную зависимость?`;
+
+function dependencyDialogue(question: string, answer: string) {
+  const task = createTask("T-0395", { actor: "user", title: "Выпуск" });
+  const chat = { at: task.createdAt, action: "chat", chat: { model: "fixture", effort: "low" } } as const;
+  task.history.push({ ...chat, actor: "agent", text: question }, { ...chat, actor: "user", text: answer });
+  return task;
+}
+
+test("draft dependency distinguishes the origin of new work from an explicitly selected existing card", () => {
+  const newDraft = dependencyDialogue(
+    `„отдельной карточкой“ означает вынести миграцию из T-1234 в новый черновик.\n\n${migrationQuestion}`,
+    "отдельной карточкой",
+  );
+  assert.equal(draftDependencyDecision(newDraft, migration).subject, migration);
+  assert.equal(draftDependencyDecision(newDraft, migration).sequence, 3);
+  assert.equal(draftDependencyDecision(newDraft, "T-1234").sequence, 0);
+
+  const existing = dependencyDialogue(
+    `Отчёт находится в T-1234.\n\n«отдельной карточкой» означает, что T-0395 дождётся миграции T-0387, а «в этой задаче» — обновим копии сами.\n\n${migrationQuestion}`,
+    "Отчёт уже включён в T-1234.\nотдельной карточкой",
+  );
+  assert.deepEqual(draftDependencyDecision(existing, migration), { subject: "T-0387", sequence: 3, cancellation: 0 });
+  existing.history[2].text = "Сделать T-1234 обязательной зависимостью.\nотдельной карточкой";
+  assert.equal(draftDependencyDecision(existing, migration).sequence, 0);
+});
+
+test("draft dependency rejects alternative IDs in the canonical command and in the chosen option", () => {
+  for (const alternatives of ["T-1234 или T-5678", "T-1234, либо T-5678", "T-1234 (или T-5678)", "T-1234?", "`#T-1234` ?", "T-1234x"]) {
+    const request = `Обязательная зависимость: ${alternatives}`;
+    const task = dependencyDialogue(migrationQuestion, request);
+    assert.equal(draftDependencySubject(request), undefined, request);
+    assert.equal(draftDependencyRequest(task, 3), undefined, request);
+    assert.equal(draftDependencyDecision(task, alternatives).sequence, 0, request);
+    assert.equal(draftDependencyDecision(task, "T-1234").sequence, 0, request);
+  }
+  assert.equal(draftDependencySubject("Required dependency: `#T-1234` or `T-5678`"), undefined);
+  assert.equal(draftDependencySubject("Required dependency: Assess T-1234 after T-5678"), "Assess T-1234 after T-5678");
+  assert.equal(draftDependencySubject("Required dependency: `#t-1234`"), "T-1234");
+
+  for (const options of ["T-1234 или T-5678", "T-1234, либо T-5678", "T-1234; либо T-5678", "T-1234?", "T-1234 (или T-5678)"]) {
+    const question = `«отдельной карточкой» означает дождаться ${options}.\n\n${migrationQuestion}`;
+    const task = dependencyDialogue(question, "отдельной карточкой");
+    assert.equal(draftDependencyDecision(task, migration).sequence, 0, question);
+  }
+});
+
+test("labels between dependency IDs do not turn alternatives into one authorised target", () => {
+  const alternatives = "T-1234 (миграция) или T-5678 (документация)";
+  const command = `Обязательная зависимость: ${alternatives}`;
+  assert.equal(draftDependencySubject(command), undefined);
+  const direct = dependencyDialogue(migrationQuestion, command);
+  assert.equal(draftDependencyDecision(direct, alternatives).sequence, 0);
+  assert.equal(draftDependencyDecision(direct, "T-1234").sequence, 0);
+  assert.equal(draftDependencySubject("Required dependency: T-1234 (migration) or T-5678 (docs)"), undefined);
+  assert.equal(draftDependencySubject("Обязательная зависимость: T-1234 — перенос или перенести документацию в T-5678"), undefined);
+
+  const option = dependencyDialogue(
+    `«отдельной карточкой» означает, что T-0395 должна дождаться ${alternatives}.\n\n${migrationQuestion}`,
+    "отдельной карточкой",
+  );
+  assert.equal(draftDependencyDecision(option, migration).sequence, 0);
+  assert.equal(draftDependencyDecision(option, "T-1234").sequence, 0);
+
+  const unique = "T-1234 (миграция)";
+  assert.equal(draftDependencySubject(`Обязательная зависимость: ${unique}`), "T-1234");
+  const confirmed = dependencyDialogue(
+    `«отдельной карточкой» означает, что T-0395 должна дождаться ${unique}.\n\n${migrationQuestion}`,
+    "отдельной карточкой",
+  );
+  assert.equal(draftDependencyDecision(confirmed, migration).subject, "T-1234");
+  assert.equal(draftDependencyDecision(confirmed, migration).sequence, 3);
+
+  const question = "Какую карточку сделать обязательной зависимостью: T-1234 (миграция по T-9876) или T-5678 (документация)?";
+  const reply = dependencyDialogue(question, "T-5678");
+  assert.equal(draftDependencyDecision(reply, "T-5678").sequence, 3);
+  reply.history[2].text = "T-9876";
+  assert.equal(draftDependencyDecision(reply, "T-9876").sequence, 0);
+});
+
+test("named dependency alternatives are rejected before falling back to a draft title", () => {
+  const alternatives = [
+    "миграция T-1234 (профили) и документация T-5678 (API)",
+    "migration `#T-1234` (profiles and API (v2)) and documentation T-5678 (API)",
+    "миграция T-1234 (см. T-5678), документация T-5678 (API)",
+    "миграция (T-1234) и документация (T-5678)",
+    "миграция (T-1234), документация (API) (T-5678)",
+    "migration (`#T-1234`) and documentation (API v2) (T-5678).",
+    "миграция (T-1234); документация (формат (API)) (T-5678)",
+    "миграция (T-1234), документация (T-5678)",
+    "migration ( `#t-1234` ); documentation ( `T-5678` ).",
+    "миграция (T-1234), T-5678",
+    "миграция (T-1234), документация (T-5678).",
+    "миграция или документация",
+    "migration or documentation",
+    "миграция (T-1234), либо документация",
+    "миграция или документация (T-5678)",
+    "миграция (T-1234) или документация (T-5678)",
+    "миграция (`#t-1234`), либо документация (T-5678)",
+    "migration (T-1234) or documentation (T-5678)",
+    "миграция (T-1234) / документация (T-5678)",
+  ];
+  for (const subject of alternatives) {
+    const text = `Обязательная зависимость: ${subject}`;
+    const task = dependencyDialogue(migrationQuestion, text);
+    assert.equal(draftDependencySubject(text), undefined, text);
+    assert.equal(draftDependencyRequest(task, 3), undefined, text);
+    assert.equal(draftDependencyDecision(task, subject).sequence, 0, text);
+    assert.equal(draftDependencyDecision(task, "T-1234").sequence, 0, text);
+  }
+  assert.equal(draftDependencySubject("Обязательная зависимость: Сверить миграцию (T-1234) после выпуска (T-5678)"),
+    "Сверить миграцию (T-1234) после выпуска (T-5678)");
+  const title = "Обновить API и документацию";
+  assert.equal(draftDependencySubject(`Обязательная зависимость: ${title}`), title);
+  const contextual = "Сверить миграцию T-1234 (профили и API) после выпуска T-5678";
+  assert.equal(draftDependencySubject(`Обязательная зависимость: ${contextual}`), contextual);
+
+  const ambiguousOptions = [
+    "миграции или документации",
+    "миграции (T-1234), документации (T-5678)",
+    "миграции (T-1234) и документации (T-5678)",
+    "миграции (T-1234), документации (API) (T-5678)",
+    "миграции T-1234 (профили) и документации T-5678 (API)",
+  ];
+  for (const alternatives of ambiguousOptions) {
+    const option = dependencyDialogue(
+      `«отдельной карточкой» означает дождаться ${alternatives}.\n\n${migrationQuestion}`,
+      "отдельной карточкой",
+    );
+    assert.equal(draftDependencyDecision(option, migration).sequence, 0);
+  }
+
+  const option = dependencyDialogue(
+    `«отдельной карточкой» означает дождаться T-1234, или «в текущей задаче» — выпустить самим.\n\n${migrationQuestion}`,
+    "отдельной карточкой",
+  );
+  assert.equal(draftDependencyDecision(option, "T-1234").sequence, 3);
+});
+
+test("named lists require a choice regardless of how entries are joined", () => {
+  for (const subject of [
+    "миграция профилей, обновление справки",
+    "миграция профилей; обновление справки",
+    "миграция профилей и обновление справки",
+    "profile migration and documentation update",
+    "Обновить справку и перенести профили",
+    "Обновить справку и затем перенести профили",
+    "Обновить справку, затем перенести профили",
+    "Update the guide and then migrate profiles",
+  ]) {
+    const text = `Обязательная зависимость: ${subject}`;
+    const task = dependencyDialogue(migrationQuestion, text);
+    assert.equal(draftDependencySubject(text), undefined, text);
+    assert.equal(draftDependencyDecision(task, subject).sequence, 0, text);
+  }
+  assert.equal(draftDependencySubject("Обязательная зависимость: Справка (схемы; примеры)"),
+    "Справка (схемы; примеры)");
+});
+
+test("accepting a separate card does not choose one of the works in the explanation", () => {
+  const task = dependencyDialogue(
+    `«отдельной карточкой» означает «дождаться миграции T-1234 и обновления справки».\n\n${migrationQuestion}`,
+    "отдельной карточкой",
+  );
+  assert.equal(draftDependencyDecision(task, "T-1234").sequence, 0);
+  assert.equal(draftDependencyDecision(task, migration).sequence, 0);
+
+  task.history[1].text =
+    `«отдельной карточкой» означает «обновить справку и дождаться миграции T-1234».\n\n${migrationQuestion}`;
+  assert.equal(draftDependencyDecision(task, "T-1234").sequence, 0);
+  assert.equal(draftDependencyDecision(task, migration).sequence, 0);
+
+  for (const option of [
+    "обновить справку, затем дождаться миграции T-1234",
+    "обновить справку и затем дождаться миграции T-1234",
+    "обновить справку, дождаться миграции T-1234",
+    "обновить справку, затем перенести профили",
+    "обновить справку и затем перенести профили",
+    "обновить справку, а затем перенести профили",
+    "обновить справку, а  затем перенести профили",
+    "обновить справку и перенести профили",
+  ]) {
+    task.history[1].text = `«отдельной карточкой» означает «${option}».\n\n${migrationQuestion}`;
+    assert.equal(draftDependencyDecision(task, "T-1234").sequence, 0, option);
+    assert.equal(draftDependencyDecision(task, migration).sequence, 0, option);
+  }
+
+  task.history[1].text =
+    `«отдельной карточкой» означает, что после проверки API и отчёта, как обсуждали, выпуск дождётся миграции T-1234 (профили и настройки).\n\n${migrationQuestion}`;
+  assert.equal(draftDependencyDecision(task, "T-1234").sequence, 3);
+  task.history[1].text =
+    `«отдельной карточкой» означает, что после проверки API, выпуск дождётся миграции T-1234.\n\n${migrationQuestion}`;
+  assert.equal(draftDependencyDecision(task, "T-1234").sequence, 3);
+  task.history[1].text =
+    `«отдельной карточкой» означает, что после проверки API и отчёта, как обсуждали, мы перенесём профили.\n\n${migrationQuestion}`;
+  assert.equal(draftDependencyDecision(task, migration).sequence, 3);
+});
+
+test("separate-card explanations with several named targets require an explicit choice", () => {
+  for (const [option, target] of [
+    ["миграция профилей и обновление справки", migration],
+    ["миграция профилей, обновление справки", migration],
+    ["после проверки API и отчёта, миграция профилей и обновление справки", migration],
+    ["после проверки API, обновить справку, дождаться миграции T-1234", "T-1234"],
+    ["после проверки API обновить справку, дождаться миграции T-1234", "T-1234"],
+    ["учесть замечания, дождаться миграции T-1234", "T-1234"],
+    ["после проверки API учесть замечания, дождаться миграции T-1234", "T-1234"],
+    ["после проверки API прочесть отчёт, дождаться миграции T-1234", "T-1234"],
+    ["после проверки API перенести профили, дождаться миграции T-1234", "T-1234"],
+    ["соблюсти требования лицензии, дождаться миграции T-1234", "T-1234"],
+    ["после проверки API соблюсти требования лицензии, дождаться миграции T-1234", "T-1234"],
+    ["приобрести лицензию, дождаться миграции T-1234", "T-1234"],
+    ["после проверки API приобрести лицензию, дождаться миграции T-1234", "T-1234"],
+    ["после проверки API обновить справку, как обсуждали, дождаться миграции T-1234", "T-1234"],
+    ["после проверки API обновить справку, перенести профили", migration],
+    ["после проверки API, как обсуждали, обновить справку, дождаться миграции T-1234", "T-1234"],
+    ["после проверки API, обновление справки, дождаться миграции T-1234", "T-1234"],
+    ["после проверки API дождаться миграции T-1234 и обновления справки", "T-1234"],
+    ["обновить справку, после чего перенести профили", migration],
+    ["обновить справку, после чего дождаться миграции T-1234", "T-1234"],
+  ]) {
+    const task = dependencyDialogue(
+      `«отдельной карточкой» означает «${option}».\n\n${migrationQuestion}`,
+      "отдельной карточкой",
+    );
+    assert.equal(draftDependencyDecision(task, target).sequence, 0, option);
+    assert.equal(draftDependencyDecision(task, migration).sequence, 0, option);
+  }
+
+  for (const option of [
+    "«после проверки API и отчёта, перенести профили»",
+    "что после проверки API и отчёта, как обсуждали, мы перенесём профили",
+    "«Обновить API и документацию»",
+  ]) {
+    const task = dependencyDialogue(
+      `«отдельной карточкой» означает ${option}.\n\n${migrationQuestion}`,
+      "отдельной карточкой",
+    );
+    assert.equal(draftDependencyDecision(task, migration).sequence, 3, option);
+  }
+
+  for (const option of [
+    "после проверки API, дождаться миграции T-1234",
+    "после проверки API и отчёта, как обсуждали, дождаться миграции T-1234 (API, SDK)",
+    "после проверки API и отчёта дождаться миграции T-1234",
+    "после проверки API дождаться миграции T-1234",
+    "после проверки части API, дождаться миграции T-1234",
+    "после проверки области действия API, дождаться миграции T-1234",
+    "после проверки API и требований лицензии дождаться миграции T-1234",
+    "если нужно учесть замечания, дождаться миграции T-1234",
+    "после проверки API (пример: обновить справку), дождаться миграции T-1234",
+    "если нужно обновить стенд, дождаться миграции T-1234",
+  ]) {
+    const task = dependencyDialogue(
+      `«отдельной карточкой» означает «${option}».\n\n${migrationQuestion}`,
+      "отдельной карточкой",
+    );
+    assert.equal(draftDependencyDecision(task, "T-1234").sequence, 3, option);
+  }
+});
+
+test("the entire separate-card option is checked before using an ID from the question", () => {
+  const question = "Вынести «T-1234» в отдельную обязательную зависимость?";
+  const ambiguousOptions = [
+    "дождаться миграции T-1234, а также обновить справку",
+    "дождаться миграции T-1234,\nа также обновить справку",
+    "после проверки API v2.0 приобрести лицензию, дождаться миграции T-1234",
+  ];
+  const singleOptions = [
+    "дождаться миграции T-1234, а «в этой задаче» — обновить справку",
+    "после проверки API v2.0 дождаться миграции T-1234",
+  ];
+  for (const [options, expected] of [[ambiguousOptions, 0], [singleOptions, 3]] as const) {
+    for (const option of options) {
+      for (const quote of [false, true]) {
+        const explanation = quote ? `«${option}»` : option;
+        for (const separator of [" ", "\n\n"]) {
+          const task = dependencyDialogue(
+            `«отдельной карточкой» означает ${explanation}.${separator}${question}`,
+            "отдельной карточкой",
+          );
+          assert.equal(draftDependencyDecision(task, "T-1234").sequence, expected, task.history[1].text);
+        }
+      }
+    }
+  }
+});
+
+test("a following work item requires a choice but a discussion update preserves the chosen ID", () => {
+  const question = "Вынести «T-1234» в отдельную обязательную зависимость?";
+  for (const [sentence, expected] of [
+    ["Затем обновить справку.", 0],
+    ["Обновить справку.", 0],
+    ["Когда миграция завершится, разбор продолжится.", 3],
+    ["После миграции продолжим разбор.", 3],
+    ["После обновления справки продолжим разбор.", 0],
+    ["Когда обновится справка, разбор продолжится.", 0],
+  ] as const) {
+    for (const separator of [" ", "\n", "\n\n", "\r\n  \r\n"]) {
+      const task = dependencyDialogue(
+        `«Отдельной карточкой» означает дождаться миграции T-1234.${separator}${sentence} ${question}`,
+        "отдельной карточкой",
+      );
+      assert.equal(draftDependencyDecision(task, "T-1234").sequence, expected, task.history[1].text);
+    }
+  }
+});
+
+test("one ID in a list does not choose a dependency", () => {
+  const subjects = [
+    "миграция профилей, обновление справки (T-5678)",
+    "обновление справки (T-5678), миграция профилей",
+    "миграция профилей и обновление справки (T-5678)",
+    "миграция профилей / обновление справки (T-5678)",
+    "profile migration; documentation (`#t-5678`)",
+  ];
+  for (const subject of subjects) {
+    const text = `Обязательная зависимость: ${subject}`;
+    const task = dependencyDialogue(migrationQuestion, text);
+    assert.equal(draftDependencySubject(text), undefined, text);
+    assert.equal(draftDependencyDecision(task, "T-5678").sequence, 0, text);
+    task.history[2].text = "Сделать T-5678 обязательной зависимостью.";
+    assert.equal(draftDependencyDecision(task, "T-5678").sequence, 3);
+  }
+  assert.equal(draftDependencySubject("Обязательная зависимость: Сверить профили (локальные, общие)"),
+    "Сверить профили (локальные, общие)");
+  assert.equal(draftDependencySubject("Обязательная зависимость: Справка (схемы, примеры и API) (T-5678)"),
+    "T-5678");
+  assert.equal(draftDependencySubject("Обязательная зависимость: Справка API/SDK (T-5678)"),
+    "T-5678");
+});
+
+test("a name followed by a single card ID authorizes the card rather than a new title", () => {
+  const references = [
+    "миграция (T-1234)",
+    "миграция (T-1234).",
+    "migration ( `#t-1234` )!",
+    "T-1234.",
+    "T-1234 (миграция).",
+  ];
+  for (const subject of references) {
+    const text = `Обязательная зависимость: ${subject}`;
+    const task = dependencyDialogue(migrationQuestion, text);
+    assert.equal(draftDependencySubject(text), "T-1234");
+    assert.equal(draftDependencyRequest(task, 3)?.subject, "T-1234");
+    assert.equal(draftDependencyDecision(task, "T-1234").sequence, 3);
+    assert.equal(draftDependencyDecision(task, subject).sequence, 0);
+  }
+  for (const invalid of ["T-123", "T-1234x", "T-1e4", "`T-1234"]) {
+    assert.equal(draftDependencySubject(`Обязательная зависимость: миграция (${invalid})`), undefined);
+    assert.equal(draftDependencySubject(`Обязательная зависимость: миграция (${invalid}).`), undefined);
+  }
+  assert.equal(draftDependencySubject("Обязательная зависимость: миграция (T-1234)?"), undefined);
+  assert.equal(draftDependencySubject("Обязательная зависимость: Подготовить отчёт."), "Подготовить отчёт.");
+});
+
+test("a conflicting instruction on a separate line requires a new owner choice", () => {
+  for (const contradiction of [
+    "отдельной карточкой\nОставим миграцию в текущей задаче.",
+    "Миграцию не выносить.\nотдельной карточкой",
+    "separate card\nKeep the migration in the current task.",
+  ]) {
+    const task = dependencyDialogue(migrationQuestion, contradiction);
+    assert.equal(draftDependencyDecision(task, migration).sequence, 0, contradiction);
+  }
+
+  const task = dependencyDialogue(migrationQuestion, "Документацию не обновляем в этом выпуске.\nотдельной карточкой");
+  assert.equal(draftDependencyDecision(task, migration).sequence, 3);
+});
+
+test("a bare ID selects only an option named in the immediately preceding dependency question", () => {
+  const question = "Контекст — T-9876.\n\nКакую карточку сделать обязательной зависимостью: T-1234, либо T-5678?";
+  const task = dependencyDialogue(question, "`#t-5678`");
+  assert.deepEqual(draftDependencyDecision(task, "T-5678"), { subject: "T-5678", sequence: 3, cancellation: 0 });
+  assert.equal(draftDependencyDecision(task, "T-1234").sequence, 0);
+  for (const answer of ["T-9876", "T-5678?", "T-5678x", "> T-5678", "T-5678 или T-1234"]) {
+    task.history[2].text = answer;
+    assert.equal(draftDependencyDecision(task, "T-5678").sequence, 0, answer);
+  }
+  task.history[2].text = "T-9876";
+  assert.equal(draftDependencyDecision(task, "T-9876").sequence, 0);
+  assert.equal(draftDependencyDecision(dependencyDialogue("Какую карточку обсудим: T-1234 или T-5678?", "T-5678"), "T-5678").sequence, 0);
+  assert.equal(draftDependencyDecision(dependencyDialogue("Which card should be a required dependency: T-1234 or T-5678?", "T-1234"), "T-1234").sequence, 3);
+});
+
+test("draft dependency cancellation recognises the original title after an ID handoff", () => {
+  for (const cancelled of [migration, "#T-0387"]) {
+    const task = dependencyDialogue(
+      `«отдельной карточкой» означает дождаться миграции T-0387.\n\n${migrationQuestion}`,
+      "отдельной карточкой",
+    );
+    task.history.push({ at: task.createdAt, action: "coordination", actor: "agent", text: "Обязательная зависимость: T-0387" });
+    task.history.push({ at: task.createdAt, action: "chat", actor: "user", chat: { model: "fixture", effort: "low" },
+      text: `Отменить обязательную зависимость: ${cancelled}` });
+    assert.deepEqual(draftDependencyDecision(task, "T-0387", false, 4), { subject: "T-0387", sequence: 3, cancellation: 5 });
+  }
+});
+
+test("a draft chat question survives comments and restart and queues only one current review", t => {
+  const root = mkdtempSync(join(tmpdir(), "draft-chat-mail-"));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const location = { root, directory: join(root, ".tasks"), repository: null };
+  const store = initializeBoard(location, store => store);
+  const id = "T-0001";
+  const read = () => readTask(new BoardStore(location), id);
+  const card = createTask(id, { actor: "user", title: "Replay", criteria: ["Replay nine snapshots"] });
+  const at = card.createdAt;
+  const text = "Where are the nine original snapshots?";
+  card.history.push(
+    { at, action: "draft-discussion-running", actor: "agent" },
+    { at, action: "chat", actor: "agent", text, chat: { model: "fixture", effort: "low", dialogueAudience: "manager" } },
+    { at, action: "comment", actor: "manager", text: "Checking." },
+    { at, action: "comment", actor: "manager", text: "Looks good." },
+  );
+  const replyTo = card.history.length - 2;
+  store.create({
+    ...card,
+    revision: 13,
+    awaitingAnswer: true,
+    awaitingOwnerAnswer: false,
+    draftConfirmed: false,
+    managerReadThrough: card.history.length,
+  });
+  const state = taskQuestionState(read());
+  assert.equal(state.questionAudience, "manager");
+  assert.equal(state.draftManagerQuestionText, text);
+  const renderer = readFileSync(new URL("../src/desktop/renderer.js", import.meta.url), "utf8");
+  const start = renderer.indexOf("    if (task.questionAudience ||");
+  const end = renderer.indexOf('  if (["ready", "in_progress"', start);
+  const visible: string[] = [];
+  runInNewContext("{" + renderer.slice(start, end), {
+    task: { ...read(), ...state },
+    body: { append: (value: string) => visible.push(value) },
+    element: (_tag: string, value: string | (() => string)) => typeof value === "function" ? value() : value,
+    t: (key: string) => key,
+  });
+  assert.deepEqual(visible, ["task_question.approval_waiting_for_manager", text]);
+  assert.throws(() => changeTask(read(), "approve", { actor: "user" }), { code: "TASK_AWAITING_ANSWER" });
+  const inbox = () => managerInbox([read()]).filter(mail => mail.draftQuestion);
+  assert.deepEqual(inbox().map(mail => mail.sequence), [replyTo]);
+  assert.equal(teamInbox(store, id, "manager").messages.at(-1)?.text, text);
+  assert.equal(read().history.length, card.history.length);
+  assert.equal(read().draftDiscussion, undefined);
+  const mailed = read();
+  mailed.history.splice(replyTo - 1, 0, {
+    at, action: "coordination", actor: "agent", text, messageKind: "question",
+    expertMessage: { from: id, to: "manager" },
+  });
+  assert.deepEqual(managerInbox([mailed]).map(mail => mail.sequence), [replyTo]);
+  assert.deepEqual(managerInbox([{ ...read(), awaitingOwnerAnswer: true }]), []);
+  assert.deepEqual(managerInbox([{ ...read(), awaitingAnswer: false }]), []);
+  const answer = { to: id, replyTo, kind: "decision", text: "Use the fixture." };
+  const send = () => sendTeamMessage(new BoardStore(location), id, "manager", answer);
+  const saved = send();
+  assert.deepEqual(send(), saved);
+  assert.deepEqual(inbox(), []);
+  assert.deepEqual(read().draftDiscussion, { phase: "queued", managerReply: saved.sequence });
+  assert.equal(read().draftConfirmed, false);
+  const startReview = () => store.save({
+    ...read(),
+    draftDiscussion: { phase: "running", managerReply: saved.sequence },
+  });
+  const running = startReview();
+  store.save(changeTask(running, "update", {
+    actor: "manager", revision: running.revision, description: "Replay from the fixture.",
+  }));
+  const finish = (revision: number) => addChatMessage(store, read(), {
+    actor: "agent", model: "fixture", effort: "low", draftDiscussion: true,
+    revision, managerReply: saved.sequence, text: "Verified.", awaitingAnswer: false,
+  });
+  assert.equal(finish(running.revision).draftDiscussion?.phase, "queued");
+  assert.equal(read().draftConfirmed, false);
+  assert.equal(finish(startReview().revision).draftConfirmed, true);
+  assert.deepEqual(send(), saved);
+  assert.equal(read().draftDiscussion, undefined);
+  assert.deepEqual(read().criteria, card.criteria);
+});
 
 test("draft manager replies are linked, persisted once, and survive a concurrent discussion", t => {
   const root = mkdtempSync(join(tmpdir(), "draft-manager-reply-"));
@@ -25,7 +506,7 @@ test("draft manager replies are linked, persisted once, and survive a concurrent
   const id = "T-0001";
   const read = () => readTask(store, id);
   store.create({
-    ...createTask(id, { title: "Publication format" }),
+    ...createTask(id, { actor: "user", title: "Publication format" }),
     draftDiscussion: { phase: "running" },
     awaitingAnswer: true,
   });
@@ -81,7 +562,7 @@ test("saved owner and manager questions resolve independently", t => {
   const read = () => readTask(new BoardStore(location), id);
   const audience = () => taskQuestionAudience(read());
   store.create({
-    ...createTask(id, { title: "Publication format", criteria: ["Publish the report."] }),
+    ...createTask(id, { actor: "user", title: "Publication format", criteria: ["Publish the report."] }),
     awaitingAnswer: true,
     draftDiscussion: { phase: "running" },
   });
@@ -115,13 +596,14 @@ test("saved owner and manager questions resolve independently", t => {
     revision: read().revision, managerReply: destinationReply.sequence,
     text: "Both clarifications are complete.", awaitingAnswer: false, awaitingOwnerAnswer: false,
   });
-  assert.equal(audience(), undefined);
-  assert.equal(read().draftConfirmed, true);
-  assert.equal(changeTask(read(), "approve", {}).status, "ready");
+  // The destination reply does not identify who signs off on the CSV.
+  assert.equal(audience(), "owner");
+  assert.equal(read().draftConfirmed, false);
+  assert.throws(() => changeTask(read(), "approve", {}), { code: "TASK_AWAITING_ANSWER" });
 });
 
 test("an active task waits only for explicitly linked manager answers", () => {
-  const task = { ...createTask("T-0001", { title: "Report" }), status: "in_progress" as const };
+  const task = { ...createTask("T-0001", { actor: "user", title: "Report" }), status: "in_progress" as const };
   const update = sendTaskMessage(task, { text: "Do we have a format? I will check." }, "agent");
   assert.equal(taskQuestionAudience(update), undefined);
 
@@ -142,7 +624,7 @@ test("team questions use the saved recipient and close only on a linked reply fr
   const id = "T-0001";
   const read = () => readTask(new BoardStore(location), id);
   const audience = () => taskQuestionAudience(read());
-  store.create({ ...createTask(id, { title: "Report" }), status: "review" });
+  store.create({ ...createTask(id, { actor: "user", title: "Report" }), status: "review" });
   const ask = (sender: string, to: string, text: string) =>
     sendTeamMessage(store, id, sender, { kind: "question", to, text });
 
@@ -168,14 +650,237 @@ test("team questions use the saved recipient and close only on a linked reply fr
   assert.equal(audience(), undefined);
 });
 
-function providerResult(result: object, mode?: "initial" | "handoff", onActivity?: (items: any[]) => void, draft = false, prompt = "{}") {
+test("manager relay saves the owner chat source and closes only the quoted question", t => {
+  const root = mkdtempSync(join(tmpdir(), "task-owner-answer-relay-"));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const location = { root, directory: join(root, ".tasks"), repository: null };
+  const store = initializeBoard(location, store => store);
+  const id = "T-0001";
+  store.create({ ...createTask(id, { actor: "user", title: "Report" }), status: "in_progress" });
+  const read = () => readTask(new BoardStore(location), id);
+  const open = () => taskQuestionState(read()).openOwnerQuestionSequences;
+  const prompt = "Publish the verified report?";
+  const question = sendTeamMessage(store, id, id, { to: "owner", kind: "question", text: prompt });
+  const other = sendTeamMessage(store, id, "reviewer", { to: "owner", kind: "question", text: "Keep the draft?" });
+  assert.deepEqual(open(), [other.sequence, question.sequence]);
+
+  const chat = (text: string) => addChatMessage(store, read(), { model: "fixture", effort: "low", text }).history.length;
+  const ordinary = chat("Thanks for the update.");
+  const quoteOnly = chat(["Quote 1:", "```", prompt, "```"].join("\n"));
+  const ownerAnswerSequence = chat(["Quote 1:", "```", prompt, "```", "User comment:", "```", "Yes", "```"].join("\n"));
+  const relay = { to: id, kind: "decision", replyTo: question.sequence, text: "The owner approved publication." };
+  assert.deepEqual(open(), [other.sequence, question.sequence]);
+  sendTeamMessage(store, id, "manager", relay);
+  assert.deepEqual(open(), [other.sequence, question.sequence]);
+
+  function reject(sender: string, input: Record<string, unknown>) {
+    assert.throws(() => sendTeamMessage(store, id, sender, { ...relay, ownerAnswerSequence, ...input }),
+      (error: unknown) => error instanceof TaskboardError && error.code === "INVALID_INPUT");
+  }
+  reject("manager", { to: "reviewer" });
+  reject("manager", { to: "reviewer", replyTo: other.sequence });
+  reject("manager", { kind: "question" });
+  reject("owner", {});
+  for (const invalid of [ordinary, quoteOnly, question.sequence, read().history.length + 1, "3letters", "0x3", "3e0", 3.5]) {
+    reject("manager", { ownerAnswerSequence: invalid });
+  }
+  assert.deepEqual(open(), [other.sequence, question.sequence]);
+
+  const sent = sendTeamMessage(store, id, "manager", { ...relay, ownerAnswerSequence });
+  assert.deepEqual(open(), [other.sequence]);
+  assert.equal(read().history[sent.sequence - 1].expertMessage?.ownerAnswerSequence, ownerAnswerSequence);
+  assert.deepEqual(sendTeamMessage(store, id, "manager", { ...relay, ownerAnswerSequence }), sent);
+  sendTeamMessage(store, id, "owner", { to: "reviewer", replyTo: other.sequence, text: "Keep the draft." });
+  assert.deepEqual(taskQuestionState(read()), { openOwnerQuestionSequences: [] });
+});
+
+test("owner reply in the dialogue reaches only the selected sender once", t => {
+  const root = mkdtempSync(join(tmpdir(), "task-owner-selection-"));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const location = { root, directory: join(root, ".tasks"), repository: null };
+  const store = initializeBoard(location, store => store);
+  const id = "T-0001";
+  store.create({ ...createTask(id, { actor: "user", title: "Report" }), status: "review" });
+  const read = () => readTask(new BoardStore(location), id);
+  const ask = { to: "owner", kind: "question", text: "Достаточно кода?" };
+  const first = sendTeamMessage(store, id, "reviewer", ask).sequence;
+  const second = sendTeamMessage(store, id, id, ask).sequence;
+  const input = {
+    text: "можно по коду", model: "fixture", effort: "low", ownerQuestionSequence: first,
+    requestId: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+  };
+  for (const invalid of [0, "2e0", "2x", 1.5, 999]) {
+    assert.throws(() => addChatMessage(store, read(), { ...input, ownerQuestionSequence: invalid }));
+  }
+  const saved = addChatMessage(store, read(), input);
+  const repeated = addChatMessage(store, read(), { ...input, ownerQuestionSequence: second });
+  assert.equal(repeated.history.length, saved.history.length);
+  assert.deepEqual(taskQuestionState(read()).openOwnerQuestionSequences, [second]);
+  const mail = teamInbox(new BoardStore(location), id, "reviewer", second).messages;
+  assert.equal(mail.length, 1);
+  assert.equal(mail[0].replyTo, first);
+  assert.equal(mail[0].text, input.text);
+  const relay = sendTeamMessage(store, id, "manager", {
+    kind: "decision", to: "reviewer", replyTo: first, ownerAnswerSequence: saved.history.length, text: input.text,
+  });
+  assert.equal(relay.sequence, saved.history.length);
+  assert.equal(read().history.length, saved.history.length);
+});
+
+test("legacy manager confirmation closes #79 without #103, a brief edit alone cannot bind an answer", () => {
+  const task = createTask("T-0001", { actor: "user", title: "Review" });
+  const at = task.createdAt;
+  const pad = (to: number) => {
+    while (task.history.length < to) {
+      task.history.push({ at, action: "comment", actor: "agent" });
+    }
+  };
+  const question = {
+    at, action: "coordination", actor: "reviewer", messageKind: "question",
+    expertMessage: { from: "reviewer", to: "owner" }, text: "Достаточно кода и проверок?",
+  } as const;
+  const answer = { at, action: "chat", actor: "user", text: "можно по коду", chat: { model: "fixture", effort: "low" } } as const;
+  pad(78);
+  task.history.push(question);
+  pad(81);
+  task.history.push(answer);
+  pad(83);
+  const decision = {
+    at, action: "coordination", actor: "manager", messageKind: "decision",
+    expertMessage: { from: "manager", to: "reviewer", replyTo: 79 },
+    text: "Владелец подтвердил через форму ответа AI Taskboard: достаточно кода и сохранённых проверок.",
+  } as const;
+  for (const status of ["in_progress", "review"] as const) {
+    const open = (history = task.history) => taskQuestionState({ ...task, status, history }).openOwnerQuestionSequences;
+    assert.deepEqual(open(), [79]);
+    assert.deepEqual(open([...task.history, { ...decision, text: "Владелец не подтвердил решение." }]), [79]);
+    assert.deepEqual(open([...task.history, { ...decision, messageKind: "update" }]), [79]);
+    assert.deepEqual(open([...task.history, decision]), []);
+  }
+  task.history.push(decision);
+  assert.equal(reviewDecisionSequence(task), 84);
+  pad(180);
+  task.history.push(question, answer, { at, action: "update", actor: "user", ownerBriefSource: 182, text: answer.text });
+  pad(236);
+  const reviewApproval = { revision: task.revision, targetHead: null, evidence: [] };
+  task.history.push({ at, action: "review-approve", actor: "reviewer", reviewApproval });
+  const review = { ...task, status: "review" as const };
+  assert.deepEqual(taskQuestionState(review).openOwnerQuestionSequences, [181]);
+  assert.equal(currentReviewApproval(review)?.reviewApproval, reviewApproval);
+});
+
+test("legacy owner relay requires an unambiguous quotation and a prior accepted chat source", t => {
+  const root = mkdtempSync(join(tmpdir(), "task-owner-legacy-relay-"));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const location = { root, directory: join(root, ".tasks"), repository: null };
+  const store = initializeBoard(location, store => store);
+  const id = "T-0001";
+  const task = { ...createTask(id, { actor: "user", title: "Report" }), status: "in_progress" as const };
+  const at = task.createdAt;
+  const quote = "Publish the report in the shared folder?";
+  const answer = ["Quote 1:", "```", quote, "```", "User comment:", "```", "Yes", "```"].join("\n");
+  const question = {
+    at, action: "coordination", actor: "agent", messageKind: "question",
+    expertMessage: { from: id, to: "owner" }, text: `${quote} The report is ready.`,
+  } as const;
+  task.history.push(...Array.from({ length: 68 }, () => ({ at, action: "comment", actor: "agent" } as const)));
+  task.history.push(
+    question,
+    { at, action: "comment", actor: "agent" },
+    { at, action: "comment", actor: "agent" },
+    { at, action: "chat", actor: "user", text: answer, chat: { model: "fixture", effort: "low" } },
+    { at, action: "update", actor: "user", text: answer, ownerBriefSource: 73 },
+    { at, action: "comment", actor: "agent" },
+    { at, action: "coordination", actor: "manager", messageKind: "decision", text: "Publish it.",
+      expertMessage: { from: "manager", to: id, replyTo: 70 } },
+  );
+  assert.equal(task.history.length, 76);
+  store.create(task);
+  const saved = readTask(new BoardStore(location), id);
+  const open = (history = saved.history) => taskQuestionState({ ...saved, history }).openOwnerQuestionSequences;
+  assert.deepEqual(open(), []);
+  assert.deepEqual(open(saved.history.slice(0, 75)), [70]);
+
+  const update = saved.history[73];
+  const relay = saved.history[75];
+  for (const [index, event] of [
+    [72, { ...saved.history[72], actor: "agent" }],
+    [73, { ...update, ownerBriefSource: 72 }],
+    [73, { ...update, text: "Unrelated brief edit." }],
+    [75, { ...relay, expertMessage: { from: "manager", to: "reviewer", replyTo: 70 } }],
+  ] as const) {
+    const history = [...saved.history];
+    history[index] = event;
+    assert.deepEqual(open(history), [70]);
+  }
+  const ambiguous = [...saved.history];
+  ambiguous[70] = { ...question, text: `${quote} The draft also needs approval.` };
+  assert.deepEqual(open(ambiguous), [71, 70]);
+
+  const beforeRelay = saved.history.slice(0, 75);
+  store.save({ ...saved, history: beforeRelay });
+  const result = sendTeamMessage(store, id, "manager", { to: id, kind: "decision", replyTo: 70, text: "Publish it." });
+  const reloaded = readTask(new BoardStore(location), id);
+  assert.equal(reloaded.history[result.sequence - 1].expertMessage?.ownerAnswerSequence, 73);
+  assert.deepEqual(open(reloaded.history), []);
+});
+
+test("manager inbox keeps read team questions replyable and delivers one linked answer to each sender", t => {
+  const root = mkdtempSync(join(tmpdir(), "active-manager-reply-"));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const location = { root, directory: join(root, ".tasks"), repository: null };
+  const store = initializeBoard(location, store => store);
+  const id = "T-0001";
+  const read = () => readTask(new BoardStore(location), id);
+  store.create({ ...createTask(id, { actor: "user", title: "Report" }), status: "in_progress" });
+  const executor = sendTeamMessage(store, id, id, { to: "manager", kind: "question", text: "May I use the fixture?" });
+  const reviewer = sendTeamMessage(store, id, "reviewer", { to: "manager", kind: "question", text: "Which result is required?" });
+  store.save(sendTaskMessage(read(), { text: "You have access." }, "manager"));
+  store.save(acknowledgeTaskMessages(read(), { through: reviewer.sequence }));
+
+  const questions = () => managerInbox([read()]).map(entry => entry.sequence);
+  assert.deepEqual(questions(), [executor.sequence, reviewer.sequence]);
+  assert.equal(taskQuestionAudience(read()), "manager");
+  assert.throws(() => sendTaskMessage(read(), { replyTo: executor.sequence, text: "Yes." }, "manager"), {
+    code: "INVALID_INPUT",
+    message: `Use team_message with id ${id}, to ${id}, and replyTo ${executor.sequence}.`,
+  });
+  const answer = { to: id, replyTo: executor.sequence, text: "Yes." };
+  for (const replyTo of [String(executor.sequence), "2x", "0x2", null, 0]) {
+    assert.throws(() => sendTeamMessage(store, id, "manager", { ...answer, replyTo }), { code: "INVALID_INPUT" });
+  }
+  assert.throws(() => sendTeamMessage(store, id, "manager", { ...answer, to: "reviewer" }), { code: "INVALID_INPUT" });
+  assert.throws(() => sendTeamMessage(store, id, "manager", { ...answer, kind: "question" }), { code: "INVALID_INPUT" });
+  assert.deepEqual(questions(), [executor.sequence, reviewer.sequence]);
+
+  const saved = sendTeamMessage(store, id, "manager", answer);
+  const reopened = new BoardStore(location);
+  assert.deepEqual(sendTeamMessage(reopened, id, "manager", answer), saved);
+  const executorMail = teamInbox(reopened, id, id, reviewer.sequence).messages;
+  assert.equal(executorMail.length, 1);
+  assert.equal(executorMail[0].replyTo, executor.sequence);
+  assert.equal(executorMail[0].text, answer.text);
+  assert.deepEqual(questions(), [reviewer.sequence]);
+  assert.equal(taskQuestionAudience(read()), "manager");
+
+  sendTeamMessage(reopened, id, "manager", { to: "reviewer", replyTo: reviewer.sequence, text: "The CSV." });
+  const reviewerMail = teamInbox(reopened, id, "reviewer", saved.sequence).messages;
+  assert.equal(reviewerMail.length, 1);
+  assert.equal(reviewerMail[0].replyTo, reviewer.sequence);
+  assert.deepEqual(questions(), []);
+  assert.equal(taskQuestionAudience(read()), undefined);
+});
+
+function providerResult(result: object, mode?: "initial" | "handoff", onActivity?: (items: any[]) => void,
+  draft = false, prompt = "{}", withTeamMail = true) {
   let options: any;
   let tools: { name: string }[] = [];
-  const replyToTask = runInNewContext(stripTypeScriptTypes(source.slice(start, end).replace("export ", "")) + "\nreplyToTask", {
+  const functions = source.slice(start, end).replace(/^export (?=function )/gm, "");
+  const replyToTask = runInNewContext(stripTypeScriptTypes(functions) + "\nreplyToTask", {
     boardWorklog: () => ({}),
     readBoardSettings: () => ({}),
     locateBoard: () => ({}),
-    boardAgentInstructions: (_role: string, instructions: string) => instructions,
+    boardAgentInstructions,
     manualContext: () => "",
     chatTools: [],
     executorExpertTools: ["team_inbox", "team_message", "expert_stage", "expert_list"].map(name => ({ name })),
@@ -192,7 +897,7 @@ function providerResult(result: object, mode?: "initial" | "handoff", onActivity
     },
   });
   const pending = replyToTask("profile", "project", {}, prompt, [], () => {}, () => {}, "scratch", 1024,
-    undefined, undefined, undefined, "T-0001", onActivity, mode, false, false, draft);
+    undefined, undefined, undefined, withTeamMail ? "T-0001" : undefined, onActivity, mode, false, false, draft);
   return { pending, options: () => options, tools: () => tools.map(tool => tool.name).filter(Boolean) };
 }
 
@@ -230,6 +935,39 @@ test("T-0140 question reconciliation uses the same rules in auto review and draf
       assert.match(fixture.options().instructions, /reread the current brief/);
       assert.match(fixture.options().instructions, /only resolves another when the brief makes it applicable/);
     }
+  }
+});
+
+test("clarification instructions reach automatic review, manager handoff and resumed draft dialogue", async () => {
+  const initial = { questions: "", awaitingOwnerAnswer: false };
+  const reply = { text: "The draft is ready.", awaitingAnswer: false, awaitingOwnerAnswer: false };
+  for (const [mode, draft, answer] of [
+    ["initial", true, initial],
+    ["handoff", true, reply],
+    [undefined, true, { ...reply, confirmsDraft: true }],
+    [undefined, false, reply],
+  ] as const) {
+    const fixture = providerResult({ text: JSON.stringify(answer) }, mode, undefined, draft);
+    await fixture.pending;
+    const instructions = fixture.options().instructions;
+    const usesDraftClarification = Boolean(mode || draft);
+    assert.equal(instructions.includes("Verify relevant attachments and available project files before asking"), usesDraftClarification);
+    assert.equal(instructions.includes("recommend a specific option and briefly explain what choosing it would change"), usesDraftClarification);
+    assert.equal(instructions.includes("If a question depends on a decision still open, wait for that answer before asking it"), usesDraftClarification);
+  }
+});
+
+test("draft review checks expensive requirements before confirming the saved brief", async () => {
+  for (const [mode, answer] of [
+    ["initial", { questions: "" }],
+    ["handoff", { text: "The draft is ready.", awaitingAnswer: false }],
+    [undefined, { text: "The draft is ready.", awaitingAnswer: false, confirmsDraft: true }],
+  ] as const) {
+    const fixture = providerResult({ text: JSON.stringify(answer) }, mode, undefined, true);
+    await fixture.pending;
+    assert.ok(fixture.tools().includes("team_message"));
+    assert.match(fixture.options().instructions, /Apply Ponytail before the first save/);
+    assert.match(fixture.options().instructions, /disproportionate mandatory check.*team_message/);
   }
 });
 
@@ -298,7 +1036,7 @@ test("discussion streaming decodes JSON strings and saves the first reply timest
   let visible: any[] = [];
   const text = 'Принято: "узкое окно".\nПуть C:\\temp\\new, цвет #FFFFFF.';
   const encoded = JSON.stringify({ text, awaitingAnswer: false });
-  const f = providerResult({ text: encoded }, undefined, items => { visible = items; });
+  const f = providerResult({ text: encoded }, undefined, items => { visible = items; }, false, "{}", false);
   const publish = (value: string) => f.options().onActivity([
     { id: "reply", type: "agentMessage", phase: "final_answer", text: value, at, status: "inProgress" },
   ]);
@@ -310,11 +1048,150 @@ test("discussion streaming decodes JSON strings and saves the first reply timest
   assert.equal(visible[0].text, text);
   publish(String.raw`{"text":"Уже видно\u04`);
   assert.equal(visible[0].text, "Уже видно");
-  publish(String.raw`{"awaitingAnswer":false,"text":"Уже видно\u0434"}`);
+  publish(String.raw`{"awaitingAnswer":false,"dialogueAudience":"owner","text":"Уже видно\u0434"}`);
   assert.equal(visible[0].text, "Уже виднод");
   const result = await f.pending;
   assert.equal(result.at, at);
   assert.equal(result.text, text);
+});
+
+test("a manager handoff waits for the saved dialogue reply and keeps its source timestamp", async () => {
+  const at = "2026-11-19T12:34:56.789Z";
+  const summary = "Ready for approval.";
+  const encoded = JSON.stringify({ text: summary, awaitingAnswer: false });
+  const snapshots: any[][] = [];
+  const fixture = providerResult({ text: encoded }, "handoff", items => snapshots.push(Array.from(items)));
+  const progress = { id: "private-note", type: "agentMessage", phase: "commentary", text: "The manager wrote…" };
+  const final = { id: "reply", type: "agentMessage", phase: "final_answer", text: encoded, at };
+  fixture.options().onActivity([progress, final]);
+
+  assert.deepEqual(snapshots, [[]]);
+  const result = await fixture.pending;
+  assert.equal(result.at, at);
+  assert.equal(result.text, summary);
+});
+
+test("a normal discussion with team mail holds text before the first tool call", async () => {
+  const at = "2026-11-19T12:34:56.789Z";
+  const text = "Уточните у менеджера, сколько мест предусмотрено для сенсоров.";
+  const encoded = JSON.stringify({
+    text,
+    dialogueAudience: "manager",
+    awaitingAnswer: true,
+    awaitingOwnerAnswer: false,
+    confirmsDraft: false,
+  });
+  let itemsPublished: number | undefined;
+  const fixture = providerResult({ text: encoded }, undefined, items => {
+    itemsPublished = items.length;
+  }, true);
+  assert.equal(fixture.options().onCommentary, undefined);
+  fixture.options().onActivity([
+    { type: "agentMessage", phase: "commentary", text, at },
+    { type: "agentMessage", phase: "final_answer", text: encoded, at },
+  ]);
+  assert.equal(itemsPublished, 0);
+  assert.equal((await fixture.pending).dialogueAudience, "manager");
+});
+
+test("a saved agent reply keeps its dialogue audience independent of the text", t => {
+  const root = mkdtempSync(join(tmpdir(), "task-chat-audience-"));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const store = initializeBoard({ root, directory: join(root, ".tasks"), repository: null }, store => store);
+  const model = "fixture";
+  const effort = "low";
+  let task = store.create(createTask("T-0001", { actor: "user", title: "Dialogue audience" }));
+  for (const [dialogueAudience, text] of [
+    ["manager", "Уточните у менеджера, сколько мест предусмотрено для сенсоров."],
+    ["owner", "Итог: см. https://example.invalid/spec?size=1"],
+  ] as const) {
+    task = addChatMessage(store, task, { text: "Продолжи разбор.", model, effort });
+    const reply = { text, model, effort, actor: "agent", replyTo: task.history.length - 1 };
+    for (const invalid of [" manager", "owner2", null, 1]) {
+      assert.throws(() => addChatMessage(store, task, { ...reply, dialogueAudience: invalid }), { code: "INVALID_INPUT" });
+    }
+    task = addChatMessage(store, task, { ...reply, dialogueAudience });
+    const saved = readTask(store, task.id).history.at(-1);
+    assert.equal(saved?.chat?.dialogueAudience, dialogueAudience);
+    assert.equal(saved?.text, text);
+  }
+});
+
+test("an owner question takes precedence over a contradictory provider audience", async () => {
+  const question = "Which sensor slot should we use?";
+  const fixture = providerResult({
+    text: JSON.stringify({
+      text: question,
+      awaitingAnswer: true,
+      awaitingOwnerAnswer: true,
+      dialogueAudience: "manager",
+      confirmsDraft: false,
+    }),
+  }, undefined, undefined, true);
+  const reply = await fixture.pending;
+  assert.equal(reply.text, question);
+  assert.equal(reply.awaitingAnswer, true);
+  assert.equal(reply.awaitingOwnerAnswer, true);
+  assert.equal(reply.dialogueAudience, "owner");
+});
+
+test("saving an ordinary reply keeps its owner question visible", t => {
+  const root = mkdtempSync(join(tmpdir(), "task-chat-owner-question-"));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const store = initializeBoard({ root, directory: join(root, ".tasks"), repository: null }, store => store);
+  let task = store.create(createTask("T-0001", { actor: "user", title: "Sensor slot" }));
+  const model = "fixture";
+  const effort = "low";
+  task = addChatMessage(store, task, { text: "Review the sensor placement.", model, effort });
+
+  const question = "Which sensor slot should we use?";
+  addChatMessage(store, task, {
+    actor: "agent",
+    model,
+    effort,
+    text: question,
+    replyTo: task.history.length - 1,
+    awaitingAnswer: true,
+    awaitingOwnerAnswer: true,
+    dialogueAudience: "manager",
+  });
+
+  const restored = readTask(store, task.id);
+  assert.equal(restored.awaitingOwnerAnswer, true);
+  assert.equal(taskQuestionAudience(restored), "owner");
+  assert.equal(restored.history.at(-1)?.ownerQuestion, true);
+  assert.equal(restored.history.at(-1)?.chat?.dialogueAudience, "owner");
+  assert.equal(restored.history.at(-1)?.text, question);
+});
+
+test("a dependency handoff that requires an owner choice saves a visible owner question", t => {
+  const root = mkdtempSync(join(tmpdir(), "task-chat-owner-choice-"));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const store = initializeBoard({ root, directory: join(root, ".tasks"), repository: null }, store => store);
+  const id = "T-0001";
+  const read = () => readTask(store, id);
+  store.create(createTask(id, { actor: "user", title: "Dependency choice" }));
+  const request = sendTeamMessage(store, id, id, {
+    to: "manager", kind: "question", text: "Can the chosen dependency be linked?",
+  });
+  const response = sendTeamMessage(store, id, "manager", {
+    to: id, replyTo: request.sequence, text: "The dependency is unavailable. Ask the owner to choose.",
+  }, { parent: read(), requiresChoice: true });
+  store.save({ ...read(), draftDiscussion: { phase: "running", managerReply: response.sequence } });
+
+  const question = "Which dependency should replace the unavailable one?";
+  addChatMessage(store, read(), {
+    actor: "agent", model: "fixture", effort: "low", draftDiscussion: true,
+    revision: read().revision, managerReply: response.sequence, text: question,
+    awaitingAnswer: false, awaitingOwnerAnswer: false, dialogueAudience: "manager",
+  });
+  const restored = read();
+  assert.equal(restored.awaitingOwnerAnswer, true);
+  assert.equal(taskQuestionAudience(restored), "owner");
+  assert.equal(restored.draftManagerReplyThrough, response.sequence);
+  assert.equal(restored.history.at(-1)?.ownerQuestion, true);
+  assert.equal(restored.history.at(-1)?.chat?.dialogueAudience, "owner");
+  assert.equal(restored.history.at(-1)?.text, question);
 });
 
 test("agent reply timestamps reject malformed input before saving and accept a corrected value", t => {
@@ -323,7 +1200,7 @@ test("agent reply timestamps reject malformed input before saving and accept a c
   const location = { root, directory: join(root, ".tasks"), repository: null };
   const store = initializeBoard(location, store => store);
   const settings = { model: "fixture", effort: "low" };
-  let task = store.create(createTask("T-0001", { title: "Timestamp" }));
+  let task = store.create(createTask("T-0001", { actor: "user", title: "Timestamp" }));
   task = addChatMessage(store, task, { ...settings, text: "Answer" });
   const pending = { ...settings, actor: "agent", text: "Received.", replyTo: task.history.length - 1 };
   const at = "2026-11-19T12:34:56.789Z";
@@ -359,8 +1236,8 @@ test("question state persists with replies, survives reads and partial answers, 
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
   const location = { root, directory: join(root, ".tasks"), repository: null };
   const store = initializeBoard(location, store => store);
-  let task = store.create(createTask("T-0001", { title: "Question" }));
-  const neighbor = store.create(createTask("T-0002", { title: "Old question", questions: ["An old question?"] }));
+  let task = store.create(createTask("T-0001", { actor: "user", title: "Question" }));
+  const neighbor = store.create(createTask("T-0002", { actor: "user", title: "Old question", questions: ["An old question?"] }));
   task = store.save({ ...task, draftDiscussion: { phase: "running" } });
   const settings = { model: "fixture", effort: "low" };
   task = addChatMessage(store, task, { ...settings, actor: "agent", text: "Format? Destination?",
@@ -386,7 +1263,7 @@ test("state validation and stale reply protection preserve the last saved state"
   const root = mkdtempSync(join(tmpdir(), "task-question-validation-"));
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
   const store = initializeBoard({ root, directory: join(root, ".tasks"), repository: null }, store => store);
-  let task = store.create({ ...createTask("T-0001", { title: "Question" }), awaitingAnswer: true });
+  let task = store.create({ ...createTask("T-0001", { actor: "user", title: "Question" }), awaitingAnswer: true });
   const settings = { model: "fixture", effort: "low" };
   task = addChatMessage(store, task, { ...settings, text: "Answer" });
   for (const value of ["false", 0, null, {}]) {
@@ -410,7 +1287,7 @@ test("an active draft reply can finish once while newer messages wait for limits
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
   const settings = { model: "test", effort: "low" };
   const store = initializeBoard({ root, directory: join(root, ".tasks"), repository: null }, store => store);
-  let task = store.create(createTask("T-0001", { title: "Discussion" }));
+  let task = store.create(createTask("T-0001", { actor: "user", title: "Discussion" }));
   task = addChatMessage(store, task, { ...settings, text: "First" });
   const active = task.history.length - 1;
   const revision = task.revision;
@@ -430,7 +1307,87 @@ test("an active draft reply can finish once while newer messages wait for limits
   task = addChatMessage(store, task, answer);
   assert.deepEqual(task.pendingLimitChat, pending);
   assert.throws(() => addChatMessage(store, task, answer), { code: "CHAT_CHANGED" });
+  const update = {
+    actor: "user",
+    preserveStatus: true,
+    ownerChatSequence: pending[0] + 1,
+    authorization: "Second",
+    description: "Second requirement",
+    revision: task.revision,
+  };
+  assert.throws(() => changeTask(task, "update", {
+    ...update, ownerChatSequence: pending[1] + 1, authorization: "Third",
+  }), { code: "USER_DIRECTION_REQUIRED" });
+  task = store.save(changeTask(task, "update", update));
+  assert.equal(changeTask(task, "update", { ...update, revision: task.revision }), task);
+  assert.throws(() => changeTask(task, "update", {
+    ...update, revision: task.revision, description: "Second requirement repeated",
+  }), { code: "USER_DIRECTION_REQUIRED" });
   task = addChatMessage(store, task, { ...answer, revision: task.revision, replyTo: pending[0], text: "Answer to second" });
   assert.deepEqual(task.pendingLimitChat, pending.slice(1));
+  assert.equal(task.description, "Second requirement");
   assert.equal(task.history.filter(event => event.chat && event.actor === "agent").length, 2);
+});
+
+test("saving an owner reply queues later unsteered messages without accepting a stale edit", t => {
+  const root = mkdtempSync(join(tmpdir(), "draft-unsteered-"));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
+  const settings = { model: "test", effort: "low" };
+  const store = initializeBoard({ root, directory: join(root, ".tasks"), repository: null }, store => store);
+  let task = store.create(createTask("T-0001", { actor: "user", title: "Discussion" }));
+  task = addChatMessage(store, task, { ...settings, text: "First" });
+  const active = task.history.length - 1;
+  const revision = task.revision;
+  task = addChatMessage(store, task, { ...settings, text: "Still preparing" });
+  task = addChatMessage(store, task, { ...settings, text: "Waiting for limits", waitForLimit: true });
+  assert.deepEqual(task.pendingLimitChat, [active + 2]);
+
+  const answer = {
+    ...settings,
+    actor: "agent",
+    text: "Answer to first",
+    replyTo: active,
+    revision,
+    awaitingAnswer: false,
+  };
+  assert.throws(() => addChatMessage(store, task, answer), { code: "CHAT_CHANGED" });
+  assert.throws(() => addChatMessage(store, task, {
+    ...answer, queueUnsteered: true, revision: revision - 1,
+  }), { code: "REVISION_CONFLICT" });
+  task = addChatMessage(store, task, { ...answer, queueUnsteered: true });
+  assert.deepEqual(readTask(store, task.id).pendingLimitChat, [active + 1, active + 2]);
+  assert.throws(() => addChatMessage(store, task, {
+    ...answer, queueUnsteered: true,
+  }), { code: "CHAT_CHANGED" });
+  task = addChatMessage(store, task, {
+    ...answer, text: "Answer to second", replyTo: active + 1, revision: task.revision, queueUnsteered: true,
+  });
+  assert.deepEqual(task.pendingLimitChat, [active + 2]);
+});
+
+test("loading a cancelled card removes only the pre-cancellation queue", () => {
+  const task = createTask("T-0001", { actor: "user", title: "Discussion" });
+  const message = {
+    at: task.createdAt, actor: "user" as const, action: "chat", text: "Before",
+    chat: { model: "old", effort: "low" },
+  };
+  const index = task.history.length;
+  task.history.push(message);
+  task.pendingLimitChat = [index];
+  task.limitChatContinuation = { index, threadId: "old" };
+  const cancelled = changeTask(task, "cancel", { reason: "Stop" });
+  assert.equal(cancelled.pendingLimitChat, undefined);
+  assert.equal(cancelled.limitChatContinuation, undefined);
+  assert.deepEqual(cancelled.history[index], message);
+
+  const later = cancelled.history.length;
+  cancelled.history.push({ ...message, text: "After" });
+  const restored = validateCard({
+    ...cancelled,
+    pendingLimitChat: [index, later],
+    limitChatContinuation: task.limitChatContinuation,
+  }, task.id);
+  assert.deepEqual(restored.pendingLimitChat, [later]);
+  assert.equal(restored.limitChatContinuation, undefined);
+  assert.deepEqual(restored.history.filter(event => event.chat).map(event => event.text), ["Before", "After"]);
 });

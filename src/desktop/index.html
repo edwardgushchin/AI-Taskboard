@@ -47,6 +47,7 @@
     <footer>
       <a id="update-release" href="#"></a>
       <button id="update-later" class="button" type="button"></button>
+      <button id="update-cancel" class="button" type="button" hidden></button>
       <button id="update-action" class="button primary" type="button"></button>
     </footer>
   </dialog>
@@ -64,6 +65,10 @@
           <h2 id="welcome-start" data-i18n-text="ui.start_803a28bf">Start</h2>
           <button id="welcome-create" class="welcome-link" type="button"><i class="icon codicon codicon-add" aria-hidden="true"></i><span data-i18n-text="ui.create_board_e02d5c15">Create board</span></button>
           <button id="welcome-open" class="welcome-link" type="button"><i class="icon codicon codicon-folder" aria-hidden="true"></i><span data-i18n-text="ui.open_existing_board_754e46e5">Open existing board</span></button>
+          <button id="welcome-server" class="welcome-link" type="button">
+            <i class="icon codicon codicon-server" aria-hidden="true"></i>
+            <span data-i18n-text="server.open">Open server boards</span>
+          </button>
           <button id="welcome-restore" class="welcome-link" type="button">
             <i class="icon codicon codicon-copy" aria-hidden="true"></i>
             <span data-i18n-text="backup.restore">Restore a backup</span>
@@ -88,12 +93,15 @@
       <button id="status-tracking" type="button" class="button quiet status-tracking" hidden><i class="icon codicon codicon-sync" aria-hidden="true"></i><span></span></button>
       <button id="status-publish" type="button" class="button quiet" aria-label="Publish to GitHub" data-i18n-aria-label="ui.publish_to_github_5ba684aa" hidden><i class="icon codicon codicon-cloud-upload" aria-hidden="true"></i></button>
     </div>
-    <span id="status-provider-quota" role="status" hidden></span>
     <button id="status-auto-mode" type="button" class="button quiet" data-enabled="false" popovertarget="auto-mode-panel" hidden><i class="icon codicon codicon-play" aria-hidden="true"></i><span data-i18n-text="autoMode.label"></span></button>
     <section id="auto-mode-panel" popover aria-labelledby="status-auto-mode">
       <label>
         <input id="auto-mode-switch" type="checkbox" role="switch">
         <span data-i18n-text="autoMode.label"></span>
+      </label>
+      <label>
+        <input id="auto-queue-pause-switch" type="checkbox" role="switch">
+        <span data-i18n-text="autoMode.pauseQueue"></span>
       </label>
       <section aria-labelledby="iterative-goal-title">
         <strong id="iterative-goal-title" data-i18n-text="autoMode.iterative"></strong>
@@ -118,11 +126,11 @@
           <div id="agent-activity-boards"></div>
         </div>
       </section>
-      <button id="status-notifications" type="button" class="button quiet" popovertarget="notifications" aria-label="Review queue" data-i18n-aria-label="ui.review_queue_df5dcbe5">
+      <button id="status-notifications" type="button" class="button quiet" popovertarget="notifications" aria-label="Notifications">
         <i class="icon codicon codicon-bell" aria-hidden="true"></i><span class="count" aria-hidden="true" hidden></span>
       </button>
     </div>
-    <section id="notifications" class="notifications" popover aria-label="Review queue" data-i18n-aria-label="ui.review_queue_df5dcbe5"></section>
+    <section id="notifications" class="notifications" popover aria-label="Notifications"></section>
   </footer>
   <dialog id="sheet" class="sheet" aria-labelledby="sheet-title" closedby="closerequest">
     <div class="sheet-header">

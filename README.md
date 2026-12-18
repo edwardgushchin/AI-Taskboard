@@ -1,9 +1,13 @@
 <h1 align="center">AI Taskboard</h1>
-<p align="center"><strong>A local task board for coding agents and the people reviewing their work.</strong></p>
+<p align="center"><strong>A task board for coding agents and the people reviewing their work.</strong></p>
 <p align="center">English · <a href="README.ru.md">Русский</a></p>
 <hr>
 <p align="center">
   <a href="https://github.com/edwardgushchin/AI-Taskboard/blob/main/package.json"><img src="https://img.shields.io/badge/Node.js-%E2%89%A524.12.0-339933?logo=node.js&amp;logoColor=white" alt="Node.js for source builds: 24.12.0 or newer"></a>
+  <a href="docs/how-to/setup.md#установка-и-подключение-codex">
+    <img src="https://img.shields.io/badge/Codex-0.170.0-2563eb" alt="Codex: 0.170.0">
+  </a>
+  <img src="https://img.shields.io/badge/Kimi-2.9.1-2563eb" alt="Kimi: 2.9.1">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue" alt="License: MIT"></a>
   <a href="https://github.com/edwardgushchin/AI-Taskboard/releases"><img src="https://img.shields.io/github/v/release/edwardgushchin/AI-Taskboard?include_prereleases&amp;label=alpha" alt="Latest published alpha release"></a>
 </p>
@@ -12,8 +16,6 @@
   <a href="https://github.com/edwardgushchin/AI-Taskboard/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://github.com/edwardgushchin/AI-Taskboard/actions/workflows/ci.yml/badge.svg?branch=main" alt="Native CI (main)"></a>
 </p>
 <p align="center">
-  <a href="https://github.com/edwardgushchin/AI-Taskboard/releases"><strong>Download alpha</strong></a> ·
-  <a href="release-notes/v0.1.4-alpha.md">0.1.4-alpha release notes</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#features">Features</a> ·
   <a href="#workflow">Workflow</a> ·
@@ -35,6 +37,7 @@ AI Taskboard brings a Kanban board, agent chats and Git review into one Electron
 - **Manager, executor and reviewer.** Discuss the project, run tasks and inspect submissions in the same app. Review modes let a human, the project manager or a separate reviewer take part in review.
 - **Isolated Git work.** Each Git task gets its own branch and worktree. Submission records a commit; acceptance integrates the reviewed result into the chosen target branch.
 - **A local board shared with agents.** The app and agents use the same CLI and project `.tasks` storage. Non-Git tasks use an assigned directory and can submit artifacts without a commit.
+- **Shared server boards.** Connect from the app or CLI, assign work to board members and use the shared chat. [Shared board setup](docs/how-to/shared-board.md) (Russian).
 - **Several projects in view.** Project tabs, separate windows, column filters, English and Russian UI, and built-in themes.
 - **Auto mode.** The board starts eligible approved tasks when Auto mode is on. Independent review is queued in the applicable review modes even when Auto mode is off. You can reorder or pause the run queue, or hold individual tasks. [Auto mode and queue controls](docs/reference/board.md#управление-автоматической-очередью) (Russian).
 - **Iterative goals.** Enable iterative execution in the Auto mode panel for an active goal. When Auto mode is on, the manager runs short turns as the queue needs work, when a question arrives, or according to the interval and event rules you configure. You can edit the active goal from manager Dialogue. [Goal settings](docs/reference/board.md#управление-автоматической-очередью) (Russian).
@@ -96,7 +99,7 @@ See the [packaging and signing guide](docs/how-to/development.md#поставк�
 
 ## Data and boundaries
 
-Cards and board state live in the project's local **`.tasks`** directory, outside Git history. Back it up separately from source commits. Git worktrees isolate task changes, but acceptance still depends on the target branch and Git checks. Agent execution uses the configured provider's permissions and limits.
+Local boards store cards and board state in the project's **`.tasks`** directory, outside Git history. Back it up separately from source commits. Shared boards store board data on the server and keep project files and executor processes on the computer running the task. Git worktrees isolate task changes, but acceptance still depends on the target branch and Git checks. Agent execution uses the configured provider's permissions and limits.
 
 AI Taskboard uses Codex as its model provider.
 

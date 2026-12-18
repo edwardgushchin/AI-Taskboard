@@ -40,7 +40,7 @@ test("Git status separates publication, destination and counts", () => {
   };
   const frame: any = { project: "fixture", board: { tasks: [] } };
   const render = runInNewContext(renderer.slice(renderer.indexOf("function renderStatusBar("), renderer.indexOf("\nlet tabsSignature")) + "\nrenderStatusBar", {
-    frame, byId: node, renderActiveAgents() {}, t: (key: string) => localization.text(key, {}, "en"),
+    frame, byId: node, renderActiveAgents() {}, renderNotifications() {}, t: (key: string) => localization.text(key, {}, "en"),
     bindLocalized: (node: any, property: string, render: () => string) => node[property] = render(),
     gitPushes: new Map(), reviewNotificationKey: "", reviewNotifications: [],
   });

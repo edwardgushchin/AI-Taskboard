@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { electronCheck } from "./electron-check.mjs";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "packaged-language", 120_000);
+const { scratch, artifacts } = await electronCheck(import.meta.url, "packaged-language", 120_000);
 const { app, BrowserWindow, dialog } = await import("electron");
 const index = process.argv.indexOf("--app");
 assert.ok(index >= 0, "Supply --app with the built resources/app.asar path");

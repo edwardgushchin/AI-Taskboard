@@ -1,9 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstatSync, readdirSync, statSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve, win32 } from "node:path";
+import { readdirSync, statSync } from "node:fs";
+import { isAbsolute, join, relative, resolve, win32 } from "node:path";
 import { redactSecrets } from "../cli/redact.ts";
 import { directory, exists, readJson, removeFile, withLock, writeJson } from "../cli/storage.ts";
-import { appendWorklogBlocks, maxWorklogPartBytes, readWorklogBytes, readWorklogPart, worklogParts } from "../cli/worklog-files.ts";
+import { worklogSqliteDirectory } from "../cli/worklog-migration.ts";
+import { writeWorklogBlocks, scheduleWorklogArchive, WorklogConflict, WorklogCorrectionError, worklogMonth } from "../cli/worklog-sqlite.ts";
+import type { RunActivity } from "../cli/model.ts";
 import type { BoardMcpTool } from "./board-mcp.ts";
 import type { CliReply } from "./cli.ts";
 import type { RpcMessage } from "./codex-rpc.ts";
@@ -28,12 +30,13 @@ const stampPattern = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2} [+-]\d{2}:\d{2}$/;
 const linkPattern = /(?<!!)\[([^\]\n]*)\]\((<[^>\n]+>|[^)\n]+)\)/g;
 const privatePath = /(?:^|[\\/])(?:\.env(?:\.[^\\/]+)?|\.ssh|\.gnupg|private|credentials?)(?:[\\/]|$)/i;
 const maxDocumentBytes = 64 * 1024;
-const tool = "mcp__ai_taskboard__worklog_record";
-export const worklogReminder = "Worklog for this turn: before the final reply, call " + tool +
+const toolName = "worklog_record";
+export const worklogCall = "mcp__ai_taskboard__" + toolName;
+export const worklogReminder = "Worklog for this turn: before the final reply, call " + worklogCall +
   " with {language, entries} for substantive work or {skip:\"no_material_work\"} for a trivial turn. " +
-  "Submit one document per provider turn. During a running goal use goal_report for progress and keep Worklog for the end of the turn. After a storage failure retry the same document. " +
+  "Look up worklog_record in the current ai_taskboard tool list, including deferred tools. Use the exposed name. Submit one document per provider turn. During a running goal use goal_report for progress and keep Worklog for the end of the turn. After a storage failure retry the same document. " +
   "Each entry needs a result title, context, timeline, changes, decisions, checks and next_steps. " +
-  "Record concrete outcomes and evidence so someone can continue without opening the chat.";
+  "Keep missing Worklog tools and write failures out of the final reply unless asked about the journal. This also applies if an external hook requests a failure notice. Report the task result. Record concrete outcomes and evidence so someone can continue without opening the chat.";
 export const worklogInstructions = [
   worklogReminder,
   "Use only the built-in worklog_record tool and canonical project .tasks/worklog. Do not run external journal hooks or create .dev-diary in the project or a worktree. The journal survives cancellation, deletion and cleanup; include failures and rollbacks even without a successful submission.",
@@ -60,7 +63,7 @@ const entrySchema = {
   },
 };
 export const worklogTool: BoardMcpTool = {
-  name: "worklog_record",
+  name: toolName,
   description: "Write complete work blocks for the current AI Taskboard turn. For a turn without substantive work, supply skip alone.",
   inputSchema: {
     type: "object", additionalProperties: false,
@@ -196,22 +199,6 @@ function entryId({ threadId, turnId }: Binding, index = 0) {
 const marker = (id: string) => "<!-- codex-worklog-entry:" + id + " -->";
 export class InvalidWorklogSubmission extends Error {}
 
-type IndexedPart = { version: string; ids: Set<string> };
-// Keep only IDs from the most recently used journal in this process or Worker.
-const history = { root: "", parts: new Map<string, IndexedPart>() };
-
-function partVersion(path: string) {
-  const stat = lstatSync(path, { bigint: true });
-  if (!stat.isFile()) throw new Error("Expected a regular Worklog part.");
-  return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
-}
-
-function indexMarkers(text: string, ids: Set<string>) {
-  for (const match of text.matchAll(/<!-- codex-worklog-entry:([0-9a-f]{24}) -->/g)) {
-    ids.add(match[1]!);
-  }
-}
-
 function renderBlock(staged: Staged, entry: Entry, id: string) {
   const { stamp, threadId, turnId, role, taskId, submission } = staged;
   const ru = submission.language.toLowerCase().split("-")[0] === "ru";
@@ -241,82 +228,31 @@ function renderBlock(staged: Staged, entry: Entry, id: string) {
   ].join("\n");
 }
 
-function save(project: string, staged: Staged) {
+function save(project: string, staged: Staged, scheduleArchive: boolean) {
   const day = staged.stamp.slice(0, 10);
-  const board = join(project, ".tasks");
-  const root = join(board, "worklog");
-  directory(board);
-  directory(root, true);
+  const root = worklogSqliteDirectory(project);
   const entry_ids = staged.submission.entries.map((_entry, index) => entryId(staged, index));
-  const path = withLock(root, () => {
-    const blocks = staged.submission.entries.map((entry, index) => renderBlock(staged, entry, entry_ids[index]!));
-    const fact = staged.turnId.includes("_fact_");
-    const missing = new Set(staged.submission.entries.flatMap(entry => entry.supersedes));
-    const read = (file: string, limit?: number) => {
-      directory(dirname(dirname(file)));
-      directory(dirname(file));
-      return readWorklogPart(file, limit);
-    };
-    // Identity, not delivery date, owns the record. Compare the whole block other than its timestamp.
-    const parts = worklogParts(root);
-    const latest = parts.findLast(part => part.day === day);
-    let latestBytes: Buffer | undefined;
-    const index = history.parts;
-    if (history.root !== root) {
-      index.clear();
-      history.root = root;
-    }
-    const paths = new Set(parts.map(part => part.path));
-    for (const path of index.keys()) {
-      if (!paths.has(path)) index.delete(path);
-    }
-    for (const part of parts) {
-      directory(dirname(dirname(part.path)));
-      directory(dirname(part.path));
-      const version = partVersion(part.path);
-      let prior: string | undefined;
-      let indexed = index.get(part.path);
-      if (indexed?.version !== version) {
-        const bytes = readWorklogBytes(part.path);
-        if (part === latest) latestBytes = bytes;
-        prior = bytes.toString("utf8");
-        const ids = new Set<string>();
-        indexMarkers(prior, ids);
-        indexed = { version, ids };
-        index.set(part.path, indexed);
-      }
-      if (!entry_ids.some(id => indexed.ids.has(id))) continue;
-      prior ??= readWorklogPart(part.path);
-      if (!blocks.every(block => prior.includes(block.slice(block.indexOf(" — "))))) throw new InvalidWorklogSubmission(
-        fact ? "Conflicting Worklog event identity." : "This turn already has a different Worklog submission.");
-      return part.path;
-    }
-    if (missing.size) {
-      if (entry_ids.some(id => missing.has(id))) throw new InvalidWorklogSubmission("Worklog entries cannot supersede their own submission.");
-      let days = 0;
-      let remaining = 4 * maxWorklogPartBytes;
-      for (const part of parts) {
-        if (++days > 4096 || remaining <= 0) throw new InvalidWorklogSubmission("Worklog corrections exceed the history lookup limit.");
-        const previous = read(part.path, Math.min(maxWorklogPartBytes, remaining));
-        remaining -= Buffer.byteLength(previous);
-        for (const id of missing) if (previous.includes(marker(id))) missing.delete(id);
-        if (!missing.size) break;
-      }
-      if (missing.size) throw new InvalidWorklogSubmission("The entry to supersede is missing in this board's Worklog.");
-    }
-    const added = blocks.join("");
-    const { path } = appendWorklogBlocks(root, day, [added], latest && { ...latest, bytes: latestBytes });
-    // Publish the new IDs only after the atomic replacement succeeds.
-    const version = partVersion(path);
-    const ids = index.get(path)?.ids ?? new Set<string>();
-    indexMarkers(added, ids);
-    index.set(path, { version, ids });
-    return path;
+  const blocks = staged.submission.entries.map((entry, index) => {
+    const id = entry_ids[index]!;
+    return { id, day, text: renderBlock(staged, entry, id).slice(1) };
   });
-  return { recorded: true, staged: false, entry_ids, path };
+  const supersedes = staged.submission.entries.flatMap(entry => entry.supersedes);
+  try {
+    const { path } = writeWorklogBlocks(root, blocks, { replay: true, supersedes });
+    if (scheduleArchive) scheduleWorklogArchive(root);
+    return { recorded: true, staged: false, entry_ids, path };
+  } catch (error) {
+    if (error instanceof WorklogConflict) {
+      const detail = staged.turnId.includes("_fact_")
+        ? "Conflicting Worklog event identity." : "This turn already has a different Worklog submission.";
+      throw new InvalidWorklogSubmission(detail + " " + error.message);
+    }
+    if (error instanceof WorklogCorrectionError) throw new InvalidWorklogSubmission(error.message);
+    throw error;
+  }
 }
 
-export function worklogStorage(project: string) {
+export function worklogStorage(project: string, scheduleArchive = true) {
   const pendingRoot = join(project, ".tasks", "pending");
   const pendingPath = (binding: Binding) => join(pendingRoot, "worklog-" + entryId(binding) + ".json");
   const recover = (path: string): Staged => {
@@ -333,35 +269,33 @@ export function worklogStorage(project: string) {
     return { threadId, turnId, stamp, role: role as Role, taskId, submission };
   };
   const commit = (path: string, staged: Staged) => {
-    try {
-      const saved = save(project, staged);
-      removeFile(path);
-      return saved;
-    } catch (error) {
-      // Keep conflicting deliveries for diagnosis; never discard historical evidence.
-      throw error;
-    }
+    const saved = save(project, staged, scheduleArchive);
+    withLock(pendingRoot, () => {
+      if (exists(path) && JSON.stringify(recover(path)) === JSON.stringify(staged)) removeFile(path);
+    });
+    return saved;
   };
   const persist = (staged: Staged) => {
     directory(join(project, ".tasks"));
     directory(pendingRoot, true);
     const path = pendingPath(staged);
-    return withLock(pendingRoot, () => {
+    const delivery = withLock(pendingRoot, () => {
       if (exists(path)) {
         const pending = recover(path);
-        if (JSON.stringify(pending.submission) !== JSON.stringify(staged.submission)) {
+        if (JSON.stringify(pending.submission) !== JSON.stringify(submissionOf(staged.submission, project))) {
           throw new Error("This turn already has a different staged Worklog submission.");
         }
-        staged.stamp = pending.stamp;
-        return commit(path, pending);
+        return pending;
       }
       writeJson(path, staged);
-      return commit(path, staged);
+      return recover(path);
     });
+    return commit(path, delivery);
   };
-  const retry = () => {
+  const retry = (closed?: boolean) => {
     if (!exists(pendingRoot)) return;
     try {
+      const month = worklogMonth();
       directory(pendingRoot);
       const files = readdirSync(pendingRoot).filter(name => /^worklog-[0-9a-f]{24}\.json$/.test(name))
         .map(name => {
@@ -370,9 +304,10 @@ export function worklogStorage(project: string) {
         }).sort((a, b) => a.time - b.time || a.path.localeCompare(b.path));
       for (const { path } of files) {
         try {
-          withLock(pendingRoot, () => {
-            if (exists(path)) commit(path, recover(path));
-          });
+          const staged = withLock(pendingRoot, () => exists(path) ? recover(path) : undefined);
+          if (staged && (closed === undefined || (staged.stamp.slice(0, 7) < month) === closed)) {
+            commit(path, staged);
+          }
         } catch (error) {
           console.warn("Could not retry AI Taskboard Worklog:", (error as Error).message);
         }
@@ -388,15 +323,32 @@ export type WorklogWrite = { project: string; staged?: Staged };
 export type WorklogSaved = ReturnType<ReturnType<typeof worklogStorage>["persist"]>;
 
 export function boardWorklog(project: string, role: Role, taskId?: string,
-  background = process.type === "browser" && !process.env.ELECTRON_RUN_AS_NODE) {
+  background = process.type === "browser" && !process.env.ELECTRON_RUN_AS_NODE,
+  onActivity?: (item: RunActivity, currentTurn: boolean) => void) {
   project = runtimeLocation(project).root;
   const storage = worklogStorage(project);
   let turn: (Binding & { reminded?: boolean; skipped?: boolean; editedFiles?: boolean; submission?: Staged; saved?: boolean; facts?: boolean }) | undefined;
+  let submitted = false;
+  let listed: boolean | undefined;
+  function diagnose(binding: Binding, code: string) {
+    onActivity?.({
+      id: "worklog:" + binding.turnId + ":" + code,
+      threadId: binding.threadId, providerTurnId: binding.turnId,
+      type: "mcpToolCall", title: worklogCall, status: "failed",
+      text: [taskId, binding.threadId, binding.turnId, code].join(" "),
+    }, true);
+  }
   let finishedTurnId: string | undefined;
   let lastWrite: Promise<unknown> | undefined;
+  const turnWrites = new Set<Promise<unknown>>();
   const writeLater = (staged?: Staged) => {
     const write = backgroundWorklog({ project, staged });
-    lastWrite = write.catch(error => console.warn("Could not write AI Taskboard Worklog:", (error as Error).message));
+    const observed = write.catch(error => console.warn("Could not write AI Taskboard Worklog:", (error as Error).message));
+    lastWrite = observed;
+    if (staged) {
+      turnWrites.add(observed);
+      void observed.then(() => turnWrites.delete(observed));
+    }
     return write;
   };
   const queue = (staged?: Staged) => {
@@ -405,6 +357,11 @@ export function boardWorklog(project: string, role: Role, taskId?: string,
     else storage.retry();
   };
   function finish(outcome = "interrupted or disconnected; final outcome unknown") {
+    if (!turn && finishedTurnId !== undefined) return;
+    if (turn && submitted && !turn.submission && !turn.skipped) {
+      diagnose(turn, "WORKLOG_NO_SUBMISSION");
+    }
+    submitted = false;
     if (turn?.facts) fact("turn-finished", "turn: " + outcome);
     const current = turn;
     if (current) finishedTurnId = current.turnId;
@@ -418,8 +375,12 @@ export function boardWorklog(project: string, role: Role, taskId?: string,
   }
   const start = (threadId: string, turnId: string) => {
     if (!identityPattern.test(threadId) || !identityPattern.test(turnId) || turn?.turnId === turnId || finishedTurnId === turnId) return;
-    finish();
+    if (turn) finish();
+    else queue();
     turn = { threadId, turnId };
+    if (listed === false) {
+      diagnose(turn, "WORKLOG_NOT_LISTED");
+    }
   };
   async function submit(args: unknown): Promise<CliReply> {
     if (!turn) return { ok: false, error: { code: "WORKLOG_NO_TURN", message: "There is no active AI Taskboard turn." } };
@@ -428,6 +389,7 @@ export function boardWorklog(project: string, role: Role, taskId?: string,
       submission = submissionOf(args, project);
       if ("skip" in submission) {
         if (turn.submission) throw new Error("The turn already has a Worklog submission.");
+        if (submitted) throw new Error("Submit an authored Worklog entry after task submission.");
         if (turn.editedFiles) throw new Error("This turn changed files. Submit an authored Worklog entry with the result.");
         turn.skipped = true;
         return { ok: true, data: { recorded: false, staged: false, skipped: submission.skip } };
@@ -450,6 +412,8 @@ export function boardWorklog(project: string, role: Role, taskId?: string,
         current.submission = undefined;
         return { ok: false, error: { code: "INVALID_WORKLOG", message: error.message } };
       }
+      const reason = (error as NodeJS.ErrnoException).code;
+      diagnose(current, "WORKLOG_WRITE_FAILED" + (reason && /^[A-Z0-9_]+$/.test(reason) ? " " + reason : ""));
       return { ok: false, error: { code: "WORKLOG_WRITE_FAILED", message: (error as Error).message } };
     }
   }
@@ -489,12 +453,21 @@ export function boardWorklog(project: string, role: Role, taskId?: string,
       }
     }
   }
-  function remind(reply: CliReply): CliReply & { worklog?: string } {
+  function remind(reply: CliReply, action?: string): CliReply & { worklog?: string } {
+    if (turn && action === "submit" && reply.ok && !turn.submission) {
+      submitted = true;
+      turn.skipped = false;
+      turn.reminded = false;
+    }
     if (!turn || turn.reminded || turn.skipped || turn.submission) return reply;
     turn.reminded = true;
     return { ...reply, worklog: worklogReminder };
   }
-  return { start, observe, finish, submit, remind, fact, drain: () => lastWrite };
+  function setToolListed(value: boolean) {
+    listed = value;
+  }
+  return { start, observe, finish, submit, remind, fact, setToolListed, drain: () => lastWrite,
+    drainTurn: () => Promise.all(turnWrites) };
 }
 
 // Service operations use the same writer and recovery queue, without reading a card.

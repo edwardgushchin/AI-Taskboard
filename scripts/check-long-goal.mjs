@@ -10,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { runtimeEntries } from "../src/desktop/board-runtime.ts";
 import { electronCheck } from "./electron-check.mjs";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "long-goal", 70_000, [[], ["--restart"]]);
+const { scratch, artifacts } = await electronCheck(import.meta.url, "long-goal", 70_000, [[], ["--restart"]]);
 const { app, BrowserWindow, ipcMain } = await import("electron");
 process.on("unhandledRejection", error => {
   console.error(error);

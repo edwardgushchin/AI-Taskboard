@@ -11,8 +11,9 @@ import { fileURLToPath } from "node:url";
 import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-draft.ts";
 import { electronCheck } from "./electron-check.mjs";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "provider-quota", 240_000,
-  [["--pause"], ["--resume"]]);
+const statusOnly = process.argv.includes("--status-only");
+const phases = statusOnly ? [[]] : [["--pause"], ["--resume"]];
+const { scratch, artifacts } = await electronCheck(import.meta.url, "provider-quota", 240_000, phases);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, dialog } = require("electron");
 const { transformSync } = require("esbuild");
@@ -22,6 +23,8 @@ const profile = join(scratch, "profile");
 const snapshot = join(scratch, "snapshot.json");
 const pausing = process.argv.includes("--pause");
 const providerCalls = [];
+const executorAttempts = [];
+let statusTurnSignal;
 const results = [];
 const beforeLink = Promise.withResolvers();
 const repairCalls = [];
@@ -72,13 +75,18 @@ function pass(message) {
 const show = id => cli(["show", id, "--compact"]);
 const threadFor = id => "10000000-0000-0000-0000-" + id.slice(2).padStart(12, "0");
 const reviewerThread = "20000000-0000-0000-0000-000000000001";
-let state = pausing ? "available" : "error";
-const resetsAt = Date.now() + 3600_000;
+let state = pausing || statusOnly ? "available" : "error";
+let resetsAt = Date.now() + 87_000_000;
+let limitReads = 0;
 const { codexLimitSnapshot } = require("../src/desktop/provider-limits.ts");
 const limits = async () => {
+  limitReads++;
   if (state === "error") return { provider: "Codex", state: "error", windows: [] };
   const resetSeconds = resetsAt / 1000;
-  const primary = { usedPercent: state === "exhausted" ? 100 : 40, resetsAt: resetSeconds };
+  const primary = {
+    usedPercent: ["exhausted", "exhausted-without-reset"].includes(state) ? 100 : 40,
+    resetsAt: state === "exhausted-without-reset" ? undefined : resetSeconds,
+  };
   let secondary = null;
   if (state === "exhausted") secondary = { usedPercent: 100, resetsAt: Date.now() / 1000 - 1 };
   if (state === "partial") secondary = { usedPercent: "40", resetsAt: resetSeconds };
@@ -90,12 +98,13 @@ async function capture(window, name) {
   debuggerClient.attach("1.3");
   try {
     await debuggerClient.sendCommand("Emulation.setDeviceMetricsOverride", {
-      width: 1280, height: 800, deviceScaleFactor: 1, mobile: false,
+      width: 1440, height: 900, deviceScaleFactor: 1, mobile: false,
     });
     await delay(150);
     const { data } = await debuggerClient.sendCommand("Page.captureScreenshot", { format: "png", fromSurface: true });
     const png = Buffer.from(data, "base64");
-    assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [1280, 800]);
+    assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [1440, 900]);
+    assert.ok(png.length > 10_000 && png.length <= 4 * 1024 * 1024);
     writeFileSync(join(artifacts, name), png);
   } finally {
     debuggerClient.detach();
@@ -103,7 +112,7 @@ async function capture(window, name) {
 }
 
 async function run() {
-  const ids = pausing ? (() => {
+  const ids = pausing || statusOnly ? (() => {
     mkdirSync(project);
     mkdirSync(profile);
     symlinkSync(dirname(dirname(require.resolve("electron/package.json"))), join(scratch, "node_modules"),
@@ -116,6 +125,19 @@ async function run() {
     git("config", "commit.gpgsign", "false");
     git("commit", "--allow-empty", "-m", "Fixture");
     cli(["init"]);
+    if (statusOnly) {
+      const { id: blocked } = cli(["create"], plannedDraft({ title: "Карточка с собственным препятствием" }));
+      confirmFixtureDraft(project, blocked);
+      cli(["approve", blocked]);
+      cli(["block", blocked], { allowUnstarted: true, reason: "Нужен ответ владельца", condition: "Владелец ответил" });
+      for (const title of ["Первая зависимая задача", "Вторая зависимая задача"]) {
+        const { id } = cli(["create"], plannedDraft({ title, dependencies: [blocked] }));
+        confirmFixtureDraft(project, id);
+        cli(["approve", id]);
+      }
+      cli(["settings"], { autoMode: true });
+      return { blocked };
+    }
     cli(["settings"], { autoMode: false, reviewMode: "reviewer-human", taskLimits: { executor: 7, reviewer: 2 } });
     return Object.fromEntries(Object.entries({
       executor: "Исполнитель · сохранённая работа",
@@ -193,6 +215,10 @@ async function run() {
       await new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
     },
     async execute(_client, _board, cwd, task, _activity, _usage, signal, beforeTurn) {
+      if (statusOnly) {
+        executorAttempts.push(task.id);
+        statusTurnSignal = signal;
+      }
       if (pausing && newChatStarting.has(task.id)) {
         assert.equal(task.codexThreadId, undefined);
         newChatStarting.get(task.id).resolve(cwd);
@@ -224,12 +250,11 @@ async function run() {
   const source = readFileSync(sourceUrl, "utf8").replaceAll("import.meta.url", JSON.stringify(sourceUrl.href))
     .replace(/from "(\.\.?\/[^"\n]+)"/g, (_, path) => "from " + JSON.stringify(new URL(path, sourceUrl).href))
     .replace("readCodexLimits(app.getPath(\"userData\"))", "globalThis.quotaFixture.limits()")
-    .replace("import { callCli, cliChild, cliFailure }", "import { callCli as realCallCli, cliChild, cliFailure }")
-    .replace("missingCodexThread, startCodexRun", "missingCodexThread, startCodexRun as unusedStartCodexRun")
+    .replace("import { callCli, cliFailure", "import { callCli as realCallCli, cliFailure")
+    .replace("preflightTimeoutCode, startCodexRun", "preflightTimeoutCode, startCodexRun as unusedStartCodexRun")
     .replace("codexStatus, configuredCodex,", "codexStatus, configuredCodex as unusedConfiguredCodex,")
     .replace("replyToBoard, replyToTask", "replyToBoard as unusedReplyToBoard, replyToTask")
-    .replace(", reviewWithCodex,", ", reviewWithCodex as unusedReviewWithCodex,")
-    .replace("      contextIsolation: true, sandbox: true", "      offscreen: true, contextIsolation: true, sandbox: true");
+    .replace(", reviewWithCodex,", ", reviewWithCodex as unusedReviewWithCodex,");
   const entry = join(scratch, "quota-main.mjs");
   const substitutions = `
     const { execute: startCodexRun, review: reviewWithCodex } = globalThis.quotaFixture;
@@ -243,7 +268,7 @@ async function run() {
   `;
   const exposed = `
     globalThis.quotaApp = { createWindow, scheduleRecurringTasks,
-      refresh: () => { readProviderLimits.invalidate(); return refreshQuota(); } };
+      read: refreshQuota, refresh: () => { readProviderLimits.invalidate(); return refreshQuota(); } };
   `;
   writeFileSync(entry, transformSync(substitutions + source + exposed, { loader: "ts", format: "esm" }).code);
   require(entry);
@@ -263,19 +288,198 @@ async function run() {
     await diagnostics();
     throw error;
   });
-  const second = quotaApp.createWindow([project]).window;
-  await until("second window", () => loaded(second));
+  const second = statusOnly ? undefined : quotaApp.createWindow([project]).window;
+  if (second) await until("second window", () => loaded(second));
+  for (const window of BrowserWindow.getAllWindows()) assert.equal(window.isVisible(), false);
 
   const render = (window, js) => window.webContents.executeJavaScript(js);
   const frame = window => render(window, "taskboard.bootstrap()");
   const launch = (window, id, options = {}) =>
     render(window, `taskboard.launchTask(${JSON.stringify(id)}, ${JSON.stringify(options)})`);
-  const quotaText = window => render(window, "document.querySelector('#status-provider-quota').innerText");
   const percentage = window => render(window, "document.querySelector('#status-limits span').innerText");
+  const autoIcon = window => render(window, `document.querySelector("#status-auto-mode i").classList.item(2)`);
+  const limitsOpen = (window, open) => render(window, `document.querySelector("#provider-limits").${open ? "showPopover" : "hidePopover"}()`);
+  const limitWindow = window => render(window, `(() => {
+    const panel = document.querySelector("#provider-limits");
+    return {
+      text: panel.innerText,
+      countdown: panel.querySelector(".limits-window .limits-reset")?.textContent,
+      percent: panel.querySelector(".limits-window .limits-row span:last-child")?.textContent,
+    };
+  })()`);
+
+  async function verifyCountdown(window) {
+    await until("zero quota and one-day countdown in the Limits panel", async () => {
+      const limits = await limitWindow(window);
+      return limits.percent?.replace(/\s/g, "") === "0%" && limits.countdown === "До сброса: 1 день 0 ч";
+    });
+    assert.match((await limitWindow(window)).text, /Лимиты закончились/);
+    assert.doesNotMatch((await limitWindow(window)).text, /Лимит заканчивается/);
+    await capture(window, "quota-limits.png");
+    resetsAt = Date.now() + 30 * 60_000;
+    await quotaApp.refresh();
+    await until("under an hour countdown", async () => (await limitWindow(window)).countdown === "До сброса: 30 мин");
+    await render(window, `window.realDateNow = Date.now; Date.now = () => window.realDateNow() + 65_000; void 0`);
+    try {
+      await until("countdown changes while Limits is open", async () =>
+        (await limitWindow(window)).countdown === "До сброса: 29 мин");
+    } finally {
+      await render(window, "Date.now = window.realDateNow; delete window.realDateNow; void 0");
+    }
+  }
+
+  if (statusOnly) {
+    first.setContentSize(1440, 900);
+    await until("initial positive account quota and enabled auto-mode", async () =>
+      (await percentage(first)).endsWith(" 60%") && await autoIcon(first) === "codicon-sync");
+    await until("Git branch in the status bar", () => render(first, `(() => {
+      const branch = document.querySelector("#status-branch");
+      return !branch.hidden && branch.innerText.trim() === "main";
+    })()`));
+    for (const unavailable of ["error", "partial"]) {
+      state = unavailable;
+      await quotaApp.refresh();
+      assert.equal((await frame(first)).quotaWait, undefined);
+      assert.equal(await autoIcon(first), "codicon-sync");
+    }
+    state = "exhausted-without-reset";
+    await quotaApp.refresh();
+    await until("confirmed quota exhaustion without a known reset", async () =>
+      await percentage(first) === "Лимиты закончились" && await autoIcon(first) === "codicon-debug-pause");
+    await render(first, "document.fonts.ready.then(() => true)");
+    assert.equal(await render(first, `(() => {
+      const caption = document.querySelector("#status-limits span");
+      return caption.clientWidth > 0 && caption.scrollWidth <= caption.clientWidth;
+    })()`), true, "The whole Limits button caption must fit at 1440×900");
+    assert.deepEqual((await frame(first)).quotaWait, {});
+    await limitsOpen(first, true);
+    await until("exhaustion initially has no countdown", async () => {
+      const limits = await limitWindow(first);
+      return limits.percent?.replace(/\s/g, "") === "0%" && !limits.countdown;
+    });
+    assert.match((await limitWindow(first)).text, /Лимиты закончились/);
+    assert.doesNotMatch((await limitWindow(first)).text, /Лимит заканчивается|До сброса:/);
+    state = "exhausted";
+    resetsAt = Date.now() + 87_000_000;
+    await quotaApp.refresh();
+    await verifyCountdown(first);
+    await limitsOpen(first, false);
+    assert.equal(await percentage(first), "Лимиты закончились");
+    assert.equal(await render(first, `document.querySelector("#status-provider-quota") === null`), true);
+    const cards = await render(first, `document.querySelector("#workspace").innerText`);
+    assert.doesNotMatch(cards, /Ожидание квоты|Лимиты закончились|До сброса:/);
+    assert.match(cards, /Нужен ответ владельца/);
+    assert.equal(await render(first, `document.querySelectorAll(".task-card .dependency-warning").length`), 2);
+    await capture(first, "quota-paused.png");
+    state = "partial";
+    await quotaApp.refresh();
+    assert.ok((await frame(first)).quotaWait);
+    assert.equal(await autoIcon(first), "codicon-debug-pause");
+    state = "available";
+    await quotaApp.refresh();
+    await until("confirmed recovery returns to spinning auto-mode", async () =>
+      (await percentage(first)).endsWith(" 60%") && await autoIcon(first) === "codicon-sync");
+    assert.equal((await frame(first)).quotaWait, undefined);
+    assert.equal((await frame(first)).board.settings.autoMode, true);
+    assert.equal(providerCalls.length, 0);
+    state = "exhausted";
+    resetsAt = Date.now() + 87_000_000;
+    await quotaApp.refresh();
+    assert.ok((await frame(first)).quotaWait);
+    const { id: ready } = cli(["create"], plannedDraft({ title: "Готова к запуску после сброса квоты" }));
+    confirmFixtureDraft(project, ready);
+    cli(["approve", ready]);
+    await until("approved card reflected by the open auto-mode board", async () =>
+      (await frame(first)).board.tasks.some(task => task.id === ready && task.status === "ready"));
+
+    const expectPaused = async () => {
+      const view = await frame(first);
+      assert.ok(view.quotaWait);
+      assert.equal(view.board.settings.autoMode, true);
+      assert.equal(view.board.tasks.find(task => task.id === ready).status, "ready");
+      assert.deepEqual(executorAttempts, []);
+    };
+    const boundary = Date.now() + 3_000;
+    resetsAt = boundary;
+    await quotaApp.refresh();
+    assert.equal((await frame(first)).quotaWait?.resetsAt, boundary);
+    const readsBeforeReset = limitReads;
+    state = "available";
+    await quotaApp.read();
+    assert.equal(limitReads, readsBeforeReset);
+    await expectPaused();
+    pass("Before reset: 0 additional provider reads and 0 executor starts.");
+
+    await delay(Math.max(0, boundary - Date.now() + 20));
+    await Promise.all([quotaApp.read(), quotaApp.read(), quotaApp.read()]);
+    assert.equal(limitReads, readsBeforeReset + 1);
+    await expectPaused();
+    const staleReadCompletedAt = Date.now();
+    await Promise.all([quotaApp.read(), quotaApp.read(), quotaApp.read()]);
+    assert.equal(limitReads, readsBeforeReset + 1);
+    pass("After reset: 3 concurrent requests shared 1 read. The expired positive snapshot kept the card ready, and 3 immediate retries caused 0 more reads.");
+
+    state = "partial";
+    const partialBoundary = staleReadCompletedAt + 8_000;
+    resetsAt = partialBoundary;
+    await delay(Math.max(0, staleReadCompletedAt + 5_020 - Date.now()));
+    await quotaApp.read();
+    assert.equal(limitReads, readsBeforeReset + 2);
+    await expectPaused();
+    pass("After the stale cooldown: 1 read returned a partial snapshot, and 0 executors started.");
+
+    state = "available";
+    resetsAt = Date.now() + 87_000_000;
+    await quotaApp.read();
+    assert.equal(limitReads, readsBeforeReset + 2);
+    await expectPaused();
+    await delay(Math.max(0, partialBoundary - Date.now() + 20));
+    await Promise.all([quotaApp.read(), quotaApp.read(), quotaApp.read()]);
+    assert.equal(limitReads, readsBeforeReset + 3);
+    assert.equal((await frame(first)).quotaWait, undefined);
+    const slotForReady = () => runtimeEntries(project).find(entry => entry.kind === "slot" && entry.task === ready);
+    await until("the actual ready card starts via auto-mode", () =>
+      providerCalls.some(call => call.id === ready) && slotForReady());
+    const liveSlot = slotForReady();
+    const liveSignal = statusTurnSignal;
+    assert.equal(show(ready).status, "in_progress");
+    assert.deepEqual(executorAttempts, [ready]);
+    pass(`Fresh confirmation: 1 provider read started ready card ${ready} exactly once.`);
+
+    for (const snapshot of ["expired", "partial", "available"]) {
+      state = snapshot === "expired" ? "available" : snapshot;
+      resetsAt = snapshot === "expired" ? Date.now() - 1_000 : Date.now() + 87_000_000;
+      await quotaApp.refresh();
+      await quotaApp.read();
+      assert.equal((await frame(first)).quotaWait, undefined);
+      assert.deepEqual(executorAttempts, [ready]);
+      assert.equal(liveSignal.aborted, false);
+      assert.deepEqual(slotForReady(), liveSlot);
+    }
+    assert.deepEqual(providerCalls.map(call => call.id), [ready]);
+    assert.equal(first.isVisible(), false);
+    pass(`Expired, partial and fresh refreshes preserved the active slot for ${ready} and caused 0 additional starts.`);
+    pass("Windows Electron: incomplete and failed readings did not create a pause. Confirmed zero paused auto-mode, kept unrelated card statuses and showed the short Limits label.");
+    pass("Limits displayed 0%, no countdown for unknown resets, and countdowns of one day and under an hour. The open panel advanced from 30 to 29 minutes and confirmed recovery restored 60% and spinning auto-mode.");
+    const files = ["scripts/check-provider-quota.mjs", "scripts/electron-check.mjs", "src/desktop/main.ts",
+      "src/desktop/index.html", "src/desktop/renderer.js", "src/desktop/styles.css", "src/desktop/provider-limits.js",
+      "src/desktop/provider-limits.ts", "src/desktop/locales/en.json", "src/desktop/locales/ru.json"];
+    const hashes = files.map(file => createHash("sha256").update(readFileSync(join(root, file))).digest("hex") + "  " + file);
+    const revision = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
+    writeFileSync(join(artifacts, "quota-status-check.txt"), [
+      `Git HEAD ${revision}, Windows ${process.arch}, Electron ${process.versions.electron}, Node ${process.versions.node}`,
+      "Command: node scripts/check-provider-quota.mjs --status-only",
+      "1440×900: quota-limits.png and quota-paused.png capture Chromium surfaces with context isolation and sandbox enabled.",
+      ...results, "SHA-256 of tested checkout bytes:", ...hashes, "",
+    ].join("\n"), "utf8");
+    app.exit(0);
+    return;
+  }
+
   const openRepair = window => render(window, `showReview(frame.board.tasks.find(task => task.id === ${JSON.stringify(ids.repair)}))`);
   const repairLabel = window => render(window, "document.querySelector('#acceptance-repair-status')?.textContent");
   const waitForPause = () => until("quota status in both windows", async () =>
-    (await quotaText(first)).includes("Ожидание квоты") && (await quotaText(second)).includes("Ожидание квоты"));
+    await percentage(first) === "Лимиты закончились" && await percentage(second) === "Лимиты закончились");
 
   if (pausing) {
     for (const id of [ids.executor, ids.manual, ids.stopped]) {
@@ -290,6 +494,10 @@ async function run() {
       returned: show(ids.returned), returnedDuringPause: show(ids.returnedDuringPause),
       newChatAuto: show(ids.newChatAuto), newChatManual: show(ids.newChatManual),
     };
+    state = "partial";
+    await quotaApp.refresh();
+    assert.equal((await frame(first)).quotaWait, undefined);
+    assert.equal(await autoIcon(first), "codicon-play");
     state = "error";
     await quotaApp.refresh();
     assert.equal((await frame(first)).quotaWait, undefined);
@@ -335,6 +543,10 @@ async function run() {
       await notifyError("usageLimitExceeded");
       await waitForPause();
       assert.deepEqual((await frame(first)).quotaWait, {});
+      await limitsOpen(first, true);
+      await until("RPC exhaustion reason in Limits", async () => /Лимиты закончились/.test((await limitWindow(first)).text));
+      assert.doesNotMatch((await limitWindow(first)).text, /До сброса:/);
+      await limitsOpen(first, false);
       releaseReturn.resolve();
       assert.equal((await returnLaunch).error.code, "PROVIDER_QUOTA");
       assert.equal((await firstLaunch).error.code, "PROVIDER_QUOTA");
@@ -346,6 +558,7 @@ async function run() {
       child.stdin.destroy();
     }
     state = "exhausted";
+    resetsAt = Date.now() + 87_000_000;
     await quotaApp.refresh();
     await waitForPause();
     await until("executor and reviewer stopped", async () => {
@@ -358,8 +571,9 @@ async function run() {
     });
     const stopped = await render(second, `taskboard.chatStop(${JSON.stringify(ids.stopped)})`);
     assert.equal(stopped.ok, true);
-    await until("zero quota in the limits control", async () =>
-      (await percentage(first)).endsWith(" 0%") && (await percentage(second)).endsWith(" 0%"));
+    await limitsOpen(first, true);
+    await verifyCountdown(first);
+    await limitsOpen(first, false);
     const pausedReturn = await render(second, `taskboard.command("request-changes", ${JSON.stringify(ids.returnedDuringPause)}, {
       revision: ${saved.returnedDuringPause.revision}, reason: "Keep the feedback sent during the active pause"
     })`);
@@ -370,8 +584,8 @@ async function run() {
     assert.equal(pausedQueue?.quotaPaused, true);
     assert.equal(pausedQueue?.revision, pausedReturn.data.revision);
     await until("return made during quota wait is visible in both windows", async () =>
-      (await frame(first)).quotaTasks.includes(ids.returnedDuringPause) &&
-      (await frame(second)).quotaTasks.includes(ids.returnedDuringPause));
+      (await frame(first)).waitingTasks.includes(ids.returnedDuringPause) &&
+      (await frame(second)).waitingTasks.includes(ids.returnedDuringPause));
     assert.equal(providerCalls.some(call => call.id === ids.returnedDuringPause), false);
     await capture(second, "quota-return-during-pause.png");
     assert.equal((await launch(first, ids.ready)).error.code, "PROVIDER_QUOTA");
@@ -379,11 +593,11 @@ async function run() {
     for (const window of [first, second]) {
       const view = await frame(window);
       assert.equal(view.board.settings.autoMode, false);
-      assert.deepEqual(new Set(view.quotaTasks), new Set([
-        ids.executor, ids.reviewer, ids.ready, ids.manual, ids.prelink, ids.repair,
-        ids.returned, ids.returnedDuringPause, ids.newChatAuto, ids.newChatManual,
-      ]));
-      assert.equal((await quotaText(window)).includes("сброс"), true);
+      assert.equal(await autoIcon(window), "codicon-play");
+      assert.equal(await render(window, `document.querySelector("#status-provider-quota") === null`), true);
+      const cards = await render(window, `document.querySelector("#workspace").innerText`);
+      assert.doesNotMatch(cards, /Ожидание квоты|Лимиты закончились|До сброса:/);
+      assert.match(cards, /Fixture block/);
     }
     for (const id of [ids.newChatAuto, ids.newChatManual]) {
       const entry = runtimeEntries(project).find(entry => entry.kind === "queue" && entry.task === id);
@@ -394,18 +608,19 @@ async function run() {
     assert.equal(returnedQueue.quotaPaused, true);
     assert.equal(returnedQueue.revision, returnedCard.revision);
     await openRepair(second);
-    assert.match(await repairLabel(second), /Ожидание квоты.*сброс/);
+    assert.doesNotMatch(await repairLabel(second), /Ожидание квоты|сброс/);
     cli(["settings"], { autoMode: true });
-    await until("saved auto-mode shown", async () => (await frame(first)).board.settings.autoMode);
+    await until("enabled auto-mode is paused", async () =>
+      (await frame(first)).board.settings.autoMode && await autoIcon(first) === "codicon-debug-pause");
     await delay(1600);
     assert.equal(providerCalls.length, 4);
     assert.equal(show(ids.executor).status, "in_progress");
     assert.equal(show(ids.reviewer).status, "review");
     assert.equal(show(ids.ready).status, "ready");
     assert.equal(show(ids.blocked).status, "blocked");
-    pass("Only the structured quota error paused dispatch before the next snapshot. Both windows show 0%, the reset time and the waiting cards. Both manual starts were denied and the scheduler did not retry.");
+    pass("Only the structured quota error paused dispatch before the next snapshot. Until the reset time was known, Limits showed the exhaustion reason without a countdown. At 0%, Limits showed a one-day countdown, then 30 and 29 minutes in the open panel. Both windows show the short button label without quota text beside Git or on the cards. Both manual starts were denied and the scheduler did not retry.");
     await capture(first, "quota-paused.png");
-    pass("Quota interrupted the first launch before its chat was linked, and the acceptance repair returned to its queue with the quota reset label.");
+    pass("Quota interrupted the first launch before its chat was linked. Acceptance repair returned to its queue and kept its own status. Auto-mode showed a pause when enabled and the play icon when disabled.");
     pass("Quota during request-changes preserved feedback before a slot was acquired. Both explicit new-chat choices were saved before linking their IDs.");
     writeFileSync(snapshot, JSON.stringify({ ...saved, firstWorktree, results }));
   } else {
@@ -414,7 +629,7 @@ async function run() {
     await waitForPause();
     assert.equal((await frame(first)).board.settings.autoMode, true);
     assert.equal(providerCalls.length, 0);
-    for (const id of [ids.returned, ids.returnedDuringPause, ids.newChatAuto, ids.newChatManual]) {
+    for (const id of [ids.prelink, ids.returned, ids.returnedDuringPause, ids.newChatAuto, ids.newChatManual]) {
       assert.equal(runtimeEntries(project).some(entry => entry.kind === "queue" && entry.task === id), true);
     }
     cli(["settings"], { autoMode: false, taskLimits: { executor: 1, reviewer: 2 } });
@@ -423,39 +638,69 @@ async function run() {
     assert.ok(releaseExecutor);
 
     await openRepair(second);
-    assert.match(await repairLabel(second), /Ожидание квоты.*сброс/);
+    const pausedRepairLabel = await repairLabel(second);
+    assert.doesNotMatch(pausedRepairLabel, /Ожидание квоты|сброс/);
     state = "partial";
     await quotaApp.refresh();
     assert.ok((await frame(first)).quotaWait);
     assert.equal(providerCalls.length, 0);
-    assert.match(await repairLabel(second), /Ожидание квоты/);
+    assert.equal(await repairLabel(second), pausedRepairLabel);
     state = "available";
     await quotaApp.refresh();
     await until("quota notice cleared", async () => !(await frame(first)).quotaWait && !(await frame(second)).quotaWait);
-    await until("repair sheet returns to its normal label", async () => {
-      const label = await repairLabel(second);
-      return label && !label.includes("Ожидание квоты");
-    });
     await until("confirmed quota in both limits controls", async () =>
       (await percentage(first)).endsWith(" 60%") && (await percentage(second)).endsWith(" 60%"));
+    assert.equal(await autoIcon(first), "codicon-play");
     await until("hybrid reviewer resumes with auto-mode off", () => providerCalls.some(call => call.role === "reviewer"));
     assert.equal(providerCalls.find(call => call.role === "reviewer").savedThread, reviewerThread);
     assert.equal(providerCalls.filter(call => call.role === "executor").length, 0);
     for (const window of [first, second]) {
       const view = await frame(window);
+      assert.ok(view.waitingTasks.includes(ids.prelink));
       assert.ok(view.waitingTasks.includes(ids.returned));
       assert.ok(view.waitingTasks.includes(ids.returnedDuringPause));
     }
+    const returns = [ids.returned, ids.returnedDuringPause];
+    const resumable = [ids.prelink, ...returns];
+    const recoveryQueue = runtimeEntries(project).filter(entry => entry.kind === "queue" && resumable.includes(entry.task));
+    const cards = (await frame(first)).board.tasks;
+    const priority = cards.find(card => card.id === ids.prelink).priority;
+    assert.equal(recoveryQueue.length, resumable.length);
+    assert.equal(recoveryQueue[0].task, ids.prelink);
+    assert.deepEqual(recoveryQueue[0].earlyLaunch, { cwd: saved.firstWorktree });
+    for (const entry of recoveryQueue) {
+      assert.equal(entry.quotaPaused, true);
+      assert.equal(cards.find(card => card.id === entry.task).priority, priority);
+      if (entry.task !== ids.prelink) {
+        assert.equal(entry.reviewReturn, true);
+      }
+    }
+
+    // A saved first launch and review returns are eligible with auto-mode off.
+    // The dispatcher preserves queue order at equal urgency, so prelink goes first.
     const executorIds = () => providerCalls.filter(call => call.role === "executor").map(call => call.id);
+    const executorSlots = () => runtimeEntries(project).filter(entry => entry.kind === "slot" && entry.role === "executor");
     releaseExecutor();
-    await until("one review return launches after a slot becomes free", () => executorIds().length === 1);
-    assert.ok([ids.returned, ids.returnedDuringPause].includes(executorIds()[0]));
+    await until("first executor launches after a slot becomes free", () => executorIds().length >= 1);
+    assert.deepEqual(executorIds(), [ids.prelink]);
+    assert.deepEqual(executorSlots().map(entry => entry.task), [ids.prelink]);
+    pass(`First executor after restart: ${executorIds()[0]}. Its manual first launch was first among equal-priority ` +
+      `eligible entries (${recoveryQueue.map(entry => entry.task).join(", ")}), with earlyLaunch and quotaPaused set.`);
+
     cli(["settings"], { taskLimits: { executor: 2, reviewer: 2 } });
-    await until("the second review return launches with another free slot", () => executorIds().length === 2);
-    assert.deepEqual(executorIds().sort(), [ids.returned, ids.returnedDuringPause].sort());
+    await until("first review return launches with a second slot", () => executorIds().length >= 2);
+    const [, firstReturn] = executorIds();
+    assert.ok(returns.includes(firstReturn), `Unexpected first review return: ${firstReturn}`);
+    assert.deepEqual(executorIds(), [ids.prelink, firstReturn]);
+    assert.deepEqual(executorSlots().map(entry => entry.task).sort(), [ids.prelink, firstReturn].sort());
+
+    cli(["settings"], { taskLimits: { executor: 3, reviewer: 2 } });
+    await until("second review return launches with a third slot", () => executorIds().length >= 3);
+    const secondReturn = returns.find(id => id !== firstReturn);
+    assert.deepEqual(executorIds(), [ids.prelink, firstReturn, secondReturn]);
+    assert.deepEqual(executorSlots().map(entry => entry.task).sort(), [...resumable].sort());
     assert.equal(show(ids.ready).status, "ready");
     cli(["settings"], { taskLimits: { executor: 8, reviewer: 2 } });
-    pass("With auto-mode off after restart, both review returns waited for confirmed quota and a free executor slot, then each launched once. The ordinary ready card stayed ready.");
     assert.equal(show(ids.executor).codexThreadId, saved.executor.codexThreadId);
     assert.equal(show(ids.reviewer).result.summary, saved.reviewer.result.summary);
     assert.equal((await launch(second, ids.newChatManual)).ok, true);
@@ -465,10 +710,18 @@ async function run() {
     assert.equal(manualNewChat.cwd, saved.newChatManual.git.worktree);
     assert.equal((await launch(second, ids.manual)).ok, true);
     assert.equal(providerCalls.find(call => call.id === ids.manual).savedThread, saved.manual.codexThreadId);
+    assert.deepEqual(executorIds(), [ids.prelink, firstReturn, secondReturn, ids.newChatManual, ids.manual]);
+    assert.equal(show(ids.ready).status, "ready");
+    pass(`Review returns ${firstReturn} and ${secondReturn} each launched once after confirmed quota in slots 2 and 3. ` +
+      `With auto-mode off, ${ids.ready} stayed ready even with spare slots.`);
     pass("Pause survives Electron restart and a provider failure. With auto-mode off, hybrid review resumes and an executor can be resumed manually in its saved thread.");
 
     cli(["settings"], { autoMode: true });
-    await until("executor and eligible queue launched", () => executorIds().length === 8);
+    await until("enabled auto-mode returns to sync", async () => await autoIcon(first) === "codicon-sync");
+    await until("executor and eligible queue launched", () => executorIds().length >= 8);
+    assert.deepEqual(executorIds().sort(), [
+      ...resumable, ids.newChatManual, ids.manual, ids.executor, ids.newChatAuto, ids.ready,
+    ].sort());
     const resumed = providerCalls.find(call => call.id === ids.executor);
     assert.equal(resumed.savedThread, saved.executor.codexThreadId);
     assert.equal(resumed.cwd, saved.work);
@@ -504,9 +757,11 @@ async function run() {
     assert.equal(firstStarts[0].cwd, saved.firstWorktree);
     assert.equal(show(ids.prelink).codexThreadId, threadFor(ids.prelink));
     assert.equal(providerCalls.some(call => call.id === ids.stopped), false);
-    assert.equal(show(ids.stopped).status, "in_progress");
+    const stopped = show(ids.stopped);
+    assert.equal(stopped.status, "blocked");
+    assert.equal(stopped.blocked?.executorStopped, true);
     pass("Auto-mode resumes the original executor in the saved worktree and thread, starts the eligible card once, and leaves explicit stops and unrelated blocks alone.");
-    pass("The malformed mixed snapshot kept the pause. The corrected snapshot restored the repair label and started the previously unbound executor once in its saved worktree.");
+    pass("A malformed mixed snapshot never caused a new pause and did not clear an established pause. The corrected snapshot restored the 60% button label and enabled the previously unbound executor to start once in its saved worktree.");
     pass("After restart, returned work resumed once with its original chat, worktree and reviewer feedback. Manual and automatic new-chat continuations opened new IDs in their original worktrees.");
     await capture(first, "quota-resumed.png");
 
@@ -514,7 +769,7 @@ async function run() {
       "src/cli/acceptance.ts", "src/cli/main.ts", "src/cli/model.ts",
       "src/desktop/main.ts", "src/desktop/board-runtime.ts", "src/desktop/codex-chat.ts",
       "src/desktop/codex-rpc.ts", "src/desktop/reviewer-chat.ts", "src/desktop/provider-limits.ts", "src/desktop/renderer.js",
-      "src/desktop/index.html", "src/desktop/provider-limits.js", "src/desktop/locales/en.json", "src/desktop/locales/ru.json",
+      "src/desktop/index.html", "src/desktop/styles.css", "src/desktop/provider-limits.js", "src/desktop/locales/en.json", "src/desktop/locales/ru.json",
       "scripts/check-provider-quota.mjs", "tests/provider-limits.test.ts",
     ];
     const hashes = files.map(file => {
@@ -524,8 +779,8 @@ async function run() {
     const testedRevision = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
     const report = [
       "Test checkout HEAD: " + testedRevision,
-      `Windows Electron ${process.versions.electron}, Node ${process.versions.node}, viewport 1280×800`,
-      "Command: node scripts/check-provider-quota.mjs --artifacts .tasks/qa",
+      `Windows Electron ${process.versions.electron}, Node ${process.versions.node}, viewport 1440×900`,
+      "Command: node scripts/check-provider-quota.mjs (add --artifacts <directory> to retain this report and captures)",
       "Windows: two Electron windows and a full process restart; PNGs captured by the Chromium compositor.",
       "Linux and macOS: no GUI or packaging run. Paths use node:path and no OS-specific task lifecycle was added.",
       "Real main process, renderer, task CLI and runtime. Controlled provider snapshots and turns.",

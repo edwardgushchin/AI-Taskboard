@@ -1,4 +1,4 @@
-import { activeManagerGoal } from "../src/cli/manager-goal.ts";
+import { activeManagerGoal, managerGoalState } from "../src/cli/manager-goal.ts";
 import localization from "../src/desktop/localization.cjs";
 import { activeRunSummary } from "../src/desktop/active-runs.ts";
 import assert from "node:assert/strict";
@@ -8,24 +8,35 @@ import { basename, extname, join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import { runInNewContext } from "node:vm";
+import { serialize } from "node:v8";
+import { isDeepStrictEqual } from "node:util";
 import ts from "typescript";
 import { changeTask, createTask } from "../src/cli/tasks.ts";
-import { TaskboardError, type RunActivity } from "../src/cli/model.ts";
+import { TaskboardError, reviewsAcceptanceRepair, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer, type RunActivity } from "../src/cli/model.ts";
 import { projectLabels } from "../src/desktop/project-tabs.ts";
 import { createAgentSlots } from "../src/desktop/agent-limits.ts";
 import type { RuntimeEntry } from "../src/desktop/board-runtime.ts";
 import { matchesQueuedExecutor } from "../src/desktop/board-runtime.ts";
-import { taskChatActions } from "../src/desktop/chat-actions.ts";
+import { reviewModeConfirmation, reviewModeQuestion, taskChatActions } from "../src/desktop/chat-actions.ts";
+import { CodexModelUnavailable, CodexQuotaExceeded, CodexRpcRejection, dailyBudgetInterruption, DesktopRestartInterruption, ProjectClosed } from "../src/desktop/codex-rpc.ts";
+import { launchableTasks, needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
+import { pendingReviewApprovals } from "../src/desktop/automation-delivery.ts";
 
 const source = readFileSync(new URL("../src/desktop/main.ts", import.meta.url), "utf8");
 const parsed = ts.createSourceFile("main.ts", source, ts.ScriptTarget.Latest, true);
 const names = new Set([
-  "scheduleAgentWork", "schedulingAgentWork", "queuedRecoveryDelay",
+  "scheduleLimitChat", "limitChatRetries", "maxRestoredDraftDiscussions", "restoredLimitChats",
+  "scheduleAgentWork", "schedulingAgentWork", "queuedRecoveryDelay", "projectClosing", "restartQuiescing",
   "activeAgents", "stopChat", "beginOperation", "projectOperations", "closingProjects", "frame", "send", "notifyRunChange", "sendChat", "saveTaskTokenUsage", "windowStates", "chatRuns", "replyingTasks",
   "launchingTasks", "runningTasks", "runActivityByTask", "imageExtensions", "imageTypes", "recentBoards", "russian", "theme",
   "discussionActivityByTask", "publishDiscussionActivity",
   "managerQuestion", "executorLimit",
   "returnTaskToDraft", "returningDrafts", "reviewOperations", "managerReviewOperations", "taskOperations", "steeringOperations",
+  "releaseBoardUsage", "boardUsage", "budgetPublications", "interruptedForLimit", "dailyBudgetFailure",
+  "reviewRetryFor", "reviewRetryBinding",
+  "canScheduleAutoReview", "autoReviewTab", "availableReviewSlots", "readyReviews", "reviewAttempt",
+  "scheduleAutoBoard", "autoBoards", "autoBoardState", "managerNoticeKey", "planNoticeKey",
+  "expertReassessmentRetryDelay", "nextDeferredExecutor", "launchDeferredExecutor",
 ]);
 // Exercise the main-process lifecycle without starting Electron or a real provider.
 const activitySource = parsed.statements.filter(node => {
@@ -34,13 +45,28 @@ const activitySource = parsed.statements.filter(node => {
     ts.isIdentifier(declaration.name) && names.has(declaration.name.text));
 }).map(node => node.getText(parsed)).join("\n");
 
-function fixture(options: { writeFailure?: boolean; attachmentFailure?: boolean; saveReplyFailure?: boolean; controlled?: boolean; steerFailure?: boolean; stopFailure?: boolean; correction?: boolean; returnFailure?: boolean; manual?: boolean; beforeMessageWrite?: (text?: string) => Promise<void> } = {}) {
-  const task = createTask("T-0001", { title: "Discussion" });
+function fixture(options: {
+  discussion?: (settings: object, onControl: Function) => Promise<{ text: string }>;
+  upload?: boolean;
+  writeFailure?: boolean;
+  attachmentFailure?: boolean;
+  saveReplyFailure?: boolean;
+  controlled?: boolean;
+  steerFailure?: Error;
+  stopFailure?: boolean;
+  correction?: boolean;
+  returnFailure?: boolean;
+  manual?: boolean;
+  beforeMessageWrite?: (text?: string) => Promise<void>;
+} = {}) {
+  const task = createTask("T-0001", { actor: "user", title: "Discussion" });
   task.status = "review";
   task.history.push({ at: new Date().toISOString(), actor: "user", action: "comment", text: "Discuss", chat: { model: "test", effort: "low", files: [] } });
   const response = Promise.withResolvers<{ text: string } | { interrupted: true }>();
   const delivered: string[] = [];
+  const deliveredImages: string[][] = [];
   const removed: string[] = [];
+  const created: string[] = [];
   const scheduled: boolean[] = [];
   const writes: { actor?: string; replyTo?: number }[] = [];
   const started = Promise.withResolvers<void>();
@@ -48,20 +74,54 @@ function fixture(options: { writeFailure?: boolean; attachmentFailure?: boolean;
   let publish: (items: RunActivity[]) => void;
   const corrections: string[] = [];
   const slots = createAgentSlots();
+  const claimedWriters = new Set<string>();
   const sharedRuns = new Map<string, RuntimeEntry[]>();
+  const savedRuns = new Map<string, RuntimeEntry[]>();
   const subscriptions = new Map();
   const launches: number[] = [];
   const runtime = runInNewContext(stripTypeScriptTypes(activitySource.replace("function scheduleAgentWork() {", "function scheduleAgentWork() { if (!subscriptions.size) { noteSchedule(); return; }")) +
-    "\n({ sendChat, stopChat, returnTaskToDraft, activeAgents, frame, windowStates, runningTasks, launchingTasks, notifyRunChange, chatRuns, replyingTasks, scheduleAgentWork })", {
+    `\n({ sendChat, stopChat, returnTaskToDraft, activeAgents, frame, windowStates, runningTasks, launchingTasks,
+      notifyRunChange, chatRuns, replyingTasks, taskOperations, projectOperations, scheduleAgentWork, scheduleLimitChat, limitChatRetries })`, {
     currentActiveGoal: activeManagerGoal,
-    quotaWait: undefined, quotaInterruption: new Error("Fixture quota pause"), refreshQuota: async () => [],
-    boardCodexBudget: () => undefined, boardBudgetFailure: () => undefined, saveDailyUsage: () => {},
+    readAutoBoardVersion: async () => undefined,
+    currentManagerGoal: managerGoalState,
+    reviewsAcceptanceRepair, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer,
+    reviewModeConfirmation, reviewModeQuestion,
+    CodexQuotaExceeded, CodexRpcRejection, dailyBudgetInterruption, DesktopRestartInterruption, ProjectClosed, serialize, isDeepStrictEqual,
+    taskQuotaProvider: () => "Codex",
+    codexApiMode: true,
+    quotaWait: undefined,
+    quotaPlanStatus: { Codex: undefined, Kimi: undefined },
+    quotaPlanPaused: () => false,
+    managerQuotaPaused: () => false,
+    quotaInterruption: new Error("Fixture quota pause"), refreshQuota: async () => [], quotaPlanSettings: () => ({ enabled: false }),
+    boardCodexBudget: () => undefined, boardBudgetFailure: () => undefined, commonCodexBalance: () => undefined,
+    saveDailyUsage: () => {},
+    usageWriter: (_project: string, write: unknown) => write,
+    clearTimeout,
     applicationUpdates: { installing: false },
-    agentSlots: { ...slots, entries: (project: string) => sharedRuns.get(project) ?? [] },
+    ownerNotifications: undefined, closeToTray: false,
+    agentSlots: {
+      ...slots,
+      claim(project: string, task: string) {
+        const key = project + "\0" + task;
+        if (claimedWriters.has(key)) return;
+        claimedWriters.add(key);
+        return Object.assign(() => {
+          claimedWriters.delete(key);
+        }, { run: <T>(callback: () => T) => callback() });
+      },
+      entries: (project: string) => sharedRuns.get(project) ?? [],
+    },
     registerRuntime: () => () => {}, matchesQueuedExecutor, activeRunSummary, basename, extname, join, performance, projectLabels, AbortController, AbortSignal, wait, subscriptions,
     isManual: () => options.manual, runtimeLocation: (project: string) => project, readBoardSettings: () => ({}),
+    runtimeEntries: (project: string) => savedRuns.get(project) ?? sharedRuns.get(project) ?? [],
     noteSchedule: () => scheduled.push(true), setImmediate: (callback: () => void) => callback(), reserveAgent: slots.acquire,
-    scheduleAutoReview: () => {}, scheduleAutoBoard: () => {}, scheduleDraftDiscussions: () => {},
+    scheduleAutoReview: () => {}, scheduleDraftDiscussions: () => {}, scheduleDraftDiscussionChecks: () => {},
+    CodexModelUnavailable,
+    launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
+    boardGoalResumes: new Map(),
+    broadcastBoardChat: (_project: string, _type: string, { error }: { error: string }) => assert.fail(error),
     executorBusy: (project: string, id: string) => runtime.chatRuns.has(project + "\0" + id),
     launchTask: async () => {
       launches.push(task.revision);
@@ -71,15 +131,24 @@ function fixture(options: { writeFailure?: boolean; attachmentFailure?: boolean;
     boardRequests: new Map(), boardWorkRequests: new Map(), backgroundManagerRequests: new Map(), boardUnread: () => [], projectIdentity: (path: string) => path,
     app: { getPath: () => "profile" }, managerAccess: () => "auto",
     t: (key: string, parameters = {}) => localization.text(key, parameters, "en"), localization,
-    tmpdir: () => "scratch",
-    mkdtemp: async () => "scratch/chat",
-    rm: async (path: string) => { removed.push(path); },
+    createAttachmentScratch: async () => {
+      const directory = created.length ? `scratch/chat-${created.length}` : "scratch/chat";
+      created.push(directory);
+      return directory;
+    },
+    removeAttachmentScratch: async (_profile: string, path: string) => { removed.push(path); },
     writeFile: async () => {},
+    Buffer,
     cliFailure: (code: string, message: string) => ({ ok: false, error: { code, message } }),
     taskChatActions: (project: string, card: typeof task, text: string, changed: () => void, callback: any) =>
       taskChatActions(project, structuredClone(card), text, changed, callback),
     maxAttachmentBytes: 64 * 1024 * 1024,
-    callCli: async (_project: string, args: string[], input: { actor?: string; text?: string; model?: string; effort?: string; replyTo?: number; revision?: number; reason?: string; retryAt?: number }) => {
+    callCli: async (_project: string, args: string[], input: {
+      provider?: "codex" | "kimi";
+      actor?: string; text?: string; model?: string; effort?: string; replyTo?: number; revision?: number;
+      reason?: string; unavailableAt?: number; retryAt?: number; attachmentSources?: { name: string }[]; file?: string;
+    }) => {
+      if (args[0] === "list") return { ok: true, data: subscriptions.get(_project).board };
       if (args[0] === "review") return { ok: true, data: { revision: task.revision, targetHead: null, settings: { reviewMode: "human" } } };
       if (args[0] === "request-changes") {
         if (options.returnFailure) return { ok: false, error: { code: "STORAGE_ERROR" } };
@@ -89,8 +158,25 @@ function fixture(options: { writeFailure?: boolean; attachmentFailure?: boolean;
         task.revision++;
         task.discussionReturn = task.revision;
       }
-      if (args[0] === "attachment") return { ok: false, error: { code: "ATTACHMENT_MISSING" } };
-      if (args[0] === "chat" && input.retryAt !== undefined) return { ok: true, data: task };
+      if (args[0] === "attachment") {
+        if (!options.attachmentFailure && task.attachments.some(item => item.file === input.file)) {
+          return { ok: true };
+        }
+        return { ok: false, error: { code: "ATTACHMENT_MISSING" } };
+      }
+      if (args[0] === "chat" && input.unavailableAt !== undefined) {
+        task.unavailableChat = input.unavailableAt;
+        task.unavailableChatReason = input.reason;
+        return { ok: true, data: task };
+      }
+      if (args[0] === "chat" && input.retryAt !== undefined) {
+        if (input.model && input.effort) {
+          task.unavailableChat = undefined;
+          task.unavailableChatReason = undefined;
+          task.limitChatSettings = { index: input.retryAt, provider: input.provider, model: input.model, effort: input.effort };
+        }
+        return { ok: true, data: task };
+      }
       if (args[0] === "chat" && (options.writeFailure || input?.actor === "agent" && options.saveReplyFailure)) {
         return { ok: false, error: { code: "STORAGE_ERROR" } };
       }
@@ -99,9 +185,14 @@ function fixture(options: { writeFailure?: boolean; attachmentFailure?: boolean;
         await options.beforeMessageWrite?.(input.text);
         writes.push(input);
         if (options.controlled) {
+          const files = Array.from(input.attachmentSources ?? [], ({ name }) => {
+            const file = `upload-${task.attachments.length}`;
+            task.attachments.push({ file, name, bytes: 1, sha256: "0".repeat(64) });
+            return file;
+          });
           task.revision++;
           task.history.push({ at: new Date().toISOString(), actor: input.actor === "agent" ? "agent" : "user",
-            action: "chat", text: input.text, chat: { model: "test", effort: "low" } });
+            action: "chat", text: input.text, chat: { provider: input.provider, model: input.model!, effort: input.effort!, files } });
         }
       }
       if (args[0] === "return-to-draft") {
@@ -114,11 +205,19 @@ function fixture(options: { writeFailure?: boolean; attachmentFailure?: boolean;
       return { ok: true, data: task };
     },
     replyToTask: async (...args: unknown[]) => {
+      const settings = args[2] as { model: string };
+      if (options.discussion) {
+        return options.discussion(structuredClone(settings), args[10] as Function);
+      }
+      if (settings.model === "obsolete") {
+        throw new CodexModelUnavailable("Unavailable model");
+      }
       action = args[6] as typeof action;
       publish = args[13] as typeof publish;
       (args[10] as Function)({
-        steer: async (prompt: string) => {
-          if (options.steerFailure) throw new Error("Turn already ended");
+        steer: async (prompt: string, images: string[]) => {
+          if (options.steerFailure) throw options.steerFailure;
+          deliveredImages.push([...images]);
           delivered.push(JSON.parse(prompt).latestUserMessage.text);
         },
         interrupt: async () => {
@@ -133,9 +232,10 @@ function fixture(options: { writeFailure?: boolean; attachmentFailure?: boolean;
   const windows = ["project-a", "project-a", "project-b"].map((project, index) => {
     const updates: string[][] = [];
     const discussion: unknown[] = [];
-    const state = { project, board: { project, tasks: [task, { ...task, id: "T-0002" }] }, window: {
+    const state = { project, board: { project, settings: {}, tasks: [task, { ...task, id: "T-0002" }] }, window: {
       isDestroyed: () => false, setTitle: () => {}, webContents: {
         id: index,
+        isLoadingMainFrame: () => false,
         send: (channel: string, frame: { replyingTasks: string[]; items?: RunActivity[]; type?: string }) => {
           if (channel === "chat:update") {
             assert.equal(frame.type, "discussion");
@@ -154,14 +254,56 @@ function fixture(options: { writeFailure?: boolean; attachmentFailure?: boolean;
     task.attachments.push({ file: "missing", name: "missing.png", bytes: 1, sha256: "0".repeat(64) });
     task.history.at(-1)!.chat!.files = ["missing"];
   }
-  const request = { model: "test", effort: "low", text: "Discuss", files: [] };
+  const request = { model: "test", effort: "low", text: "Discuss",
+    files: options.upload ? [{ name: "paste.png", type: "image/png", bytes: new Uint8Array([1]) }] : [] };
   const run = (retry = false) => runtime.sendChat("project-a", task.id,
     { ...request, ...(retry ? { retryAt: task.history.length - 1 } : {}) }, () => {});
   const active = (index = 0): string[] => Array.from(runtime.frame(windows[index].state).replyingTasks);
-  return { task, runtime, sharedRuns, windows, run, active, request, response, delivered, writes, slots, removed, scheduled, corrections,
-    action: (args: unknown, name = "task_request_changes") => action(name, args),
+  return { task, runtime, sharedRuns, savedRuns, windows, run, active, request, response, delivered, writes, slots, claimedWriters, removed, scheduled, corrections,
+    created, deliveredImages, action: (args: unknown, name = "task_request_changes") => action(name, args),
     publish: (items: RunActivity[]) => publish(items), started: started.promise, launches, subscriptions };
 }
+
+test("review discussion retries the original model and effort after a provider failure", async () => {
+  const kimi = { provider: "kimi", model: "kimi-code/k3.1-pro", effort: "high" } as const;
+  const codex = { provider: "codex", model: "gpt-6.1-sol", effort: "low" } as const;
+  const alias = { ...kimi, model: "custom-alias" };
+  for (const selected of [kimi, codex, alias]) {
+    const attempts: object[] = [];
+    const f = fixture({
+      controlled: true,
+      async discussion(settings) {
+        attempts.push(settings);
+        if (attempts.length === 1) {
+          throw new Error(selected.provider + " unavailable");
+        }
+        return { text: "Ответ" };
+      },
+    });
+    f.task.agents = { executor: selected, reviewer: codex };
+    // Older user entries lack a provider. Custom aliases need the stored binding.
+    Object.assign(f.request, { model: selected.model, effort: selected.effort });
+    if (selected === alias) {
+      Object.assign(f.request, { provider: selected.provider });
+    }
+    const failed = await f.run();
+    assert.equal(failed.saved, true);
+    assert.ok(failed.result.error.message.endsWith(selected.provider + " unavailable"));
+    const index = f.task.history.length - 1;
+    const original = structuredClone(f.task.history[index]);
+    assert.equal(original.text, "Discuss");
+    f.task.agents.executor = selected === codex ? kimi : codex;
+    Object.assign(f.request, f.task.agents.executor);
+    assert.equal((await f.run(true)).result.ok, true);
+    assert.deepEqual(attempts, [selected, selected]);
+    assert.deepEqual(f.task.history[index], original);
+    assert.equal(f.writes.length, 2);
+    assert.equal(f.writes[1].replyTo, index);
+    assert.equal(f.task.history.at(-1)?.text, "Ответ");
+    assert.equal(f.runtime.activeAgents.size, 0);
+    assert.equal(f.claimedWriters.size, 0);
+  }
+});
 
 test("review correction hands off after the last chat write and respects occupied executor slots", async () => {
   for (const occupied of [false, true]) {
@@ -170,7 +312,7 @@ test("review correction hands off after the last chat write and respects occupie
     const release = occupied ? f.slots.acquire("project-a", "executor") : undefined;
     const pending = f.run();
     await f.started;
-    f.subscriptions.set("project-a", { board: { ...f.windows[0].state.board, settings: {} }, listeners: [] });
+    f.subscriptions.set("project-a", { board: f.windows[0].state.board, listeners: [], tabs: new Set() });
     const reason = "Включить решётку в гиперссылку вместе с номером задачи.";
     const [result, duplicate] = await Promise.all([f.action({ reason }), f.action({ reason })]);
     assert.equal(result.ok, true);
@@ -187,12 +329,14 @@ test("review correction hands off after the last chat write and respects occupie
     assert.equal((await pending).result.ok, true);
     assert.deepEqual(f.corrections, [reason]);
     assert.equal(f.runtime.chatRuns.size, 0);
+    await wait(0);
     assert.deepEqual(Array.from(f.runtime.frame(f.windows[0].state).waitingTasks), occupied ? [f.task.id] : []);
     assert.equal(f.slots.available("project-a", "executor"), occupied ? 0 : 1);
     assert.deepEqual(f.launches, occupied ? [] : [f.task.revision]);
     release?.();
     f.runtime.scheduleAgentWork();
     f.runtime.scheduleAgentWork();
+    await wait(0);
     assert.deepEqual(f.launches, [f.task.revision]);
   }
 });
@@ -227,6 +371,23 @@ test("a confirmed correction survives reply-storage failure and a resumed discus
   });
   assert.equal((await resumed("task_request_changes", { reason: "Решётка должна быть частью гиперссылки" }) as any).error.code, "INVALID_TRANSITION");
   assert.equal(f.corrections.length, 1);
+});
+
+test("opening frames share the saved queue until the first worker update", () => {
+  const f = fixture();
+  f.task.status = "in_progress";
+  const watch = { board: f.windows[0].state.board, tabs: new Set(), listeners: [] };
+  f.subscriptions.set("project-a", watch);
+  f.savedRuns.set("project-a", [{
+    id: "queue:" + f.task.id, owner: 0, kind: "queue", task: f.task.id, revision: f.task.revision,
+  }]);
+  const waiting = (index: number) => Array.from(f.runtime.frame(f.windows[index].state).waitingTasks);
+  assert.deepEqual(waiting(0), [f.task.id]);
+  f.savedRuns.clear();
+  assert.deepEqual(waiting(1), [f.task.id]);
+  assert.deepEqual(waiting(2), []);
+  Object.assign(watch, { runtime: [], openingRuntime: undefined });
+  assert.deepEqual(waiting(0), []);
 });
 
 test("confirmed queue snapshots agree across board windows and exclude interrupted or stale tasks", () => {
@@ -278,6 +439,21 @@ test("chat replies publish discussion activity in every window of their board", 
   assert.equal(f.runtime.frame(f.windows[1].state).discussionActivity["T-0001"], undefined);
 });
 
+test("text-only discussions and steering do not create staging directories", async () => {
+  await Promise.all(Array.from({ length: 3 }, async () => {
+    const f = fixture({ controlled: true });
+    const reply = f.run();
+    await f.started;
+    assert.equal((await f.runtime.sendChat("project-a", f.task.id, { ...f.request, text: "More detail" }, () => {})).result.ok, true);
+    f.response.resolve({ text: "Done" });
+    assert.equal((await reply).result.ok, true);
+    assert.deepEqual(f.created, []);
+    assert.deepEqual(f.removed, []);
+    assert.equal(f.runtime.activeAgents.size, 0);
+    assert.equal(f.runtime.projectOperations.size, 0);
+  }));
+});
+
 test("a failed retry clears chat activity while a concurrent board run stays active", async () => {
   const f = fixture();
   const pending = f.run(true);
@@ -295,7 +471,7 @@ test("a failed retry clears chat activity while a concurrent board run stays act
 
 test("provider and reply-storage errors remove the activity indicator", async () => {
   for (const saveReplyFailure of [false, true]) {
-    const f = fixture({ saveReplyFailure });
+    const f = fixture({ saveReplyFailure, upload: true });
     const pending = f.run();
     await f.started;
     if (saveReplyFailure) f.response.resolve({ text: "Reply" });
@@ -334,15 +510,30 @@ test("a second message reaches the in-flight reply before it completes and becom
 });
 
 test("stop interrupts the discussion without saving a completed reply", async () => {
-  const f = fixture({ controlled: true });
+  const f = fixture({ controlled: true, upload: true });
+  const project = "project-a";
+  const key = project + "\0" + f.task.id;
   const pending = f.run();
   await f.started;
-  assert.equal((await f.runtime.stopChat("project-a", "T-0001")).ok, true);
+  const operation = f.runtime.taskOperations.get(key);
+  assert.ok(operation);
+  assert.equal(f.runtime.projectOperations.get(project)?.has(operation), true);
+  assert.equal(f.claimedWriters.has(key), true);
+
+  assert.equal((await f.runtime.stopChat(project, f.task.id)).ok, true);
   assert.equal((await pending).result.ok, true);
+  assert.equal(f.runtime.taskOperations.has(key), false);
+  assert.equal(f.runtime.projectOperations.has(project), false);
+  assert.equal(f.claimedWriters.has(key), false);
   assert.equal(f.writes.filter(write => write.actor === "agent").length, 0);
+  const writeCount = f.writes.length;
+  const noOp = await f.runtime.stopChat(project, f.task.id);
+  assert.equal(noOp.ok, true);
+  assert.equal(noOp.data, null);
+  assert.equal(f.writes.length, writeCount);
   assert.deepEqual(f.active(), []);
-  assert.equal((await f.runtime.stopChat("project-a", "T-0001")).error.code, "CHAT_NOT_RUNNING");
   assert.equal(f.runtime.chatRuns.size, 0);
+  assert.equal(f.runtime.replyingTasks.size, 0);
   assert.equal(f.runtime.activeAgents.size, 0);
   assert.deepEqual(f.removed, ["scratch/chat"]);
 });
@@ -371,7 +562,7 @@ test("return waits for an already dispatched chat write and preserves its newer 
 });
 
 test("a delivery rejection keeps the saved user message and does not start another reply", async () => {
-  const f = fixture({ controlled: true, steerFailure: true, stopFailure: true });
+  const f = fixture({ controlled: true, steerFailure: new Error("Turn already ended"), stopFailure: true });
   const pending = f.run();
   await f.started;
   const reply = await f.run();
@@ -385,6 +576,40 @@ test("a delivery rejection keeps the saved user message and does not start anoth
   await pending;
 });
 
+test("a confirmed steering refusal releases only that upload before the active reply ends", async () => {
+  for (const deliveryError of [new CodexRpcRejection("Refused"), new Error("Connection lost"), undefined]) {
+    const f = fixture({ controlled: true, steerFailure: deliveryError, upload: true });
+    const pending = f.runtime.sendChat("project-a", f.task.id, { ...f.request, text: "Original" }, () => {});
+    const refused = deliveryError instanceof CodexRpcRejection;
+    try {
+      await f.started;
+      const reply = await f.run();
+      assert.equal(reply.saved, true);
+      if (deliveryError) {
+        assert.equal(reply.result.error.code, "CHAT_FAILED");
+        assert.deepEqual(f.delivered, []);
+      } else {
+        assert.equal(reply.result.ok, true);
+        assert.deepEqual(f.delivered, ["Discuss"]);
+        assert.deepEqual(f.deliveredImages, [[join("scratch/chat-1", "attachment-1.png")]]);
+      }
+      assert.deepEqual(f.created, ["scratch/chat", "scratch/chat-1"]);
+      assert.deepEqual(f.active(), ["T-0001"]);
+      assert.deepEqual(f.removed, refused ? ["scratch/chat-1"] : []);
+    } finally {
+      f.response.resolve({ text: "Original reply" });
+      await pending;
+    }
+    const message = f.task.history.findLast(event => event.actor === "user");
+    assert.equal(message?.text, "Discuss");
+    assert.deepEqual(message?.chat?.files, ["upload-1"]);
+    assert.deepEqual(f.removed.slice().sort(), f.created);
+    assert.equal(f.runtime.activeAgents.size, 0);
+    assert.equal(f.runtime.chatRuns.size, 0);
+    assert.equal(f.runtime.projectOperations.size, 0);
+  }
+});
+
 test("messages and stop target a board execution in the same project and task", async () => {
   const f = fixture({ controlled: true });
   const occupied = Array.from({ length: 3 }, () => f.slots.acquire("project-a", "executor"));
@@ -394,11 +619,16 @@ test("messages and stop target a board execution in the same project and task", 
     steer: async (prompt: string) => f.delivered.push(JSON.parse(prompt).latestUserMessage.text),
     interrupt: async () => { interrupted = true; },
   } });
-  assert.equal((await f.run()).result.ok, true);
+  const reply = await f.run();
+  assert.equal(reply.result.ok, true, JSON.stringify(reply.result));
   assert.deepEqual(f.delivered, ["Discuss"]);
   assert.deepEqual(f.active(), []);
   assert.deepEqual(Array.from(f.runtime.frame(f.windows[0].state).runningTasks), ["T-0001"]);
-  assert.equal((await f.runtime.stopChat("project-b", "T-0001")).error.code, "CHAT_NOT_RUNNING");
+  const noOp = await f.runtime.stopChat("project-b", "T-0001");
+  assert.equal(noOp.ok, true);
+  assert.equal(noOp.data, null);
+  assert.equal(interrupted, false);
+  assert.deepEqual(Array.from(f.runtime.frame(f.windows[0].state).runningTasks), ["T-0001"]);
   assert.equal((await f.runtime.stopChat("project-a", "T-0001")).ok, true);
   assert.equal(interrupted, true);
   for (const release of occupied) release?.();
@@ -456,4 +686,77 @@ test("discussion ignores status and unfinished dependencies and never starts exe
     assert.equal(f.task.status, status);
     assert.equal(f.runtime.chatRuns.size, 0);
   }
+});
+
+test("queued Kimi startup failures stop polling and allow manual retry of the original message", async () => {
+  const original = { provider: "kimi", model: "kimi-code/k3.1-pro", effort: "high" } as const;
+  const replacement = { provider: "kimi", model: "custom-alias", effort: "low" } as const;
+  const apiFailure = "Kimi API model rejected";
+  for (const reason of ["Choose the Kimi executable", "Kimi model unavailable", "Kimi thinking high unavailable", apiFailure]) {
+    const attempts: object[] = [];
+    const f = fixture({
+      controlled: true,
+      async discussion(settings, onControl) {
+        attempts.push(settings);
+        if (attempts.length === 1) {
+          if (reason === apiFailure) {
+            onControl({});
+          }
+          throw new Error(reason);
+        }
+        return { text: "Recovered" };
+      },
+    });
+    const index = f.task.history.length - 1;
+    const message = f.task.history[index];
+    message.action = "chat";
+    Object.assign(message.chat!, original);
+    f.task.pendingLimitChat = [index];
+    const history = structuredClone(f.task.history);
+    const board = { project: "project-a", settings: {}, tasks: [f.task] };
+    f.runtime.scheduleLimitChat({ board });
+    await wait(0);
+    assert.equal(f.task.unavailableChat, index);
+    assert.ok(f.task.unavailableChatReason?.endsWith(reason));
+    assert.deepEqual(f.task.history, history);
+    f.runtime.limitChatRetries.clear();
+    f.runtime.scheduleLimitChat({ board });
+    assert.equal(f.runtime.limitChatRetries.size, 0);
+    const retry = await f.runtime.sendChat(board.project, f.task.id, {
+      ...f.request, ...replacement, retryAt: index, replaceSettings: true, text: "",
+    }, () => {});
+    assert.equal(retry.result.ok, true);
+    assert.deepEqual(attempts, [original, replacement]);
+    assert.equal(f.task.unavailableChatReason, undefined);
+    assert.deepEqual(f.task.history.slice(0, -1), history);
+    assert.equal(f.writes.length, 1);
+    assert.equal(f.writes[0].replyTo, index);
+    assert.equal(f.runtime.chatRuns.size, 0);
+  }
+});
+
+test("a saved unavailable model stops automatic retries until the owner retries with current settings", async () => {
+  const f = fixture();
+  const index = f.task.history.length - 1;
+  f.task.pendingLimitChat = [index];
+  f.task.history[index].chat!.model = "obsolete";
+  const history = structuredClone(f.task.history);
+  const failed = await f.runtime.sendChat("project-a", f.task.id,
+    { ...f.request, model: "", effort: "", retryAt: index }, () => {});
+  assert.equal(failed.result.ok, false);
+  assert.equal(f.task.unavailableChat, index);
+  assert.deepEqual(f.task.history, history);
+  assert.equal(f.runtime.chatRuns.size, 0);
+  const board = { project: "project-a", settings: {}, tasks: [f.task] };
+  for (let pass = 0; pass < 3; pass++) {
+    f.runtime.scheduleLimitChat({ board });
+    assert.equal(f.runtime.limitChatRetries.size, 0);
+    assert.equal(f.runtime.chatRuns.size, 0);
+  }
+  const retry = f.runtime.sendChat("project-a", f.task.id,
+    { ...f.request, replaceSettings: true, retryAt: index }, () => {});
+  f.response.resolve({ text: "Recovered" });
+  assert.equal((await retry).result.ok, true);
+  assert.equal(f.writes.at(-1)?.replyTo, index);
+  assert.equal(f.runtime.chatRuns.size, 0);
 });

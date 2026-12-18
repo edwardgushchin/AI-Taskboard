@@ -1,13 +1,15 @@
 import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, realpathSync, renameSync, unlinkSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { callCli } from "../src/desktop/cli.ts";
 import { executorResultTool, recordExecutorResult } from "../src/desktop/executor-results.ts";
+import { boardWorklog } from "../src/desktop/board-worklog.ts";
+import { readProjectWorklog } from "../src/cli/worklog-migration.ts";
 import { openBoardMcp } from "../src/desktop/board-mcp.ts";
 import { readManagerHistory, syncTaskStatusNotices } from "../src/desktop/manager-history.ts";
 import type { Task } from "../src/cli/model.ts";
@@ -126,6 +128,42 @@ test("executor MCP uses direct UTF-8 spawn, scopes writes and keeps CLI validati
   await record("message", { text: "x".repeat(4001) }, false);
   const preview = await f.cli(["preview", f.id]);
   await record("submit", { token: preview.token, noChanges: true, ...outcome });
+  await verifySaved(f);
+});
+
+test("executor submission remains in review through Worklog failure and replay", async t => {
+  const f = await fixture(t);
+  const events: string[] = [];
+  const log = boardWorklog(f.root, "executor", f.id, false, item => events.push(item.text));
+  log.start("executor", "attempt");
+  assert.ok(log.remind({ ok: true, data: null }).worklog);
+  const { token } = await f.cli(["preview", f.id]);
+  const reply = await recordExecutorResult(f.root, f.id, {
+    action: "submit", input: { token, noChanges: true, ...outcome },
+  }, log);
+  assert.ok(reply.ok && "worklog" in reply);
+  assert.match(String(reply.worklog), /deferred tools.*Keep missing Worklog tools and write failures out.*unless asked/);
+  assert.equal((await log.submit({ skip: "no_material_work" })).ok, false);
+  const document = { language: "en", entries: [{
+    title: "Submitted fixture for review", context: ["Check delivery."],
+    timeline: [{ time: null, items: ["Submitted."] }], changes: ["Saved result."],
+    decisions: ["Used CLI."], checks: ["Review available."], next_steps: ["Review."],
+  }] };
+  const path = join(f.root, ".tasks", "worklog");
+  renameSync(path, path + "-offline");
+  writeFileSync(path, "blocked");
+  assert.equal((await log.submit(document)).ok, false);
+  assert.ok(events[0]?.startsWith(f.id + " executor attempt WORKLOG_WRITE_FAILED"));
+  unlinkSync(path);
+  renameSync(path + "-offline", path);
+  log.finish();
+  const next = boardWorklog(f.root, "executor", f.id);
+  next.start("executor", "next");
+  next.finish();
+  const blocks = readProjectWorklog(f.root, { taskId: f.id, search: "Submitted fixture for review" });
+  assert.equal(blocks.length, 1);
+  assert.match(blocks[0]!.text, /turn:attempt/);
+  assert.equal((await f.cli<Task>(["show", f.id])).status, "review");
   await verifySaved(f);
 });
 

@@ -11,7 +11,7 @@ import { saveIterativeGoal } from "../src/desktop/iterative-goal.ts";
 import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-draft.ts";
 import { electronCheck } from "./electron-check.mjs";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "queue-acceptance", 300_000, [
+const { scratch, artifacts } = await electronCheck(import.meta.url, "queue-acceptance", 300_000, [
   ["iterative", "open"], ["iterative", "restart"], ["ordinary", "open"], ["ordinary", "restart"],
 ]);
 const [mode, phase] = process.argv.slice(-2);

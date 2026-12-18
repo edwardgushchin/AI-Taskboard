@@ -9,3 +9,5 @@ See LICENSE, or https://creativecommons.org/licenses/by/4.0/.
 codicon.ttf is copied without modification from the official npm package.
 codicon.css contains the local font declaration and the glyph mappings used
 by AI Taskboard.
+../../tray-tasklist.ico renders the Codicons tasklist glyph (U+EB67) in white
+on a blue background at five Windows notification-area icon sizes.

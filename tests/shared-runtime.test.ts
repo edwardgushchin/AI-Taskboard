@@ -1,30 +1,47 @@
 import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { on } from "node:events";
+import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { Worker } from "node:worker_threads";
 import { fileURLToPath } from "node:url";
 import type { Task } from "../src/cli/model.ts";
-import { initializeBoard, locateBoard, onBoard, withLock } from "../src/cli/storage.ts";
-import { cachedTaskLimits, createAgentSlots, readProfileTaskLimits } from "../src/desktop/agent-limits.ts";
+import { createTask } from "../src/cli/tasks.ts";
+import { initializeBoard, locateBoard, onBoard, withLock, withRuntimeLock } from "../src/cli/storage.ts";
+import { cachedTaskLimits, createAgentSlots, defaultAgentLimits, readProfileTaskLimits } from "../src/desktop/agent-limits.ts";
 import { projectIdentity } from "../src/desktop/project-tabs.ts";
-import { forgetExecutor, matchesQueuedExecutor, prepareQueuedTurn, queueWriteProbeRetry, recordWriteProbeRetryFailure,
-  runtimeEntries, runtimeTransaction } from "../src/desktop/board-runtime.ts";
+import { beginTurnRecovery, bindRecoveredExecutorTurn, forgetExecutor, matchesQueuedExecutor, prepareQueuedTurn, queueWriteProbeRetry,
+  recordTurnRecoveryFailure, recordWriteProbeRetryFailure, rememberExecutorTurn,
+  registerRuntime, runtimeEntries, runtimeTransaction, settleCrashedExecutorTurn, turnRecoveryDue,
+  turnRecoveryExhausted } from "../src/desktop/board-runtime.ts";
+import { rolloutStamp } from "../src/desktop/codex-queued-turn.ts";
+import type { BoardWatchWorkerUpdate } from "../src/desktop/board-watch-protocol.ts";
 import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
+
+process.env.GIT_CEILING_DIRECTORIES = realpathSync(tmpdir());
+
+function initializeInheritingBoard(project: string) {
+  initializeBoard(locateBoard(project, true), store => {
+    delete store.index.settings.taskLimits;
+    store.saveIndex();
+  });
+}
 
 test("comments and priority changes retain saved manual executor requests", t => {
   const project = mkdtempSync(join(tmpdir(), "taskboard-manual-first-launch-"));
   t.after(() => rmSync(project, { recursive: true, maxRetries: 5 }));
   initializeBoard(locateBoard(project, true), () => {});
   const cliPath = fileURLToPath(new URL("../src/cli/main.ts", import.meta.url));
-  const taskCommand = (args: string[], input?: Record<string, unknown>): Task => {
+  const command = (args: string[], input?: Record<string, unknown>) => {
     const result = spawnSync(process.execPath,
       [cliPath, "--project", project, "--json", ...args, ...(input ? ["--stdin"] : [])],
       { encoding: "utf8", input: input && JSON.stringify(input), windowsHide: true });
     assert.equal(result.status, 0, result.stdout || result.stderr);
     return JSON.parse(result.stdout).data;
   };
+  const taskCommand = (args: string[], input?: Record<string, unknown>): Task => command(args, input);
   const { id } = taskCommand(["create"], plannedDraft({
     title: "Manual first launch", criteria: ["Keep the assigned directory"], workingDirectory: project,
   }));
@@ -56,7 +73,7 @@ test("comments and priority changes retain saved manual executor requests", t =>
 
   const codexThreadId = "01234567-1234-5678-1234-123456789012";
   const linked = taskCommand(["update", id], { codexThreadId });
-  taskCommand(["start", id], { actor: "user", queueExecutor: true, revision: linked.revision });
+  taskCommand(["start", id], { actor: "manager", queueExecutor: true, revision: linked.revision });
   const pending = queued();
   assert.ok(pending && matchesQueuedExecutor(pending, linked));
   const promoted = taskCommand(["update", id], { revision: linked.revision, priority: "urgent" });
@@ -64,12 +81,375 @@ test("comments and priority changes retain saved manual executor requests", t =>
   const preserved = queued();
   assert.ok(preserved && matchesQueuedExecutor(preserved, promoted));
   assert.ok(matchesQueuedExecutor(preserved, linked));
+
+  const question = command(["expert-message", id], {
+    to: "manager", kind: "question", text: "Continue with the current fixture?",
+  });
+  const reply = { actor: "manager", to: id, replyTo: question.sequence, text: "Yes, continue." };
+  const result = command(["expert-message", id], reply);
+  assert.deepEqual(command(["expert-message", id], reply), result);
+  const inbox = command(["expert-inbox", id], { afterSequence: question.sequence });
+  assert.deepEqual(inbox.messages.map((mail: { replyTo: number }) => mail.replyTo), [question.sequence]);
+  const fresh = taskCommand(["show", id]);
+  assert.equal(fresh.codexThreadId, codexThreadId);
+  assert.equal(fresh.revision, promoted.revision);
+  assert.deepEqual(queued(), preserved);
+
+  const stopped = taskCommand(["block", id], {
+    reason: "Executor stopped", condition: "Continue manually", executorStopped: true,
+  });
+  taskCommand(["resume", id], {
+    revision: stopped.revision, actor: "user", reason: "Continue", queueExecutor: true,
+  });
+  const commented = taskCommand(["comment", id], { text: "Comment while waiting for a free slot" });
+  const continuation = queued();
+  assert.ok(continuation && matchesQueuedExecutor(continuation, commented));
+  assert.deepEqual(continuation.restart, { threadId: codexThreadId, cwd: project });
+
+  const slots = createAgentSlots(true);
+  const lease = slots.acquire(project, "executor", undefined, id, continuation.revision);
+  assert.ok(lease);
+  const turn = prepareQueuedTurn(project, commented, codexThreadId);
+  assert.ok(turn);
+  const request = { threadId: codexThreadId, clientId: turn.clientId };
+  lease.run(() => rememberExecutorTurn(project, id, request));
+  assert.deepEqual(forgetExecutor(project, id, true), request);
+  lease();
+  assert.ok(queued()?.stoppedTurn);
+  assert.equal(matchesQueuedExecutor(queued()!, commented), false);
+
+  const blocked = taskCommand(["block", id], {
+    reason: "Turn outcome unconfirmed", condition: "Verify the previous turn", unconfirmedTurn: true,
+  });
+  assert.deepEqual(blocked.blocked?.turnRequest, request);
+  assert.equal(queued(), undefined);
+  const resumed = taskCommand(["resume", id], {
+    revision: blocked.revision, actor: "user", reason: "Codex confirmed the previous turn ended",
+  });
+  assert.equal(resumed.status, "in_progress");
+  assert.equal(resumed.blocked, undefined);
+  assert.equal(resumed.codexThreadId, codexThreadId);
+  assert.equal(resumed.workingDirectory, commented.workingDirectory);
+});
+
+test("stopping an executor before dispatch discards its unsent request", t => {
+  const project = mkdtempSync(join(tmpdir(), "taskboard-unsent-executor-"));
+  t.after(() => rmSync(project, { recursive: true, maxRetries: 5 }));
+  initializeInheritingBoard(project);
+  const slots = createAgentSlots(true);
+  const task = { id: "T-0001", revision: 4, status: "in_progress" as const };
+  slots.defer(project, task.id, { revision: task.revision });
+  const lease = slots.acquire(project, "executor", undefined, task.id, task.revision);
+  assert.ok(lease);
+  assert.ok(prepareQueuedTurn(project, task, "thread"));
+  assert.equal(forgetExecutor(project, task.id, true), undefined);
+  lease();
+  assert.equal(runtimeEntries(project).some(entry => entry.task === task.id), false);
+});
+
+test("an orphaned executor keeps its request until the old turn is confirmed", t => {
+  const project = mkdtempSync(join(tmpdir(), "taskboard-orphaned-executor-"));
+  t.after(() => rmSync(project, { recursive: true, maxRetries: 5 }));
+  initializeInheritingBoard(project);
+  const exited = spawnSync(process.execPath, ["-e", ""], { windowsHide: true });
+  assert.equal(exited.status, 0);
+  assert.throws(() => process.kill(exited.pid, 0), { code: "ESRCH" });
+  const threadId = "01234567-1234-5678-1234-123456789012";
+  const task = { id: "T-0001", revision: 4, status: "in_progress" as const, codexThreadId: threadId };
+  const turnRequest = { threadId, clientId: "sent-request", turnId: "known-turn" };
+  const restart = { threadId, cwd: project };
+  const entries = () => runtimeEntries(project).filter(entry => entry.task === task.id);
+
+  for (const existingQueue of [false, true]) {
+    runtimeTransaction(project, runtime => {
+      runtime.push({
+        id: "old-slot", owner: exited.pid, kind: "slot", role: "executor",
+        task: task.id, revision: task.revision, restart, turnRequest,
+      });
+      runtime.push({ id: "old-provider", owner: exited.pid, kind: "provider", pid: process.pid, parent: "old-slot" });
+      if (existingQueue) {
+        runtime.push({ id: "queue:" + task.id, owner: 0, kind: "queue", task: task.id, revision: task.revision, restart });
+      }
+    });
+    assert.ok(entries().some(entry => entry.id === "old-slot"));
+    runtimeTransaction(project, runtime => {
+      const provider = runtime.find(entry => entry.id === "old-provider");
+      assert.ok(provider);
+      provider.pid = exited.pid;
+    });
+    const [pending, extra] = entries();
+    assert.equal(extra, undefined);
+    assert.ok(pending && matchesQueuedExecutor(pending, task));
+    assert.equal(pending.resumeOnReopen, true);
+    assert.equal(pending.confirmPreviousTurn, true);
+    assert.deepEqual(pending.turnRequest, turnRequest);
+    assert.deepEqual(prepareQueuedTurn(project, task, threadId), { ...turnRequest, recover: true, requireTerminal: true });
+    forgetExecutor(project, task.id);
+  }
+});
+
+test("unconfirmed recovery backs off, releases the executor slot and rechecks new evidence", t => {
+  const project = mkdtempSync(join(tmpdir(), "taskboard-recovery-retries-"));
+  t.after(() => rmSync(project, { recursive: true, maxRetries: 5 }));
+  initializeBoard({ root: project, directory: join(project, ".tasks"), repository: null }, store => {
+    store.index.settings.taskLimits = { executor: 1, manager: 0, reviewer: 1 };
+    store.saveIndex();
+  });
+  const slots = createAgentSlots(true);
+  const threadId = "01234567-1234-5678-1234-123456789012";
+  const task = { id: "T-0001", revision: 4, status: "in_progress" as const, codexThreadId: threadId };
+  const previous = { threadId, clientId: "old-request", turnId: "old-turn" };
+  const path = join(project, "rollout.jsonl");
+  writeFileSync(path, "old");
+  runtimeTransaction(project, entries => {
+    entries.push({ id: "queue:" + task.id, kind: "queue", owner: 0, task: task.id, revision: task.revision,
+      restart: { threadId, cwd: project }, turnRequest: previous, confirmPreviousTurn: true });
+  });
+  const pending = () => runtimeEntries(project).find(entry => entry.kind === "queue" && entry.task === task.id)!;
+  let now = 0;
+  for (const pause of [15000, 60000, 300000, undefined]) {
+    const previousRelease = runtimeEntries(project).find(entry => entry.kind === "executor-release");
+    assert.equal(turnRecoveryDue(pending(), now), true);
+    const release = slots.acquire(project, "executor", undefined, task.id, task.revision)!;
+    try {
+      assert.equal(slots.acquire(project, "executor", undefined, task.id, task.revision), undefined);
+      assert.equal(beginTurnRecovery(project, release.id, task, previous, false, now), true);
+      assert.equal(recordTurnRecoveryFailure(project, release.id, task, previous, "Unconfirmed",
+        { path, stamp: rolloutStamp(path) }), true);
+      assert.deepEqual(pending().turnRequest, previous);
+      assert.equal(turnRecoveryDue(pending(), pause === undefined ? Number.MAX_SAFE_INTEGER : now + pause - 1), false);
+    } finally {
+      release();
+    }
+    assert.deepEqual(runtimeEntries(project).find(entry => entry.kind === "executor-release"), previousRelease);
+    const unconfirmed = slots.acquire(project, "executor", undefined, "T-0002");
+    assert.ok(unconfirmed);
+    unconfirmed.run(() => rememberExecutorTurn(project, "T-0002", { threadId, clientId: "pending-request" }));
+    unconfirmed();
+    assert.deepEqual(runtimeEntries(project).find(entry => entry.kind === "executor-release"), previousRelease);
+    assert.equal(turnRecoveryDue(pending(), pause === undefined ? Number.MAX_SAFE_INTEGER : now + pause - 1), false);
+    const other = slots.acquire(project, "executor", undefined, "T-0002");
+    assert.ok(other);
+    other.run(() => rememberExecutorTurn(project, "T-0002", { threadId, clientId: "other-request", turnId: "other-turn" }));
+    other();
+    assert.equal(runtimeEntries(project).find(entry => entry.kind === "executor-release")?.id, "executor-release:" + other.id);
+    now += pause ?? 0;
+  }
+  assert.equal(turnRecoveryExhausted(pending()), true);
+  const release = slots.acquire(project, "executor", undefined, task.id, task.revision)!;
+  try {
+    assert.equal(beginTurnRecovery(project, release.id, task, previous, false, now), false);
+    assert.equal(beginTurnRecovery(project, release.id, task, previous, true, now), true);
+    assert.equal(turnRecoveryDue(pending(), now), false);
+    writeFileSync(path, "new history");
+    assert.equal(turnRecoveryDue(pending(), now), true);
+    assert.equal(beginTurnRecovery(project, release.id, task, previous, false, now), true);
+    assert.equal(pending().turnRecovery?.attempts, 1);
+    assert.equal(settleCrashedExecutorTurn(project, release.id, task, previous), true);
+    const next = prepareQueuedTurn(project, task, threadId)!;
+    assert.notEqual(next.clientId, previous.clientId);
+    assert.equal(next.recover, false);
+    assert.equal(bindRecoveredExecutorTurn(project, release.id, task, previous, "late-old-ack"), undefined);
+    assert.equal(pending().turnRequest?.turnId, undefined);
+    const accepted = { threadId, clientId: next.clientId, turnId: "new-turn" };
+    release.run(() => rememberExecutorTurn(project, task.id, accepted));
+    assert.equal(pending().turnRequest?.turnId, "new-turn");
+    assert.deepEqual(runtimeEntries(project).find(entry => entry.id === release.id)?.turnRequest, accepted);
+    assert.equal(settleCrashedExecutorTurn(project, release.id, task, previous), false);
+  } finally {
+    release();
+  }
+});
+
+test("releasing a slot carries only unsettled sent requests into restart reconciliation", t => {
+  const project = mkdtempSync(join(tmpdir(), "taskboard-release-executor-"));
+  t.after(() => rmSync(project, { recursive: true, maxRetries: 5 }));
+  initializeInheritingBoard(project);
+  const threadId = "01234567-1234-5678-1234-123456789012";
+  const task = { id: "T-0001", revision: 4, status: "in_progress" as const, codexThreadId: threadId };
+  const restart = { threadId, cwd: project };
+
+  for (const reason of [true, "quota", "budget", "reopen"] as const) {
+    for (const outcome of ["unsent", "before-ack", "after-ack", "settled"] as const) {
+      const release = registerRuntime(project, {
+        kind: "slot", role: "executor", task: task.id, revision: task.revision, restart,
+      });
+      assert.ok(release);
+      // A queued launch already has its own copy of the request.
+      if (outcome !== "after-ack") {
+        runtimeTransaction(project, entries => {
+          entries.push({ id: "queue:" + task.id, kind: "queue", owner: 0, task: task.id,
+            revision: task.revision, earlyLaunch: { cwd: project },
+            linkedThread: { revision: task.revision, codexThreadId: threadId } });
+        });
+      }
+      const prepared = prepareQueuedTurn(project, task, threadId);
+      const clientId = prepared?.clientId ?? "active-direct-request";
+      const request = {
+        threadId, clientId,
+        ...(outcome === "after-ack" || outcome === "settled" ? { turnId: "accepted-turn" } : {}),
+      };
+      if (outcome !== "unsent") {
+        release.run(() => rememberExecutorTurn(project, task.id, request));
+      }
+      if (outcome === "before-ack") {
+        assert.deepEqual(prepareQueuedTurn(project, task, threadId), { ...request, recover: true, requireTerminal: true });
+      }
+
+      release(reason, reason === "budget" && outcome === "settled", outcome === "settled");
+
+      const [queue, extra] = runtimeEntries(project).filter(entry => entry.task === task.id);
+      assert.equal(extra, undefined);
+      assert.ok(queue && matchesQueuedExecutor(queue, task));
+      assert.equal(queue.resumeOnReopen, reason === "reopen" ? true : undefined);
+      assert.equal(queue.quotaPaused, reason === "quota" ? true : undefined);
+      assert.equal(queue.budgetPaused, reason === "budget" && outcome === "settled" ? true : undefined);
+      if (outcome === "before-ack" || outcome === "after-ack") {
+        assert.equal(queue.confirmPreviousTurn, true);
+        assert.deepEqual(queue.restart, restart);
+        assert.deepEqual(queue.turnRequest, request);
+        assert.deepEqual(prepareQueuedTurn(project, task, threadId), { ...request, recover: true, requireTerminal: true });
+      } else {
+        assert.equal(queue.confirmPreviousTurn, undefined);
+        if (outcome === "unsent") {
+          assert.equal(queue.turnDispatched, false);
+        } else {
+          assert.equal(queue.turnRequest, undefined);
+        }
+      }
+      forgetExecutor(project, task.id);
+    }
+  }
+});
+
+test("blocked executor retry uses the saved directory and checks authorization and dependencies", t => {
+  const project = mkdtempSync(join(tmpdir(), "taskboard-manual-retry-"));
+  t.after(() => rmSync(project, { recursive: true, maxRetries: 5 }));
+  initializeBoard(locateBoard(project, true), () => {});
+  const cliPath = fileURLToPath(new URL("../src/cli/main.ts", import.meta.url));
+  const command = (args: string[], input?: Record<string, unknown>, errorCode?: string) => {
+    const result = spawnSync(process.execPath, [
+      cliPath, "--project", project, "--json", ...args, ...(input ? ["--stdin"] : []),
+    ], { encoding: "utf8", input: input && JSON.stringify(input), windowsHide: true });
+    const reply = JSON.parse(result.stdout);
+    assert.equal(result.status, errorCode ? 1 : 0, result.stdout || result.stderr);
+    if (errorCode) assert.equal(reply.error.code, errorCode, result.stdout);
+    return reply.data;
+  };
+  const draft = (title: string): Task => command(["create"], plannedDraft({ title, workingDirectory: project }));
+  const dependency = draft("Unfinished dependency");
+  const retryDraft = plannedDraft({ title: "Retry saved executor", workingDirectory: project });
+  const { id } = command(["create"], {
+    ...retryDraft,
+    expertTeam: {
+      ...retryDraft.expertTeam,
+      work: {
+        ...retryDraft.expertTeam.work,
+        stages: [{
+          key: "verify",
+          expertId: "qa-engineer",
+          title: "Verification",
+          criteria: ["A completed action is recorded."],
+          outputs: ["evidence"],
+        }],
+      },
+    },
+  });
+  confirmFixtureDraft(project, id);
+  command(["approve", id]);
+  command(["start", id]);
+  const codexThreadId = "01234567-1234-5678-1234-123456789012";
+  command(["update", id], { codexThreadId });
+  const start = ["start", id, "--compact"];
+  const retry = { actor: "manager", queueExecutor: true, retryExecutor: true };
+  const block = { reason: "Original executor error", condition: "Fix the cause and retry" };
+  const queue = () => runtimeEntries(project).filter(entry => entry.kind === "queue" && entry.task === id);
+
+  const blocked = command(["block", id], block);
+  command(start, { ...retry, revision: blocked.revision }, "INVALID_TRANSITION");
+  assert.equal(queue().length, 0);
+  command(["resume", id], { reason: "Prepare another block" });
+  const uncertain = command(["block", id], { ...block, retryExecutor: true, unconfirmedTurn: true });
+  command(start, { ...retry, revision: uncertain.revision }, "INVALID_TRANSITION");
+  assert.equal(queue().length, 0);
+  command(["unblock", id], { reason: "Prepare a retryable block", dependencies: [dependency.id] });
+  const withDependency = command(["block", id], { ...block, retryExecutor: true, allowUnstarted: true });
+  command(start, { ...retry, revision: withDependency.revision }, "DEPENDENCIES_INCOMPLETE");
+  assert.equal(command(["show", id]).status, "blocked");
+  assert.equal(queue().length, 0);
+
+  command(["unblock", id], { reason: "Remove the dependency", dependencies: [] });
+  const { task: beforeRetry } = command(["start", id]);
+  const stage = { key: "verify", phase: "work", actor: "agent", revision: beforeRetry.revision };
+  command(["expert-stage", id], { ...stage, state: "running" });
+  command(["expert-stage", id], {
+    ...stage,
+    state: "done",
+    result: "Saved before retry",
+    outputs: { evidence: "One completed action" },
+  });
+  const current = command(["block", id], { ...block, retryExecutor: true, allowUnstarted: true });
+  command(start, { ...retry, actor: "agent", revision: current.revision }, "INVALID_INPUT");
+  command(start, { actor: "user", queueExecutor: true, revision: current.revision }, "INVALID_TRANSITION");
+  const pending = command(start, { ...retry, revision: current.revision }).task;
+  assert.equal(pending.status, "in_progress");
+  assert.equal(pending.revision, current.revision + 1);
+  assert.deepEqual(queue().map(entry => entry.manualRetry), [{ cwd: project, threadId: codexThreadId }]);
+  assert.equal(command(start, { ...retry, revision: current.revision }).task.revision, pending.revision);
+  const edited = command(["comment", id], { text: "Keep the manual retry after edits" });
+  assert.equal(queue().length, 1);
+  assert.ok(matchesQueuedExecutor(queue()[0], edited));
+  const setDependencies = (dependencies: string[]) => onBoard(locateBoard(project), store => {
+    store.save({ ...store.card(id), dependencies });
+  });
+  setDependencies([dependency.id]);
+  command(start, { actor: "agent", queuedExecutor: true, revision: edited.revision }, "DEPENDENCIES_INCOMPLETE");
+  setDependencies([]);
+  const started = command(start, { actor: "agent", queuedExecutor: true, revision: edited.revision });
+  assert.equal(started.cwd, project);
+  const resumed = command(["show", id]);
+  assert.equal(resumed.codexThreadId, codexThreadId);
+  assert.ok(resumed.history.some((event: Task["history"][number]) => event.text === block.reason));
+  assert.equal(resumed.expertStageStatus.work[0].state, "done");
+  assert.deepEqual(resumed.expertStageStatus.work[0].run.outputs, { evidence: "One completed action" });
+  forgetExecutor(project, id);
+  command(start, { actor: "agent", queuedExecutor: true, revision: edited.revision }, "INVALID_TRANSITION");
+
+  const automatic = {
+    id: "automatic-checkpoint", owner: 0, kind: "queue" as const, task: id, revision: resumed.revision,
+    restart: { cwd: project, threadId: codexThreadId }, automaticContinuation: true as const,
+    continuation: { afterDisconnect: true }, confirmPreviousTurn: true as const,
+    turnRecovery: { attempts: 2, notBefore: Date.now() + 15_000 },
+  };
+  runtimeTransaction(project, entries => {
+    entries.push(automatic);
+  });
+  const manualStart = { actor: "manager", queueExecutor: true, revision: resumed.revision };
+  command(start, { ...manualStart, revision: resumed.revision - 1 }, "REVISION_CONFLICT");
+  setDependencies([dependency.id]);
+  command(start, manualStart, "DEPENDENCIES_INCOMPLETE");
+  assert.deepEqual(queue(), [automatic]);
+  setDependencies([]);
+
+  const slots = createAgentSlots(true);
+  const occupied = slots.acquire(project, "executor", undefined, id, resumed.revision);
+  assert.ok(occupied);
+  try {
+    command(start, manualStart, "CHAT_BUSY");
+    assert.deepEqual(queue(), [automatic]);
+  } finally {
+    occupied();
+  }
+  command(start, manualStart);
+  assert.deepEqual(queue(), [{ ...automatic, manualStart: true }]);
+  command(start, manualStart);
+  assert.deepEqual(queue(), [{ ...automatic, manualStart: true }]);
 });
 
 test("write probe retry persists its delay and respects shared slots and cancellation", t => {
   const project = mkdtempSync(join(tmpdir(), "taskboard-write-probe-retry-"));
   t.after(() => rmSync(project, { recursive: true, maxRetries: 5 }));
-  initializeBoard(locateBoard(project, true), () => {});
+  initializeInheritingBoard(project);
   const first = createAgentSlots(true);
   first.configure({ executor: 1, manager: 0, reviewer: 1 });
   first.remember(project);
@@ -110,7 +490,7 @@ test("write probe retry persists its delay and respects shared slots and cancell
   attempt("quota");
   const recovery = first.acquire(project, "executor", undefined, task.id, task.revision);
   assert.ok(recovery?.id);
-  assert.deepEqual(prepareQueuedTurn(project, task, threadId), { ...turn, recover: true });
+  assert.deepEqual(prepareQueuedTurn(project, task, threadId), turn);
   assert.equal(recordWriteProbeRetryFailure(project, recovery.id, task, "wrong chat", { unconfirmedTurn: true }), false);
   assert.equal(recordWriteProbeRetryFailure(project, recovery.id, task, "old reply", { rejectedClientId: "another-request" }), false);
   assert.ok(recordWriteProbeRetryFailure(project, recovery.id, task, "server rejected start", { rejectedClientId: turn.clientId }));
@@ -152,7 +532,10 @@ test("shared defaults, overrides and canonical aliases use one pool without inte
   const scratch = mkdtempSync(join(tmpdir(), "taskboard-shared-limits-"));
   t.after(() => rmSync(scratch, { recursive: true, maxRetries: 5 }));
   const project = join(scratch, "board"), alias = join(scratch, "alias"), other = join(scratch, "other");
-  for (const path of [project, other]) { mkdirSync(path); initializeBoard(locateBoard(path, true), () => {}); }
+  for (const path of [project, other]) {
+    mkdirSync(path);
+    initializeInheritingBoard(path);
+  }
   symlinkSync(project, alias, process.platform === "win32" ? "junction" : "dir");
   const a = createAgentSlots(true), b = createAgentSlots(true);
   a.configure({ executor: 2, manager: 1, reviewer: 1 }); a.remember(project); b.remember(alias); b.remember(other);
@@ -179,10 +562,47 @@ test("shared defaults, overrides and canonical aliases use one pool without inte
   assert.equal(runtimeEntries(project).filter(entry => entry.kind === "slot" || entry.kind === "task").length, 0);
 });
 
+test("an unavailable board index closes admissions while other boards and active leases stay usable", t => {
+  const scratch = mkdtempSync(join(tmpdir(), "taskboard-unavailable-limits-"));
+  const project = join(scratch, "board");
+  const other = join(scratch, "other");
+  t.after(() => rmSync(scratch, { recursive: true, maxRetries: 5 }));
+  mkdirSync(project);
+  mkdirSync(other);
+  initializeInheritingBoard(project);
+  initializeInheritingBoard(other);
+  const slots = createAgentSlots(true);
+  slots.remember(project);
+  slots.remember(other);
+  const release = slots.acquire(project, "reviewer", undefined, "T-0001");
+  assert.ok(release);
+  const index = join(project, ".tasks", "board.json");
+  renameSync(index, index + ".offline");
+  try {
+    assert.equal(slots.available(project, "reviewer"), 0);
+    assert.ok(slots.available(other, "reviewer") > 0);
+    assert.equal(runtimeEntries(project).some(entry => entry.task === "T-0001"), true);
+  } finally {
+    renameSync(index + ".offline", index);
+    release();
+  }
+  assert.ok(slots.available(project, "reviewer") > 0);
+  const offline = join(scratch, "offline");
+  renameSync(project, offline);
+  try {
+    assert.deepEqual(runtimeEntries(project), []);
+    assert.equal(slots.available(project, "reviewer"), 0);
+    assert.ok(slots.available(other, "reviewer") > 0);
+  } finally {
+    renameSync(offline, project);
+  }
+  assert.ok(slots.available(project, "reviewer") > 0);
+});
+
 test("a profile save only replaces an older shared task limit", t => {
   const project = mkdtempSync(join(tmpdir(), "taskboard-profile-limits-"));
   t.after(() => rmSync(project, { recursive: true, maxRetries: 5 }));
-  initializeBoard(locateBoard(project, true), () => {});
+  initializeInheritingBoard(project);
   const first = createAgentSlots(true), second = createAgentSlots(true);
   first.configure({ executor: 4, manager: 0, reviewer: 3 }, 10);
   first.remember(project);
@@ -230,11 +650,11 @@ test("runtime snapshots and reservations stay responsive during a board transact
   const project = mkdtempSync(join(tmpdir(), "taskboard-runtime-lock-"));
   t.after(() => rmSync(project, { recursive: true, maxRetries: 5 }));
   const location = locateBoard(project, true);
-  initializeBoard(location, () => {});
+  initializeInheritingBoard(project);
   const slots = createAgentSlots(true);
   slots.remember(project);
   withLock(location.directory, () => {
-    assert.equal(slots.available(project, "executor"), 3);
+    assert.equal(slots.available(project, "executor"), defaultAgentLimits.executor);
     const release = slots.acquire(project, "executor", undefined, "T-0001")!;
     assert.ok(release);
     assert.equal(runtimeEntries(project).some(entry => entry.task === "T-0001"), true);
@@ -243,12 +663,148 @@ test("runtime snapshots and reservations stay responsive during a board transact
   });
 });
 
+test("board watcher publishes queued requests before and during a busy board read", async t => {
+  const project = mkdtempSync(join(tmpdir(), "taskboard-runtime-watch-"));
+  let watch: Worker | undefined;
+  t.after(async () => {
+    await watch?.terminate();
+    rmSync(project, { recursive: true, maxRetries: 5 });
+  });
+  initializeBoard(locateBoard(project, true, false, true), () => {}, "manual");
+  const location = locateBoard(project);
+  let expected = "T-0001";
+  const queue = (task: string) => runtimeTransaction(project, entries => {
+    entries.push({ id: "queue:" + task, kind: "queue", owner: 0, task, revision: 1 });
+  });
+  queue(expected);
+  const worker = watch = new Worker(new URL("../src/cli/main.ts", import.meta.url), {
+    workerData: { boardWatchProject: project },
+  });
+  const waitFor = (label: string, predicate: (message: BoardWatchWorkerUpdate) => boolean) => new Promise<void>((resolve, reject) => {
+    const timeout = setTimeout(() => finish(new Error("Watcher did not publish " + label)), 8000);
+    const receive = (message: BoardWatchWorkerUpdate) => {
+      if ("snapshot" in message && message.startupFailed) finish(new Error(message.snapshot));
+      else if (predicate(message)) finish();
+    };
+    function finish(error?: Error) {
+      clearTimeout(timeout);
+      worker.off("message", receive);
+      worker.off("error", finish);
+      if (error) reject(error);
+      else resolve();
+    }
+    worker.on("message", receive);
+    worker.once("error", finish);
+  });
+  const queuePublished = (message: BoardWatchWorkerUpdate) =>
+    "runtime" in message && message.runtime.some(entry => entry.kind === "queue" && entry.task === expected);
+  // Neither reading the task list nor persisting initial defaults can proceed yet.
+  await withLock(location.directory, () =>
+    withRuntimeLock(location.directory, () => waitFor(expected, queuePublished)));
+  await waitFor("the board after releasing its lock", message => "snapshot" in message && JSON.parse(message.snapshot).ok);
+  await withLock(location.directory, () => {
+    expected = "T-0002";
+    queue(expected);
+    return waitFor(expected, queuePublished);
+  });
+});
+
+
+test("runtime events skip card scans without losing mixed or missed updates", { timeout: 15_000 }, async t => {
+  const project = mkdtempSync(join(tmpdir(), "taskboard-watch-events-"));
+  let watch: Worker | undefined;
+  t.after(async () => {
+    await watch?.terminate();
+    rmSync(project, { recursive: true, maxRetries: 5 });
+  });
+  initializeBoard(locateBoard(project, true, false, true), () => {}, "manual");
+  const location = locateBoard(project);
+  // Control delivery and the reconciliation clock inside the worker. Counting
+  // published snapshots alone would miss scans discarded by JSON comparison.
+  const preload = `
+    import fs from "node:fs";
+    import { EventEmitter } from "node:events";
+    import { syncBuiltinESMExports } from "node:module";
+    import { basename } from "node:path";
+    import { mock } from "node:test";
+    import { parentPort } from "node:worker_threads";
+    import { BoardStore } from ${JSON.stringify(new URL("../src/cli/storage.ts", import.meta.url).href)};
+    const watchers = new Map();
+    fs.watch = (path, options, listener) => {
+      watchers.set(basename(path), listener);
+      return new EventEmitter();
+    };
+    syncBuiltinESMExports();
+    mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+    const scans = mock.method(BoardStore.prototype, "indexedCards");
+    parentPort.on("message", steps => {
+      scans.mock.resetCalls();
+      for (const step of steps) {
+        if (typeof step === "number") {
+          mock.timers.tick(step);
+        } else {
+          const directory = step?.startsWith("T-") ? "tasks" : ".tasks";
+          watchers.get(directory)("rename", step);
+        }
+      }
+      parentPort.postMessage({ scans: scans.mock.callCount() });
+    });
+  `;
+  const worker = watch = new Worker(new URL("../src/cli/main.ts", import.meta.url), {
+    workerData: { boardWatchProject: project },
+    execArgv: ["--import=data:text/javascript;base64," + Buffer.from(preload).toString("base64")],
+  });
+  const messages = on(worker, "message", { signal: t.signal });
+  async function next() {
+    const { value } = await messages.next();
+    assert.ok(value, "Board worker stopped before publishing the expected update");
+    return value[0];
+  }
+  let initial = await next();
+  while (!initial.snapshot) {
+    initial = await next();
+  }
+  assert.ok(JSON.parse(initial.snapshot).ok, initial.snapshot);
+
+  const slot = registerRuntime(project, { kind: "slot", role: "executor", task: "T-0001" })!;
+  worker.postMessage(["runtime.json", 20, "runtime.json", 5]);
+  assert.ok((await next()).runtime.some((entry: { id: string }) => entry.id === slot.id));
+  assert.deepEqual(await next(), { scans: 0 });
+
+  onBoard(location, store => {
+    const task = createTask(store.allocateId(), { actor: "user", title: "Mixed" });
+    task.status = store.index.settings.manualColumns![0].id;
+    store.create(task);
+  });
+  slot();
+  worker.postMessage(["board.json", "T-0001.json", 10, "runtime.json", 15]);
+  assert.ok(!(await next()).runtime.some((entry: { id: string }) => entry.id === slot.id));
+  const mixed = JSON.parse((await next()).snapshot).data;
+  assert.equal(mixed.tasks[0].title, "Mixed");
+  assert.notEqual(mixed.cardUsageStamp, JSON.parse(initial.snapshot).data.cardUsageStamp);
+  assert.deepEqual(await next(), { scans: 1 });
+
+  onBoard(location, store => store.save({ ...store.card("T-0001"), title: "Missed" }));
+  const missed = registerRuntime(project, { kind: "task", task: "T-0002" })!;
+  worker.postMessage([1450]);
+  assert.ok((await next()).runtime.some((entry: { id: string }) => entry.id === missed.id));
+  assert.equal(JSON.parse((await next()).snapshot).data.tasks[0].title, "Missed");
+  assert.deepEqual(await next(), { scans: 1 });
+
+  // An event without a filename can include a board change.
+  missed();
+  onBoard(location, store => store.save({ ...store.card("T-0001"), title: "Unknown file" }));
+  worker.postMessage(["runtime.json", 10, null, 25]);
+  assert.ok(!(await next()).runtime.some((entry: { id: string }) => entry.id === missed.id));
+  assert.equal(JSON.parse((await next()).snapshot).data.tasks[0].title, "Unknown file");
+  assert.deepEqual(await next(), { scans: 1 });
+});
 
 test("manager context and reviewer capacity are shared with another process", t => {
   const scratch = mkdtempSync(join(tmpdir(), "taskboard-manager-pool-"));
   t.after(() => rmSync(scratch, { recursive: true, maxRetries: 5 }));
   const project = join(scratch, "board"); mkdirSync(project);
-  initializeBoard(locateBoard(project, true), () => {});
+  initializeInheritingBoard(project);
   const slots = createAgentSlots(true); slots.remember(project);
   slots.configure({ executor: 1, manager: 1, reviewer: 1 });
   const writer = slots.claim(project, "manager:context")!;
