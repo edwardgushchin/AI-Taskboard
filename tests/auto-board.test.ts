@@ -1564,26 +1564,33 @@ test("automatic acceptance retains only attempts for current review snapshots", 
   assert.equal(f.integrationAttempts(), 0);
 });
 
-test("a busy review read ends the pass and retries only the affected attempt after its deadline", async () => {
+test("a busy review read during a quota pause defers only the affected card", async () => {
   const f = fixture("reviewer");
+  f.waitForQuotaPlan(true);
   f.add("T-0001", { status: "review", reviewApproved: true });
   f.add("T-0002", { status: "review", reviewApproved: true });
   f.add("T-0003", { status: "review", reviewApproved: true });
   const [failedTask, busyTask] = f.board.tasks;
   const revision = busyTask.revision;
   f.afterReviewRead(id => {
-    if (id === failedTask.id) return "GIT_ERROR";
-    if (id === busyTask.id) return "BOARD_BUSY";
+    if (id === failedTask.id) {
+      return "GIT_ERROR";
+    }
+    if (id === busyTask.id) {
+      return "BOARD_BUSY";
+    }
   });
   const reviewReads = () => f.calls.filter(([command]) => command === "review").map(([, id]) => id);
 
   const started = Date.now();
   await f.tick(started);
 
-  assert.deepEqual(f.accepted, []);
+  assert.deepEqual(f.accepted, ["T-0003"]);
   assert.equal(busyTask.status, "review");
-  assert.deepEqual(reviewReads(), ["T-0001", "T-0002"]);
-  assert.deepEqual(f.calls.map(([command]) => command), ["list", "review", "list", "review"]);
+  assert.deepEqual(reviewReads(), ["T-0001", "T-0002", "T-0003"]);
+  assert.deepEqual(f.calls.map(([command]) => command), [
+    "list", "review", "list", "review", "list", "review", "accept", "list",
+  ]);
   assert.deepEqual(f.errors, ["review T-0001: GIT_ERROR"]);
 
   f.afterReviewRead(() => {});
