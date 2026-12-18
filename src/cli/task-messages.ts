@@ -371,8 +371,32 @@ function draftReleaseTarget(id: string, message = "") {
   }
 }
 
+// A question alone never authorizes a write. Escalate a failed verification only
+// when the manager explicitly hands off a single fix, version and release.
+function releaseHandoff(task: Task, sequence: number, event: TaskEvent) {
+  if (event.messageKind !== "update" || event.expertMessage?.from !== "manager" ||
+      event.expertMessage.to !== task.id || event.expertMessage.replyTo !== sequence ||
+      !/нет доступа|нет прав|недоступ|доступ.{0,60}ограничен|без доступа/iu.test(event.text ?? "")) return;
+  const question = task.history[sequence - 1]?.text ?? "";
+  if (!/по правилу выпуска/iu.test(question) || !/исправлени/iu.test(question) ||
+      !/включена ли|входит ли|добавлена ли/iu.test(question) || !/зависимост/iu.test(question) ||
+      /не (?:меняй|трогай|назначай|добавляй|вноси)|только проверь/iu.test(question)) return;
+  const versions = new Set(question.match(/\b\d+\.\d+(?:\.\d+)?(?:-[\w.-]+\w)?\b/g));
+  const ids = new Set(question.match(/\bT-\d{4,}\b/g));
+  if (!ids.delete(task.id) || ids.size !== 1 || versions.size !== 1) return;
+  const [releaseTarget] = ids;
+  const [releaseVersion] = versions;
+  const replyVersions = new Set(event.text?.match(/\b\d+\.\d+(?:\.\d+)?(?:-[\w.-]+\w)?\b/g));
+  const replyIds = new Set(event.text?.match(/\bT-\d{4,}\b/g));
+  replyIds.delete(task.id);
+  if (replyIds.size === 1 && replyIds.has(releaseTarget) && replyVersions.size === 1 && replyVersions.has(releaseVersion)) {
+    return { releaseTarget, releaseVersion };
+  }
+}
+
 function deferredDependencyReply(task: Task, sequence: number, event: TaskEvent) {
   const reply = event.text ?? "";
+  if (task.status === "draft" && releaseHandoff(task, sequence, event)) return true;
   if (!event.draftDependencyId && task.status === "draft" && draftReleaseTarget(task.id, task.history[sequence - 1]?.text)) {
     return /недоступ|нет доступа|нет прав|без прав|не могу подтвердить|cannot access|unavailable|permission denied/iu.test(reply) ||
       /(?:отсутству(?:ет|ют)|нет)\s+[`«"]?(?:task_show|task_update|редактирован|прав[ао]?\s+на запись)/iu.test(reply);
@@ -674,11 +698,18 @@ export function taskMessages(task: Task, recipient: "manager" | "agent") {
     if (outcome && event.action === "submit" && approval) return [];
     if (question && draftManagerReply(task, index + 1, question.from)) return [];
     const releaseTarget = question && draftReleaseTarget(task.id, event.text);
+    let handoff;
+    if (question && !releaseTarget && question.from === task.id) {
+      for (const item of task.history) {
+        handoff = releaseHandoff(task, index + 1, item);
+        if (handoff) break;
+      }
+    }
     return [{
       id: task.id, title: task.title, sequence: index + 1, at: event.at, status: task.status,
       ...(event.expertMessage ? { expertMessage: event.expertMessage } : {}),
       ...(question ? { draftQuestion: true as const,
-        ...(releaseTarget ? { releaseTarget } : {}),
+        releaseTarget: releaseTarget || handoff?.releaseTarget, releaseVersion: handoff?.releaseVersion,
         ...(pendingDraftDependency(task, index + 1) ? { draftDependencyPending: true as const } : {}) } : {}),
       kind: message ? event.messageKind ?? "update" : event.action, replyTo: event.replyToMessage,
       text: accepted ? task.result?.summary : event.text, ...(outcome && event.action === "submit" ? { result: task.result } : {}),

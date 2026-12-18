@@ -838,6 +838,32 @@ test("release dependency repair recognizes direct instructions and the original 
   }
 });
 
+test("release dependency repair escalates a denied milestone check but not an ordinary question", () => {
+  const draft = createTask("T-0101", { actor: "user", title: "Fix" });
+  const question = "Назначена ли исправлению версия 3.1-beta и, если T-0102 ещё не принята, включена ли T-0101 в её зависимости по правилу выпуска?";
+  const replyTo = draft.history.push({
+    action: "coordination", actor: "agent", at: draft.createdAt, messageKind: "question", text: question,
+    expertMessage: { from: draft.id, to: "manager" },
+  });
+  assert.equal(managerInbox([draft])[0].releaseTarget, undefined);
+  draft.history.push({
+    action: "coordination", actor: "manager", at: draft.createdAt, messageKind: "update",
+    text: "Доступ к T-0102 ограничен. Проверьте версию 3.1-beta и связь с T-0102.",
+    expertMessage: { from: "manager", to: draft.id, replyTo },
+  });
+  draft.managerReadThrough = draft.history.length;
+  const [pending] = managerInbox([draft]);
+  assert.equal(pending.releaseTarget, "T-0102");
+  assert.equal(pending.releaseVersion, "3.1-beta");
+  for (const extra of [" T-0103", " Или 3.2-beta?", " Не меняй зависимости."]) {
+    draft.history[replyTo - 1].text = question + extra;
+    assert.equal(managerInbox([draft]).length, 0);
+  }
+  draft.history[replyTo - 1].text = question;
+  draft.history.push({ ...draft.history.at(-1)!, messageKind: "decision", text: "Связь проверена." });
+  assert.equal(managerInbox([draft]).length, 0);
+});
+
 test("release dependency repair survives denied manager mail, restart, busy board and stale revisions", async t => {
   const f = fixture(t);
   const cli = async (args: string[], input?: unknown) => {
