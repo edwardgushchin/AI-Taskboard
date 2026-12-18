@@ -5675,7 +5675,18 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       return;
     }
     deferredRecovery = true;
-    return { ok: true as const, data: { answer: "", changes, error: undefined, recoveryDeferred: true } };
+    return {
+      ok: true as const,
+      data: {
+        answer: "",
+        items: managerChatItems(items),
+        changes,
+        error: undefined,
+        id: threadId,
+        keepQueued: Boolean(recovery),
+        recoveryDeferred: true,
+      },
+    };
   };
   let threadId: string | undefined;
   let goalId: string | undefined;
@@ -7140,7 +7151,9 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     if ("interrupted" in response) {
       const reason = ownerStopped && queued?.recoveryWait ? managerRecoveryStoppedReason() : t("ui.reply_stopped_c7fee9e0");
       const continuing = Boolean(queued?.recoveryWait && (providerTurn || original?.unblockSteps || original?.savedEdit));
-      if ((canRecoverOriginal() || continuing) && !ownerStopped) {
+      // A delivery receipt alone identifies the message, not an accepted turn to reconcile.
+      const deliveryOnly = acceptedMessage && !providerTurn?.turnId;
+      if (((!deliveryOnly && canRecoverOriginal()) || continuing) && !ownerStopped) {
         const continuation = deferRecovery(outcome?.reason ?? t("ui.manager_recovery_unknown"));
         if (continuation) return continuation;
       }

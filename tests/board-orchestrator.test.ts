@@ -4405,6 +4405,28 @@ test("dialogue results filter coordination and do not add it to the goal log", a
   assert.equal(readManagerHistory(f.project)!.turns.flatMap(turn => turn.items).filter(item => item.messages?.length).length, 9);
 });
 
+test("an interrupted accepted dialogue turn defers recovery with public activity and releases the message", async t => {
+  const f = fixture(t);
+  await f.cli(["init"]);
+  const text = "Check progress";
+  const { data: id } = await f.queue("add", undefined, text, false, []);
+  const result = await f.run(text, async (_act, _prompt, _images, _thread, _context, _waiting, _signal, session) => {
+    session!.acceptTurn!(f.dialogueId, "accepted-turn");
+    session!.activity([
+      { id: "progress", type: "agentMessage", title: "", text: "Checking", status: "completed" },
+      { id: "private", type: "mcpToolCall", title: "ai_taskboard / manager_inbox", text: "PRIVATE", status: "completed", messagesOnly: true },
+    ]);
+    return { interrupted: true };
+  }, [], false, id);
+  assert.equal(result.data.recoveryDeferred, true);
+  assert.equal(result.data.keepQueued, false);
+  assert.deepEqual(result.data.items.map((item: { text: string }) => item.text), ["Checking"]);
+  const queue = (await f.queue("list")).data;
+  assert.equal(queue.length, 1);
+  assert.notEqual(queue[0].id, id);
+  assert.ok(queue[0].recovery);
+});
+
 test("manager recovery uses the selected saved reply and protects applied changes", async t => {
   const f = fixture(t);
   await f.cli(["init"]);
