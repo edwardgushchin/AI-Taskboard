@@ -29,6 +29,7 @@ import { boardReviewMode, taskReviewMode, taskReviewModeVersion, codexThreadPatt
 import { availableRoleModel, managerModelChain, roleModelChain } from "../src/desktop/agent-settings.ts";
 import { universalConversationHistory, universalSessionHistory } from "../src/desktop/universal-session.ts";
 import { managerInbox, matchesDraftDependency, needsManagerAttention } from "../src/cli/task-messages.ts";
+import { createTask } from "../src/cli/tasks.ts";
 import { reviewDecisionSequence, reviewSkillActionIssue } from "../src/cli/expert-team.ts";
 import { usageKey } from "../src/cli/token-usage.ts";
 import type { RunActivity, Task } from "../src/cli/model.ts";
@@ -769,6 +770,32 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
   };
 }
 
+test("release dependency repair leaves ordinary dependency questions with the manager", () => {
+  for (const text of [
+    "Проверь направление зависимости T-0101 и T-0102",
+    "Исправь направление зависимости T-0101 и T-0102.",
+    "Проверь направление зависимости T-0101 и выпуска T-0102.",
+    "Проверь направление зависимости T-0101 и выпуска T-0102. Не нужно менять связь.",
+    "Do not reverse the release dependency between T-0101 and T-0102.",
+    "Check the direction of the release dependency between T-0101 and T-0102.",
+  ]) {
+    const draft = createTask("T-0101", { actor: "user", title: "Fix" });
+    const replyTo = draft.history.push({
+      action: "coordination", actor: "agent", at: draft.createdAt, messageKind: "question", text,
+      expertMessage: { from: draft.id, to: "manager" },
+    });
+    const [question] = managerInbox([draft]);
+    assert.equal(question.draftQuestion, true);
+    assert.equal(question.releaseTarget, undefined, text);
+    draft.history.push({
+      action: "coordination", actor: "manager", at: draft.createdAt, messageKind: "update",
+      text: "В этой очереди отсутствуют task_show и редактирование карточек.",
+      expertMessage: { from: "manager", to: draft.id, replyTo },
+    });
+    assert.deepEqual(managerInbox([draft]), [], text);
+  }
+});
+
 test("release dependency repair survives denied manager mail, restart, busy board and stale revisions", async t => {
   const f = fixture(t);
   const cli = async (args: string[], input?: unknown) => {
@@ -795,10 +822,19 @@ test("release dependency repair survives denied manager mail, restart, busy boar
     actor: "agent", to: "manager", kind: "question",
     text: `Исправь направление зависимости. По правилу выпуска ${release.id} ждёт ${id}.`,
   });
-  await cli(["expert-message", id], {
-    actor: "manager", to: id, kind: "update", replyTo: question.sequence,
-    text: "В этой очереди недоступны task_show и редактирование карточек.",
-  });
+  for (const text of [
+    "В этой очереди отсутствуют task_show и редактирование карточек.",
+    "В этой очереди недоступны task_show и редактирование карточек.",
+  ]) {
+    await cli(["expert-message", id], {
+      actor: "manager", to: id, kind: "update", replyTo: question.sequence, text,
+    });
+    const inbox = await cli(["manager-inbox"]);
+    assert.equal(inbox.length, 1, text);
+    assert.equal(inbox[0].sequence, question.sequence);
+    assert.equal(inbox[0].releaseTarget, release.id);
+    assert.equal((await cli(["show", id])).draftDiscussion?.managerReply, undefined);
+  }
   const board = await cli(["list", "--compact"]);
   assert.equal(board.managerInbox[0].releaseTarget, release.id);
   assert.equal((await f.draftNotice(board)).error.code, "USER_DIRECTION_REQUIRED");

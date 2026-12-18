@@ -350,16 +350,27 @@ export function draftDependencyRequest(task: Task, sequence: number) {
 }
 
 function draftReleaseTarget(id: string, message = "") {
-  if (draftDependencySubject(message) || !/зависим|зависит|dependenc/iu.test(message) ||
-      !/направлен|обратн|убери|снять|reverse|direction/iu.test(message)) return;
+  if (draftDependencySubject(message) || !/выпуск|релиз|\brelease\b/iu.test(message) ||
+      !/зависим|зависит|dependenc/iu.test(message) ||
+      !/направлен|обратн|убери|снять|reverse|direction/iu.test(message)) {
+    return;
+  }
+  const action = /исправ(?:ь|ить)|поменя(?:й|ть)|разверн(?:и|уть)|убери|снять|\b(?:reverse|fix|correct|remove)\b/iu.exec(message);
+  if (!action || /(?:^|\s)(?:не|не надо|не нужно|do not|don't)\s+$/iu.test(message.slice(0, action.index))) {
+    return;
+  }
   const ids = new Set(message.match(/\bT-\d{4,}\b/g));
-  if (ids.delete(id) && ids.size === 1) return [...ids][0];
+  if (ids.delete(id) && ids.size === 1) {
+    return [...ids][0];
+  }
 }
 
 function deferredDependencyReply(task: Task, sequence: number, event: TaskEvent) {
-  if (!event.draftDependencyId && task.status === "draft" &&
-      /недоступ|нет доступа|нет прав|без прав|не могу подтвердить|cannot access|unavailable|permission denied/iu.test(event.text ?? "") &&
-      draftReleaseTarget(task.id, task.history[sequence - 1]?.text)) return true;
+  const reply = event.text ?? "";
+  if (!event.draftDependencyId && task.status === "draft" && draftReleaseTarget(task.id, task.history[sequence - 1]?.text)) {
+    return /недоступ|нет доступа|нет прав|без прав|не могу подтвердить|cannot access|unavailable|permission denied/iu.test(reply) ||
+      /(?:отсутству(?:ет|ют)|нет)\s+[`«"]?(?:task_show|task_update|редактирован|прав[ао]?\s+на запись)/iu.test(reply);
+  }
   return !event.draftDependencyId && event.text?.includes("ID отдельной карточки неизвестен.") &&
     event.text.includes("В этом сеансе нет инструментов для поиска, создания и связывания карточек.") &&
     draftDependencyRequest(task, sequence)?.legacy === true;
