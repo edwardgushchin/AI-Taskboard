@@ -923,8 +923,8 @@ function executeAcceptance(store: BoardStore, task: Task, input: Record<string, 
       return store.save(sendTaskMessage(record({ ...task, acceptanceRepair: { ...task.acceptanceRepair, phase: "failed", reason } },
         "acceptance-failed", "agent"), { kind: "question", text: reason }, "agent"));
     }
-    userAcceptance = true;
-    input = { actor: "user", revision: task.revision, targetHead: input.targetHead,
+    userAcceptance = task.acceptanceRepair.actor !== "manager";
+    input = { actor: userAcceptance ? "user" : "manager", revision: task.revision, targetHead: input.targetHead,
       reviewModeVersion: repairVersion, message: task.acceptanceRepair.message };
   } else if (input.continueRepair === true) throw new TaskboardError("REPAIR_CANCELLED", "Acceptance was cancelled.");
   if (input.autoMode === true && (!store.index.settings.autoMode || taskReviewMode(task, store.index.settings) !== "reviewer")) {
@@ -936,16 +936,19 @@ function executeAcceptance(store: BoardStore, task: Task, input: Record<string, 
   try {
     return acceptTask(store, task, input, userAcceptance);
   } catch (error) {
-    if (input.actor === "user" && error instanceof TaskboardError && error.code === "MERGE_CONFLICT") {
+    if ((input.actor === "user" || input.actor === "manager") &&
+        error instanceof TaskboardError && error.code === "MERGE_CONFLICT") {
       const review = inspectReview(store, task, reviewDetails(store, task, true), true);
       const previous = task.acceptanceRepair;
       const exhausted = previous && previous.attempts >= 2;
+      const actor: "user" | "manager" = input.actor;
       const requested = record({ ...task, acceptanceRepair: {
+        actor,
         phase: exhausted ? "failed" as const : "queued" as const, attempts: previous?.attempts ?? 0,
         reviewModeVersion: taskReviewMode(task, store.index.settings) === "reviewer-human" ? taskReviewModeVersion(task, store.index.settings) : undefined,
         targetHead: review.targetHead!, message: text(input.message, "message", true),
-        ...(exhausted ? { reason: "Repeated merge conflict; a decision is required." } : {}),
-      } }, "acceptance-requested", "user");
+        ...(exhausted ? { reason: "Merge conflict after two repairs. Which changes should take precedence?" } : {}),
+      } }, "acceptance-requested", actor);
       return store.save(exhausted ? sendTaskMessage(requested, { kind: "question", text: requested.acceptanceRepair!.reason }, "agent") : requested);
     }
     if (store.index.settings.autoMode && error instanceof TaskboardError &&

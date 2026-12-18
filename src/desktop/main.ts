@@ -2938,8 +2938,8 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
         (entry.reviewReturnFailure || isManualExecutorRequest(entry)))));
   if (cleanupOnly && !needsCleanup) return;
   queue.running = true;
-  const failed = (error: string) => {
-    broadcastBoardChat(project, "orchestrator-review-error", { error });
+  const failed = (error: string, id?: string) => {
+    broadcastBoardChat(project, "orchestrator-review-error", { error, id });
     boardWorkRequests.get(projectIdentity(project))?.automationEvent?.({ error });
     boardRequests.get(projectIdentity(project))?.automationEvent?.({ error });
   };
@@ -3118,7 +3118,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           if (!review.ok) {
             if (review.error.code === "BOARD_BUSY") {
               postponeBusy(Math.max(now, Date.now()) + boardBusyReviewDelay);
-              return;
+              continue;
             }
             // The card may have left review after the queue snapshot.
             const details = review.error.details as { id?: string; status?: string } | undefined;
@@ -3151,11 +3151,11 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
             }));
             continue;
           }
-          const accepted = await callCli<Pick<Task, "status" | "acceptanceWait">>(project, ["accept", task.id, "--compact"], {
+          const accepted = await callCli<Pick<Task, "status" | "acceptanceWait" | "acceptanceRepair">>(project, ["accept", task.id, "--compact"], {
             autoMode: true, actor: "manager", reviewMode: "reviewer", reviewModeVersion: review.data.reviewModeVersion, revision: review.data.revision,
             targetHead: review.data.targetHead, ...(review.data.message ? { message: review.data.message } : {}),
           }, { retryBusy: false });
-          if (accepted.ok && (accepted.data.status === "done" || accepted.data.acceptanceWait)) {
+          if (accepted.ok && (accepted.data.status === "done" || accepted.data.acceptanceWait || accepted.data.acceptanceRepair)) {
             queue.integrations.delete(attempt);
           } else if (!accepted.ok) {
             if (accepted.error.code === "STALE_SUBMISSION") {
@@ -3186,7 +3186,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
               postponeBusy(Math.max(now, Date.now()) + boardBusyReviewDelay);
               continue;
             }
-            failed("accept " + task.id + ": " + accepted.error.message);
+            failed("accept " + task.id + ": " + accepted.error.message, task.id);
           }
           continue;
         }
@@ -3817,50 +3817,26 @@ async function continueAcceptance(project: string, task: Task) {
   try {
     let result: CliReply<unknown>;
     if (task.acceptanceRepair?.phase === "queued") {
-      const watch = subscriptions.get(project);
-      const tab = watch && [...watch.tabs].find(tab => !tab.window.isDestroyed());
-      if (!watch || !tab) return;
-      result = await runBoardRequest(tab.window.webContents, watch.board,
-        "Resolve the pending acceptance conflict yourself as board manager. " + JSON.stringify({ id: task.id,
-          worktree: task.git?.worktree, acceptanceRepair: task.acceptanceRepair }) +
-        " Read the current card with show --compact; use the AI Taskboard CLI with --project " + project +
-        " for preview, submit or block. Do not launch another agent.", [], false, false, undefined, undefined, undefined, false, task);
-      if (!result.ok && ["PROVIDER_QUOTA", "BOARD_CODEX_BUDGET"].includes(result.error.code)) {
-        const current = await callCli<Task>(project, ["show", task.id, "--compact"]);
-        if (current.ok && current.data.acceptanceRepair?.phase === "running") {
-          const paused = await callCli(project, ["accept", task.id], {
-            revision: current.data.revision, pauseRepairForQuota: true,
-          });
-          if (!paused.ok && !["REVISION_CONFLICT", "INVALID_TRANSITION"].includes(paused.error.code)) {
-            console.warn("Could not return acceptance repair to its queue.", paused.error.code);
-          }
-        }
-        return;
-      }
-      if (result.ok && !returningDrafts.has(key)) {
-        const current = await callCli<Task>(project, ["show", task.id]);
-        if (current.ok && current.data.acceptanceRepair?.phase === "running") {
-          const response = result.data as { error?: string; answer?: string } | undefined;
-          await callCli(project, ["accept", task.id], { revision: current.data.revision,
-            repairFailure: response?.error || response?.answer || "The manager ended repair without submitting checked results." });
-        }
-      }
+      result = await launchTask(project, task.id, undefined, false, task.revision, undefined, false, true);
+      if (result.ok) broadcastBoardChat(project, "orchestrator-review-error", { id: task.id });
     } else if (task.acceptanceRepair?.phase === "checking") {
       const review = await callCli<{ targetHead: string; revision: number; reviewMode: ReviewMode; reviewModeVersion?: number;
-        awaitingHumanAcceptance: boolean; pending?: boolean }>(project, ["review", task.id, "--compact"]);
+        awaitingHumanAcceptance: boolean; pending?: boolean; reviewerApproval?: { targetHead: string | null } }>(project, ["review", task.id, "--compact"]);
       if (!review.ok) result = review;
       else if (review.data.pending && review.data.reviewModeVersion !== task.acceptanceRepair.reviewModeVersion &&
           (review.data.reviewMode === "reviewer-human" || task.acceptanceRepair.reviewModeVersion !== undefined)) return;
       else if (review.data.reviewMode === "reviewer-human" && !review.data.pending && !review.data.awaitingHumanAcceptance &&
           review.data.targetHead === task.acceptanceRepair.targetHead) return;
+      else if (review.data.reviewMode === "reviewer" && !review.data.pending &&
+          review.data.reviewerApproval?.targetHead !== review.data.targetHead) return;
       else result = await callCli(project, ["accept", task.id, "--compact"], {
-        actor: "user", continueRepair: true, revision: review.data.revision, targetHead: review.data.targetHead,
+        actor: task.acceptanceRepair.actor ?? "user", continueRepair: true, revision: review.data.revision, targetHead: review.data.targetHead,
       });
     } else if (task.acceptanceRepair?.phase === "running") {
       result = await callCli(project, ["accept", task.id], { revision: task.revision,
         repairFailure: "The repair process ended before submitting checked results. Inspect its saved activity and worktree before retrying." });
     } else return;
-    if (!returningDrafts.has(key) && !result.ok && !["PROVIDER_QUOTA", "BOARD_CODEX_BUDGET", "BOARD_BUSY", "TARGET_CHANGED", "REVISION_CONFLICT", "CHAT_BUSY", "LAUNCH_IN_PROGRESS", "REVIEWER_LIMIT", "BOARD_REQUEST_IN_PROGRESS", "REVIEW_REQUIRED", "EXPERT_PLAN_STALE"].includes(result.error.code)) {
+    if (!returningDrafts.has(key) && !result.ok && !["PROVIDER_QUOTA", "BOARD_CODEX_BUDGET", "BOARD_BUSY", "TARGET_CHANGED", "REVISION_CONFLICT", "CHAT_BUSY", "LAUNCH_IN_PROGRESS", "EXECUTOR_LIMIT", "REVIEWER_LIMIT", "BOARD_REQUEST_IN_PROGRESS", "REVIEW_REQUIRED", "EXPERT_PLAN_STALE"].includes(result.error.code)) {
       const current = await callCli<Task>(project, ["show", task.id]);
       if (current.ok && current.data.acceptanceRepair) await callCli(project, ["accept", task.id], {
         revision: current.data.revision, repairFailure: result.error.message });
@@ -9201,7 +9177,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     if (discussionReturn !== undefined && current.data.discussionReturn !== discussionReturn) {
       return cliFailure("INVALID_TRANSITION", "This discussion return is no longer waiting to launch.");
     }
-    if (current.data.acceptanceRepair) return cliFailure("ACCEPTANCE_PENDING", "The board manager handles this pending acceptance in its existing context.");
+    if (current.data.acceptanceRepair && !resolveConflicts) return cliFailure("ACCEPTANCE_PENDING", "Wait for the pending acceptance repair before launching another context.");
     if (current.data.expertPlanPending && !resolveConflicts && ["ready", "in_progress"].includes(current.data.status)) {
       if (revisionRequest || queued || discussionReturn !== undefined || autoMode || scheduled) {
         return revisionRequest ? current : cliFailure("EXPERT_PLAN_STALE", "Reassess the expert plan before launching.");
@@ -9232,7 +9208,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     if (ordinaryManualStart && !["ready", "in_progress"].includes(current.data.status)) {
       return cliFailure("INVALID_TRANSITION", "Only a ready or in-progress task can be started.");
     }
-    const role = current.data.mergeRepair || (resolveConflicts && current.data.status === "review") ? "reviewer" : "executor";
+    const role = current.data.mergeRepair || (resolveConflicts && !current.data.acceptanceRepair && current.data.status === "review") ? "reviewer" : "executor";
     const execution = await preferredRoleModel(role, taskAgentSettings(current.data, role, boardSettings), boardSettings);
     const roleProvider = execution?.provider ?? "codex";
     let providerHistory: string | undefined;

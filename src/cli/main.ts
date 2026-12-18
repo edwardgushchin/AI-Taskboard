@@ -134,7 +134,7 @@ function readInput(fromStdin: boolean | undefined, file: string | undefined): Re
 type CompactTask = ReturnType<typeof compactTask>;
 
 function isMergeRepair(task: Task) {
-  return Boolean(task.acceptanceRepair && task.status === "review" || task.git?.submission && ["ready", "in_progress", "blocked"].includes(task.status) &&
+  return Boolean(task.git?.submission && ["ready", "in_progress", "blocked"].includes(task.status) &&
     task.history.findLast(event => event.action === "resolve-conflicts" || event.to === "review" || event.to === "draft")?.action === "resolve-conflicts");
 }
 
@@ -1220,7 +1220,8 @@ function run(
             taskReviewModeVersion(task, store.index.settings))) {
       throw new TaskboardError("REVIEW_MODE_CHANGED", "The board's review mode changed. Review the submission again.");
     }
-    if (command === "accept" && mode === "reviewer" && task.status === "review") {
+    if (command === "accept" && mode === "reviewer" && task.status === "review" &&
+        (!task.acceptanceRepair || input.continueRepair === true)) {
       requireRevision(task, input.revision, true);
       const approval = currentReviewApproval(task, store.index.settings)?.reviewApproval;
       if (!approval || approval.targetHead !== input.targetHead) {
