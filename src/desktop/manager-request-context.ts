@@ -200,6 +200,7 @@ export function managerRequestContext({
     (name === recoveryEditTool && (name === "task_update" || !isManual(settings)));
   if (recovery) mcpTools = mcpTools.filter(({ name }) => recoveryTool(name));
   if (draftNotice) {
+    mcpTools.push(...boardTools.filter(tool => tool.name === "task_show"));
     mcpTools = mcpTools.filter(({ name }) => ["manager_inbox", "task_show", "team_message", "expert_list", "expert_context", "expert_skill"].includes(name));
     mcpTools.push({
       name: "draft_dependency",

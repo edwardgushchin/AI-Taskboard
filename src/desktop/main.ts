@@ -3212,8 +3212,10 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           !backgroundManagerRequests.has(key) && !boardGoalResumes.has(key) &&
           agentSlots.available(key, "manager", board.settings.taskLimits) &&
           !agentSlots.entries(project).some(entry => entry.task?.startsWith("manager:"))) {
-        const questions = draftQuestions.filter(message =>
+        const due = draftQuestions.filter(message =>
           (queue.draftQuestionRetries.get(managerNoticeKey(message)) ?? 0) <= now).slice(0, 4);
+        // Keep a blocked repair independent of other questions and refresh revisions between writes.
+        const questions = due[0]?.releaseTarget ? due.slice(0, 1) : due.filter(message => !message.releaseTarget);
         if (questions.length) {
           for (const message of questions) queue.draftQuestionRetries.set(managerNoticeKey(message), now + 30_000);
           void runBoardRequest(tab.window.webContents, board, "Answer the assigned draft questions.",
@@ -5258,7 +5260,16 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       if (inbox.ok) {
         for (const message of inbox.data) {
           if (!message.draftQuestion || !keys.has(managerNoticeKey(message))) continue;
-          if (message.draftDependencyPending) {
+          if (message.releaseTarget) {
+            const source = board.tasks.find(task => task.id === message.id);
+            const release = board.tasks.find(task => task.id === message.releaseTarget);
+            if (!source || !release) return cliFailure("INVALID_INPUT", "The release dependency needs two active cards.");
+            const repair = await callCli(board.project, ["draft-release-dependency", message.id], {
+              replyTo: message.sequence, revision: source.revision, releaseRevision: release.revision,
+            });
+            signal.throwIfAborted();
+            if (!repair.ok) return repair;
+          } else if (message.draftDependencyPending) {
             const replay = await callCli<{ searchRequired?: boolean }>(
               board.project, ["draft-dependency", message.id], { replyTo: message.sequence },
             );
