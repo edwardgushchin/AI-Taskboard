@@ -120,6 +120,7 @@ const handlerSource = stripTypeScriptTypes(main.statements.map(node => node.getT
   text.startsWith("function reviewRetryBinding(") || text.startsWith("function reviewRetryFor(") ||
   text.startsWith("function launchManagerTask(") ||
   text.startsWith("function retryBoardReview(") ||
+  text.startsWith("function managerRecoveryStoppedReason(") ||
   text.startsWith('ipcMain.handle("board:retryReview",') ||
   text.startsWith("function interruptedForLimit(") || text.startsWith("function dailyBudgetFailure(") ||
   /^(?:(?:async )?function (?:frame|boardUnread|publishManagerUnread|managerQuestion|publishReviewActivity|isPastedFile|readBoardThread|saveBoardGoal|recordDialogueGoalConflict|parseOwnerGoalEdit|addToGoalPoint|goalDirectionTerms|goalDirectionClauses|goalDirectionSubject|namesGoalDirection|contextualGoalEdit|objectiveForGoalDirection|goalIterationAuthority|changeBoardGoal|resumeBoardGoal|boardThreadPath|broadcastBoardChat|prepareBoardAttachments|runBoardRequest|executorBusy|canScheduleAutoReview|reviewQuotaProvider|reviewTaskPaused|autoReviewTab|availableReviewSlots|reviewAttempt|readyReviews|scheduleAutoReview|reviewSubmission|saveTaskTokenUsage|reserveAgent|scheduleReleaseMaintenance|scheduleAgentWork|continueAcceptance|returnTaskToDraft|scheduleMaintenance|scheduleRecurringTasks|taskRunLimit|readQueuedMessage|queuedFiles|listQueuedMessages)\(|const (?:imageExtensions|imageTypes|boardRequests|boardGoalClears|boardGoalResumes|boardWorkRequests|backgroundManagerRequests|maintenanceRequests|goalReadTool|goalChatTools|goalWorkTools|deferredExecutors|acceptanceWork|maintenanceWork|releaseMaintenance|returningDrafts|reviewOperations|managerReviewOperations|taskOperations|steeringOperations) =|let schedulingAgentWork =|imageTypes\.set\(|ipcMain\.handle\("board:(?:queue|request|stopOrchestrator|answerQuestion|goal|history|readManagerMessages)",)/.test(text)).join("\n"));
@@ -4558,7 +4559,12 @@ for (const end of ["owner stops the current reply", "owner cancellation", "termi
     assert.equal(accepted.data?.recoveryDeferred, true);
     const [queued] = (await f.queue("list")).data;
     if (end === "owner cancellation") {
-      assert.equal((await f.queue("remove", queued.id)).ok, true, JSON.stringify(queued));
+      const removed = await f.queue("remove", queued.id);
+      assert.equal(removed.ok, true, removed.error?.message ?? JSON.stringify(queued));
+      assert.equal((await f.queue("list")).data.length, 0);
+      assert.equal(readManagerRecovery(f.project, queued.recovery)?.ownerStopped, true);
+      const repeated = await f.queue("remove", queued.id);
+      assert.equal(repeated.ok, true, repeated.error?.message);
       assert.equal((await f.queue("list")).data.length, 0);
     } else {
       const path = join(f.project, ".tasks", "manager-queue", queued.id + ".json");
@@ -4573,7 +4579,9 @@ for (const end of ["owner stops the current reply", "owner cancellation", "termi
     assert.equal((await f.queue("list")).data.length, 0);
     const [turn] = readManagerHistory(f.project, null, "chat")!.turns;
     assert.equal(turn.outcome?.status, "interrupted");
-    if (end === "terminal rejection") assert.equal(turn.outcome?.reason, "Access permanently denied.");
+    if (end === "terminal rejection") {
+      assert.equal(turn.outcome?.reason, "Access permanently denied.");
+    }
     assert.equal(f.activeOperations(), 0);
   });
 }
