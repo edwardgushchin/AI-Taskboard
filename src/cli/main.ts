@@ -366,7 +366,7 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
   };
 }
 
-function repairReleaseDependency(store: BoardStore, id: string, input: Record<string, unknown>) {
+function repairReleaseDependency(store: BoardStore, id: string, input: Record<string, unknown>, verified?: GitHubMilestone) {
   const source = store.card(id);
   const replyTo = number(input.replyTo, "replyTo");
   const question = taskMessages(source, "manager").find(message => message.sequence === replyTo);
@@ -378,11 +378,15 @@ function repairReleaseDependency(store: BoardStore, id: string, input: Record<st
   requireRevision(source, input.revision, true);
   requireRevision(release, input.releaseRevision, true);
 
-  // Mail only selects the pair. Authority comes from the current managed rule and both milestone links.
+  // Mail selects the pair. The managed rule and release milestone must independently agree.
   const rules = readBoardProjectRules(store.location.root).text;
   const directives = [...rules.matchAll(/(?:^|\.\s+)До приёмки (T-\d{4,}) добавляй каждое новое исправление (\S+) в её зависимости(?=[,.]|$)/gmu)];
-  if (directives.length !== 1 || directives[0][1] !== target || !source.milestone ||
-      source.milestone.title !== directives[0][2] || !isDeepStrictEqual(source.milestone, release.milestone) ||
+  const milestone = release.milestone;
+  const version = question.releaseVersion;
+  if (directives.length !== 1 || directives[0][1] !== target || !milestone ||
+      milestone.title !== directives[0][2] || (version && version !== milestone.title) ||
+      (source.milestone ? !isDeepStrictEqual(source.milestone, milestone) : !version) ||
+      source.closedAt || release.closedAt || (version && (source.draftConfirmed || source.awaitingOwnerAnswer)) ||
       !["draft", "ready"].includes(release.status)) {
     throw new TaskboardError("USER_DIRECTION_REQUIRED", `${id} → ${target}: нет действующего разрешения на запись зависимости выпуска. Запрос остаётся в очереди.`);
   }
@@ -390,19 +394,28 @@ function repairReleaseDependency(store: BoardStore, id: string, input: Record<st
   const remaining = (source.dependencies ?? []).filter(value => value !== target);
   const required = [...new Set([...(release.dependencies ?? []), id])];
   validateDependencies(store, { ...release, dependencies: required }, { ...source, dependencies: remaining });
+  if (!source.milestone) {
+    if (!verified) return { lookup: milestone };
+    if (!isDeepStrictEqual(verified, milestone) || githubRepository(store.location) !== milestone.repository ||
+        hasPending(store, source) || hasPending(store, release)) {
+      throw new TaskboardError("REVISION_CONFLICT", "Recheck the release milestone before linking.");
+    }
+    store.save(record({ ...source, milestone }, "milestone", "manager", source.status, milestone.title));
+  }
   for (const [task, dependencies] of [[source, remaining], [release, required]] as const) {
     if (!isDeepStrictEqual(task.dependencies ?? [], dependencies)) {
-      run(store, "update", task.id, undefined, { revision: task.revision, actor: "manager", dependencies }, {}, 0);
+      run(store, "update", task.id, undefined, { revision: store.card(task.id).revision, actor: "manager", dependencies }, {}, 0);
     }
   }
   const saved = store.card(id);
   const savedRelease = store.card(target);
-  if (!isDeepStrictEqual(saved.dependencies ?? [], remaining) || !isDeepStrictEqual(savedRelease.dependencies, required)) {
+  if (!isDeepStrictEqual(saved.milestone, savedRelease.milestone) ||
+      !isDeepStrictEqual(saved.dependencies ?? [], remaining) || !isDeepStrictEqual(savedRelease.dependencies, required)) {
     throw new TaskboardError("REVISION_CONFLICT", "Recheck the release dependencies before confirming.");
   }
   return sendTeamMessage(store, id, "manager", {
     to: id, replyTo, kind: "decision",
-    text: `Проверены обе карточки. ${target} ждёт ${id}, обратной зависимости нет.`,
+    text: `Проверены обе карточки. Веха ${milestone.title} назначена. ${target} ждёт ${id}, обратной зависимости нет.`,
   });
 }
 
@@ -1032,7 +1045,6 @@ function run(
   }
   if (command === "manager-inbox") return managerInbox(store.snapshot().tasks);
   if (command === "draft-dependency") return draftDependency(store, text(id, "task ID", true), input);
-  if (command === "draft-release-dependency") return repairReleaseDependency(store, text(id, "task ID", true), input);
   if (command === "tool-request" || command === "tool-grant" || command === "tool-revoke") {
     if (!id) throw new TaskboardError("INVALID_INPUT", "Supply a task ID.");
     const task = store.card(id);
@@ -2044,6 +2056,19 @@ async function main() {
         } else if (command === "milestones") {
           if (id !== undefined || Object.keys(input).length) throw new TaskboardError("INVALID_INPUT", "Milestones takes no arguments.");
           data = await githubMilestones(location);
+        } else if (command === "draft-release-dependency") {
+          const taskId = text(id, "task ID", true);
+          const repair = (verified?: GitHubMilestone) =>
+            onBoard(location, store => repairReleaseDependency(store, taskId, input, verified));
+          const result = repair();
+          data = "lookup" in result ? await withMilestoneLinksLock(location, async () => {
+            const selected = result.lookup;
+            const { milestones } = await githubMilestones(location, selected);
+            if (milestones[0]?.number !== selected.number || milestones[0].title !== selected.title) {
+              throw new TaskboardError("GITHUB_MILESTONES_FAILED", "Release milestone changed.");
+            }
+            return repair(selected);
+          }) : result;
         } else if (command === "milestone" || command === "milestone-batch") {
           const batch = command === "milestone-batch";
           if (batch ? id !== undefined || !Array.isArray(input.tasks) || !input.tasks.length : !id) {
