@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { legacyQuotaResetTime, planAccountQuota, planCodexQuota } from "../src/desktop/codex-quota-plan.ts";
+import { legacyQuotaResetTime, planAccountQuota, planCodexQuota, quotaViewPaused } from "../src/desktop/codex-quota-plan.ts";
 import type { ProviderLimits } from "../src/desktop/provider-limits.ts";
 
 const hour = 3_600_000;
@@ -118,6 +118,67 @@ test("a forward reset-time drift cannot restore an exhausted daily allowance", (
   assert.equal(recovered.day.openingBalance, exhausted.day.openingBalance);
   assert.equal(recovered.day.resetsAt, reset + 32_000);
   assert.equal(recovered.view.remaining, 0);
+});
+
+test("an early Codex week releases the daily pause once, including across restarts", () => {
+  const old = {
+    startedAt: 1797489020686,
+    endsAt: 1797570000000,
+    resetsAt: 1797926870000,
+    openingBalance: 70,
+    lowestBalance: 55,
+    allowance: 14,
+  };
+  const at = 1797545676249;
+  const newReset = 1798149471000;
+  // Keep the incident's 08:00 Moscow boundary in the test runner's local time.
+  const schedule = { time: new Date(old.endsAt).toTimeString().slice(0, 5), changedAt: 0 };
+  const accounts = { account: old, other: old };
+  const earlier = at - 20 * minute;
+  const before = planAccountQuota(sample(55, earlier, old.resetsAt), accounts, earlier, schedule)!;
+  assert.equal(before.view.reason, "exhausted");
+  assert.equal(quotaViewPaused(before.view, earlier), true);
+  const fresh = sample(100, at, newReset);
+  const renewed = planAccountQuota(fresh, accounts, at, schedule)!;
+  const restarted = JSON.parse(JSON.stringify(before.accounts));
+  assert.deepEqual(planAccountQuota(fresh, restarted, at, schedule), renewed);
+  assert.equal(renewed.view.allowance, 5);
+  assert.equal(renewed.view.remaining, 5);
+  assert.equal(renewed.view.nextAt, old.endsAt);
+  assert.equal(quotaViewPaused(renewed.view, at), false);
+  assert.deepEqual(renewed.accounts.other, old);
+  assert.deepEqual(planAccountQuota(fresh, renewed.accounts, at, schedule), renewed);
+
+  const spent = planAccountQuota(sample(98, at + 1, newReset), renewed.accounts, at + 1, schedule)!;
+  const saved = JSON.parse(JSON.stringify(spent.accounts));
+  assert.equal(planAccountQuota(fresh, saved, at + 2, schedule), undefined);
+  assert.equal(planAccountQuota(sample(55, at + 2, old.resetsAt), saved, at + 2, schedule), undefined);
+  const rebound = planAccountQuota(sample(100, at + 2, newReset), saved, at + 2, schedule)!;
+  assert.equal(rebound.view.remaining, 3);
+  assert.equal(rebound.accounts.account.startedAt, at);
+});
+
+test("early renewal needs a new Codex window since the last observation", () => {
+  const week = 7 * 24 * hour;
+  const at = enabledAt + hour;
+  const initial = planCodexQuota(sample(5), undefined, enabledAt)!;
+  const spent = planCodexQuota(sample(0, at), initial.day, at)!;
+  const saved = JSON.parse(JSON.stringify(spent.day));
+  const now = at + minute;
+  const full = sample(100, now, now + week);
+  assert.equal(planCodexQuota(full, saved, now)?.day.startedAt, now);
+  for (const start of [at - 1, at, now + 1]) {
+    assert.equal(planCodexQuota(sample(100, now, start + week), saved, now)?.view.remaining, 0);
+  }
+  const partial = sample(98, now, now + week);
+  assert.equal(planCodexQuota(partial, saved, now)?.view.remaining, 0);
+  partial.windows[1].startsAt = at;
+  assert.equal(planCodexQuota(partial, saved, now)?.view.remaining, 0);
+  partial.windows[1].startsAt = now;
+  assert.equal(planCodexQuota(partial, saved, now)?.day.openingBalance, 98);
+  assert.equal(planCodexQuota({ ...full, provider: "Kimi" }, saved, now)?.view.remaining, 0);
+  const corrected = { ...saved, resetsAt: now + week - 32_000 };
+  assert.equal(planCodexQuota(full, corrected, now)?.view.remaining, 0);
 });
 
 test("second-level reset corrections preserve the daily allowance and recorded spend", () => {
