@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { directory, exists, locateBoard, readJson, withRuntimeLock, writeJson } from "../cli/storage.ts";
-import { TaskboardError } from "../cli/model.ts";
+import { TaskboardError, threadAgentProvider } from "../cli/model.ts";
 import type { BoardLocation } from "../cli/storage.ts";
 import type { AgentLimits, RunActivity, Task } from "../cli/model.ts";
 import type { PendingLimitChange } from "../cli/settings-notices.ts";
@@ -511,6 +511,11 @@ export function linkQueuedExecutor(project: string, task: QueuedTask, updated: Q
     if (!entry.reviewReturn && updated.revision !== task.revision && updated.codexThreadId) {
       if (!entry.earlyLaunch && !entry.manualRetry) entry.revision = task.revision;
       entry.linkedThread = { revision: updated.revision, codexThreadId: updated.codexThreadId };
+      if (legacyAutomaticContinuation(entry) && threadAgentProvider(task.codexThreadId) === "kimi" &&
+          threadAgentProvider(updated.codexThreadId) === "codex") {
+        delete entry.restart;
+        clearQueuedTurnRecovery(entry);
+      }
     }
     return true;
   });
@@ -596,7 +601,7 @@ function legacyMissingRequest(entry: RuntimeEntry) {
     entry.turnRecovery?.reason === "The queued request was not found in the Codex turn history.";
 }
 
-function legacyAutomaticContinuation(entry: RuntimeEntry) {
+export function legacyAutomaticContinuation(entry: RuntimeEntry) {
   return Boolean(entry.automaticContinuation && entry.restart && entry.confirmPreviousTurn && !entry.turnRequest &&
     !entry.reviewReturn && !entry.writeProbeRetry && entry.routingRetryAt === undefined);
 }
