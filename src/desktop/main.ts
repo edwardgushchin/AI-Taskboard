@@ -13,7 +13,8 @@ import { publishRestoreFailure, restartArguments, restartHandoff, serveDesktopRe
 import type { Attempt } from "./desktop-restart.ts";
 import { archiveAcceptedCodexChats, createCodexArchiveScheduler, planCodexArchives, rememberTaskCodexThread } from "./codex-task-archive.ts";
 import { confirmedQuota, consumeCodexReset, providerLimitSource, readCodexLimits, type ProviderLimits, type QuotaWait } from "./provider-limits.ts";
-import { readKimiLimits } from "./kimi-limits.ts";
+import { kimiFiveHourMessage, KimiQuotaRejection } from "./kimi-acp.ts";
+import { readKimiLimits, waitingForKimi } from "./kimi-limits.ts";
 import { providerLimits, registerLimitsWindow } from "./provider-limits-ipc.ts";
 import { BoardCodexUsage, dailyWindow, type CodexBudgetRole } from "./codex-daily-budget.ts";
 import { CommonCodexBudget, parseCommonCodexLimit, unavailableCommonBudget } from "./common-codex-budget.ts";
@@ -612,7 +613,9 @@ function frame(state: ProjectTab) {
       }
       const settings = watch.board.settings;
       const provider = reviewQuotaProvider(task, settings);
-      const pause = queuePause(provider) ?? (quotaPlanPaused(now, provider)
+      const rejectedAt = reviewRetryFor(task, settings, sharedRuns)?.kimiRejectedAt;
+      const waiting = provider === "Kimi" && rejectedAt && waitingForKimi(rejectedAt, latestProviderLimits, now);
+      const pause = waiting ? { label: "limits.kimi.five_hour" } : queuePause(provider) ?? (quotaPlanPaused(now, provider)
         ? { label: provider === "Kimi" ? "limits.pacing.kimi.waiting" : "limits.pacing.waiting" }
         : undefined);
       if (pause) {
@@ -699,12 +702,14 @@ function frame(state: ProjectTab) {
       }
       if (!task.mergeRepair) {
         const provider = taskQuotaProvider(task, settings);
-        const pause = queuePause(provider);
+        const waiting = provider === "Kimi" && queued?.kimiRejectedAt &&
+          waitingForKimi(queued.kimiRejectedAt, latestProviderLimits, now);
+        const pause = waiting ? { label: "limits.kimi.five_hour" } : queuePause(provider);
         if (pause || (queued?.newThread && quotaPlanPaused(now, provider))) {
           queuePauses[task.id] = pause ?? {};
         }
       }
-      return discussion || !queued?.quotaPaused || queued.newThread || queued.reviewReturn || queued.earlyLaunch ||
+      return discussion || Boolean(queued?.kimiRejectedAt) || !queued?.quotaPaused || queued.newThread || queued.reviewReturn || queued.earlyLaunch ||
         isManualExecutorRequest(queued) || queued.writeProbeRetry || queued.confirmPreviousTurn ||
         queued.routingRetryAt || queued.writerRetryAt !== undefined || queuePauses[task.id] || settings.autoMode;
     }).map(task => task.id),
@@ -3496,8 +3501,11 @@ function nextDeferredExecutor(board: Board, watch: BoardWatch, available: { exec
   const { project, tasks, settings } = board;
   const candidates: DeferredCandidate[] = [];
   const now = Date.now();
-  const paced = (task: Board["tasks"][number]) =>
-    (quotaWait && taskQuotaProvider(task, settings) === "Codex") || quotaPlanPaused(now, taskQuotaProvider(task, settings));
+  const paced = (task: Board["tasks"][number], rejectedAt?: number) => {
+    const provider = taskQuotaProvider(task, settings);
+    return (quotaWait && provider === "Codex") || quotaPlanPaused(now, provider) ||
+      (provider === "Kimi" && rejectedAt !== undefined && waitingForKimi(rejectedAt, latestProviderLimits, now));
+  };
   const queued = agentSlots.entries(project).filter((entry): entry is RuntimeEntry & { task: string; revision: number } =>
     entry.kind === "queue" && !!entry.task && entry.revision !== undefined && !attempted.has(entry.task));
   // Small queues avoid allocating an index. Larger queues index only the requested cards.
@@ -3521,9 +3529,9 @@ function nextDeferredExecutor(board: Board, watch: BoardWatch, available: { exec
       candidates.push({ task, entry });
       continue;
     }
-    if ((paced(task) && !isManualExecutorRequest(entry)) ||
+    if ((paced(task, entry.kimiRejectedAt) && (entry.kimiRejectedAt || !isManualExecutorRequest(entry))) ||
         task.expertPlanPending || entry.recoveryPlan?.refusal?.revision === task.revision || deferredExecutorGate(settings, id, entry) ||
-        (quotaPaused && !settings.autoMode && !reviewReturn && !earlyLaunch && !isManualExecutorRequest(entry) &&
+        (quotaPaused && !entry.kimiRejectedAt && !settings.autoMode && !reviewReturn && !earlyLaunch && !isManualExecutorRequest(entry) &&
         !writeProbeRetry && !routingRetryAt && writerRetryAt === undefined && !entry.confirmPreviousTurn) ||
         Math.max(writeProbeRetry?.notBefore ?? 0, routingRetryAt ?? 0, writerRetryAt ?? 0) > now ||
         (writerRetryAt !== undefined && task.schedule?.paused) ||
@@ -7546,14 +7554,30 @@ function readyReviews(watch: BoardWatch, display?: (task: Board["tasks"][number]
     const mode = taskReviewMode(task, settings);
     const independent = usesIndependentReviewer(mode);
     const pending = independent ? watch.reviewReports.get(task.id)?.pendingDecision : undefined;
-    const retry = reviewRetryFor(task, settings, entries);
+    let retry = reviewRetryFor(task, settings, entries);
+    if (!display && independent && retry?.exhausted && !retry.invalidReports && !retry.manual &&
+        /\bkimi\b/i.test(retry.reason) && kimiFiveHourMessage(retry.reason)) {
+      const previous = retry;
+      retry = runtimeTransaction(project, live => {
+        const current = reviewRetryFor(task, settings, live);
+        if (current?.exhausted && !current.invalidReports && !current.manual && current.reason === previous.reason) {
+          delete current.exhausted;
+          current.reason = t("limits.kimi.five_hour");
+          current.kimiRejectedAt = now;
+          current.notBefore = 0;
+        }
+        return current;
+      });
+    }
+    const waiting = retry?.kimiRejectedAt && reviewQuotaProvider(task, settings) === "Kimi" &&
+      waitingForKimi(retry.kimiRejectedAt, latestProviderLimits, now);
     const previous = watch.reviewAttempts.get(task.id);
     const sameSubmission = previous?.key === reviewAttempt(task, settings);
     if (sameSubmission && previous.waitForExecutor && executorBusy(project, task.id)) return false;
     const retryAfter = sameSubmission ? previous.retryAfter : 0;
     const attempt = retry ? !retry.exhausted && retry.notBefore <= now :
       retryAfter !== undefined || previous?.targetHead !== task.reviewTargetHead;
-    const ready = !(retryAfter !== undefined && retryAfter > now) &&
+    const ready = !waiting && !(retryAfter !== undefined && retryAfter > now) &&
       (pending ? pending.retryAfter <= now : attempt);
     // A provider retry can be waiting on quota even before it is eligible to run.
     if (!ready && (!display || !retry || retry.invalidReports)) {
@@ -7670,6 +7694,8 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
   const binding = reviewRetryBinding(task, watch.board.settings);
   const retry = reviewRetryFor(task, watch.board.settings, agentSlots.entries(project));
   if (retry && (retry.exhausted || retry.notBefore > Date.now())) return;
+  if (retry?.kimiRejectedAt && reviewQuotaProvider(task, watch.board.settings) === "Kimi" &&
+      waitingForKimi(retry.kimiRejectedAt, latestProviderLimits, Date.now())) return;
   const resumeStagePause = retry?.pauseRevision === task.revision;
   const deferred = reports.get(id)?.pendingDecision;
   if (task.reviewStagePause && !resumeStagePause &&
@@ -7881,7 +7907,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
             failure.code = checkpoint.turn ? "CODEX_START_UNCONFIRMED" : "CODEX_REVIEW_INTERRUPTED";
             unsettled = Boolean(checkpoint.turn);
           }
-          keepBusyCheckpoint = error instanceof TaskboardError &&
+          keepBusyCheckpoint = error instanceof KimiQuotaRejection || error instanceof TaskboardError &&
             (error.code === "BOARD_CODEX_BUDGET" || (error.code === "BOARD_BUSY" && Boolean(checkpoint.candidate)));
           throw error;
         } finally {
@@ -8085,6 +8111,16 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
           });
           if (!reconcile && checkpointToRemove) rmSync(checkpointToRemove, { force: true });
           if (fallback === undefined) notify(reason);
+          return;
+        }
+        if (!signal.aborted && result.error.code === "KIMI_QUOTA") {
+          setRetry({
+            binding, reason: t("limits.kimi.five_hour"), kimiRejectedAt: Date.now(), notBefore: 0,
+            reportBinding: JSON.stringify([task.revision, task.reviewTargetHead, task.reviewSubmitted]),
+            providerAttempts: retry?.manual ? 0 : retry?.providerAttempts ?? 0,
+            skillRetry: retry?.skillRetry && !retry.manual,
+            ...(resumeStagePause ? { pauseRevision: task.revision } : {}),
+          });
           return;
         }
         if (!signal.aborted && result.error.code === "REVIEW_FAILED") {
@@ -9366,6 +9402,12 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       if (!unsentThreadId && (confirmPreviousTurn || (!returnTask && (!pending.writeProbeRetry || pending.turnDispatched !== false)))) {
         recoveringThreadId = pending.turnRequest?.threadId;
       }
+      if (pending.kimiRejectedAt) {
+        if (kimiLaunch && waitingForKimi(pending.kimiRejectedAt, latestProviderLimits, Date.now())) {
+          return quotaFailure();
+        }
+        providerHistory ??= await readProviderHistory();
+      }
       restart = pending.restart;
       automaticContinuation = pending.automaticContinuation;
       manualRetry = pending.manualRetry;
@@ -9626,7 +9668,8 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         codexThreadId: startedThreadId, actor: replacing ? "user" : "agent", launchDetails: true,
         ...(queued ? { queuedExecutor: true, revision: linked.revision, preserveStatus: true } : {}),
         ...(replacing ? { previousCodexThreadId,
-          note: (threadChoice && threadChoice !== "missing" ? t("ui.continued_in_a_new_chat_previous_chat_6e40fb2d") :
+          note: (kimiLaunch || providerChanged || (threadChoice && threadChoice !== "missing")
+            ? t("ui.continued_in_a_new_chat_previous_chat_6e40fb2d") :
             t("ui.codex_could_not_find_the_previous_chat_continued_726501de")) +
             "`" + previousCodexThreadId + "`" } : {}),
       });
@@ -9719,7 +9762,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     runningTasks.add(key);
     notifyRunChange(project);
     let retry: ExecutorFollowUp | undefined;
-    let requeueRecoveredTurn = false;
+    let requeueRecoveredTurn: ExecutorRequeueReason = false;
     let budgetPaused = false;
     let turnSettled = false;
     let stopHandled = false;
@@ -9768,6 +9811,11 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         budgetPaused = role === "executor" && limitPause() === "budget" && outcome?.interrupted === true &&
           operation.commonBudgetPaused !== "unavailable";
         await saveActivity(outcome?.interrupted);
+        return;
+      }
+      if (kimiClient && outcome && "kimiQuota" in outcome && outcome.kimiQuota && !stopRequested && !signal.aborted) {
+        requeueRecoveredTurn = "kimi-quota";
+        await saveActivity();
         return;
       }
       if (returnTask && !stopRequested && !signal.aborted) {

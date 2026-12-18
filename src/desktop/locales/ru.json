@@ -1537,6 +1537,7 @@
   "limits.pacing.exhausted": "Суточная доля недельной квоты Codex исчерпана. Автоматические запуски на паузе.",
   "limits.pacing.unsupported": "Распределение доступно для аккаунтов Codex с недельной квотой подписки.",
   "limits.pacing.save_failed": "Не удалось сохранить настройку распределения квоты.",
+  "limits.kimi.five_hour": "Пятичасовой лимит Kimi исчерпан.",
   "limits.pacing.kimi.waiting": "Автоматические запуски Kimi ждут актуального остатка квоты.",
   "limits.pacing.kimi.exhausted": "Суточная доля квоты Kimi исчерпана. Автоматические запуски Kimi на паузе.",
   "limits.pacing.kimi.unsupported": "Для API Moonshot распределение квоты подписки недоступно.",

@@ -9,7 +9,7 @@ import type { Expert } from "../cli/experts.ts";
 import type { KimiClient } from "./kimi.ts";
 import { kimiSpawn } from "./kimi.ts";
 import { acpAuthenticate, acpCancel, acpCloseSession, acpInitialize, acpNewSession, acpPrompt, acpSetConfigOption, acpSetMode, acpSetModel,
-  approvePermissionOptions, kimiAcp, KimiAuthRequired } from "./kimi-acp.ts";
+  approvePermissionOptions, kimiAcp, KimiAuthRequired, KimiQuotaRejection } from "./kimi-acp.ts";
 import type { AcpSessionUpdate, AcpToolCall } from "./kimi-acp.ts";
 import { trackActiveRun } from "./active-runs.ts";
 import { boardAgentInstructions, boardWorklog, worklogReminder, worklogTool } from "./board-agent-hooks.ts";
@@ -30,7 +30,7 @@ import { callCli } from "./cli.ts";
 const runExec = promisify(execFile);
 
 export type KimiRun = AgentControl & { threadId: string; completion: Promise<KimiRunFailure | undefined>; recovered?: true };
-export type KimiRunFailure = { reason: string; disconnected?: boolean; interrupted?: boolean; unconfirmed?: true;
+export type KimiRunFailure = { reason: string; kimiQuota?: true; disconnected?: boolean; interrupted?: boolean; unconfirmed?: true;
   routingDiscoveryFailure?: boolean; malformedMessage?: true };
 
 const requestTool = {
@@ -381,7 +381,9 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
       } catch (error) {
         const message = (error as Error).message;
         const disconnected = !signal?.aborted && message === "The Kimi process closed.";
-        turnFailure ??= { reason: message, disconnected, unconfirmed: true };
+        turnFailure ??= error instanceof KimiQuotaRejection
+          ? { reason: message, kimiQuota: true }
+          : { reason: message, disconnected, unconfirmed: true };
       } finally {
         finishRun();
         promptRunning = false;

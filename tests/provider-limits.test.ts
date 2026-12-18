@@ -3,7 +3,7 @@ import localization from "../src/desktop/localization.cjs";
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { codexLimitWindows, codexLimitState, codexLimitSnapshot, confirmedQuota, providerLimitSource, type ProviderLimits } from '../src/desktop/provider-limits.ts';
-import { kimiLimitSnapshot } from '../src/desktop/kimi-limits.ts';
+import { kimiLimitSnapshot, waitingForKimi } from '../src/desktop/kimi-limits.ts';
 import '../src/desktop/provider-limits.js';
 const summary = (globalThis as any).providerLimitSummary;
 
@@ -68,6 +68,24 @@ test("only available reset details with usable expiration dates reach the panel"
   assert.equal(snapshot(0).resetCreditExpirations, undefined);
   assert.equal(snapshot(5, null).availableResetCount, 5);
   assert.equal(snapshot(5, null).resetCreditExpirations, undefined);
+});
+
+test("Kimi five-hour wait requires a later valid measurement or a full API cooldown", () => {
+  const now = Date.now();
+  const rejected = now - 10_000;
+  const snapshot = kimiLimitSnapshot({ kind: "ok", quota: { usages: {
+    limit5h: { usedRatio: 0.3 }, limit7d: { usedRatio: 0.1 },
+  } } }, now);
+  assert.equal(waitingForKimi(rejected, [], now), true);
+  assert.equal(waitingForKimi(rejected, [snapshot], now), false);
+  assert.equal(waitingForKimi(rejected, [snapshot], now + 60_000), true);
+  assert.equal(waitingForKimi(rejected, [{ ...snapshot, observedAt: rejected }], now), true);
+  assert.equal(waitingForKimi(rejected, [{ ...snapshot, windows: snapshot.windows.slice(1) }], now), true);
+  snapshot.windows[1].remaining = 0;
+  assert.equal(waitingForKimi(rejected, [snapshot], now), true);
+  const api = { ...snapshot, state: "unsupported" as const };
+  assert.equal(waitingForKimi(rejected, [api], rejected + 18_000_000 - 1), true);
+  assert.equal(waitingForKimi(rejected, [api], rejected + 18_000_000), false);
 });
 
 test("Kimi usage keeps managed windows, ratios and reset timestamps", () => {

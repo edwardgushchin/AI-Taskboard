@@ -2,6 +2,8 @@ import type { ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
 import { debuglog } from "node:util";
 
+import localization from "./localization.cjs";
+
 const traceRpc = debuglog("taskboard-kimi-acp");
 
 export class KimiRpcRejection extends Error {
@@ -12,6 +14,18 @@ export class KimiRpcRejection extends Error {
     super(message);
     if (Number.isSafeInteger(rpcCode)) this.rpcCode = rpcCode;
     if (dataCode !== undefined) this.dataCode = dataCode;
+  }
+}
+
+export function kimiFiveHourMessage(message: string) {
+  return /\byou['’]ve reached your 5-hour usage limit\b/i.test(message);
+}
+
+export class KimiQuotaRejection extends KimiRpcRejection {
+  readonly code = "KIMI_QUOTA";
+
+  constructor(error: KimiRpcRejection) {
+    super(localization.text("limits.kimi.five_hour"), error.rpcCode, error.dataCode);
   }
 }
 
@@ -285,7 +299,14 @@ export type AcpStopReason = "end_turn" | "max_tokens" | "refusal" | "cancelled" 
 export async function acpPrompt(rpc: AcpRpc, sessionId: string, text: string | AcpContentBlock[],
   timeoutMs = 0): Promise<{ stopReason?: AcpStopReason }> {
   const contentBlocks = typeof text === "string" ? [{ type: "text" as const, text }] : text;
-  return await rpc.request<{ stopReason?: AcpStopReason }>("session/prompt", { sessionId, prompt: contentBlocks }, timeoutMs);
+  try {
+    return await rpc.request<{ stopReason?: AcpStopReason }>("session/prompt", { sessionId, prompt: contentBlocks }, timeoutMs);
+  } catch (error) {
+    if (error instanceof KimiRpcRejection && !(error instanceof KimiAuthRequired) && kimiFiveHourMessage(error.message)) {
+      throw new KimiQuotaRejection(error);
+    }
+    throw error;
+  }
 }
 
 export async function acpCancel(rpc: AcpRpc, sessionId: string): Promise<void> {

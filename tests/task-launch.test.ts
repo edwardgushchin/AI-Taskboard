@@ -1,4 +1,5 @@
 import localization from "../src/desktop/localization.cjs";
+import { waitingForKimi } from "../src/desktop/kimi-limits.ts";
 import { confirmedQuota, type ProviderLimits } from "../src/desktop/provider-limits.ts";
 import { isManual } from "../src/cli/manual-board.ts";
 import { autoQueuePaused } from "../src/cli/auto-queue.ts";
@@ -173,6 +174,7 @@ function fixture(outcome: "busy" | "missing" | "missing-rollout" | "failed" | "s
   const planningRequests: string[] = [];
   const access = { full: false };
   const quota = {
+    kimi: false,
     snapshots: [] as ProviderLimits[],
     now: undefined as number | undefined,
     firstRead: undefined as Promise<void> | undefined,
@@ -198,7 +200,7 @@ function fixture(outcome: "busy" | "missing" | "missing-rollout" | "failed" | "s
     resumedRequest: undefined as Parameters<typeof confirmExecutorTurn>[0] | undefined,
   };
   const startupFailures: Array<Error & { afterLink?: boolean }> = [];
-  type Completion = { reason: string; disconnected?: boolean; interrupted?: boolean; unconfirmed?: boolean } | undefined;
+  type Completion = { reason: string; kimiQuota?: true; disconnected?: boolean; interrupted?: boolean; unconfirmed?: boolean } | undefined;
   const completion = Promise.withResolvers<Completion>();
   const retryCompletion = Promise.withResolvers<Completion>();
   const finalCompletion = Promise.withResolvers<Completion>();
@@ -252,7 +254,15 @@ function fixture(outcome: "busy" | "missing" | "missing-rollout" | "failed" | "s
       }
       return settings;
     },
-    configuredKimiProfile: async () => undefined, isKimiQuotaError: () => false,
+    waitingForKimi,
+    configuredKimiProfile: async () => quota.kimi ? {} : undefined, isKimiQuotaError: () => false,
+    startKimiRun: async (_client: unknown, _project: string, cwd: string, snapshot: ExecutorTask,
+      _activity: unknown, _signal: AbortSignal, link: (id: string, created: boolean) => Promise<void>) => {
+      const threadId = "session_" + crypto.randomUUID();
+      launched.push({ ...snapshot, cwd, threadId });
+      await link(threadId, true);
+      return { threadId, completion: completions[launched.length - 1].promise };
+    },
     threadAgentProvider, kimiSessionPattern, universalSessionHistory,
     CodexRpcRejection, TaskboardError, ProjectClosed, dailyBudgetInterruption, DesktopRestartInterruption, routingRetryDelayMs, preflightTimeoutCode, writeProbeTimeoutCode,
     queuedRequestMissing,
@@ -1400,6 +1410,58 @@ test("an approved snapshot skips the redundant card read while the CLI checks th
   f.completion.resolve(undefined);
   await new Promise(resolve => setImmediate(resolve));
 });
+
+for (const provider of ["kimi", "codex"] as const) {
+  test("Kimi five-hour executor wait resumes once after restart with " + provider, async () => {
+    const first = fixture("started", undefined, true);
+    const { task, quota } = first;
+    task.status = "in_progress";
+    task.execution = { provider: "kimi", model: "kimi-code/k3.1-pro", effort: "high" };
+    quota.kimi = true;
+    quota.snapshots.push({ provider: "Kimi", state: "ready", observedAt: Date.now(),
+      windows: [{ name: "limit5h", remaining: 1 }] });
+    first.openBoard({ autoMode: true });
+    const result = await first.runtime.launchTask("project", task.id);
+    assert.ok(result.ok, JSON.stringify(result.error));
+    first.completion.resolve({ reason: "Kimi", kimiQuota: true });
+    await waitFor(() => first.runtime.projectOperations.size === 0, "Kimi slot released");
+    const entries = first.slots.entries("project");
+    assert.ok(!entries.some(entry => entry.kind === "slot"));
+    const pending = entries.find(entry => matchesQueuedExecutor(entry, task));
+    assert.ok(pending?.kimiRejectedAt);
+    assert.equal(pending.restart?.threadId, first.launched[0].threadId);
+    assert.equal(first.launched.length, 1);
+    const reopened = fixture("started", undefined, true, first);
+    reopened.openBoard({ autoMode: true });
+    reopened.quota.kimi = true;
+    reopened.quota.snapshots.push({ provider: "Kimi", state: "ready", observedAt: Date.now(),
+      windows: [{ name: "limit5h", remaining: 0 }] });
+    reopened.runtime.scheduleAgentWork();
+    assert.equal(reopened.launched.length, 0);
+    if (provider === "kimi") {
+      reopened.quota.snapshots[0].windows[0].remaining = 90;
+      reopened.quota.snapshots[0].observedAt = Date.now();
+    } else {
+      task.execution = { provider, model: "executor-model", effort: "low" };
+    }
+    reopened.runtime.scheduleAgentWork();
+    reopened.runtime.scheduleAgentWork();
+    await waitFor(() => reopened.launched.length === 1, "resumed after Kimi quota");
+    assert.equal(reopened.launched[0].execution.provider, provider);
+    const link = reopened.calls.find(call => call.args[0] === "update");
+    assert.ok(link);
+    assert.ok(link.input.note.includes(first.launched[0].threadId));
+    assert.doesNotMatch(link.input.note, /Codex/);
+    if (provider === "codex") {
+      assert.equal(reopened.sentTurns.length, 1);
+    }
+    task.status = "review";
+    reopened.completion.resolve(undefined);
+    await waitFor(() => reopened.runtime.projectOperations.size === 0, "resumed executor released");
+    assert.equal(reopened.launched.length, 1);
+    assert.ok(!reopened.slots.entries("project").some(entry => entry.kind === "queue" || entry.kind === "slot"));
+  });
+}
 
 test("ordinary executor checkpoints keep the task running in the same chat until submission", async () => {
   const f = fixture("started", undefined, true);

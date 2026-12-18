@@ -4,7 +4,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { configuredKimi, kimiAuthMode, kimiSpawn } from "./kimi.ts";
 import type { KimiClient } from "./kimi.ts";
 import { stopCodexProcess } from "./codex-rpc.ts";
-import type { ProviderLimits } from "./provider-limits.ts";
+import { confirmedQuota, type ProviderLimits } from "./provider-limits.ts";
 
 const windows = {
   limit5h: { durationMins: 300 },
@@ -12,6 +12,16 @@ const windows = {
   monthTotal: { period: "month" },
   monthCode: { period: "month" },
 } as const;
+
+export function waitingForKimi(rejectedAt: number, limits: ProviderLimits[], now: number) {
+  const snapshot = limits.find(limit => limit.provider === "Kimi");
+  if (snapshot?.state === "unsupported") {
+    return now < rejectedAt + windows.limit5h.durationMins * 60_000;
+  }
+  return !snapshot?.observedAt || snapshot.observedAt <= rejectedAt ||
+    !snapshot.windows.some(window => window.durationMins === 300 || window.name === "limit5h") ||
+    confirmedQuota(snapshot, now) !== "available";
+}
 
 export function kimiLimitSnapshot(data: any, observedAt = Date.now()): ProviderLimits {
   const kind = typeof data?.kind === "string" ? data.kind : "";

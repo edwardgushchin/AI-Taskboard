@@ -54,6 +54,7 @@ export interface RuntimeEntry {
     invalidReports?: true;
     pauseRevision?: number;
     skillRetry?: boolean;
+    kimiRejectedAt?: number;
     providerAttempts?: number;
     reconcile?: true;
   };
@@ -73,6 +74,7 @@ export interface RuntimeEntry {
   };
   launchStopped?: true;
   continuation?: { afterDisconnect?: boolean; afterMalformedMessage?: boolean; withoutProgress?: boolean };
+  kimiRejectedAt?: number;
   quotaPaused?: boolean;
   budgetPaused?: true;
   reviewReturn?: true;
@@ -98,7 +100,7 @@ export type ExecutorFollowUp = Pick<RuntimeEntry, "continuation" | "automaticCon
   binding: { revision: number; restart: NonNullable<RuntimeEntry["restart"]> };
   unconfirmedReason?: string;
 };
-export type ExecutorRequeueReason = boolean | "quota" | "budget" | "reopen";
+export type ExecutorRequeueReason = boolean | "quota" | "kimi-quota" | "budget" | "reopen";
 
 function alive(pid: number) {
   try { process.kill(pid, 0); return true; }
@@ -149,7 +151,7 @@ function liveEntries(entries: RuntimeEntry[]) {
   return live;
 }
 
-function queueRestart(entries: RuntimeEntry[], slot: RuntimeEntry, reason?: "quota" | "budget" | "reopen",
+function queueRestart(entries: RuntimeEntry[], slot: RuntimeEntry, reason?: "quota" | "kimi-quota" | "budget" | "reopen",
   budgetPaused = false, turnSettled = false, followUp?: ExecutorFollowUp) {
   const { task, continuation, newThread, automaticContinuation } = slot;
   const revision = followUp?.binding.revision ?? slot.revision;
@@ -173,7 +175,11 @@ function queueRestart(entries: RuntimeEntry[], slot: RuntimeEntry, reason?: "quo
   }
   if (reason === "reopen" && slot.role === "executor") queue.resumeOnReopen = true;
   if (limit) {
-    queue.quotaPaused = limit === "quota" || undefined;
+    queue.quotaPaused = limit === "quota" || limit === "kimi-quota" || undefined;
+    if (limit === "kimi-quota") {
+      queue.kimiRejectedAt = Date.now();
+      queue.restart = restart;
+    }
     if (budgetPaused) queue.budgetPaused = true;
   }
   if (turnSettled) {
@@ -335,6 +341,8 @@ type QueuedTask = Pick<Task, "id" | "revision" | "status" | "codexThreadId" | "r
 export function matchesQueuedExecutor(entry: RuntimeEntry, task: QueuedTask) {
   if (entry.kind !== "queue" || entry.stoppedTurn || entry.task !== task.id || task.status !== "in_progress") return false;
   if (entry.reviewReturn) return task.reviewReturn !== undefined && entry.revision === task.reviewReturn;
+  if (entry.kimiRejectedAt && entry.linkedThread?.revision === task.revision &&
+      entry.linkedThread.codexThreadId === task.codexThreadId) return true;
   if (entry.restart) return entry.restart.threadId === task.codexThreadId && (entry.revision ?? Infinity) <= task.revision;
   if (entry.writeProbeRetry) {
     return entry.revision !== undefined && entry.revision <= task.revision &&

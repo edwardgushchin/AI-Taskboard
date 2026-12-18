@@ -967,7 +967,7 @@ export function boardActions(project: string, attachments: { path: string; name:
           }
           if (error instanceof CodexRoutingRetry) return cliFailure("CODEX_ROUTING_RETRY", error.message);
           const code = (error as { code?: string }).code;
-          if (code === "CODEX_START_UNCONFIRMED" || code === "CODEX_REVIEW_INTERRUPTED" || code === "CODEX_REVIEW_OVERLOAD") {
+          if (code === "KIMI_QUOTA" || code === "CODEX_START_UNCONFIRMED" || code === "CODEX_REVIEW_INTERRUPTED" || code === "CODEX_REVIEW_OVERLOAD") {
             return cliFailure(code, (error as Error).message);
           }
           return cliFailure("REVIEW_FAILED", (error as Error).message);
