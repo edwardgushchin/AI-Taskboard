@@ -69,7 +69,9 @@ function snapshotCard(store: BoardStore, card: Task, archived: boolean, scratch:
     return [attachment.file, checksum];
   }));
   const {
-    workingDirectory, codexThreadId, codexServiceThreads, codexArchivePending, codexArchiveRetry, goalThreadId, managerGoalId,
+    workingDirectory, codexThreadId, discussionThread, codexServiceThreads,
+    codexArchivePending, codexArchiveRetry, codexArchiveReconciled,
+    goalThreadId, managerGoalId,
     limitChatContinuation, toolGrants, artifacts, acceptanceWait, git, ...shared
   } = card;
   return {

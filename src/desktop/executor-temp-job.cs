@@ -1,61 +1,3 @@
-$ErrorActionPreference = 'Stop'
-$ProgressPreference = 'SilentlyContinue'
-
-function Write-StartupFailure($stage, $code, $reason) {
-    $detail = ($reason -replace '[\x00-\x1f\x7f]', ' ').Trim()
-    if ($detail.Length -gt 56) { $detail = $detail.Substring(0, 56) }
-    if (!$detail) { $detail = 'Unknown startup error' }
-    if ($stage -eq 'C') {
-        $volume = [IO.Path]::GetPathRoot($compileTemp)
-        $label = if ($code -in 39, 112) { 'ENOSPC' } else { 'Compilation failed' }
-        $detail = "$label on volume $volume while compiling the Windows executor helper: $detail"
-        [Console]::Error.WriteLine($detail)
-    } else {
-        [Console]::Error.WriteLine("CreateProcess failed (Win32 error ${code}): $detail")
-    }
-    $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($detail))
-    if ($probe) {
-        [Console]::Error.WriteLine("TASKBOARD_EXECUTOR_DIAGNOSTIC $encoded")
-        return
-    }
-    try {
-        $ownerProcess = [Diagnostics.Process]::GetProcessById($owner)
-        $launcher = [Diagnostics.Process]::GetCurrentProcess()
-        try {
-            $ownerBirth = $ownerProcess.StartTime.ToFileTimeUtc()
-            $launcherBirth = $launcher.StartTime.ToFileTimeUtc()
-            if ($ownerBirth -ge $launched -or $launcherBirth -lt $launched) { return }
-            $recorded = [DateTime]::UtcNow.ToFileTimeUtc()
-            $record = "$token $owner $ownerBirth $PID $launcherBirth 0 0 $recorded F $stage $code $encoded`n"
-            $bytes = [Text.Encoding]::UTF8.GetBytes($record)
-            if ($bytes.Length -gt 512) { throw 'Executor startup diagnostic exceeds its reserved record' }
-            $receipt = [IO.File]::Open("$runTemp.owner", 'Open', 'ReadWrite', 'Read')
-            try {
-                $receipt.Position = 512
-                if ($receipt.Length -ne 1024 -or $receipt.ReadByte() -ne 0) { return }
-                $receipt.Position = 512
-                $receipt.Write($bytes, 0, $bytes.Length)
-                $receipt.Flush($true)
-            } finally { $receipt.Dispose() }
-        } finally {
-            $launcher.Dispose()
-            $ownerProcess.Dispose()
-        }
-    } catch {
-        [Console]::Error.WriteLine("Could not record the early executor startup failure: " + $_.Exception.Message)
-    }
-}
-
-try {
-    # Compilation uses the host's temporary folder. Only the provider inherits the run folder.
-    $runTemp = $env:TASKBOARD_RUN_TEMP
-    $compileTemp = [IO.Path]::GetTempPath()
-    $probe = $env:TASKBOARD_EXECUTOR_JOB_PROBE -eq '1'
-    $owner = [int] $env:TASKBOARD_RUN_OWNER
-    $launched = [long] $env:TASKBOARD_RUN_LAUNCHED
-    $token = $env:TASKBOARD_RUN_TOKEN
-    $compiling = $true
-    Add-Type -TypeDefinition @'
 using System;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -63,15 +5,11 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.Text.RegularExpressions;
 using Microsoft.Win32.SafeHandles;
 
 public static class ExecutorTempJob
 {
-    public sealed class ProviderStartException : Win32Exception
-    {
-        public ProviderStartException(int code) : base(code) {}
-    }
-
     [StructLayout(LayoutKind.Sequential)]
     private struct StartupInfo
     {
@@ -137,7 +75,9 @@ public static class ExecutorTempJob
 
     private static void Require(bool success)
     {
-        if (!success) throw new Win32Exception();
+        if (!success) {
+            throw new Win32Exception();
+        }
     }
 
     private static string JobName(string token)
@@ -145,12 +85,15 @@ public static class ExecutorTempJob
         return @"Global\AI-Taskboard-Executor-" + token;
     }
 
-    public static bool JobIsGone(string token)
+    public static string JobState(string token)
     {
         const uint jobObjectQuery = 4;
         const int fileNotFound = 2;
         using (SafeFileHandle job = OpenJobObject(jobObjectQuery, false, JobName(token))) {
-            return job.IsInvalid && Marshal.GetLastWin32Error() == fileNotFound;
+            if (!job.IsInvalid) {
+                return "present";
+            }
+            return Marshal.GetLastWin32Error() == fileNotFound ? "gone" : "unverified";
         }
     }
 
@@ -190,11 +133,15 @@ public static class ExecutorTempJob
 
     private static void Drain(SafeFileHandle job)
     {
-        if (ActiveProcesses(job) == 0) return;
+        if (ActiveProcesses(job) == 0) {
+            return;
+        }
         Require(TerminateJobObject(job, 1));
         Stopwatch timer = Stopwatch.StartNew();
         while (ActiveProcesses(job) != 0) {
-            if (timer.ElapsedMilliseconds >= 30000) throw new TimeoutException("Executor job did not drain.");
+            if (timer.ElapsedMilliseconds >= 30000) {
+                throw new TimeoutException("Executor job did not drain.");
+            }
             Thread.Sleep(25);
         }
     }
@@ -221,12 +168,18 @@ public static class ExecutorTempJob
             using (Process owner = Process.GetProcessById(ownerPid))
             using (Process launcher = Process.GetCurrentProcess())
             using (SafeFileHandle job = CreateJob(token))
-            using (var receipt = new FileStream(proof, FileMode.Open, FileAccess.Write, FileShare.Read)) {
+            using (var receipt = new FileStream(proof, FileMode.Open, FileAccess.ReadWrite, FileShare.Read)) {
                 // Open and hold the specific process object. A reused PID must not become our owner.
                 IntPtr ownerHandle = owner.Handle;
                 long ownerBirth = owner.StartTime.ToFileTimeUtc();
                 long launcherBirth = launcher.StartTime.ToFileTimeUtc();
-                if (ownerBirth >= launched || launcherBirth < launched || owner.HasExited) return 1;
+                if (ownerBirth >= launched || launcherBirth < launched || owner.HasExited) {
+                    return 1;
+                }
+                receipt.Position = 512;
+                if (receipt.Length != 1024 || receipt.ReadByte() != 0) {
+                    return 1;
+                }
                 var startup = new StartupInfo {
                     Size = Marshal.SizeOf(typeof(StartupInfo)), Flags = 0x100,
                     Input = GetStdHandle(-10), Output = GetStdHandle(-11), Error = GetStdHandle(-12)
@@ -236,7 +189,19 @@ public static class ExecutorTempJob
                 ProcessInfo provider;
                 if (!CreateProcess(executable, new StringBuilder(args), IntPtr.Zero, IntPtr.Zero,
                     true, suspended | noWindow, IntPtr.Zero, null, ref startup, out provider)) {
-                    throw new ProviderStartException(Marshal.GetLastWin32Error());
+                    int code = Marshal.GetLastWin32Error();
+                    string message = new Win32Exception(code).Message;
+                    Console.Error.WriteLine("CreateProcess failed (Win32 error {0}): {1}", code, message);
+                    string detail = Convert.ToBase64String(Encoding.UTF8.GetBytes(
+                        message.Substring(0, Math.Min(message.Length, 56))));
+                    string failure = String.Format("{0} {1} {2} {3} {4} 0 0 {5} F P {6} {7}\n",
+                        token, ownerPid, ownerBirth, launcher.Id, launcherBirth,
+                        DateTime.UtcNow.ToFileTimeUtc(), code, detail);
+                    receipt.Position = 512;
+                    byte[] bytes = Encoding.UTF8.GetBytes(failure);
+                    receipt.Write(bytes, 0, bytes.Length);
+                    receipt.Flush(true);
+                    return 1;
                 }
                 using (var process = new SafeFileHandle(provider.Process, true))
                 using (var thread = new SafeFileHandle(provider.Thread, true)) {
@@ -273,62 +238,55 @@ public static class ExecutorTempJob
                     return unchecked((int)exitCode);
                 }
             }
-        } catch (ProviderStartException) {
-            throw;
         } catch (Win32Exception error) {
             Console.Error.WriteLine("Taskboard executor job: Win32 error " + error.NativeErrorCode);
             return 1;
         }
     }
-}
-'@
-    $compiling = $false
-    if ($probe) {
-        while ($null -ne ($line = [Console]::ReadLine())) {
-            if ($line -cmatch '^[0-9a-f-]{36}$' -and [ExecutorTempJob]::JobIsGone($line)) {
-                [Console]::WriteLine($line)
-            }
-        }
-        exit 0
-    }
-    $executable = $env:TASKBOARD_RUN_EXE
-    $commandLine = $env:TASKBOARD_RUN_COMMAND
-    Get-ChildItem Env:TASKBOARD_RUN_* | ForEach-Object { Remove-Item -LiteralPath ('Env:' + $_.Name) }
-    $env:TEMP = $runTemp
-    $env:TMP = $runTemp
-    $env:TMPDIR = $runTemp
-    exit [ExecutorTempJob]::Run($owner, $launched, $executable, $commandLine, "$runTemp.stop", "$runTemp.owner", $token)
-} catch {
-    $fault = $_.Exception
-    $messages = @()
-    $code = 0
-    for ($cause = $fault; $cause; $cause = $cause.InnerException) {
-        if ($cause -is [ComponentModel.Win32Exception]) { $code = $cause.NativeErrorCode }
-        if ($cause.HResult -eq -2147024784) { $code = 112 }
-        if ($cause.HResult -eq -2147024857) { $code = 39 }
-        $messages += $cause.Message
-    }
-    $reason = $messages[-1]
-    if ($compiling) {
-        if ($code -notin 39, 112) {
-            foreach ($diskError in 112, 39) {
-                $diskMessage = [ComponentModel.Win32Exception]::new($diskError).Message
-                foreach ($message in $messages) {
-                    if ($message.IndexOf($diskMessage, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
-                        $message -match '\b(?:ENOSPC|not enough (?:free )?space|disk (?:is )?full)\b') {
-                        $reason = $message
-                        $code = $diskError
-                        break
+
+    public static int Main()
+    {
+        try {
+            if (Environment.GetEnvironmentVariable("TASKBOARD_EXECUTOR_JOB_PROBE") == "1") {
+                string line;
+                while ((line = Console.ReadLine()) != null) {
+                    if (!Regex.IsMatch(line, "^[0-9a-f-]{36}$")) {
+                        continue;
+                    }
+                    string state = JobState(line);
+                    if (state == "gone") {
+                        Console.WriteLine(line);
+                    }
+                    if (state == "present") {
+                        Console.WriteLine("present " + line);
                     }
                 }
-                if ($code -in 39, 112) { break }
+                return 0;
             }
+
+            string temp = Environment.GetEnvironmentVariable("TASKBOARD_RUN_TEMP");
+            string pid = Environment.GetEnvironmentVariable("TASKBOARD_RUN_OWNER");
+            string time = Environment.GetEnvironmentVariable("TASKBOARD_RUN_LAUNCHED");
+            if (!Regex.IsMatch(pid, @"\A[1-9][0-9]{0,9}\z") || !Regex.IsMatch(time, @"\A[0-9]{17,18}\z")) {
+                return 1;
+            }
+            int owner = int.Parse(pid);
+            long launched = long.Parse(time);
+            string token = Environment.GetEnvironmentVariable("TASKBOARD_RUN_TOKEN");
+            string executable = Environment.GetEnvironmentVariable("TASKBOARD_RUN_EXE");
+            string command = Environment.GetEnvironmentVariable("TASKBOARD_RUN_COMMAND");
+            foreach (string key in Environment.GetEnvironmentVariables().Keys) {
+                if (key.StartsWith("TASKBOARD_RUN_", StringComparison.OrdinalIgnoreCase)) {
+                    Environment.SetEnvironmentVariable(key, null);
+                }
+            }
+            Environment.SetEnvironmentVariable("TEMP", temp);
+            Environment.SetEnvironmentVariable("TMP", temp);
+            Environment.SetEnvironmentVariable("TMPDIR", temp);
+            return Run(owner, launched, executable, command, temp + ".stop", temp + ".owner", token);
+        } catch (Exception error) {
+            Console.Error.WriteLine("Taskboard executor job: " + error.GetType().Name);
+            return 1;
         }
-        Write-StartupFailure 'C' $code $reason
-    } elseif ($fault.InnerException -is [ExecutorTempJob+ProviderStartException]) {
-        Write-StartupFailure 'P' $code $reason
-    } else {
-        [Console]::Error.WriteLine('Taskboard executor job: ' + $fault.GetType().Name)
     }
-    exit 1
 }

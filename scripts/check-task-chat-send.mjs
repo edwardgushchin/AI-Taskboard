@@ -96,7 +96,7 @@ export async function checkTaskChatSend({
   await until(() => task(other).history.some(event => event.chat), "other card initial discussion");
   await idle(other);
   window.setContentSize(1280, 800);
-  window.focus();
+  window.webContents.focus();
   await open(id);
   control.write = Promise.withResolvers();
   await send(first, { enter: true, packet: true });
@@ -177,7 +177,7 @@ export async function checkTaskChatSend({
 
   await open(id);
   const previous = getProvider();
-  control.delayShow = { id, gate: Promise.withResolvers() };
+  control.delayShow = { id, background: true, gate: Promise.withResolvers() };
   await send(failed);
   await until(() => getProvider() !== previous, "response starts after write");
   const failing = getProvider();

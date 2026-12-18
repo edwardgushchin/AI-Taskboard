@@ -116,8 +116,7 @@ try {
   window = BrowserWindow.getAllWindows()[0];
   window.setContentSize(1280, 800);
   window.webContents.setBackgroundThrottling(false);
-  window.show();
-  window.focus();
+  window.webContents.focus();
   const evaluate = code => window.webContents.executeJavaScript(code, true).catch(error => {
     throw new Error(code, { cause: error });
   });

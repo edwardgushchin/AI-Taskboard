@@ -36,7 +36,7 @@ test("five generated images stay ordered after reopening and archiving the chat"
     ...(index === 2 ? { savedPath } : { result: (index === 1 ? "data:image/png;base64," : "") + data.toString("base64") }),
   })), scratch, maxAttachmentBytes);
   assert.deepEqual(sources.map(source => source.name), [1, 2, 3, 4, 5].map(index => "generated-" + index + ".png"));
-  const task = store.create(createTask("T-0001", { title: "Images" }));
+  const task = store.create(createTask("T-0001", { actor: "user", title: "Images" }));
   const sent = addChatMessage(store, task, { ...settings, text: "Show five variants." });
   const reply = { ...settings, actor: "agent", text: "", replyTo: sent.history.length - 1,
     attachmentSources: sources, commentary: ["Prepared the variants."], usage: { used: 10, limit: 100 } };
@@ -70,7 +70,7 @@ test("five generated images stay ordered after reopening and archiving the chat"
 
 test("image failures and stale replies do not save part of an agent reply", async t => {
   const { root, store } = fixture(t);
-  const task = store.create(createTask("T-0001", { title: "Images" }));
+  const task = store.create(createTask("T-0001", { actor: "user", title: "Images" }));
   const sent = addChatMessage(store, task, { ...settings, text: "Show images." });
   const source = join(root, "source.png");
   writeFileSync(source, png);
@@ -115,7 +115,7 @@ test("image failures and stale replies do not save part of an agent reply", asyn
 
 test("known image files restore an existing reply without changing the conversation", t => {
   const { root, store } = fixture(t);
-  const task = store.create(createTask("T-0001", { title: "Images" }));
+  const task = store.create(createTask("T-0001", { actor: "user", title: "Images" }));
   const sent = addChatMessage(store, task, { ...settings, text: "Show images." });
   const answered = addChatMessage(store, sent, { ...settings, actor: "agent", text: "Here they are.", replyTo: sent.history.length - 1 });
   const source = join(root, "source.png");
@@ -138,7 +138,7 @@ test("standalone attachments keep exact event references after reopening and arc
   const { root, store } = fixture(t);
   const source = join(root, "source.png");
   writeFileSync(source, png);
-  let task = store.create(createTask("T-0001", { title: "Standalone images" }));
+  let task = store.create(createTask("T-0001", { actor: "user", title: "Standalone images" }));
   task = addAttachment(store, task, { path: source, name: "same.png", actor: "agent" });
   task = addAttachment(store, task, { path: source, name: "same.png", actor: "user" });
   const expected = task.attachments.map(file => file.file);

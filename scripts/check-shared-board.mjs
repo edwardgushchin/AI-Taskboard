@@ -201,7 +201,7 @@ async function launch(electron, label, endpoint, key, manager) {
     executablePath: require("electron"),
     cwd: appRoot,
     args: [appRoot, "--user-data-dir=" + profile, "--force-device-scale-factor=1"],
-    env: { ...process.env, APPDATA: appData, CODEX_HOME: codex },
+    env: { ...process.env, APPDATA: appData, CODEX_HOME: codex, TASKBOARD_CHECK_WINDOW_MODE: "hidden" },
     chromiumSandbox: true,
   });
   const client = { app, profile, label, key };
@@ -263,7 +263,7 @@ async function openLocalBoard(client) {
   ], { input: JSON.stringify(input) });
   localCli("init", { boardType: "manual" });
   const title = "Local card from disk after server login";
-  localCli("create", { title });
+  localCli("create", { actor: "user", title });
 
   // Only supply the folder selected by the OS dialog. The button, IPC and local CLI remain unchanged.
   await client.app.evaluate(({ dialog }, folder) => {

@@ -15,6 +15,7 @@ import { electronCheck } from "./electron-check.mjs";
 const usageAttributionOnly = process.argv.includes("--usage-attribution-only");
 const usageRefreshOnly = process.argv.includes("--usage-refresh-only");
 const legacyProfileOnly = process.argv.includes("--legacy-profile-only");
+const restartLegacy = process.argv.includes("--legacy-profile-restart");
 const phases = usageAttributionOnly || usageRefreshOnly
   ? [[]]
   : legacyProfileOnly
@@ -28,8 +29,9 @@ process.env.GIT_CEILING_DIRECTORIES = scratch;
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, dialog, ipcMain } = require("electron");
 const { transformSync } = require("esbuild");
+const profile = legacyProfileOnly || restartLegacy ? join(scratch, "legacy-profile") : scratch;
 for (const path of ["userData", "appData"]) {
-  const directory = join(scratch, path);
+  const directory = join(profile, path);
   mkdirSync(directory, { recursive: true });
   app.setPath(path, directory);
 }
@@ -45,7 +47,6 @@ if (!existsSync(modules)) {
 
 const restartRecent = process.argv.includes("--restart-recent");
 const restartEvicted = process.argv.includes("--restart-evicted");
-const restartLegacy = process.argv.includes("--legacy-profile-restart");
 const legacyNames = ["legacy-recent", "legacy-evicted", "legacy-missing"];
 const verifySource = process.argv.includes("--verify-source");
 const projectPath = join(scratch, "statistics");
@@ -246,7 +247,9 @@ async function check() {
       assert.equal(savedProjectUsage(project.path)?.total, total, project.name);
     }
     await openStatistics();
-    await waitFor(`${title} === ${JSON.stringify(applicationTitle)} && ${knownTotal}?.textContent === "375"`);
+    assert.equal(await evaluate("document.getElementById('statistics-project').disabled"), true);
+    await waitFor(`${title} === ${JSON.stringify(applicationTitle)} && ${knownTotal}?.textContent === "375"
+      && ${status}?.textContent === "Неполный учёт"`);
     cli(legacy.recent.path, ["manager-usage"], {
       id: managerId, sequence: 1, records: [tokens("legacy-model", 50, 30)],
     });

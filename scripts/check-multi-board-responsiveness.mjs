@@ -99,20 +99,19 @@ function installMain(scratch, boards, snapshots, ipc, frames) {
     .replaceAll("import.meta.url", JSON.stringify(mainUrl.href))
     .replace(/from "(\.\.?\/[^"\n]+)"/g, (_, path) => "from " + JSON.stringify(new URL(path, mainUrl).href))
     .replace("const window = new BrowserWindow({", "const window = new BrowserWindow({ show: false, focusable: false,")
-    .replace('await callCli<Board>(project, [create ? "init" : "list", "--compact"], create ? { git: create !== "manual", boardType: create } : undefined)',
+    .replace(/await callCli<Board>\(project, \[create \? "init" : "list", "--compact"\],\s*create \? \{ git: create !== "manual", boardType: create, provider \} : undefined\)/,
       "await globalThis.initialBoardSnapshot(project)")
-    .replace("release.run(() => replyToBoard(", "release.run(() => globalThis.fixtureManagerReply(")
-    .replace('providerLimitSource(() => readCodexLimits(app.getPath("userData")))', "providerLimitSource(async () => [])")
+    .replace("release.run(async () => dispatch(", "release.run(async () => globalThis.fixtureManagerReply(")
+    .replace('return await read(app.getPath("userData"));', "return undefined;")
     .replace('await chatModels(app.getPath("userData"), project)', "[]")
-    .replace("void applicationUpdates.check(true);", "")
+    .replace("const pollUpdates = () => { void applicationUpdates.check(true); };", "const pollUpdates = () => {};")
     .replace("const next = frame(state);", "const started = performance.now(); const next = frame(state);")
-    .replace("if (!owner.lastFrame?.equals(serialized)) {",
-      "globalThis.measureBoardFrame(performance.now() - started, !owner.lastFrame?.equals(serialized));" +
-      "if (!owner.lastFrame?.equals(serialized)) {");
+    .replace("const changed = boardChanged || !owner.lastFrame?.equals(serialized);",
+      "$& globalThis.measureBoardFrame(performance.now() - started, changed);");
   assert.ok(source.includes("show: false, focusable: false,"));
   assert.ok(source.includes("await globalThis.initialBoardSnapshot(project)"));
-  assert.ok(source.includes("release.run(() => globalThis.fixtureManagerReply("));
-  assert.ok(source.includes("providerLimitSource(async () => [])"));
+  assert.ok(source.includes("release.run(async () => globalThis.fixtureManagerReply("));
+  assert.ok(!source.includes('return await read(app.getPath("userData"));'));
   assert.ok(source.includes("globalThis.measureBoardFrame(performance.now() - started"));
   mkdirSync(app.getPath("userData"), { recursive: true });
   writeFileSync(join(app.getPath("userData"), "project-tabs.json"), JSON.stringify([{ projects: boards, active: boards[0] }]));
@@ -339,7 +338,7 @@ export async function checkMultiBoardResponsiveness({ scratch, artifacts }) {
         "input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));",
         "document.querySelector('.draft-input textarea').value === '' && " +
         "document.querySelector('.board-chat-log').textContent.includes(" + JSON.stringify("Fixture reply for " + message) + ")",
-      "board:queue:add", "board:request");
+      "board:queue:add-direct", "board:request");
       const history = await evaluate("window.taskboard.boardHistory(" + JSON.stringify(north) + ", null, 'chat')");
       assert.equal(history.data.turns.flatMap(turn => turn.messages).filter(saved => saved.text === message).length, 1);
       await evaluate("document.querySelector('.lane-title').click()");

@@ -171,7 +171,7 @@ function prepare() {
     cli(["settings"], { autoMode: false, reviewMode: "reviewer" });
     const lead = { lead: "qa-engineer", reason: "Изолированная проверка", stages: [] };
     effectTask = cli(["create"], {
-      title: "Счётчик эффектов",
+      actor: "user", title: "Счётчик эффектов",
       description: "Изолированная проверка",
       criteria: ["Два разных указания дают два комментария"],
       expertTeam: { work: lead, review: lead },

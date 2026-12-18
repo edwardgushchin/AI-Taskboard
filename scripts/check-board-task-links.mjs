@@ -110,7 +110,7 @@ async function openChat(window) {
 }
 
 async function activate(window, selector, keyboard = false) {
-  window.focus();
+  window.webContents.focus();
   if (keyboard) {
     const focused = await evaluateWith(window, value => {
       document.querySelector(value).focus();

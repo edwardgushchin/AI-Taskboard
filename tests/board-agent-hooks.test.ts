@@ -101,6 +101,28 @@ test("Worklog writes only complete authored blocks and recovers a staged turn af
 });
 
 
+test("only a successful submission without an authored report produces a missing-report diagnostic", async t => {
+  const project = mkdtempSync(join(tmpdir(), "ai-taskboard-worklog-"));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  const events: string[] = [];
+  const log = boardWorklog(project, "executor", "T-0042", false, item => {
+    assert.equal(item.type, "mcpToolCall");
+    assert.equal(item.phase, undefined);
+    events.push(item.text);
+  });
+  log.start("session", "rejected");
+  log.remind({ ok: false, error: { code: "STALE_SNAPSHOT", message: "Retry" } }, "submit");
+  log.finish();
+  assert.deepEqual(events, []);
+  log.start("session", "accepted");
+  assert.ok((await log.submit({ skip: "no_material_work" })).ok);
+  const reminder = log.remind({ ok: true, data: { status: "review" } }, "submit");
+  assert.match(reminder.worklog ?? "", /Keep missing Worklog tools and write failures out of the final reply unless asked/);
+  log.finish();
+  log.finish();
+  assert.deepEqual(events, ["T-0042 session accepted WORKLOG_NO_SUBMISSION"]);
+});
+
 test("all board roles receive the same action boundaries on every instruction build", () => {
   for (const role of ["manager", "executor", "reviewer"] as const) {
     for (let turn = 0; turn < 2; turn++) {
@@ -142,7 +164,8 @@ test("board roles may mention skills while preserving supplied text and keeping 
       const instructions = boardAgentInstructions(role, supplied, { dialogue });
       assert.ok(instructions.startsWith(supplied));
       const rules = instructions.slice(supplied.length);
-      assert.doesNotMatch(rules, /Ponytail|humanizer-ru|Codex Worklog|THIRD_PARTY_NOTICES/);
+      assert.equal(rules.includes("Apply Ponytail before"), role === "manager");
+      assert.doesNotMatch(rules, /Ponytail SKILL\.md|humanizer-ru|Codex Worklog|THIRD_PARTY_NOTICES/);
       assert.match(rules, /You may mention skills and methods used when relevant to the work/);
       assert.doesNotMatch(rules, /Apply built-in rules silently|Do not announce skill/i);
       assert.match(rules, /Answer direct questions about a specific skill or journal substantively/);

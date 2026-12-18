@@ -1,5 +1,6 @@
 import { beginBoardOperation } from "../desktop/board-worklog.ts";
 import { confirmedWorklogDeletions, removeMigratedWorklog } from "./worklog-migration.ts";
+import { cleanBuildOutputs } from "./build-output.ts";
 import { maintenanceFailure, maintenanceSuccess } from "./maintenance-state.ts";
 import { inspectLocalChanges, isRestoreAttemptId, restoredForStart, restoreChangesOnStart, saveLocalChanges } from "./saved-changes.ts";
 import { randomUUID } from "node:crypto";
@@ -148,7 +149,7 @@ export function checkProtectedPaths(path: string, changed: string[]): void {
   }
 }
 
-export function requireNoGitOperation(path: string): void {
+export function requireNoGitOperation(path: string): string {
   const gitDir = git(path, ["rev-parse", "--absolute-git-dir"]).trimEnd();
   const operation = [
     "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge",
@@ -157,6 +158,7 @@ export function requireNoGitOperation(path: string): void {
   if (operation) {
     throw new TaskboardError("GIT_OPERATION_IN_PROGRESS", "Finish the current Git operation first.", { path, operation });
   }
+  return gitDir;
 }
 
 function worktreeBranch(task: Task): string {
@@ -166,6 +168,19 @@ function worktreeBranch(task: Task): string {
 function insideDirectory(parent: string, path: string): boolean {
   const inside = relative(parent, path);
   return Boolean(inside && inside !== ".." && !inside.startsWith(".." + sep) && !isAbsolute(inside));
+}
+
+export function buildWorktree(store: BoardStore, task: Task) {
+  requireState(task, ["in_progress", "review"]);
+  const repo = requireRepository(store.location.repository);
+  const item = task.git?.branch === worktreeBranch(task) ? findWorktree(repo, task.git.branch) : undefined;
+  const path = usableWorktree(item);
+  const root = isolatedRoot(repo);
+  directory(root);
+  if (relative(join(realpathSync(root), task.id), path)) {
+    throw new TaskboardError("UNMANAGED_WORKTREE", "Run builds in the assigned task worktree.");
+  }
+  return { path, gitDir: requireNoGitOperation(path) };
 }
 
 function isolatedRoot(repo: Repository, create = false): string {
@@ -281,7 +296,7 @@ export function prepareTaskStart(store: BoardStore, task: Task, input: Record<st
     requireExpertPlan(planned, "work");
     if (!task.schedule && taskReviewMode(task, store.index.settings) !== "human") requireExpertPlan(task, "review");
   }
-  if (ready || input.actor === "user") {
+  if (ready || input.actor === "user" || input.actor === "manager") {
     const dependencies = unfinishedDependencies(task, id => dependencyStatus(store, id));
     if (dependencies.length) {
       throw new TaskboardError("DEPENDENCIES_INCOMPLETE", "Complete the task dependencies before starting.", { dependencies });
@@ -720,7 +735,15 @@ function removeTaskWorktree(store: BoardStore, task: Task, repo: Repository, ite
     throw new TaskboardError("UNMANAGED_WORKTREE", "Only worktrees in the managed directory can be removed.");
   }
   directory(managedRoot);
-  requireNoGitOperation(path);
+  const gitDir = requireNoGitOperation(path);
+  try {
+    cleanBuildOutputs(path, gitDir, accepted);
+  } catch (error) {
+    if (["EACCES", "EPERM", "EBUSY"].includes((error as NodeJS.ErrnoException).code ?? "")) {
+      throw worktreeAccessDenied(path, String(error));
+    }
+    throw error;
+  }
   if (task.status === "cancelled" && process.platform === "win32") {
     // Git for Windows can drop the registration even when an open handle blocks
     // removal. A same-path rename checks for existing locks without moving files.

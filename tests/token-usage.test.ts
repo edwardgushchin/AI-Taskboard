@@ -1,7 +1,7 @@
 import { plannedDraft } from "./fixtures/planned-draft.ts";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -10,7 +10,7 @@ import { CodexTokenUsage } from "../src/desktop/codex-token-usage.ts";
 import { recordTokenUsage, taskMetrics, totalTokenUsage } from "../src/cli/token-usage.ts";
 import type { TokenUsageRecord, TokenUsageReport } from "../src/cli/token-usage.ts";
 import { createTask } from "../src/cli/tasks.ts";
-import { initializeBoard, validateCard } from "../src/cli/storage.ts";
+import { initializeBoard, onBoard, sha256, validateCard } from "../src/cli/storage.ts";
 import { projectUsage } from "../src/cli/project-usage.ts";
 import { managerUsage } from "../src/cli/manager-usage.ts";
 
@@ -23,7 +23,7 @@ const usage = (collector: CodexTokenUsage, threadId: string, turnId: string, tot
 
 test("task metrics sum time spent in each status across returns and through the current observation", () => {
   const createdAt = "2026-01-01T12:00:00.000Z";
-  const task = { ...createTask("T-0001", { title: "Cycle phases" }), createdAt, status: "done" as const };
+  const task = { ...createTask("T-0001", { actor: "user", title: "Cycle phases" }), createdAt, status: "done" as const };
   task.history = [
     { at: createdAt, action: "create", actor: "manager" },
     { at: "2026-01-01T12:00:01.000Z", action: "approve", actor: "manager", from: "draft", to: "ready" },
@@ -65,7 +65,7 @@ test("task metrics sum time spent in each status across returns and through the 
 });
 
 test("review timings follow the submission across revisions and resubmissions", () => {
-  const task = createTask("T-0001", { title: "Review history" });
+  const task = createTask("T-0001", { actor: "user", title: "Review history" });
   const submitted = "2026-01-01T12:00:00.000Z";
   task.history.push(
     { at: submitted, action: "submit", actor: "agent", from: "in_progress", to: "review" },
@@ -107,7 +107,7 @@ test("review timings follow the submission across revisions and resubmissions", 
 });
 
 test("review metrics track approval and acceptance even after an earlier review note", () => {
-  const task = createTask("T-0001", { title: "Integration delay" });
+  const task = createTask("T-0001", { actor: "user", title: "Integration delay" });
   task.history.push(
     { at: "2026-01-01T12:00:00.000Z", action: "submit", actor: "agent", from: "in_progress", to: "review" },
     { at: "2026-01-01T12:00:02.000Z", action: "review-note", actor: "reviewer" },
@@ -137,7 +137,7 @@ test("task usage keeps one measurement per role, model and provider turn", () =>
   };
   const first = { ...record, outputTokens: null, reasoningOutputTokens: null, incomplete: true };
   const second = { ...record, inputTokens: 90, cachedInputTokens: null, incomplete: true };
-  let task = createTask("T-0001", { title: "Repeated turn" });
+  let task = createTask("T-0001", { actor: "user", title: "Repeated turn" });
   const save = (id: string, measurement: TokenUsageRecord = record, role: TokenUsageReport["role"] = "executor") => {
     task = recordTokenUsage(task, { id, sequence: 1, role, records: [measurement] });
   };
@@ -169,7 +169,7 @@ test("task usage keeps one measurement per role, model and provider turn", () =>
 });
 
 test("compatible partial reports prefer the most complete snapshot and retain unknown counters", () => {
-  const task = createTask("T-0001", { title: "Supplemented partial" });
+  const task = createTask("T-0001", { actor: "user", title: "Supplemented partial" });
   const first = {
     ...counts(100, 10),
     model: "model-a",
@@ -206,7 +206,7 @@ test("first saved measurement follows the turn in a growing report, across stora
     reasoningOutputTokens: null,
     incomplete: true,
   };
-  let task = createTask("T-0001", { title: "Growing report" });
+  let task = createTask("T-0001", { actor: "user", title: "Growing report" });
   const save = (id: string, sequence: number, records: TokenUsageRecord[]) => {
     task = recordTokenUsage(task, { id, sequence, role: "executor", records });
     task = validateCard(JSON.parse(JSON.stringify(task)), task.id);
@@ -248,7 +248,7 @@ test("a higher sequence replay preserves the first conflicting measurement at th
       incomplete: variant === "partial",
       ...(variant === "confirmed" ? { dailyTerminal: true } : {}),
     };
-    let task = createTask("T-0001", { title: "Replay into the first report" });
+    let task = createTask("T-0001", { actor: "user", title: "Replay into the first report" });
     const save = (id: string, sequence: number, measurement: TokenUsageRecord) => {
       task = recordTokenUsage(task, { id, sequence, role: "executor", records: [measurement] });
       task = validateCard(JSON.parse(JSON.stringify(task)), task.id);
@@ -275,7 +275,7 @@ test("a replay keeps conflict with a measurement first supplied by enrichment", 
   };
   const other = { ...first, ...counts(90, 20) };
   const pending = { ...other, totalTokens: null, inputTokens: null };
-  let task = createTask("T-0001", { title: "Enriched conflicting report" });
+  let task = createTask("T-0001", { actor: "user", title: "Enriched conflicting report" });
   const save = (id: string, sequence: number, record: TokenUsageRecord) => {
     task = recordTokenUsage(task, { id, sequence, role: "executor", records: [record] });
     task = validateCard(JSON.parse(JSON.stringify(task)), task.id);
@@ -305,7 +305,7 @@ test("replaying either enriched report preserves the first partial counts and co
     const enriched = { ...first, totalTokens: 120 };
     const other = { ...first, inputTokens: null };
     const conflicting = { ...other, inputTokens: 90, totalTokens: 110 };
-    let task = createTask("T-0001", { title: "Enriched reports replay in both directions" });
+    let task = createTask("T-0001", { actor: "user", title: "Enriched reports replay in both directions" });
     const save = (id: string, sequence: number, record: TokenUsageRecord) => {
       task = recordTokenUsage(task, { id, sequence, role: "executor", records: [record] });
       task = validateCard(JSON.parse(JSON.stringify(task)), task.id);
@@ -347,7 +347,7 @@ test("a checkpoint takes its place when it first records a token count", () => {
     reasoningOutputTokens: null,
   };
   for (const firstInput of [100, 0]) {
-    let task = createTask("T-0001", { title: "Checkpoint before first known count" });
+    let task = createTask("T-0001", { actor: "user", title: "Checkpoint before first known count" });
     const save = (id: string, sequence: number, inputTokens: number | null) => {
       task = recordTokenUsage(task, {
         id, sequence, role: "executor", records: [{ ...checkpoint, inputTokens }],
@@ -384,7 +384,7 @@ test("partial replays preserve a previously saved full measurement and its prior
       ...(terminal ? { dailyTerminal: true as const, completedAt: 1000 } : {}),
     };
     const pending = { ...complete, totalTokens: 110, inputTokens: 90, outputTokens: null, incomplete: true };
-    let task = createTask("T-0001", { title: "Full measurement followed by partial snapshots" });
+    let task = createTask("T-0001", { actor: "user", title: "Full measurement followed by partial snapshots" });
     const save = (id: string, sequence: number, record: TokenUsageRecord) => {
       task = recordTokenUsage(task, { id, sequence, role: "executor", records: [record] });
       task = validateCard(JSON.parse(JSON.stringify(task)), task.id);
@@ -404,7 +404,7 @@ test("partial replays preserve a previously saved full measurement and its prior
 });
 
 test("another report's terminal time attributes the selected counters without replacing them", () => {
-  let task = createTask("T-0001", { title: "Cross-report time" });
+  let task = createTask("T-0001", { actor: "user", title: "Cross-report time" });
   const startedAtMs = Date.parse("2026-01-01T12:00:00.000Z");
   task.history.push({ at: new Date(startedAtMs).toISOString(), action: "submit", actor: "agent", from: "in_progress", to: "review" });
   const record = {
@@ -514,7 +514,7 @@ test("thread deltas exclude resumed history and duplicates, sum models, children
   resumed.track("root", "model-a", true);
   resumed.begin("root", "turn-2");
   usage(resumed, "root", "turn-2", counts(1250, 170, 155, 35), counts(30, 10));
-  let task = recordTokenUsage(createTask("T-0001", { title: "Usage" }), report);
+  let task = recordTokenUsage(createTask("T-0001", { actor: "user", title: "Usage" }), report);
   task = recordTokenUsage(task, resumed.finish()!);
   assert.equal(task.tokenUsage!.byModel[0].totalTokens, 415);
 });
@@ -677,27 +677,86 @@ test("project totals distinguish zero from missing and partial records on closed
   const root = mkdtempSync(join(realpathSync(tmpdir()), "ai-taskboard-project-usage-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const location = { root, directory: join(root, ".tasks"), repository: null };
-  initializeBoard(location, store => {
-    assert.equal(projectUsage(store).total, null);
-    const zero = { ...counts(0, 0), threadId: "zero", turnId: "zero", model: null, incomplete: false };
-    store.create(recordTokenUsage({ ...createTask("T-0001", { title: "Completed zero" }), status: "done" },
-      { id: "zero", sequence: 1, role: "executor", records: [zero] }));
-    managerUsage(location.directory, { id: "00000000-0000-0000-0000-000000000001", sequence: 1, records: [zero] });
-    const complete = projectUsage(store);
-    assert.equal(complete.total, 0);
-    assert.equal(complete.incomplete, false);
-    assert.equal(complete.byRole.executor[0].model, null);
-    store.create(recordTokenUsage({ ...createTask("T-0002", { title: "Cancelled partial" }), status: "cancelled" },
-      { id: "partial", sequence: 1, records: [{ ...zero, model: "future-model", totalTokens: null, inputTokens: 5,
-        outputTokens: null, reasoningOutputTokens: null, incomplete: true }] }));
-    store.create(createTask("T-0003", { title: "Legacy without reports" }));
-    const partial = projectUsage(store);
-    assert.equal(partial.total, 0);
-    assert.equal(partial.incomplete, true);
-    assert.equal(partial.missingTasks, 1);
-    assert.equal(partial.tasks, 3);
-    assert.equal(partial.byRole.unattributed[0].totalTokens, null);
-    assert.equal(partial.byRole.unattributed[0].inputTokens, 5);
-    assert.equal(partial.byModel.find(model => model.model === "future-model")?.totalTokens, null);
+  const store = initializeBoard(location, store => store);
+  assert.equal(projectUsage(location).total, null);
+  const zero = { ...counts(0, 0), threadId: "zero", turnId: "zero", model: null, incomplete: false };
+  store.create(recordTokenUsage({ ...createTask("T-0001", { actor: "user", title: "Completed zero" }), status: "done" },
+    { id: "zero", sequence: 1, role: "executor", records: [zero] }));
+  managerUsage(location.directory, { id: "00000000-0000-0000-0000-000000000001", sequence: 1, records: [zero] });
+  const complete = projectUsage(location);
+  assert.equal(complete.total, 0);
+  assert.equal(complete.incomplete, false);
+  assert.equal(complete.byRole.executor[0].model, null);
+  store.create(recordTokenUsage({ ...createTask("T-0002", { actor: "user", title: "Cancelled partial" }), status: "cancelled" },
+    { id: "partial", sequence: 1, records: [{ ...zero, model: "future-model", totalTokens: null, inputTokens: 5,
+      outputTokens: null, reasoningOutputTokens: null, incomplete: true }] }));
+  store.create(createTask("T-0003", { actor: "user", title: "Legacy without reports" }));
+  const partial = projectUsage(location);
+  assert.equal(partial.total, 0);
+  assert.equal(partial.incomplete, true);
+  assert.equal(partial.missingTasks, 1);
+  assert.equal(partial.tasks, 3);
+  assert.equal(partial.byRole.unattributed[0].totalTokens, null);
+  assert.equal(partial.byRole.unattributed[0].inputTokens, 5);
+  assert.equal(partial.byModel.find(model => model.model === "future-model")?.totalTokens, null);
+});
+
+test("waiting for manager usage leaves the card writer lock free", t => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "ai-taskboard-usage-lock-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const location = { root, directory: join(root, ".tasks"), repository: null };
+  initializeBoard(location, () => {});
+  managerUsage(location.directory, { id: "00000000-0000-0000-0000-000000000001", sequence: 1,
+    records: [{ ...counts(2, 3), threadId: "manager", turnId: "turn", model: null, incomplete: false }] });
+  const managerLockPath = join(location.directory, "manager-usage", ".lock.sqlite");
+  const exec = DatabaseSync.prototype.exec;
+  let writesWhileReadingUsage = 0;
+  t.mock.method(DatabaseSync.prototype, "exec", function (this: DatabaseSync, sql: string) {
+    if (sql === "BEGIN IMMEDIATE" && this.location() === managerLockPath) {
+      onBoard(location, store => { store.create(createTask("T-0001", { actor: "user", title: "Concurrent writer" })); }, 0);
+      writesWhileReadingUsage++;
+    }
+    return exec.call(this, sql);
   });
+  const usage = projectUsage(location);
+  assert.equal(writesWhileReadingUsage, 1);
+  assert.equal(usage.tasks, 0, "the card group uses the earlier consistent snapshot");
+  assert.equal(usage.total, 5);
+});
+
+test("project usage finishes board recovery and persists the legacy workflow migration", t => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "ai-taskboard-usage-recovery-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const location = { root, directory: join(root, ".tasks"), repository: null };
+  const card = createTask("T-0001", { actor: "user", title: "Legacy workflow" });
+  const store = initializeBoard(location, store => {
+    store.create(card);
+    return store;
+  });
+  const cardPath = store.cardPath(card.id);
+  const plan = { lead: "performance-engineer", skills: ["workflow"], stages: [] };
+  writeFileSync(cardPath, JSON.stringify({ ...card, expertTeam: { work: plan } }));
+  const indexPath = join(location.directory, "board.json");
+  const journalPath = join(location.directory, "test-recovery.json");
+  const orphan = join(location.directory, "tasks", "T-0002.json");
+  const orphanBytes = Buffer.from(JSON.stringify(createTask("T-0002", { actor: "user", title: "Already removed from index" })));
+  writeFileSync(orphan, orphanBytes);
+  const recovery = {
+    root,
+    before: "0".repeat(64),
+    after: sha256(readFileSync(indexPath)),
+    files: [{ path: "tasks/T-0002.json", sha256: sha256(orphanBytes) }],
+  };
+  writeFileSync(journalPath, JSON.stringify({ ...recovery, after: "1".repeat(64) }));
+  assert.throws(() => projectUsage(location), { code: "RECOVERY_CONFLICT" });
+  assert.equal(existsSync(orphan), true);
+  assert.deepEqual(JSON.parse(readFileSync(cardPath, "utf8")).expertTeam.work.skills, ["workflow"]);
+
+  writeFileSync(journalPath, JSON.stringify(recovery));
+  assert.equal(projectUsage(location).tasks, 1);
+  assert.equal(existsSync(orphan), false);
+  assert.equal(existsSync(journalPath), false);
+  const migrated = JSON.parse(readFileSync(cardPath, "utf8"));
+  assert.deepEqual(migrated.expertTeam.work.skills, []);
+  assert.equal(migrated.revision, card.revision);
 });

@@ -7,15 +7,18 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { stripTypeScriptTypes } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CodexQuotaExceeded, CodexRpcRejection, codexRpc, isCodexQuotaError, stopCodexProcess, turnControl } from "../src/desktop/codex-rpc.ts";
+import { CodexQuotaExceeded, CodexRpcRejection, codexOverload, codexRpc, dailyBudgetInterruption, DesktopRestartInterruption, isCodexQuotaError,
+  stopCodexProcess, turnControl } from "../src/desktop/codex-rpc.ts";
 import { isRoutingDiscoveryFailure } from "../src/desktop/codex-routing-retry.ts";
 import { findQueuedTurn } from "../src/desktop/codex-queued-turn.ts";
+import { saveChatImages } from "../src/desktop/chat-images.ts";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import { boardProjectRulesPrompt, readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-agents.ts";
 import { readProjectWorklog } from "../src/cli/worklog-migration.ts";
 import { reviewModeInstruction } from "../src/desktop/chat-actions.ts";
-import { codexThreadPattern } from "../src/cli/model.ts";
+import { codexThreadPattern, threadAgentProvider } from "../src/cli/model.ts";
+import { universalSessionHistory, withUniversalHistory } from "../src/desktop/universal-session.ts";
 import { CodexTokenUsage } from "../src/desktop/codex-token-usage.ts";
 import { responseLanguageInstructions, boardAgentInstructions, boardCodexArgs, managerCodexArgs, boardWorklog, worklogReminder, worklogTool } from "../src/desktop/board-agent-hooks.ts";
 import { withBoardMcp } from "../src/desktop/board-mcp.ts";
@@ -113,7 +116,8 @@ test("task discussion streams task usage before success, provider failure, or a 
     const send = value => console.log(JSON.stringify(value));
     const outcome = process.argv[2];
     const quota = outcome.startsWith("quota");
-    const thread = outcome.startsWith("review") || quota ? "01234567-1234-5678-1234-123456789012" : "root";
+    const discussion = outcome.startsWith("rules-");
+    const thread = outcome.startsWith("review") || quota || discussion ? "01234567-1234-5678-1234-123456789012" : "root";
     require("node:readline").createInterface({ input: process.stdin }).on("line", async line => {
       const { id, method, params } = JSON.parse(line);
       if (id === undefined) return;
@@ -156,7 +160,7 @@ test("task discussion streams task usage before success, provider failure, or a 
       }
       if (method === "thread/resume") {
         const assert = require("node:assert/strict");
-        assert.ok(["quota-resume", "review-resume", "review-recovered"].includes(outcome));
+        assert.ok(["quota-resume", "rules-resume", "review-resume", "review-recovered"].includes(outcome));
         assert.equal(params.threadId, thread);
         assert.match(params.developerInstructions, /You may mention skills and methods used when relevant to the work/);
         assert.doesNotMatch(params.developerInstructions, /Do not announce skill/i);
@@ -171,6 +175,9 @@ test("task discussion streams task usage before success, provider failure, or a 
         }] };
       }
       if (method === "turn/start") {
+        if (discussion) {
+          require("node:fs").writeFileSync(outcome + ".json", JSON.stringify(params));
+        }
         require("node:assert/strict").notEqual(outcome, "review-recovered");
         require("node:assert/strict").deepEqual(params.sandboxPolicy, { type: "readOnly", networkAccess: false });
         if (outcome.startsWith("review")) {
@@ -224,6 +231,18 @@ test("task discussion streams task usage before success, provider failure, or a 
         if (outcome !== "unknown") send({ method: "thread/tokenUsage/updated", params: { threadId: "child", turnId: "child-turn", tokenUsage: { total: counts, last: counts } } });
         send({ method: "turn/completed", params: { threadId: "child", turn: { id: "child-turn", status: "completed" } } });
         let text = JSON.stringify({ text: "Reply", awaitingAnswer: false });
+        if (outcome === "rules-initial") {
+          text = JSON.stringify({ questions: "", awaitingOwnerAnswer: false, dialogueAudience: "owner", awaitingExpertPlan: false });
+        } else if (discussion) {
+          text = JSON.stringify({
+            text: "Reply", awaitingAnswer: false, awaitingOwnerAnswer: false,
+            dialogueAudience: "owner", awaitingExpertPlan: false, confirmsDraft: false,
+          });
+        }
+        if (outcome === "ok") {
+          send({ method: "item/completed", params: { threadId: thread, item: { id: "image-1", type: "imageGeneration",
+            status: "completed", result: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jM14AAAAASUVORK5CYII=" } } });
+        }
         if (outcome === "review-malformed") {
           text = '{"evidence": [';
         } else if (outcome.startsWith("review")) {
@@ -259,22 +278,23 @@ test("task discussion streams task usage before success, provider failure, or a 
   for (const outcome of [
     "ok", "unknown", "failed", "closed", "storage-failed", "review", "review-resume", "review-storage-failed", "review-malformed",
     "review-recovered", "quota-failed", "quota-interrupted", "quota-resume",
-    "stop-active", "stop-finished", "stop-race", "stop-no-ack",
+    "stop-active", "stop-finished", "stop-race", "stop-no-ack", "draft-checkpoint",
+    "rules-initial", "rules-handoff", "rules-dialogue", "rules-resume",
   ]) {
     const reports: TokenUsageReport[] = [];
     const runtime = runInNewContext(stripTypeScriptTypes(source) + "\n({ replyToTask, reviewWithCodex })", {
       boardProjectRulesPrompt, reviewModeInstruction,
-      randomUUID, stopCodexProcess, isRoutingDiscoveryFailure, findQueuedTurn, codexThreadPattern,
-      CodexQuotaExceeded, CodexRpcRejection, isCodexQuotaError, turnControl,
+      randomUUID, stopCodexProcess, isRoutingDiscoveryFailure, findQueuedTurn, codexThreadPattern, threadAgentProvider, universalSessionHistory, withUniversalHistory,
+      CodexQuotaExceeded, CodexRpcRejection, codexOverload, dailyBudgetInterruption, DesktopRestartInterruption, isCodexQuotaError, turnControl,
       executorExpertTools, expertCommands, trackActiveRun, trackProvider, claimDiscussion, spawn, codexRpc, CodexTokenUsage, manualContext: () => "", readBoardSettings: () => ({}), locateBoard: (path: string) => path, responseLanguageInstructions, boardAgentInstructions, boardCodexArgs, managerCodexArgs, providerActions, boardWorklog, worklogReminder, worklogTool, withBoardMcp, process, setTimeout, clearTimeout, runActivity, runLog,
-      githubReadTool, leadInstructions, phaseStageReporter, subagentInstructions,
+      githubReadTool, leadInstructions, AbortController, AbortSignal, performance, phaseStageReporter, subagentInstructions,
       leadSkillInstructions: async () => [], watchTeamMail: () => () => {},
       callCli: async (_project: string, args: string[]) => {
         assert.equal(args[0], "expert-context");
         return { ok: true, data: [{ prompt: "QA lead" }] };
       },
       configuredCodex: async () => ({ path: process.execPath, args: [stub, outcome] }),
-      chatTools: [], saveChatImages: async () => [],
+      chatTools: [], saveChatImages,
       cliFailure: (code: string, message: string) => ({ ok: false, error: { code, message } }),
     });
     if (outcome.startsWith("review")) {
@@ -334,13 +354,68 @@ test("task discussion streams task usage before success, provider failure, or a 
       assert.ok(counts.includes(1));
       continue;
     }
+    if (outcome.startsWith("rules-")) {
+      const mode = outcome === "rules-initial" ? "initial" : outcome === "rules-handoff" ? "handoff" : undefined;
+      const resume = outcome === "rules-resume";
+      if (resume) {
+        writeBoardProjectRules(folder, {
+          revision: readBoardProjectRules(folder).revision,
+          rules: [
+            { text: "Updated discussion rule", enabled: true },
+            { text: "Disabled discussion rule", enabled: false },
+          ],
+        });
+      }
+      const discussion = {
+        id: resume ? discussionThreadId : undefined,
+        accepted(threadId: string) {
+          discussionThreadId = threadId;
+        },
+      };
+      if (outcome === "rules-dialogue") {
+        discussionThreadId = undefined;
+      }
+      const draft = {
+        async prepare() {},
+        async accepted() {},
+        settled() {},
+        trackWrites() {},
+      };
+      await runtime.replyToTask("profile", folder, { model: "selected", effort: "low" }, outcome, [],
+        () => {}, async () => ({ ok: true }), folder, 1024, undefined, undefined, undefined, "T-0001", undefined,
+        mode, false, false, true, undefined, mode ? undefined : discussion, mode ? draft : undefined);
+      const request = JSON.parse(readFileSync(join(folder, outcome + ".json"), "utf8"));
+      const rules = request.additionalContext?.ai_taskboard_project_rules?.value;
+      assert.match(rules, resume ? /Updated discussion rule/ : /Reviewer CURRENT rule/, outcome);
+      assert.doesNotMatch(JSON.stringify(request), /Reviewer (OLD|DISABLED) rule|Disabled discussion rule/);
+      if (resume) {
+        assert.equal(request.threadId, discussion.id);
+        assert.doesNotMatch(JSON.stringify(request), /Reviewer CURRENT rule/);
+      }
+      continue;
+    }
+    if (outcome === "draft-checkpoint") {
+      const events: string[] = [];
+      const stopBeforeSend = new Error("Draft paused before dispatch");
+      await assert.rejects(runtime.replyToTask("profile", folder, { model: "selected", effort: "low" }, "Prompt", [],
+        () => {}, async () => ({ ok: true }), folder, 1024, undefined, undefined, undefined, undefined, undefined,
+        "initial", false, false, true, () => { events.push("beforeStart"); throw stopBeforeSend; }, undefined, {
+          async prepare() { events.push("prepared"); },
+          async accepted() { assert.fail("The paused draft must not start"); },
+          settled() {},
+        }), error => error === stopBeforeSend);
+      assert.deepEqual(events, ["prepared", "beforeStart"]);
+      assert.equal(activeRunSummary().total, 0);
+      continue;
+    }
     const discussionThread = outcome.startsWith("quota") ? {
       id: outcome === "quota-resume" ? discussionThreadId : undefined,
       accepted: (threadId: string) => { discussionThreadId = threadId; },
     } : undefined;
     const control = Promise.withResolvers<AgentControl>();
+    let imageDirectoryReads = 0;
     const reply = runtime.replyToTask("profile", folder, { model: "selected", effort: "low" }, "Prompt", [],
-      () => {}, async () => ({ ok: true }), folder, 1024, async (report: TokenUsageReport) => {
+      () => {}, async () => ({ ok: true }), async () => { imageDirectoryReads++; return folder; }, 1024, async (report: TokenUsageReport) => {
         if (outcome === "storage-failed") throw new Error("Usage storage denied");
         reports.push(report);
       }, control.resolve, undefined, undefined, undefined, undefined, false, false, false, undefined, discussionThread);
@@ -363,7 +438,10 @@ test("task discussion streams task usage before success, provider failure, or a 
       const answer = await reply;
       assert.equal(answer.text, "Reply");
       assert.equal(answer.usage?.used, outcome === "unknown" ? undefined : 120);
+      assert.deepEqual(Array.from(answer.attachmentSources, (source: { name: string }) => source.name),
+        outcome === "ok" ? ["generated-1.png"] : []);
     }
+    assert.equal(imageDirectoryReads, outcome === "ok" ? 1 : 0);
     assert.equal(activeRunSummary().total, 0);
     assert.ok(counts.includes(1));
     if (outcome === "storage-failed") continue;

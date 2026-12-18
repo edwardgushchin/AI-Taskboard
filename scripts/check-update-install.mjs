@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -23,8 +23,13 @@ const reportName = slowScenario ? "windows-slow-update.json"
 assert.ok(outputOption >= 0, "Supply --artifacts with a review directory.");
 const artifacts = resolve(process.argv[outputOption + 1]);
 mkdirSync(artifacts, { recursive: true });
+// Keep the installed app and Chromium on the same path when TEMP uses an 8.3 alias.
+const tempRoot = realpathSync.native(tmpdir());
 if (!process.env.TASKBOARD_UPDATE_QA_SCRATCH) {
-    const directory = mkdtempSync(join(tmpdir(), "taskboard-update-install-"));
+    const cleanRegistrations = () => execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-File",
+        join(root, "scripts", "update-qa-registration.ps1")], { windowsHide: true, stdio: "inherit" });
+    cleanRegistrations();
+    const directory = mkdtempSync(join(tempRoot, "taskboard-update-install-"));
     let status = 1;
     try {
         const child = spawnSync(process.execPath, [fileURLToPath(import.meta.url), ...process.argv.slice(2)], {
@@ -38,24 +43,27 @@ if (!process.env.TASKBOARD_UPDATE_QA_SCRATCH) {
     }
     finally {
         // Native packaging helpers can retain directory handles until their Node owner exits.
-        assert.equal(dirname(directory), resolve(tmpdir()));
+        assert.equal(dirname(directory), tempRoot);
+        cleanRegistrations();
         const cleanup = spawnSync(process.execPath, ["--input-type=module", "-e",
             'import { rm } from "node:fs/promises"; await rm(process.argv[1], { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });',
-            directory], { cwd: tmpdir(), windowsHide: true, stdio: "inherit" });
+            directory], { cwd: tempRoot, windowsHide: true, stdio: "inherit" });
         assert.equal(cleanup.status, 0, "Temporary QA directory cleanup failed");
         assert.equal(existsSync(directory), false);
         const path = join(artifacts, reportName);
         if (existsSync(path)) {
             const report = JSON.parse(readFileSync(path, "utf8"));
-            report.cleanupScratchRemoved = true;
-            writeFileSync(path, JSON.stringify(report, null, 2));
+            if (report.scratchDirectory === directory) {
+                report.cleanupScratchRemoved = true;
+                writeFileSync(path, JSON.stringify(report, null, 2));
+            }
         }
         console.log("Isolated NSIS QA cleaned: " + directory);
     }
     process.exit(status);
 }
 const scratch = process.env.TASKBOARD_UPDATE_QA_SCRATCH;
-assert.equal(dirname(scratch), resolve(tmpdir()));
+assert.equal(dirname(scratch), tempRoot);
 if (slowScenario) {
     const scopedTemp = join(scratch, "runtime-temp");
     mkdirSync(scopedTemp);
@@ -67,13 +75,15 @@ const installDirectory = join(scratch, "Installed client with spaces");
 const profile = join(scratch, "Profile with spaces");
 const control = join(scratch, "control");
 const productExecutable = "AI Taskboard QA " + randomUUID().slice(0, 8);
+const registryKey = "Software\\AI Taskboard Update QA " + process.pid + "-" + productExecutable.slice(-8);
 const oldVersion = "0.1.0-alpha";
 const newVersion = "0.1.1-alpha";
 const newerVersion = "0.1.2-alpha";
 const nativeProgressRevision = "8a16179f152576e2d50c12c19da42d936c0f0211";
 const absoluteDeadlineRevision = "e665ebc45362bdf59ab0abac2a2eecc4537eb037";
 const record = { startedAt: new Date().toISOString(), platform: process.platform, arch: process.arch,
-    node: process.version, oldVersion, newVersion, checks: [], packages: [], sourceHashes: {} };
+    node: process.version, oldVersion, newVersion, scratchDirectory: scratch, registryKey: "HKCU\\" + registryKey,
+    checks: [], packages: [], sourceHashes: {} };
 record.sourceHashesLF = {};
 record.seams = ["QA-only bootstrap substitutes release HTTP responses and the model provider; real manager registration/callback, IPC, renderer, download/hash verification, helper, shutdown, NSIS and restart run unchanged.",
     "Unique appId/executableName isolate installed product; NSIS PATH hooks and desktop/start-menu shortcuts are disabled in QA only. Process safety hook is retained.",
@@ -638,6 +648,7 @@ async function checkPoll(mode, uninstaller, executable, child, before) {
     await waitForOffer(newerVersion);
     await capture("progress", "light");
     await capture("progress", "dark");
+    await command({ action: "motion", reduced: false });
     await command({ action: "motion", reduced: true, second: true });
     const pixelSample = await command({ action: "sample-progress-pixels" });
     const pacedSample = await beginSampling(2500);
@@ -776,7 +787,7 @@ async function checkPoll(mode, uninstaller, executable, child, before) {
 }
 
 async function launchInstalledClient(executable) {
-    const environment = { ...process.env };
+    const environment = { ...process.env, TASKBOARD_CHECK_WINDOW_MODE: "hidden" };
     delete environment.ELECTRON_RUN_AS_NODE;
     child = spawn(executable, ["--user-data-dir=" + profile], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"], env: environment });
     child.stdout.on("data", data => { childLogs += data; });
@@ -1249,7 +1260,9 @@ try {
         .replace(/!ifdef BUILD_UNINSTALLER[\s\S]*?!endif/, "")
         .replace(/!macro customInstall\b[\s\S]*?!macroend/, "!macro customInstall\n!macroend")
         .replace(/!macro customUnInstall\b[\s\S]*?!macroend/, "!macro customUnInstall\n!macroend");
-    writeFileSync(join(project, "installer.nsh"), installerInclude);
+    // Both versions use the same registration for native NSIS update discovery.
+    writeFileSync(join(project, "installer.nsh"), '!define INSTALL_REGISTRY_KEY "' + registryKey + '"\n' +
+        '!define UNINSTALL_REGISTRY_KEY "' + registryKey + '\\Uninstall"\n' + installerInclude);
     const qaModules = ["semver", "markdown-it", "fflate", "prismjs", "argparse", "entities", "linkify-it", "mdurl", "punycode.js", "uc.micro"];
     const modulesRoot = dirname(dirname(require.resolve("electron/package.json")));
     for (const name of qaModules) {
@@ -1555,11 +1568,16 @@ void (async () => {
     }
     async function input(target, action) {
         const session = target.webContents.debugger;
-        session.attach('1.3');
+        const needsAttach = !session.isAttached();
+        if (needsAttach) {
+            session.attach('1.3');
+        }
         try {
             await action((method, args) => session.sendCommand('Input.' + method, args));
         } finally {
-            session.detach();
+            if (needsAttach) {
+                session.detach();
+            }
         }
     }
     while (!await evaluate('window.taskboard?.bootstrap().then(frame => Boolean(frame.board) && !frame.loading)').catch(() => false)) {
@@ -1632,10 +1650,14 @@ void (async () => {
             }
             else if (command.action === 'motion') {
                 const session = target.webContents.debugger;
-                if (command.reduced) session.attach('1.3');
-                const features = command.reduced ? [{ name: 'prefers-reduced-motion', value: 'reduce' }] : [];
+                if (!session.isAttached()) {
+                    session.attach('1.3');
+                }
+                const features = [{
+                    name: 'prefers-reduced-motion',
+                    value: command.reduced ? 'reduce' : 'no-preference',
+                }];
                 await session.sendCommand('Emulation.setEmulatedMedia', { features });
-                if (!command.reduced) session.detach();
                 result = true;
             }
             else if (command.action === 'sample-progress') {
@@ -1676,8 +1698,6 @@ void (async () => {
                 result = true;
             }
             else if (command.action === 'click' || command.action === 'key') {
-                target.show();
-                target.focus();
                 const element = 'document.getElementById(' + JSON.stringify(command.elementId) + ')';
                 if (command.action === 'key') {
                     target.webContents.focus();
@@ -1837,7 +1857,6 @@ void (async () => {
                 result = true;
             }
             else if (command.action === 'capture') {
-                window.show();
                 await evaluate('document.querySelector("#board-draft textarea[name=request]").focus()');
                 const open = await evaluate('document.querySelector("#board-draft").hasAttribute("data-open")');
                 if (!open) {

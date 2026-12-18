@@ -95,9 +95,11 @@ export class CommonCodexBudget {
     if (!added.size) return;
     const next = { ...this.settings, projects: [...this.projects.values(), ...added.values()] };
     if (!this.settingsRetryAt) writeJson(this.path, next);
-    for (const [key, project] of added) this.projects.set(key, project);
-    this.balance = undefined;
     this.settings = next;
+    for (const [key, project] of added) {
+      this.projects.set(key, project);
+      this.update(project);
+    }
   }
 
   setLimit(limit: number | null, now = this.eventTime()) {

@@ -147,7 +147,6 @@ try {
     assert.equal(data(project, ["show", waiting.id]).status, "ready");
     assert.equal(data(project, ["show", held.id]).status, "ready");
     assert.deepEqual(data(project, ["auto-queue"]), queue);
-    window.focus();
     window.webContents.focus();
     await evaluate(window, "document.querySelector('#status-auto-mode').focus()");
     for (const type of ["keyDown", "char", "keyUp"]) window.webContents.sendInputEvent({ type, keyCode: "Return" });

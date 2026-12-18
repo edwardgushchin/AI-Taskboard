@@ -12,6 +12,33 @@ export function stageRunWriterPath(path: string) {
   return path + ".writer";
 }
 
+function ensureJournalDirectory(path: string) {
+  const folder = dirname(path);
+  const task = dirname(folder);
+  const root = dirname(task);
+  directory(dirname(root));
+  for (const dir of [root, task, folder]) directory(dir, true);
+}
+
+// A closed reporter has no future activity to trigger another flush. Hand the final
+// snapshot to the compaction worker on disk, or keep just that snapshot until writable.
+function savePending(path: string, items: RunActivity[]) {
+  active.set(path, () => items);
+  let retryMs = 5000;
+  function save() {
+    try {
+      ensureJournalDirectory(path);
+      writeJson(path + ".pending", items);
+      active.delete(path);
+    } catch (error) {
+      console.warn("Could not persist final specialist activity:", path, (error as Error).message);
+      setTimeout(save, retryMs).unref();
+      retryMs = 60_000;
+    }
+  }
+  save();
+}
+
 export function stageRunJournal(project: string, id: string, phase: Phase, sessionId: string) {
   const path = join(project, ".tasks", "stage-run-history", id, phase, sessionId + ".json");
   const entries = new Map<string, RunActivity>();
@@ -54,11 +81,7 @@ export function stageRunJournal(project: string, id: string, phase: Phase, sessi
     timeout = undefined;
     if (!changed) return;
     try {
-      const folder = dirname(path);
-      const task = dirname(folder);
-      const root = dirname(task);
-      directory(dirname(root));
-      for (const dir of [root, task, folder]) directory(dir, true);
+      ensureJournalDirectory(path);
       if (!ownsFile) {
         writeJson(stageRunWriterPath(path), process.pid);
         ownsFile = true;
@@ -98,11 +121,14 @@ export function stageRunJournal(project: string, id: string, phase: Phase, sessi
       if (closed) return;
       closed = true;
       flush();
+      const pending = changed ? snapshot() : undefined;
       changed = false;
       active.delete(path);
       entries.clear();
       ordered.clear();
-      if (ownsFile) {
+      if (pending) {
+        savePending(path, pending);
+      } else if (ownsFile) {
         try {
           writeJson(stageRunWriterPath(path), "closed");
         } catch (error) {
@@ -113,10 +139,20 @@ export function stageRunJournal(project: string, id: string, phase: Phase, sessi
   };
 }
 
-function readAttempt(file: string, originalListed: boolean): RunActivity[] | undefined {
+type JournalFormat = "pending" | "original" | "archive";
+
+function readAttempt(file: string, format: JournalFormat): RunActivity[] | undefined {
   const open = active.get(file);
   if (open) return open();
-  if (originalListed) {
+  if (format === "pending") {
+    try {
+      const items = readJson(file + ".pending");
+      if (Array.isArray(items)) return items;
+    } catch {
+      // The worker may already have published the final snapshot.
+    }
+  }
+  if (format !== "archive") {
     try {
       const items = readJson(file);
       if (Array.isArray(items)) return items;
@@ -138,26 +174,28 @@ export function readStageRunHistory(project: string, id: string) {
   const task = join(project, ".tasks", "stage-run-history", id);
   for (const phase of ["work", "review"] as const) {
     const path = join(task, phase);
-    const saved = new Map<string, boolean>();
+    const saved = new Map<string, JournalFormat>();
     if (exists(path)) {
       directory(dirname(dirname(task)));
       directory(dirname(task));
       directory(task);
       directory(path);
       for (const name of readdirSync(path)) {
-        const original = name.endsWith(".json.gz") ? name.slice(0, -3) : name;
+        const original = name.replace(/\.(gz|pending)$/, "");
         if (original.endsWith(".json") && codexThreadPattern.test(original.slice(0, -5))) {
           const file = join(path, original);
-          if (name === original || !saved.has(file)) saved.set(file, name === original);
+          if (name.endsWith(".pending")) saved.set(file, "pending");
+          else if (name === original && saved.get(file) !== "pending") saved.set(file, "original");
+          else if (!saved.has(file)) saved.set(file, "archive");
         }
       }
     }
     for (const file of active.keys()) {
-      if (dirname(file) === path) saved.set(file, true);
+      if (dirname(file) === path) saved.set(file, "original");
     }
     const attempts: { file: string; start: string; items: RunActivity[] }[] = [];
-    for (const [file, originalListed] of saved) {
-      const items = readAttempt(file, originalListed);
+    for (const [file, format] of saved) {
+      const items = readAttempt(file, format);
       if (items) {
         attempts.push({ file, start: items.find(item => item.at)?.at ?? "", items });
       }

@@ -61,11 +61,11 @@ async function run() {
   const storage = initializeBoard(locateBoard(project, true), store => store);
   const expected = [fixtureImage(first, 0xff2255aa), fixtureImage(second, 0xffd07718)];
   fixtureImage(unviewed, 0xff228844);
-  let task = storage.create(createTask(id, { title: "Просмотр изображений в ходе ревью" }));
+  let task = storage.create(createTask(id, { actor: "user", title: "Просмотр изображений в ходе ревью" }));
   for (const name of [first, second]) task = addAttachment(storage, task, { path: join(project, name), link: true });
   task = recordRunLog(task, { entries: [viewed("executor", second)] });
   storage.save(record(task, "submit", "agent", "review"));
-  storage.create(createTask(other, { title: "Другая карточка" }));
+  storage.create(createTask(other, { actor: "user", title: "Другая карточка" }));
 
   const review = withReviewerChat(project, id, () => {}, async publish => {
     publish([viewed("first", first), viewed("second", join(project, second)), viewed("missing", missing),
@@ -126,7 +126,7 @@ async function run() {
       const rect = ${tile("first")}.getBoundingClientRect();
       return { x: Math.round(rect.x + rect.width / 2), y: Math.round(rect.y + rect.height / 2) };
     })()`);
-    window.focus();
+    window.webContents.focus();
     contents.sendInputEvent({ type: "mouseDown", ...point, button: "left", clickCount: 1 });
     contents.sendInputEvent({ type: "mouseUp", ...point, button: "left", clickCount: 1 });
     await waitUI(`${stage}?.src === ${JSON.stringify(expected[0])}`);

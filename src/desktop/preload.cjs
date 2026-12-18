@@ -26,6 +26,8 @@ contextBridge.exposeInMainWorld("taskboard", {
   taskRunHistory: id => ipcRenderer.invoke("board:taskRunHistory", id),
   stageRunHistory: id => ipcRenderer.invoke("board:stageRunHistory", id),
   reviewerChat: (id, before) => ipcRenderer.invoke("board:reviewerChat", id, before),
+  saveReviewerCommandOutput: (id, attempt, position) =>
+    ipcRenderer.invoke("board:saveReviewerCommandOutput", id, attempt, position),
   boardQueue: (project, action, id, draft, goal, files, reviewModeQuestionId, quotedReferences) =>
     ipcRenderer.invoke("board:queue", project, action, id, draft, goal, files, reviewModeQuestionId, quotedReferences),
   boardGoal: (kind, objective) => ipcRenderer.invoke("board:goal", kind, objective),
@@ -79,13 +81,22 @@ contextBridge.exposeInMainWorld("taskboard", {
   setTheme: theme => ipcRenderer.invoke("appearance:theme", theme),
   setCloseToTray: value => ipcRenderer.invoke("app:closeToTray", value),
   onTheme: listener => { ipcRenderer.on("appearance:changed", (_event, theme) => listener(theme)); },
-  onProviderLimitsChanged: listener => { ipcRenderer.on("providers:changed", () => listener()); },
+  onProviderLimitsChanged: listener => {
+    ipcRenderer.on("providers:changed", (_event, clearWeeklyWindow) => listener(clearWeeklyWindow === true));
+  },
   providerLimits: () => ipcRenderer.invoke("providers:limits"),
+  quotaResetTime: value => ipcRenderer.invoke("providers:quotaResetTime", value),
+  setQuotaPlan: (provider, enabled) => ipcRenderer.invoke("providers:quotaPlan", provider, enabled),
   resetCodexLimits: account => ipcRenderer.invoke("providers:resetCodex", account),
   onBoardBudgetChanged: listener => { ipcRenderer.on("providers:budgetChanged", (_event, budget) => listener(budget)); },
   codexBudget: value => ipcRenderer.invoke("providers:commonBudget", value),
+  defaultBoardBudget: value => ipcRenderer.invoke("providers:defaultBoardBudget", value),
   onCommonBudgetChanged: listener => { ipcRenderer.on("providers:commonBudgetChanged", (_event, budget) => listener(budget)); },
   resetBoardBudget: project => ipcRenderer.invoke("providers:resetBoardBudget", project),
+  roleModelChain: role => ipcRenderer.invoke("agents:chain", role),
+  setRoleModelChain: (role, chain) => ipcRenderer.invoke("agents:setChain", role, chain),
+  managerModelChain: () => ipcRenderer.invoke("agents:managerChain"),
+  setManagerModelChain: chain => ipcRenderer.invoke("agents:setManagerChain", chain),
   codexStatus: () => ipcRenderer.invoke("codex:status"),
   setCodexAuth: (mode, key) => ipcRenderer.invoke("codex:auth", mode, key),
   executionModels: () => ipcRenderer.invoke("codex:executionModels"),
@@ -94,4 +105,9 @@ contextBridge.exposeInMainWorld("taskboard", {
   chooseCodex: () => ipcRenderer.invoke("codex:choose"),
   autoDetectCodex: () => ipcRenderer.invoke("codex:auto"),
   setCodexWindowsSandbox: mode => ipcRenderer.invoke("codex:windowsSandbox", mode),
+  kimiStatus: () => ipcRenderer.invoke("kimi:status"),
+  kimiModels: project => ipcRenderer.invoke("kimi:models", project),
+  setKimiAuth: (mode, key) => ipcRenderer.invoke("kimi:auth", mode, key),
+  chooseKimi: () => ipcRenderer.invoke("kimi:choose"),
+  autoDetectKimi: () => ipcRenderer.invoke("kimi:auto"),
 });

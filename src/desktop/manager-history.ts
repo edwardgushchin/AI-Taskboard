@@ -61,13 +61,17 @@ export function syncTaskStatusNotices(project: string, language: string | boolea
   }, 0);
 }
 
+export type GoalEditSource = { goalId: string; dialogueId: string; text: string };
+
 type Message = Omit<NonNullable<BoardActivity["userMessage"]>, "files"> & {
   clientId?: string; at?: string;
+  goalEditSource?: GoalEditSource;
   files: { name: string; url?: string; link?: import("../cli/attachment-links.ts").FileLink }[];
 };
 type ProviderTurn = { threadId: string; clientId: string; turnId?: string };
 type Run = {
   message?: Message;
+  steeredGoalEdits?: Record<string, GoalEditSource>;
   items: BoardActivity[];
   model?: string;
   durationMs?: number;
@@ -77,9 +81,14 @@ type Run = {
   provider?: ProviderTurn;
   recoveryProviders?: ProviderTurn[];
   checkedRecovery?: true;
+  ownerStopped?: true;
+  unblockSteps?: import("./manager-unblock-recovery.ts").UnblockStep[];
+  savedEdit?: import("./manager-saved-edit.ts").SavedManagerEdit;
+  unblockUnsafe?: true;
+  unblockAttempts?: import("./manager-unblock-recovery.ts").UnblockAttempts;
 };
 type Turn = { messages: Message[]; items: BoardActivity[]; durationMs?: number; lane?: Run["lane"]; goalId?: string;
-  outcome?: Run["outcome"]; recovery?: string };
+  outcome?: Run["outcome"]; recovery?: string; runId?: string };
 // Status sync writes unscoped notices. Goal notices record exchanges with the owner.
 const isStatusNotice = ({ lane, goalId }: Pick<Run, "lane" | "goalId">) => lane === "notice" && !goalId;
 const cursorPrefix = "local:";
@@ -361,13 +370,29 @@ export function readManagerRecovery(project: string, file: string) {
     startedAt: Number(file.slice(0, 13)), id: file.slice(14, -5) };
 }
 
+export function latestGoalWorkTurn(project: string) {
+  const folder = join(project, ".tasks", "manager-chat");
+  if (!exists(folder)) return;
+  directory(folder);
+  for (const name of readdirSync(folder).filter(name => filePattern.test(name)).sort().reverse()) {
+    const run = readJson(join(folder, name)) as Run;
+    if (run.lane !== "work" || !run.goalId) continue;
+    const item = run.items.findLast(item => item.providerTurnId);
+    if (!run.ownerStopped && item?.threadId && item.providerTurnId) {
+      return { runId: name.slice(14, -5), goalId: run.goalId, threadId: item.threadId, turnId: item.providerTurnId };
+    }
+    // A newer work request with no provider identity supersedes earlier attempts.
+    return;
+  }
+}
+
 export function stopManagerRecovery(project: string, file: string, reason: string) {
   const recovery = readManagerRecovery(project, file);
   if (!recovery) return;
   const { startedAt, id, originalMessage, ...run } = recovery;
   // The queue transaction already holds the runtime lock. The set of unread replies is unchanged.
   writeJson(join(project, ".tasks", "manager-chat", managerHistoryFile(startedAt, id)), {
-    ...run, message: originalMessage, outcome: { status: "interrupted", reason },
+    ...run, message: originalMessage, ownerStopped: true, outcome: { status: "interrupted", reason },
   });
 }
 
@@ -436,7 +461,7 @@ export function saveManagerHistory(project: string, startedAt: number, id: strin
   });
 }
 
-function displayTurns({ message, items, durationMs, lane, goalId, outcome }: Run, file?: string): Turn[] {
+function displayTurns({ message, items, steeredGoalEdits, durationMs, lane, goalId, outcome }: Run, file?: string): Turn[] {
   const turns: Turn[] = [];
   const scope = { ...(lane ? { lane } : {}), ...(goalId ? { goalId } : {}) };
   let current: Turn = { messages: message ? [message] : [], items: [], ...scope };
@@ -446,14 +471,26 @@ function displayTurns({ message, items, durationMs, lane, goalId, outcome }: Run
       continue;
     }
     if (current.messages.length || current.items.length) turns.push(current);
-    current = { messages: [{ ...item.userMessage, clientId: item.id,
-      ...(item.at ? { at: item.userMessage.at ?? item.at } : {}) }], items: [], ...scope };
+    const { text, files, at = item.at } = item.userMessage;
+    const steeringMessage: Message = { clientId: item.id, text, files };
+    if (at !== undefined) steeringMessage.at = at;
+    if (steeredGoalEdits && Object.hasOwn(steeredGoalEdits, item.id)) {
+      steeringMessage.goalEditSource = steeredGoalEdits[item.id];
+    }
+    current = { messages: [steeringMessage], items: [], ...scope };
   }
   if (current.messages.length || current.items.length) {
     if (lane === "chat" && message) {
       const completed = outcome?.status === "completed" || Boolean(completedManagerAnswer(current.items));
       turns.push({ ...current, durationMs, outcome: completed ? { status: "completed" } : outcome,
         recovery: completed ? undefined : file });
+      if (completed && file) {
+        // Steering splits a single saved request into several display turns.
+        for (const turn of turns) {
+          turn.runId = file.slice(14, -5);
+          turn.outcome = { status: "completed" };
+        }
+      }
     } else {
       turns.push({ ...current, durationMs });
     }
@@ -530,7 +567,7 @@ export function hasGoalHistory(project: string) {
   });
 }
 
-export function readDialogueReference(project: string) {
+export function readDialogueReference(project: string, ownerSince?: number) {
   directory(join(project, ".tasks"));
   const folder = join(project, ".tasks", "manager-chat");
   const messages: { id: string; author: "user" | "manager"; at: string; text: string }[] = [];
@@ -540,6 +577,7 @@ export function readDialogueReference(project: string) {
   }
   directory(folder);
   for (const name of readdirSync(folder).filter(name => filePattern.test(name)).sort().reverse()) {
+    if (ownerSince !== undefined && Number(name.slice(0, 13)) < ownerSince) break;
     const run = readJson(join(folder, name)) as Run;
     if (run.lane !== "chat" || run.goalId) {
       continue;
@@ -553,12 +591,18 @@ export function readDialogueReference(project: string) {
         .map(item => ({ id: item.id, author: "manager" as const, at: item.at ?? at, text: item.text })),
     ]);
     for (const entry of entries.reverse()) {
+      if (ownerSince !== undefined && (entry.author !== "user" || Date.parse(entry.at) < ownerSince)) {
+        continue;
+      }
       if (!entry.text.trim()) {
         continue;
       }
       const text = entry.text.slice(0, Math.min(2000, remaining));
       if (!text) {
         break;
+      }
+      if (ownerSince !== undefined && text !== entry.text) {
+        return { referenceOnly: true, messages: [] };
       }
       messages.unshift({ ...entry, text });
       remaining -= text.length;
@@ -567,6 +611,7 @@ export function readDialogueReference(project: string) {
       }
     }
     if (messages.length === 40 || remaining === 0) {
+      if (ownerSince !== undefined) return { referenceOnly: true, messages: [] };
       break;
     }
   }

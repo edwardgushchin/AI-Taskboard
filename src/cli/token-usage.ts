@@ -1,5 +1,6 @@
 import { member, number, object, text, TaskboardError } from "./model.ts";
 import type { Task, TaskEvent, TaskState } from "./model.ts";
+import { addTaskCodexThreads } from "./codex-service-threads.ts";
 
 // Input includes cache reads/writes; output includes reasoning. These subsets
 // must not be added to totalTokens a second time.
@@ -198,13 +199,14 @@ export function parseUsageReport(value: unknown): TokenUsageReport {
     ...(role ? { role } : {}), ...(reviewTiming ? { reviewTiming } : {}) };
 }
 
-export function totalTokenUsage(records: ModelTokenUsage[]): ModelTokenUsage[] {
-  const models = new Map<string | null, ModelTokenUsage>();
-  for (const entry of records) {
-    let total = models.get(entry.model);
+export class TokenUsageTotals {
+  private readonly models = new Map<string | null, ModelTokenUsage>();
+
+  add(entry: ModelTokenUsage) {
+    let total = this.models.get(entry.model);
     if (!total) {
       total = { ...emptyTokenCounts(), model: entry.model, incomplete: false };
-      models.set(entry.model, total);
+      this.models.set(entry.model, total);
     }
     total.incomplete ||= entry.incomplete;
     if (entry.conflict) total.conflict = true;
@@ -213,7 +215,18 @@ export function totalTokenUsage(records: ModelTokenUsage[]): ModelTokenUsage[] {
       total[key] = number((total[key] ?? 0) + entry[key], key, 0);
     }
   }
-  return [...models.values()];
+
+  byModel(): ModelTokenUsage[] {
+    return [...this.models.values()];
+  }
+}
+
+export function totalTokenUsage(records: ModelTokenUsage[]): ModelTokenUsage[] {
+  const totals = new TokenUsageTotals();
+  for (const record of records) {
+    totals.add(record);
+  }
+  return totals.byModel();
 }
 
 function hasConflictingCounts(measurements: PositionedMeasurement[]): boolean {
@@ -307,6 +320,17 @@ export function taskUsageByModel(usage: TaskUsageSource) {
   return totalTokenUsage(selectTaskUsage(usage).map(entry => entry.record));
 }
 
+export const maxTokenUsageBatch = 16;
+
+export function recordTokenUsageInput(task: Task, input: Record<string, unknown>): Task {
+  if ("id" in input || !("reports" in input)) return recordTokenUsage(task, input);
+  if (!Array.isArray(input.reports) || !input.reports.length || input.reports.length > maxTokenUsageBatch) {
+    throw new TaskboardError("INVALID_INPUT", `Supply between 1 and ${maxTokenUsageBatch} token usage reports.`);
+  }
+  for (const report of input.reports) task = recordTokenUsage(task, object(report));
+  return task;
+}
+
 export function recordTokenUsage(task: Task, input: Record<string, unknown>): Task {
   const report = parseUsageReport(input);
   if (report.reviewTiming) {
@@ -372,7 +396,8 @@ export function recordTokenUsage(task: Task, input: Record<string, unknown>): Ta
     ...(Object.keys(measurementOrder).length ? { measurementOrder } : {}),
   };
   // Telemetry does not change the content revision or invalidate a submission preview.
-  return { ...task, tokenUsage: { ...usage, byModel: taskUsageByModel(usage) } };
+  const updated = { ...task, tokenUsage: { ...usage, byModel: taskUsageByModel(usage) } };
+  return report.role ? addTaskCodexThreads(updated, report.records.map(record => record.threadId)) : updated;
 }
 
 function reviewMetrics(task: Task, selected: ReturnType<typeof selectTaskUsage>) {

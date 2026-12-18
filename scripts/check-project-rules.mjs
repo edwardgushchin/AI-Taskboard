@@ -155,7 +155,6 @@ async function preventRulesWrite(check) {
 }
 
 async function drag(window, from, to) {
-  window.focus();
   window.webContents.focus();
   const [source, target] = await evaluate(window, `(() => {
     const rows = document.querySelectorAll(${JSON.stringify(rows)});

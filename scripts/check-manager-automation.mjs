@@ -188,8 +188,6 @@ void (async () => {
     window = await reopen(window);
     await waitFor(() => evaluate(window, "document.querySelector('.board-chat-log')?.innerText.includes(" + JSON.stringify(firstAnswer) + ")"), "restored answer");
     await silent(window, 1, baseline);
-    window.show();
-    window.focus();
     window.webContents.focus();
     await delay(100);
     await evaluate(window, "document.querySelector('.board-chat-resize').focus({preventScroll:true})");

@@ -4,15 +4,6 @@ import MarkdownIt from "markdown-it";
 import { TaskboardError } from "./model.ts";
 import { directory, exists, readBinary, readJson, sha256, writeAtomic, writeJson } from "./storage.ts";
 
-const workflow = `## AI Taskboard workflow
-
-Use the board tools supplied for your role. Read the current card, its criteria and messages before acting. When using the CLI supplied by the board, pass \`--project\` with the board root. Use the board tools or CLI for card updates and keep work in the working directory assigned to the card.
-
-- **Manager:** use the board tools to draft, approve and start cards. Apply the current review mode and respect human decisions and required independent review before acceptance.
-- **Executor:** verify the criteria in the assigned copy. Record checkpoints with \`progress\` and concrete blockers with \`block\` (or the equivalent \`task_record_result\` actions). Submit from a reviewed \`preview\` using its token and report checks and limitations. For recurring work, record the scheduled result with \`progress\`.
-- **Reviewer:** inspect the submission and evidence against the card. Report approval or actionable findings through the review result. Acceptance follows the board's current review mode.
-`;
-
 const sections = {
   workflow: { start: "<!-- ai-taskboard:workflow:start -->", end: "<!-- ai-taskboard:workflow:end -->" },
   rules: { start: "<!-- ai-taskboard:project-rules:start -->", end: "<!-- ai-taskboard:project-rules:end -->" },
@@ -20,6 +11,7 @@ const sections = {
 const rulesHeading = "## Project rules";
 const markdown = new MarkdownIt({ html: true });
 const rulesVersion = /^<!-- ai-taskboard:rules-version:([a-f0-9]{64}) -->$/m;
+const rulesVersionHeader = /^\n<!-- ai-taskboard:rules-version:([a-f0-9]{64}) -->(?=\n)/;
 type ProjectRule = { text: string; enabled: boolean; separator?: string };
 type ProjectRulesInput = { text?: unknown; rules?: unknown; revision: unknown };
 type RulesPublication = ProjectRule[] | { rules: ProjectRule[]; requests: string[] };
@@ -66,7 +58,7 @@ function load(root: string) {
 function readRules(source: string) {
   const block = section(source, sections.rules);
   if (!block) return null;
-  const content = block.content.replace(/\r\n?/g, "\n");
+  const content = normalize(block.content).replace(rulesVersionHeader, "");
   if (content === "\n" + rulesHeading + "\n") return "";
   const prefix = "\n" + rulesHeading + "\n\n";
   if (!content.startsWith(prefix)) {
@@ -79,13 +71,151 @@ function normalize(text: string) {
   return text.replace(/\r\n?/g, "\n");
 }
 
-/** The introductory paragraph is the request. The rest is the rule as supplied by the owner. */
-export function projectRuleBlockFromMessage(message: string) {
+const inlineRuleRequest = /^(?:(?:запиши|сохрани|добавь) в правила проекта|(?:save|add) (?:this )?to (?:the )?project rules)[.!]?$/iu;
+const topicWord = "[\\p{L}\\p{M}\\p{N}_*]+(?:[-/.][\\p{L}\\p{M}\\p{N}_*]+)*";
+const topic = topicWord + "(?: " + topicWord + ")*";
+const russianTopic = "(?: (?:про|о|об|обо|по) " + topic + ")?";
+const englishReference =
+  "^(?:(?:(?:this|that|the) )?(?:rule|text|wording)(?: that)?|what) " +
+  "(?:(?:i|you|we|the manager|the agent) )?(?:(?:just|recently) )?(?:suggested|wrote|mentioned|proposed)" +
+  "(?: (?:above|below|earlier|before|in the previous message))?";
+const englishTopicQualifier = ", (?:especially|particularly|specifically|including|such as) " + topic;
+const englishReferenceWithTopic = new RegExp(
+  englishReference + " (?:about|regarding|on) (" + topic + "(?:" + englishTopicQualifier + ")*)$",
+  "iu",
+);
+const englishClauseMarker = new RegExp(
+  "(?<embedded>(?<= )(?:that|which|who|whom|whose)|(?:^|(?<= ))(?:how|whether|if|what|why|where|when)(?! to ))(?= )|" +
+    "(?<= )(?<coordinated>(?:and|or) )?" +
+    "(?:(?:must|shall|should|will|needs? to|has to|is to|is required to|is prohibited from|" +
+    "appl(?:y|ies)|governs?|supersedes?|replaces?|requires?|prohibits?|allows?)(?= \\S)|" +
+    "(?:(?:is|are|becomes?|became) (?:(?:now|still|already|no longer) )?" +
+    "(?:mandatory|required|optional|prohibited|forbidden|" +
+    "(?:a|an|the|our) (?:[\\p{L}\\p{M}]+ )*?(?:policy|rule|procedure|standard))|" +
+    "takes? effect)(?= |$))",
+  "giu",
+);
+const ruleReferences = [
+  /^(?:это(?: (?:же )?правило)?|то(?: же)? правило|то же самое|(?:предыдущее|вышеуказанное) правило)$/iu,
+  /^(?:(?:это|то) )?(?:правило|текст|формулировка) (?:выше|ниже|из (?:цитаты|вложения|истории чата))$/iu,
+  new RegExp(
+    "^(?:(?:это|то) )?(?:правило|текст|формулировка) из " +
+      "(?:(?:моего|твоего|вашего|этого|предыдущего|прошлого|последнего|вышеуказанного) ){0,2}" +
+      "(?:сообщения|ответа|комментария)(?: № ?[0-9]+)?(?: (?:выше|ниже))?(?: в чате)?$",
+    "iu",
+  ),
+  /^(?:как (?:выше|в (?:предыдущем|прошлом|последнем) сообщении)|то,? что (?:выше|ниже))$/iu,
+  /^(?:(?:выше|ранее|только что) )?(?:предложенное|написанное|привед[её]нное|указанное|сформулированное)(?: (?:выше|ранее|только что))? правило$/iu,
+  new RegExp(
+    "^(?:(?:(?:это|то) )?(?:правило|текст|формулировка),? (?:которое|которую|что)|то,? что) " +
+      "(?:(?:я|ты|вы|мы|бот|менеджер|агент) )?(?:(?:выше|ранее|раньше|только что) )?" +
+      "(?:предложил|написал|прив[её]л|указал|сформулировал|сказал)[аи]?" +
+      "(?: (?:выше|ниже|ранее|раньше|в (?:предыдущем|прошлом|последнем) сообщении))?" + russianTopic + "$",
+    "iu",
+  ),
+  /^(?:(?:this|that|the same)(?: rule)?|the (?:previous|above) rule)$/iu,
+  /^(?:(?:this|that|the) )?(?:rule|text|wording) (?:above|below)$/iu,
+  new RegExp(
+    "^(?:(?:this|that|the) )?(?:rule|text|wording) from " +
+      "(?:(?:this|the|my|your) )?(?:(?:previous|last|above|following) )?" +
+      "(?:message|reply|comment|quote|attachment)(?: #[0-9]+)?(?: (?:above|below))?(?: in (?:the|this) chat)?$",
+    "iu",
+  ),
+  new RegExp(englishReference + "$", "iu"),
+];
+
+function hasEnglishRulePredicate(topicText: string): boolean {
+  let pendingEmbeddedClauses = 0;
+  let inEmbeddedClause = false;
+  for (const marker of topicText.matchAll(englishClauseMarker)) {
+    if (marker.groups?.embedded) {
+      pendingEmbeddedClauses++;
+    } else if (pendingEmbeddedClauses > 0) {
+      pendingEmbeddedClauses--;
+      inEmbeddedClause = true;
+    } else if (!inEmbeddedClause || !marker.groups?.coordinated) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function projectRuleCandidateFromMessage(message: string) {
   const source = normalize(message);
   const [intro] = markdown.parse(source, {});
   if (intro?.type !== "paragraph_open" || !intro.map) return undefined;
   const block = source.split("\n").slice(intro.map[1]).join("\n").replace(/^(?:[ \t]*\n)+/, "");
-  return block.trim() ? block : undefined;
+  if (block.trim()) return block;
+
+  const line = source.trim();
+  if (line.includes("\n") || /[?？]$/u.test(line)) return undefined;
+  const colon = line.indexOf(":");
+  const comma = line.lastIndexOf(",");
+  const before = colon >= 0 && inlineRuleRequest.test(line.slice(0, colon).trim());
+  const after = comma >= 0 && inlineRuleRequest.test(line.slice(comma + 1).trim());
+  if (before === after) return undefined;
+  const rule = (before ? line.slice(colon + 1) : line.slice(0, comma)).trim();
+  if (/[?？]$/u.test(rule) || !/[\p{L}\p{N}]/u.test(rule)) return undefined;
+  return rule;
+}
+
+function withoutParentheticalAsides(text: string) {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  let end = 0;
+  for (const marker of text.matchAll(/[()]/g)) {
+    if (marker[0] === "(") {
+      if (depth === 0) start = marker.index;
+      depth++;
+    } else if (depth > 0) {
+      depth--;
+      if (depth === 0) {
+        parts.push(text.slice(end, start));
+        end = marker.index + 1;
+      }
+    }
+  }
+  parts.push(text.slice(end));
+  return parts.join(" ");
+}
+
+function isRuleReference(text: string) {
+  const reference = withoutParentheticalAsides(text)
+    .replace(/^[\s"'«»“”‘’*_\x60]+|[\s"'«»“”‘’*_\x60.!…]+$/gu, "")
+    .replace(/\s+/gu, " ")
+    .replace(/ ([,.])/gu, "$1");
+  if (ruleReferences.some(pattern => pattern.test(reference))) {
+    return true;
+  }
+  const englishTopic = englishReferenceWithTopic.exec(reference)?.[1];
+  return englishTopic !== undefined && !hasEnglishRulePredicate(englishTopic);
+}
+
+/** Extract actual rule text, which must be supplied in the owner's message. */
+export function projectRuleBlockFromMessage(message: string) {
+  const candidate = projectRuleCandidateFromMessage(message);
+  if (candidate === undefined) return undefined;
+  // Test each Markdown text block in a list or quote without altering the original rule.
+  let content = markdown.parse(candidate, {}).filter(token => token.nesting === 0);
+  if (content.length === 1 && (content[0].type === "fence" || content[0].type === "code_block")) {
+    content = markdown.parse(content[0].content, {}).filter(token => token.nesting === 0);
+  }
+  if (content.length > 0 && content.every(block => {
+    if (block.type !== "inline" || !block.children) return false;
+    const parts = [];
+    for (const token of block.children) {
+      if (token.type === "softbreak" || token.type === "hardbreak") {
+        parts.push(" ");
+      } else if (token.nesting === 0 && token.type !== "html_inline") {
+        parts.push(token.content);
+      }
+    }
+    return isRuleReference(parts.join(""));
+  })) {
+    return undefined;
+  }
+  return candidate;
 }
 
 function splitRules(text: string): ProjectRule[] {
@@ -155,7 +285,9 @@ function enabledText(rules: ProjectRule[], legacy = false) {
 }
 
 function versionOf(source: string) {
-  return section(source, sections.workflow)?.content.match(rulesVersion)?.[1];
+  const rules = section(source, sections.rules);
+  const version = rules && normalize(rules.content).match(rulesVersionHeader)?.[1];
+  return version ?? section(source, sections.workflow)?.content.match(rulesVersion)?.[1];
 }
 
 function rulesStorage(root: string) {
@@ -204,7 +336,7 @@ export function boardProjectRulesPrompt(root: string) {
 export function writeBoardProjectRules(root: string, input?: ProjectRulesInput) {
   const current = load(root);
   if (input === undefined) {
-    return writeRules(root, current, splitRules(readRules(current.source) ?? ""), false, false, false);
+    return writeRules(root, current, rulesState(root, current).rules, false, false, true);
   }
   if (input.revision !== current.revision) throw rulesConflict(root, current);
   let rules: ProjectRule[];
@@ -261,7 +393,7 @@ export function migrateBoardProjectRules(root: string, detachLink = true) {
   const blocks = [section(source, sections.workflow), existingRules]
     .filter(block => block !== undefined).sort((a, b) => a.start - b.start);
   if (link && !detachLink) {
-    const result = blocks.length === 2 ? rulesState(root, current) :
+    const result = existingRules ? { text: managed, revision: current.revision, rules } :
       writeRules(root, current, rules, false, false, false);
     return { ...result, imported: 0, changed: result.revision !== current.revision };
   }
@@ -310,22 +442,31 @@ function writeRules(root: string, current: ReturnType<typeof load>, rules: Proje
   // Publish the receipt with the rules so a failed replacement never consumes the request.
   const requests = request === undefined ? previousRequests : [...previousRequests, request];
   const publication = requests.length ? { rules, requests } : rules;
-  const version = requests.length || (persistList && rules.length)
+  const keepWorkflow = link !== undefined && !detachLink;
+  const legacyVersion = keepWorkflow ? workflowBlock?.content.match(rulesVersion)?.[1] : undefined;
+  // A new publication supersedes the legacy reference even when the list is cleared.
+  const version = requests.length || (persistList && rules.length) || legacyVersion
     ? sha256(Buffer.from(JSON.stringify(publication))) : undefined;
   const newline = source.match(/\r\n|\n/)?.[0] ?? "\n";
   let updated = migrate ? "" : source;
-  for (const [markers, content] of [
-    [sections.workflow, workflow.trimEnd() + (version ? "\n<!-- ai-taskboard:rules-version:" + version + " -->" : "")],
-    [sections.rules, text ? rulesHeading + "\n\n" + text : rulesHeading],
-  ] as const) {
-    const current = section(updated, markers);
-    const block = [markers.start, content, markers.end].join("\n").replaceAll("\n", newline);
-    if (current) {
-      updated = updated.slice(0, current.start) + block + updated.slice(current.end);
-    } else {
-      const separator = updated ? (updated.endsWith(newline) ? newline : newline + newline) : "";
-      updated += separator + block + newline;
-    }
+  if (!migrate && workflowBlock && !keepWorkflow) {
+    const before = source.slice(0, workflowBlock.start);
+    const after = source.slice(workflowBlock.end).replace(/^\r?\n(?:\r?\n)?/, "");
+    updated = before + after;
+  }
+  const lines = [sections.rules.start];
+  if (version && version !== legacyVersion) {
+    lines.push("<!-- ai-taskboard:rules-version:" + version + " -->");
+  }
+  lines.push(text ? rulesHeading + "\n\n" + text : rulesHeading, sections.rules.end);
+  const block = lines.join("\n").replaceAll("\n", newline);
+  const existing = section(updated, sections.rules);
+  if (existing) {
+    updated = updated.slice(0, existing.start) + block + updated.slice(existing.end);
+  } else {
+    const separator = updated && updated !== "\uFEFF"
+      ? (updated.endsWith(newline) ? newline : newline + newline) : "";
+    updated += separator + block + newline;
   }
   if (migrate && source.startsWith("\uFEFF")) updated = "\uFEFF" + updated;
   if (readRules(updated) !== text) {

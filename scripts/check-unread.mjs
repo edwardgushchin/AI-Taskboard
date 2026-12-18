@@ -25,7 +25,7 @@ let window;
 app.whenReady().then(async () => {
   window = new BrowserWindow({
     width: 850, height: 960, show: false,
-    webPreferences: { sandbox: true, contextIsolation: true, backgroundThrottling: false },
+    webPreferences: { sandbox: true, contextIsolation: true, backgroundThrottling: false, offscreen: true },
   });
   window.webContents.on("console-message", details => {
     if (details.level === "error") console.error(details.message);
@@ -61,8 +61,9 @@ app.whenReady().then(async () => {
     writeFileSync(join(artifacts, name), (await window.webContents.capturePage()).toPNG());
   };
 
-  window.show(); window.focus();
   await evaluate(`
+    let focused = true;
+    document.hasFocus = () => focused;
     frame = { project: 'fixture', russian: true, managerUnread: ['answer'], tabs:[{path:'fixture',name:'T-0097 fixture',unread:true}] }; renderProjectTabs();
     document.querySelector('#welcome').hidden = true; byId('workspace').hidden = false;
     const reply = { id:'answer', type:'agentMessage', phase:'final_answer', status:'completed', title:'', text:'Fixture reply' };
@@ -99,8 +100,6 @@ app.whenReady().then(async () => {
     const log = manager.querySelector('.board-chat-log:not(.board-work)');
     const pause = () => new Promise(resolve => setTimeout(resolve, 650));
     const reset = () => { frame.managerUnread = ['answer']; manager.syncManagerUnread(frame.managerUnread); };
-    let focused = true;
-    document.hasFocus = () => focused;
     focused = false; reset();
   `);
   await new Promise(resolve => setTimeout(resolve, 700));

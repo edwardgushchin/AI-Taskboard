@@ -31,7 +31,7 @@ function backupRef(task: Task, backup: Backup): string {
   return "refs/ai-taskboard/saved/" + task.id + "/" + backup.marker.slice(-36);
 }
 
-function readBackup(store: BoardStore, task: Task): Backup | undefined {
+export function readBackup(store: BoardStore, task: Task): Backup | undefined {
   const path = backupPath(store, task);
   if (!exists(path)) return undefined;
   const backup = object(readJson(path));
@@ -59,9 +59,12 @@ function savedCommit(repo: string, task: Task, backup: Backup): string | undefin
 }
 
 export function describeSavedChanges(store: BoardStore, task: Task) {
-  const backup = readBackup(store, task);
-  if (!backup || !store.location.repository) return undefined;
-  const sha = savedCommit(store.location.repository.root, task, backup);
+  return resolveSavedChanges(store.location.repository?.root, task, readBackup(store, task));
+}
+
+export function resolveSavedChanges(repo: string | undefined, task: Task, backup: Backup | undefined) {
+  if (!backup || !repo) return undefined;
+  const sha = savedCommit(repo, task, backup);
   return sha ? { sha, restored: backup.restored } : undefined;
 }
 

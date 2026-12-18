@@ -161,7 +161,7 @@ void (async () => {
       await until(() => evaluate("window.taskboard.bootstrap().then(f => !f.replyingTasks?.includes('T-0001'))"), "reply completes");
     };
     const keyboard = async keyCode => {
-      window.focus();
+      window.webContents.focus();
       await delay(100);
       window.webContents.sendInputEvent({ type: "keyDown", keyCode });
       window.webContents.sendInputEvent({ type: "char", keyCode: keyCode === "Enter" ? "\r" : " " });

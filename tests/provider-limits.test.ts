@@ -3,6 +3,7 @@ import localization from "../src/desktop/localization.cjs";
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { codexLimitWindows, codexLimitState, codexLimitSnapshot, confirmedQuota, providerLimitSource, type ProviderLimits } from '../src/desktop/provider-limits.ts';
+import { kimiLimitSnapshot, waitingForKimi } from '../src/desktop/kimi-limits.ts';
 import '../src/desktop/provider-limits.js';
 const summary = (globalThis as any).providerLimitSummary;
 
@@ -69,6 +70,53 @@ test("only available reset details with usable expiration dates reach the panel"
   assert.equal(snapshot(5, null).resetCreditExpirations, undefined);
 });
 
+test("Kimi five-hour wait requires a later valid measurement or a full API cooldown", () => {
+  const now = Date.now();
+  const rejected = now - 10_000;
+  const snapshot = kimiLimitSnapshot({ kind: "ok", quota: { usages: {
+    limit5h: { usedRatio: 0.3 }, limit7d: { usedRatio: 0.1 },
+  } } }, now);
+  assert.equal(waitingForKimi(rejected, [], now), true);
+  assert.equal(waitingForKimi(rejected, [snapshot], now), false);
+  assert.equal(waitingForKimi(rejected, [snapshot], now + 60_000), true);
+  assert.equal(waitingForKimi(rejected, [{ ...snapshot, observedAt: rejected }], now), true);
+  assert.equal(waitingForKimi(rejected, [{ ...snapshot, windows: snapshot.windows.slice(1) }], now), true);
+  snapshot.windows[1].remaining = 0;
+  assert.equal(waitingForKimi(rejected, [snapshot], now), true);
+  const api = { ...snapshot, state: "unsupported" as const };
+  assert.equal(waitingForKimi(rejected, [api], rejected + 18_000_000 - 1), true);
+  assert.equal(waitingForKimi(rejected, [api], rejected + 18_000_000), false);
+});
+
+test("Kimi usage keeps managed windows, ratios and reset timestamps", () => {
+  const observedAt = Date.parse("2026-12-09T18:00:00Z");
+  const snapshot = kimiLimitSnapshot({ kind: "ok", quota: { usages: {
+    limit5h: { usedRatio: 0.25, resetAt: "2026-12-09T19:21:01Z" },
+    monthTotal: { usedRatio: 0.5, resetAt: "2027-01-10T00:00:00Z" },
+    monthCode: { usedRatio: 0, resetAt: "2027-01-10T00:00:00Z" },
+  }, extraUsage: null } }, observedAt);
+  assert.equal(snapshot.provider, "Kimi");
+  assert.equal(snapshot.state, "ready");
+  assert.deepEqual(snapshot.windows.map(window => window.remaining), [75, 50, 100]);
+  assert.deepEqual(snapshot.windows.map(window => window.name), ["limit5h", "monthTotal", "monthCode"]);
+  assert.equal(snapshot.windows[0].durationMins, 300);
+  assert.equal(snapshot.windows[0].resetsAt, Date.parse("2026-12-09T19:21:01Z"));
+  assert.equal(snapshot.windows[1].period, "month");
+  assert.equal(snapshot.observedAt, observedAt);
+});
+
+test("Kimi usage rejects malformed balances and identifies authentication state", () => {
+  const malformed = kimiLimitSnapshot({ kind: "ok", quota: { usages: {
+    limit5h: { usedRatio: "0.25" },
+    monthCode: { usedRatio: 0.25 },
+  } } });
+  assert.equal(malformed.state, "ready");
+  assert.equal(malformed.incomplete, true);
+  assert.deepEqual(malformed.windows.map(window => window.remaining), [75]);
+  assert.equal(kimiLimitSnapshot({ kind: "auth_required" }).state, "auth");
+  assert.equal(kimiLimitSnapshot({ kind: "ok", quota: { usages: { limit5h: { usedRatio: null } } } }).state, "unknown");
+});
+
 test('available windows only; used becomes remaining, multi-bucket supersedes legacy', () => {
  const bucket={limitId:'codex',primary:{usedPercent:77,windowDurationMins:300,resetsAt:2000000000},secondary:{usedPercent:100,windowDurationMins:10080}};
  assert.deepEqual(codexLimitWindows({rateLimits:bucket}).map(w=>w.remaining),[23,0]);
@@ -77,6 +125,24 @@ test('available windows only; used becomes remaining, multi-bucket supersedes le
  for(const usedPercent of [null,undefined,'25',NaN,-1,101]) assert.equal(codexLimitWindows({rateLimits:{primary:{usedPercent}}}).length,0);
  assert.equal(codexLimitWindows({}).length,0);
  assert.equal(codexLimitWindows({rateLimits:{primary:{usedPercent:0}}})[0].remaining,100);
+});
+
+test("weekly snapshot keeps a supplied start and rejects malformed timestamps without changing the balance", () => {
+  const weekly = { usedPercent: 34, windowDurationMins: 10080, resetsAt: 1_700_604_800 };
+  const read = (fields: Record<string, unknown>) => codexLimitSnapshot({
+    rateLimits: { primary: { ...weekly, ...fields } },
+  }, 1_700_100_000_000).windows[0];
+  assert.equal(read({}).startsAt, undefined);
+  assert.equal(read({ startsAt: null }).startsAt, undefined);
+  assert.equal(read({ startsAt: 1_700_000_000 }).startsAt, 1_700_000_000_000);
+  for (const timestamp of ["1700000000", "1700000000s", "17e8", "0x6553f100", NaN, Infinity, -1]) {
+    assert.equal(read({ startsAt: timestamp }).startsAt, null);
+    const badReset = read({ resetsAt: timestamp });
+    assert.equal(badReset.invalidForecastTime, true);
+    assert.equal(badReset.resetsAt, undefined);
+    assert.equal(badReset.remaining, 66);
+  }
+  assert.equal(read({ startsAt: 1_700_000_000, resetsAt: weekly.resetsAt }).invalidForecastTime, undefined);
 });
 test('independent providers: minimum, missing, expired reset and stale values',()=>{
  const ready=(provider:string,remaining:number)=>({provider,state:'ready',observedAt:1000,windows:[{name:'a',remaining}]});
@@ -137,6 +203,25 @@ test('two account switches discard pending responses on the same source', async 
   ]);
   assert.deepEqual(await get(), [thirdAccount]);
   assert.equal(calls, 4);
+});
+
+test("a weekly window with missing or invalid use retains its timing only for display", () => {
+  const observedAt = 1_700_100_000_000;
+  const weekly = { windowDurationMins: 10080, resetsAt: 1_700_604_800 };
+  for (const usedPercent of [undefined, null, "34", "34%", "3.4e1", "0x22", -1, 101, Infinity, NaN]) {
+    const snapshot = codexLimitSnapshot({ rateLimits: { primary: { ...weekly, usedPercent } } }, observedAt);
+    assert.deepEqual(snapshot.windows, []);
+    assert.equal(confirmedQuota(snapshot, observedAt), undefined);
+    assert.deepEqual(snapshot.weeklyWithoutBalance, [{
+      name: "Codex",
+      durationMins: 10080,
+      resetsAt: weekly.resetsAt * 1000,
+      ...(usedPercent != null ? { invalidForecastBalance: true } : {}),
+    }]);
+  }
+  const corrected = codexLimitSnapshot({ rateLimits: { primary: { ...weekly, usedPercent: 34 } } }, observedAt);
+  assert.equal(corrected.weeklyWithoutBalance, undefined);
+  assert.equal(corrected.windows[0].remaining, 66);
 });
 
 test('a rejected read allows the next call to retry', async () => {
