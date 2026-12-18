@@ -9350,6 +9350,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         }
         recovery = { task, reference, rollout: undefined };
         const checkpoint = recovery;
+        const recoveryRevision = task.revision;
         const threadId = reference?.threadId ?? (automaticContinuation ? restart?.threadId : undefined);
         if (!threadId) throw new Error(t("ui.executor_turn_unconfirmed"));
         if (threadId !== task.codexThreadId || threadChoice) {
@@ -9357,7 +9358,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         }
         const verdict = providerChanged ? undefined : await releaseSlot.run(() => readExecutorRecovery(app.getPath("userData"), project, reference ?? { threadId },
           signal, rollout => { checkpoint.rollout = rollout; },
-          Boolean((reference || automaticContinuation) && !requireFreshTurn && !returnTask &&
+          Boolean((reference || (automaticContinuation && !returnTask)) && !requireFreshTurn &&
             restart?.threadId === threadId && !writeProbeRetry && routingRetryAt === undefined),
           Boolean(returnTask), reference && !reference.turnId ? turnId => {
             signal.throwIfAborted();
@@ -9380,6 +9381,17 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         signal.throwIfAborted();
         observedActiveReturn = Boolean(returnTask && verdict === "active");
         if (verdict === "crashed" || verdict === "without-execution" || !reference) {
+          if (returnTask && verdict === "crashed") {
+            const latest = await callCli<LaunchState>(project, ["show", id, "--compact"], { launchDetails: true });
+            signal.throwIfAborted();
+            if (!latest.ok) {
+              return latest;
+            }
+            if (latest.data.revision !== recoveryRevision || !matchesQueuedExecutor(pending, latest.data) ||
+                latest.data.codexThreadId !== threadId) {
+              return cliFailure("REVISION_CONFLICT", "The review return changed during confirmation.");
+            }
+          }
           if (!settleCrashedExecutorTurn(project, releaseSlot.id, task, reference, verdict)) {
             return cliFailure("CHAT_BUSY", "The queued turn changed during confirmation.");
           }
