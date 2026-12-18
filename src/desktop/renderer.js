@@ -5276,12 +5276,14 @@ async function showTask(id, dialogue = false, source, retryStale = true) {
   close.before(loading);
 
   let result;
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let delay = 150; ; delay = Math.min(delay * 2, 2000)) {
     result = await api.command("show", id).catch(error => ({
       ok: false, error: { code: "IO_ERROR", message: error.message ?? String(error) },
     }));
     if (!isCurrentRequest()) return;
     if (result.ok || result.error.code !== "BOARD_BUSY") break;
+    await new Promise(resolve => setTimeout(resolve, delay));
+    if (!isCurrentRequest()) return;
   }
   loading.remove();
   if (source && ((!result.ok && result.error.code === "TASK_NOT_FOUND") ||
@@ -5432,7 +5434,7 @@ async function showTask(id, dialogue = false, source, retryStale = true) {
   const actions = element("div", undefined, "sheet-actions");
   const act = async (name, input) => {
     const result = await command(name, task.id, { revision: task.revision, ...input });
-    if (result) await showTask(task.id);
+    if (result && sheet.open && sheetKind === "task" && taskInSheet?.id === task.id) await showTask(task.id);
   };
   if (task.schedule && !["done", "cancelled"].includes(task.status)) {
     actions.append(button(() => t(task.schedule.paused ? "ui.resume_schedule" : "ui.pause_schedule"),
@@ -5453,7 +5455,13 @@ async function showTask(id, dialogue = false, source, retryStale = true) {
         actions.append(button(() => t("task_question.open_dialogue_button"), () => showTask(task.id, true)));
       }
     } else if (!task.approvalRequirements?.length) {
-      actions.append(button(() => t("ui.approve_535c27a7"), () => act("approve"), "primary"));
+      const approve = button(() => t("ui.approve_535c27a7"), async () => {
+        if (approve.disabled) return;
+        approve.disabled = true;
+        try { await act("approve"); }
+        finally { approve.disabled = false; }
+      }, "primary");
+      actions.append(approve);
     }
   }
   if (["ready", "in_progress", "blocked", "review", "cancelled"].includes(task.status) ||

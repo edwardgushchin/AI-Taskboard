@@ -8831,6 +8831,16 @@ ipcMain.handle("board:command", async (event, command: unknown, id: unknown, inp
     input = { ...(input as Record<string, unknown> ?? {}), actor: "user" };
   }
   const fields = input as Record<string, unknown>;
+  if (command === "approve" && typeof id === "string") {
+    // BOARD_BUSY precedes the write. Keep the clicked revision and project across tab switches.
+    const project = state.project;
+    for (let delay = 150; ; delay = Math.min(delay * 2, 2000)) {
+      const reply = await callCli(project, [...args, id], input, { retryBusy: false });
+      if (reply.ok || reply.error.code !== "BOARD_BUSY") return reply;
+      await wait(delay);
+      if (projectClosing(project) || state.window.isDestroyed()) return reply;
+    }
+  }
   if (command === "accept" && typeof id === "string" && fields.cancelPending !== true && fields.cancelRepair !== true) {
     return confirmHumanAcceptance(state, state.project, id, fields);
   }
