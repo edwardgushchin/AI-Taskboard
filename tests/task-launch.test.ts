@@ -1646,6 +1646,10 @@ test("a failed stop write prevents recovery after the slot has lost its checkpoi
       assert.equal(task.status, "blocked");
       assert.equal(Boolean(task.blocked?.executorStopped), !unconfirmed);
       assert.equal(Boolean(task.blocked?.unconfirmedTurn), unconfirmed);
+      const conditionKey = unconfirmed
+        ? "ui.write_probe_recovery_condition"
+        : "ui.resume_the_task_to_continue_the_interrupted_run_f31481d2";
+      assert.equal(task.blocked?.condition, localization.text(conditionKey, {}, "en"));
       assert.ok(reopened.slots.entries(project).every(entry => entry.kind !== "queue" && entry.kind !== "slot"));
       assert.equal(reopened.runtime.routingRetries(frame, reopened.slots.entries(project), russian)[task.id], undefined);
     });
@@ -2561,6 +2565,7 @@ test("an unconfirmed App Server disconnect blocks duplicate launches and release
   assert.equal(f.launched.length, 1);
   assert.equal(f.task.status, "blocked");
   assert.equal(f.task.blocked?.unconfirmedTurn, true);
+  assert.equal(f.task.blocked?.condition, localization.text("ui.write_probe_recovery_condition", {}, "en"));
   assert.equal(f.task.codexThreadId, previousThread);
   assert.equal(f.task.git?.worktree, "worktree");
   assert.equal(f.slots.entries("project").length, 0);
