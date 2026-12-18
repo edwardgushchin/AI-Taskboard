@@ -776,6 +776,16 @@ test("release dependency repair leaves ordinary dependency questions with the ma
     "Исправь направление зависимости T-0101 и T-0102.",
     "Проверь направление зависимости T-0101 и выпуска T-0102.",
     "Проверь направление зависимости T-0101 и выпуска T-0102. Не нужно менять связь.",
+    "Проверь, нужно ли исправить направление зависимости T-0101 от выпуска T-0102. Ничего не меняй",
+    "Нужно ли исправить направление зависимости T-0101 от выпуска T-0102?",
+    "Исправить направление зависимости T-0101 от выпуска T-0102?",
+    "Исправь направление зависимости T-0101 от выпуска T-0102. Пока ничего не меняй.",
+    "Можешь проверить, нужно ли исправить направление зависимости T-0101 от выпуска T-0102?",
+    "Is the release dependency direction between T-0101 and T-0102 correct?",
+    "Should we reverse the release dependency between T-0101 and T-0102?",
+    "Reverse the release dependency between T-0101 and T-0102?",
+    "Fix the title. Is the release dependency direction between T-0101 and T-0102 correct?",
+    "Fix the title. Check the release dependency direction between T-0101 and T-0102.",
     "Do not reverse the release dependency between T-0101 and T-0102.",
     "Check the direction of the release dependency between T-0101 and T-0102.",
   ]) {
@@ -793,6 +803,22 @@ test("release dependency repair leaves ordinary dependency questions with the ma
       expertMessage: { from: "manager", to: draft.id, replyTo },
     });
     assert.deepEqual(managerInbox([draft]), [], text);
+  }
+});
+
+test("release dependency repair recognizes direct instructions and the original manager request", () => {
+  for (const text of [
+    "Можешь исправить направление зависимости и подтвердить сохранение? Сейчас T-0101 ждёт T-0102, хотя по правилу выпуска T-0102 должна ждать приёмки исправления T-0101.",
+    "Пожалуйста, исправь направление зависимости T-0101 от выпуска T-0102.",
+    "Please reverse the release dependency between T-0101 and T-0102.",
+    "Correct the release dependency direction between T-0101 and T-0102.",
+  ]) {
+    const draft = createTask("T-0101", { actor: "user", title: "Fix" });
+    draft.history.push({
+      action: "coordination", actor: "agent", at: draft.createdAt, messageKind: "question", text,
+      expertMessage: { from: draft.id, to: "manager" },
+    });
+    assert.equal(managerInbox([draft])[0].releaseTarget, "T-0102", text);
   }
 });
 

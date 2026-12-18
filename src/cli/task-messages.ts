@@ -350,13 +350,19 @@ export function draftDependencyRequest(task: Task, sequence: number) {
 }
 
 function draftReleaseTarget(id: string, message = "") {
-  if (draftDependencySubject(message) || !/выпуск|релиз|\brelease\b/iu.test(message) ||
-      !/зависим|зависит|dependenc/iu.test(message) ||
-      !/направлен|обратн|убери|снять|reverse|direction/iu.test(message)) {
+  if (!/выпуск|релиз|\brelease\b/iu.test(message) || draftDependencySubject(message)) {
     return;
   }
-  const action = /исправ(?:ь|ить)|поменя(?:й|ть)|разверн(?:и|уть)|убери|снять|\b(?:reverse|fix|correct|remove)\b/iu.exec(message);
-  if (!action || /(?:^|\s)(?:не|не надо|не нужно|do not|don't)\s+$/iu.test(message.slice(0, action.index))) {
+  // Only a direct instruction can bypass the manager. A verb inside a question is not one.
+  const request = message.trimStart();
+  const imperative = /^(?:пожалуйста,?\s+)?(?:(?:исправь|поменяй|разверни)(?:те)?\s+направление зависимости|убери(?:те)?\s+обратную зависимость)(?!\p{L})/iu;
+  const english = /^(?:please\s+)?(?:reverse|fix|correct)\s+(?:the\s+)?(?:release\s+)?dependency\b/iu;
+  const confirmation = /^можешь исправить направление зависимости и подтвердить сохранение\?/iu;
+  const direct = !/[?？]/u.test(request) && (imperative.test(request) || english.test(request));
+  if (!direct && !confirmation.test(request)) {
+    return;
+  }
+  if (/не\s+(?:меняй|изменяй|исправляй|трогай|вноси)|\b(?:do not|don't)\b/iu.test(request)) {
     return;
   }
   const ids = new Set(message.match(/\bT-\d{4,}\b/g));
