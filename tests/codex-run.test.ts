@@ -1770,6 +1770,9 @@ async function codexLaunchFixture(t: TestContext) {
     '    const response = await fetch(url, { method: "POST", headers: { authorization: "Bearer " + process.env.AI_TASKBOARD_MCP_TOKEN },',
     '      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) });',
     '    const { tools } = (await response.json()).result;',
+    '    if (outcome === "resume-worklog") {',
+    '      tools.splice(tools.findIndex(tool => tool.name === "team_inbox"), 1);',
+    '    }',
     '    const first = requests.filter(request => request.method === method).length === 1;',
     '    if (outcome === "no-worklog" || (outcome === "late-worklog" && first)) {',
     '      tools.splice(tools.findIndex(tool => tool.name === "worklog_record"), 1);',
@@ -2683,6 +2686,7 @@ test("executor Worklog uses the current Codex inventory on resume, replacement a
     const endpoint = flags.find(flag => flag.startsWith("mcp_servers.ai_taskboard="))!.match(/http[^"]+/)![0];
     await assert.rejects(fetch(endpoint), /fetch failed/);
     const prompt = requests.at(-1).params.input[0].text;
+    assert.equal(prompt.includes("tools.mcp__ai_taskboard__team_inbox"), outcome !== "resume-worklog");
     const blocks = readProjectWorklog(folder, { taskId: task.id, search: "Исполнитель записал результат" });
     if (outcome === "no-worklog") {
       assert.equal(blocks.length, 0);
@@ -2831,7 +2835,10 @@ test("the Codex launch applies settings, and monitors the turn", async t => {
   assert.doesNotMatch(started.params.developerInstructions, /humanizer-ru|Codex Worklog/);
   assert.match(started.params.developerInstructions, /Use built-in web search for relevant public sources/);
   assert.match(started.params.developerInstructions, /github_create_milestone.*github_set_milestone_due.*without a shell `gh auth status` preflight/);
-  assert.match(started.params.developerInstructions, /CLI launch array.*\[.+--disable-warning|CLI launch array.*ai-taskboard(?:\.exe)?"/);
+  assert.match(started.params.developerInstructions, /CLI launch array.*ai_taskboard_cli/);
+  const launchJson = turn.params.additionalContext.ai_taskboard_cli.value.split("\n").at(-1);
+  assert.ok(JSON.parse(launchJson).length > 0);
+  assert.equal(started.params.developerInstructions.includes(launchJson), false);
   assert.doesNotMatch(started.params.developerInstructions, /__AI_TASKBOARD_CLI__/);
   assert.match(started.params.developerInstructions, /Exercise the specified public API, scenario and runtime profile.*SDK and dependencies.*clean environment/);
   assert.match(turn.params.input[0].text, /сопоставь каждый критерий.*на более ранней ревизии.*повтори затронутую проверку/);
@@ -3064,7 +3071,7 @@ test("the Codex launch applies settings, and monitors the turn", async t => {
     assert.equal(context.kind, "application");
     const launch = JSON.parse(context.value.split("\n").at(-1));
     assert.ok(launch.length);
-    assert.ok(started.params.developerInstructions.includes(JSON.stringify(launch)));
+    assert.equal(started.params.developerInstructions.includes(JSON.stringify(launch)), false);
   }
 
   const skippedLog = await startCodexRun(client("legacy-worklog"), folder, worktree, { ...task, codexThreadId: thread });
