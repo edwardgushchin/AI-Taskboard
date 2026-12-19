@@ -134,7 +134,7 @@ export async function waitForBoard<T>(project: string, step: () => T | Promise<T
 
 async function runCli<T>(project: string, args: string[], input: unknown, retryBusy: boolean): Promise<CliReply<T>> {
   const interactive = boardRequest.getStore()?.active;
-  let deadline;
+  let deadline: number | undefined;
   if (interactive && args[0] === "approve") {
     deadline = Date.now() + 15_000;
   } else if (interactive && args[0] === "show" && !retryBusy) {
