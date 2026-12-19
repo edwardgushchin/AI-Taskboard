@@ -162,7 +162,7 @@ async function run() {
   const sourceUrl = new URL("../src/desktop/main.ts", import.meta.url);
   let source = readFileSync(sourceUrl, "utf8")
     .replace("replyToTask, reviewWithCodex, updateBoardGoal", "replyToTask, updateBoardGoal")
-    .replace("import { callCli,", "import { callCli as realCallCli,")
+    .replace(/\bcallCli\b(?=[^}]*} from "\.\/cli\.ts")/, "callCli as realCallCli")
     .replaceAll("import.meta.url", JSON.stringify(sourceUrl.href))
     .replace(/from "(\.\.?\/[^"\n]+)"/g, (_, path) => "from " + JSON.stringify(new URL(path, sourceUrl).href));
   if (ownerScenario) {
