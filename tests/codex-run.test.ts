@@ -1655,7 +1655,7 @@ async function codexLaunchFixture(t: TestContext) {
     '  const { id, method, params } = JSON.parse(line);',
     '  if (id === undefined) return;',
     '  requests.push({ method, params });',
-    '  fs.writeFileSync(capture, JSON.stringify({ cwd: process.cwd(), flags, requests, temp: process.env.TEMP, tmp: process.env.TMP, tmpdir: require("node:os").tmpdir(), electronLog: process.env.ELECTRON_LOG_FILE }));',
+    '  fs.writeFileSync(capture, JSON.stringify({ pid: process.pid, cwd: process.cwd(), flags, requests, temp: process.env.TEMP, tmp: process.env.TMP, tmpdir: require("node:os").tmpdir(), electronLog: process.env.ELECTRON_LOG_FILE }));',
     '  if (outcome === "wait:mcpServerStatus/list" && method === "mcpServerStatus/list") {',
     '    fs.writeFileSync(capture + ".discovery-pending", "");',
     '  }',
@@ -2251,7 +2251,10 @@ test("the executor startup deadline distinguishes preflight calls from an unconf
         assert.ok(saved.ok);
         assert.deepEqual(saved.data.history.at(-1)?.providerDiscovery, expected);
       }
-      const { requests, temp } = JSON.parse(readFileSync(capture, "utf8"));
+      const { requests, temp, pid } = JSON.parse(readFileSync(capture, "utf8"));
+      if (discoveryAttempt !== undefined) {
+        assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+      }
       assert.equal(requests.filter((r: { method: string }) => r.method === "turn/start").length, method === "turn/start" ? 1 : 0);
       if (process.platform === "win32") assert.equal(existsSync(temp), false);
     } finally {
@@ -2259,6 +2262,41 @@ test("the executor startup deadline distinguishes preflight calls from an unconf
       await failure;
     }
   }
+});
+
+test("the startup deadline during MCP overload backoff is still a preflight timeout", async t => {
+  const { folder, worktree, capture, task, client } = await codexLaunchFixture(t);
+  const originalTimer = setTimeout;
+  let expire: (() => void) | undefined;
+  t.mock.method(globalThis, "setTimeout", (callback: () => void, ms: number, ...args: unknown[]) => {
+    if (ms === 60_000) {
+      expire = callback;
+    }
+    return originalTimer(callback, ms, ...args);
+  });
+  // Discovery draws jitter after receiving -32001 and before requesting another page.
+  const random = Math.random;
+  t.mock.method(Math, "random", () => {
+    if (expire && existsSync(capture) && readFileSync(capture, "utf8").includes("mcpServerStatus/list")) {
+      queueMicrotask(expire);
+      expire = undefined;
+    }
+    return random();
+  });
+  const launch = startCodexRun(client("discovery-overload"), folder, worktree, task);
+  await assert.rejects(launch, {
+    code: "CODEX_PREFLIGHT_TIMEOUT",
+    details: {
+      method: "mcpServerStatus/list",
+      stage: "request",
+      code: "CODEX_PREFLIGHT_TIMEOUT",
+      reason: "executor startup deadline expired",
+      attempt: 2,
+    },
+  });
+  const { requests, pid } = JSON.parse(readFileSync(capture, "utf8"));
+  assert.equal(requests.at(-1).method, "mcpServerStatus/list");
+  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
 });
 
 test("parallel executor startup deadlines report each pending RPC and release its process and probe files", async t => {
@@ -2500,7 +2538,13 @@ for (const [outcome, stage, code, reason, attempt, pages] of [
     const launch = startCodexRun(client(outcome), folder, worktree, scheduled);
     const error = await launch.then(() => assert.fail("Expected discovery failure"),
       (failure: Error & { code: string; details: unknown }) => failure);
-    const { requests } = JSON.parse(readFileSync(capture, "utf8")) as { requests: { method: string }[] };
+    const { requests, flags, pid } = JSON.parse(readFileSync(capture, "utf8")) as {
+      requests: { method: string }[];
+      flags: string[];
+      pid: number;
+    };
+    assert.ok(flags.some(flag => flag.startsWith("permissions.ai-taskboard=")));
+    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
     const method = "mcpServerStatus/list";
     assert.equal(requests.filter(request => request.method === method).length, pages);
     assert.ok(!requests.some(request => request.method === "turn/start"));
