@@ -239,3 +239,63 @@ test("double clicks coalesce per button and release after success or failure", a
   await click(event);
   assert.equal(calls, 3);
 });
+
+test("IPC retries stay with the original tab and stop after close or sender destruction", async () => {
+  const { stripTypeScriptTypes } = await import("node:module");
+  const source = readFileSync(new URL("../src/desktop/main.ts", import.meta.url), "utf8");
+  const wrapper = source.slice(source.indexOf("const ipcMain:"), source.indexOf("const html ="));
+  const command = source.slice(source.indexOf('ipcMain.handle("board:command"'),
+    source.indexOf('ipcMain.handle("codex:executionModels"'));
+  const original = { project: "original" };
+  const other = { project: "other" };
+  const owner = { active: original, tabs: [original, other] };
+  let destroyed = false;
+  const sender = { id: 1, isDestroyed: () => destroyed };
+  let invoke!: (event: { sender: typeof sender }, action: string, id: string, input: unknown) => Promise<unknown>;
+  const attempts: string[] = [];
+  const conflict = { ok: false, error: { code: "REVISION_CONFLICT" } };
+  const success = { ok: true };
+  let final: typeof conflict | typeof success;
+  runInNewContext(stripTypeScriptTypes(wrapper + command), {
+    electronIpc: {
+      handle(_channel: string, handler: typeof invoke) {
+        invoke = handler;
+      },
+    },
+    withBoardRequest,
+    commands: new Map([["cancel", ["cancel"]]]),
+    stateOf: () => owner.active,
+    callCli(project: string, args: string[], input: { revision: number }) {
+      return waitForBoard(project, () => {
+        attempts.push([project, ...args, input.revision].join(" "));
+        return attempts.length === 1 ? busy : final;
+      }, reply => reply === busy);
+    },
+    windowStates: new Map([[sender.id, owner]]),
+    projectClosing: () => false,
+  });
+  const expected = "original cancel T-0001 4";
+  for (const scenario of ["switch", "conflict", "close", "reopen", "destroy"]) {
+    destroyed = false;
+    owner.active = original;
+    owner.tabs = [original, other];
+    attempts.length = 0;
+    final = scenario === "conflict" ? conflict : success;
+    const pending = invoke({ sender }, "cancel", "T-0001", { revision: 4 });
+    await Promise.resolve();
+    owner.active = other;
+    if (scenario === "close" || scenario === "reopen") {
+      owner.tabs.shift();
+      if (scenario === "reopen") {
+        owner.tabs.push({ ...original });
+      }
+    }
+    destroyed = scenario === "destroy";
+    let backgroundCalls = 0;
+    await waitForBoard(original.project, () => ++backgroundCalls, count => count === 1);
+    assert.equal(backgroundCalls, 1);
+    const continued = scenario === "switch" || scenario === "conflict";
+    assert.equal(await pending, continued ? final : busy, scenario);
+    assert.deepEqual(attempts, continued ? [expected, expected] : [expected], scenario);
+  }
+});
