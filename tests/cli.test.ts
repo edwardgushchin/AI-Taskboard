@@ -1414,15 +1414,20 @@ test("a late ordinary chat reply cannot confirm an edited draft", t => {
   const settings = { model: "fixture", effort: "low" };
   const user = cli(root, ["chat", draft.id], { ...settings, text: "Use CSV." });
   const edited = cli(root, ["update", draft.id], { description: "Export only active rows.", revision: user.revision });
-  cli(root, ["chat", draft.id], {
+  const reply = cli(root, ["chat", draft.id], {
     ...settings,
     text: "Ready for approval.",
     actor: "agent",
     replyTo: user.history.length - 1,
     revision: user.revision,
     awaitingAnswer: false,
-  }, "REVISION_CONFLICT");
-  cli(root, ["approve", draft.id], { revision: edited.revision }, "DRAFT_DISCUSSION_REQUIRED");
+    confirmsDraft: true,
+    queueUnsteered: true,
+  });
+  assert.equal(reply.history.at(-1).text, "Ready for approval.");
+  assert.equal(reply.description, edited.description);
+  assert.equal(reply.draftConfirmed, false);
+  cli(root, ["approve", draft.id], { revision: reply.revision }, "DRAFT_DISCUSSION_REQUIRED");
 });
 
 test("repository Git menu lists commit metadata and changes only the main worktree", t => {

@@ -1368,10 +1368,12 @@ test("saving an owner reply queues later unsteered messages without accepting a 
     revision,
     awaitingAnswer: false,
   };
+  const before = readTask(store, task.id);
   assert.throws(() => addChatMessage(store, task, answer), { code: "CHAT_CHANGED" });
   assert.throws(() => addChatMessage(store, task, {
     ...answer, queueUnsteered: true, revision: revision - 1,
   }), { code: "REVISION_CONFLICT" });
+  assert.deepEqual(readTask(store, task.id), before);
   task = addChatMessage(store, task, { ...answer, queueUnsteered: true });
   assert.deepEqual(readTask(store, task.id).pendingLimitChat, [active + 1, active + 2]);
   assert.throws(() => addChatMessage(store, task, {
@@ -1381,6 +1383,20 @@ test("saving an owner reply queues later unsteered messages without accepting a 
     ...answer, text: "Answer to second", replyTo: active + 1, revision: task.revision, queueUnsteered: true,
   });
   assert.deepEqual(task.pendingLimitChat, [active + 2]);
+  const lastAnswer = {
+    ...answer,
+    text: "Answer to third",
+    replyTo: active + 2,
+    queueUnsteered: true,
+  };
+  assert.throws(() => addChatMessage(store, task, {
+    ...lastAnswer, revision: task.revision - 1,
+  }), { code: "REVISION_CONFLICT" });
+  task = addChatMessage(store, task, { ...lastAnswer, revision: task.revision });
+  const saved = readTask(store, task.id);
+  assert.equal(saved.pendingLimitChat, undefined);
+  assert.deepEqual(saved.history.filter(event => event.chat && event.actor === "agent").map(event => event.text),
+    ["Answer to first", "Answer to second", "Answer to third"]);
 });
 
 test("loading a cancelled card removes only the pre-cancellation queue", () => {
