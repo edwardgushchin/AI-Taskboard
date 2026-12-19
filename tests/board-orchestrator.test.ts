@@ -311,7 +311,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
     },
     boardCodexBudget: () => undefined, commonCodexBalance: () => undefined,
     saveDailyUsage: () => {},
-    CodexProviderOverload, CodexQuotaExceeded, CodexRpcRejection, CodexResponseTimeout, codexOverload, isCodexTransportClosed,
+    CodexProviderOverload, CodexQuotaExceeded, CodexRoutingRetry, CodexRpcRejection, CodexResponseTimeout, codexOverload, isCodexTransportClosed,
     dailyBudgetInterruption, DesktopRestartInterruption, isCodexQuotaError, ProjectClosed, routingRetryDelayMs,
     usageWriter: (_project: string, write: UsageWriter) => write,
     quotaInterruption, refreshQuota: async () => [], quotaPlanSettings,
@@ -6375,6 +6375,96 @@ test("a goal delegates a bounded slice, waits for submission, and reviews before
   });
   assert.equal(followUp.ok, true, JSON.stringify(followUp.error ?? followUp.data?.error));
   assert.equal(followUp.data.answer, "The prior update is still available.", followUp.data.error);
+});
+
+test("a failed correction does not consume the single routing retry", { timeout: 180_000 }, async t => {
+  const f = fixture(t);
+  const { id } = await submitForAutoReview(f, "reviewer", false);
+  const board = (await f.cli(["list", "--compact"])).data;
+  const queue = f.schedule(board, async () => assert.fail("Unexpected manager review"));
+  const read = () => runtimeEntries(f.project).find(entry => entry.task === "review-retry:" + id)?.reviewRetry;
+  let calls = 0;
+  f.setReviewer(async () => {
+    calls++;
+    if (calls <= 2) {
+      return {};
+    }
+    throw new CodexRoutingRetry("workspace routing discovery failed");
+  });
+  queue.tick();
+  await queue.done();
+  const invalid = read();
+  assert.ok(invalid?.invalidReports);
+  f.setClock(invalid.notBefore);
+  queue.tick();
+  await queue.done();
+  const routing = read();
+  assert.ok(routing && !routing.exhausted);
+  assert.equal(routing.notBefore, invalid.notBefore + routingRetryDelayMs);
+  assert.equal(routing.reportAttempts, 1);
+  f.setClock(routing.notBefore);
+  queue.tick();
+  await queue.done();
+  assert.equal(read()?.exhausted, true);
+  f.setClock(routing.notBefore + routingRetryDelayMs);
+  queue.tick();
+  await queue.done();
+  assert.equal(calls, 4);
+});
+
+test("a malformed verification preserves findings through a routing retry and restart", { timeout: 180_000 }, async t => {
+  const f = fixture(t);
+  const { id } = await submitForAutoReview(f, "reviewer", false);
+  assert.ok((await f.cli(["settings"], { reviewer: defaultBoardAgents.reviewer })).ok);
+  const candidate = { summary: "Review", findings: ["Missing validation"], evidence: ["Checked"], needsHuman: false };
+  const models: string[] = [];
+  f.setReviewer(async (context, _call, settings, checkpoint) => {
+    assert.ok(settings && checkpoint);
+    models.push(settings.model);
+    if (models.length === 1) {
+      return candidate;
+    }
+    assert.deepEqual(context.candidateReview, candidate);
+    if (models.length === 2) {
+      checkpoint.save(randomUUID());
+      return "malformed";
+    }
+    if (models.length === 3) {
+      assert.match(context.reportCorrection, /Return a JSON object/);
+      checkpoint.saveTurn!({ clientId: randomUUID(), turnId: randomUUID() });
+      return {};
+    }
+    assert.equal(checkpoint.id, undefined);
+    assert.equal(checkpoint.turn, undefined);
+    if (models.length === 4) {
+      throw new CodexRoutingRetry("workspace routing discovery failed");
+    }
+    return { ...candidate, needsHuman: true };
+  });
+  const board = (await f.cli(["list", "--compact"])).data;
+  const path = join(f.project, ".tasks", "reviewer-quota-" + id + ".json");
+  const read = () => runtimeEntries(f.project).find(entry => entry.kind === "review-retry")?.reviewRetry;
+  let now = Date.now();
+  for (const delay of [60_000, routingRetryDelayMs, 0]) {
+    f.restartReviewRuntime();
+    f.setClock(now);
+    const queue = f.schedule(board, async () => assert.fail("Unexpected manager review"));
+    queue.tick();
+    await queue.done();
+    if (delay) {
+      const retry = read();
+      assert.ok(retry && !retry.exhausted, JSON.stringify(f.reviewNotices));
+      assert.equal(retry.notBefore, now + delay);
+      assert.deepEqual(JSON.parse(readFileSync(path, "utf8")).candidate, candidate);
+      now = retry.notBefore;
+    }
+  }
+  assert.deepEqual(models, [defaultBoardAgents.reviewer.model, ...Array(4).fill(reviewVerifier.model)]);
+  assert.equal(read(), undefined);
+  assert.equal(existsSync(path), false);
+  const { data: task } = await f.cli(["show", id]);
+  assert.equal(task.history.at(-1).action, "review-note");
+  assert.equal(task.history.some((event: { action: string }) => event.action === "review-approve"), false);
 });
 
 test("the initial reviewer uses one pass while the legacy reviewer retries a busy verifier without repeating the first pass", { timeout: 120_000 }, async t => {
