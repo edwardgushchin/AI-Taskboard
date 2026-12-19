@@ -7805,7 +7805,14 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
   const deferred = reports.get(id)?.pendingDecision;
   if (task.reviewStagePause && !resumeStagePause &&
       !(deferred?.resumeStagePause && deferred.revision === task.revision)) return;
-  const setRetry = (next?: NonNullable<RuntimeEntry["reviewRetry"]>) => writeReviewRetry(project, id, next);
+  const setRetry = (next?: NonNullable<RuntimeEntry["reviewRetry"]>) => {
+    // A different retry reason must not grant another recovery for this submission.
+    if (next && !next.manual && retry?.missingRollout && next.binding === retry.binding) {
+      next.missingRollout ??= retry.missingRollout;
+      next.reportBinding ??= retry.reportBinding;
+    }
+    writeReviewRetry(project, id, next);
+  };
   const key = project + "\0" + id;
   if (returningDrafts.has(key)) return;
   const operation = beginOperation(project, t("ui.reviewer_50c42665") + " · " + id, true);
@@ -8278,7 +8285,10 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
             : result.error.message;
           setRetry({
             binding, reason, notBefore: 0,
-            ...(missing ? { missingRollout: result.error.message } : {}),
+            ...(missing ? {
+              missingRollout: result.error.message,
+              providerAttempts: retry?.manual ? 0 : retry?.providerAttempts ?? 0,
+            } : {}),
             ...(recoverMissingThread ? {} : { exhausted: true }),
             skillRetry: retry?.skillRetry && !retry.manual,
             reportBinding: JSON.stringify([task.revision, task.reviewTargetHead, task.reviewSubmitted]),

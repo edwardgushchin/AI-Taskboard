@@ -6478,10 +6478,24 @@ test("missing rollout review recovers an exhausted submission once after restart
   assert.equal(calls, 1);
 });
 
-test("missing rollout review retries a lost correction in a fresh session and stops on recurrence", async t => {
+async function rolloutReviewFixture(t: TestContext) {
   const f = fixture(t);
-  const { id } = await submitForAutoReview(f, "reviewer", false);
-  const board = (await f.cli(["list", "--compact"])).data;
+  assert.ok((await f.cli(["init"], { git: false })).ok);
+  assert.ok((await f.cli(["settings"], { reviewMode: "reviewer", autoMode: false })).ok);
+  const { data: { id } } = await f.cli(["create"], plannedDraft({ title: "Recover review" }));
+  assert.ok((await f.cli(["approve", id])).ok);
+  assert.ok((await f.cli(["start", id])).ok);
+  const { data: preview } = await f.cli(["preview", id]);
+  const submission = await f.cli(["submit", id], {
+    token: preview.token, noChanges: true, summary: "Ready", checks: ["Verified"],
+  });
+  assert.ok(submission.ok, JSON.stringify(submission));
+  const { data: board } = await f.cli(["list", "--compact"]);
+  return { f, id, board };
+}
+
+test("missing rollout review retries a lost correction in a fresh session and stops on recurrence", async t => {
+  const { f, id, board } = await rolloutReviewFixture(t);
   const threads = [randomUUID(), randomUUID()];
   let calls = 0;
   f.setReviewer(async (context, _call, _settings, checkpoint) => {
@@ -6513,10 +6527,54 @@ test("missing rollout review retries a lost correction in a fresh session and st
   assert.equal(restarted.reviewDone(id), undefined);
 });
 
+test("missing rollout review stops after a second loss across provider overload and restart", async t => {
+  const { f, id, board } = await rolloutReviewFixture(t);
+  const schedule = () => f.schedule(board, async () => assert.fail());
+  let queue = schedule();
+  let calls = 0;
+  f.setReviewer(async (context, _call, _settings, checkpoint) => {
+    assert.ok(checkpoint);
+    calls++;
+    if (calls === 1 || calls === 4) {
+      throw new CodexProviderOverload("Model is at capacity.", 750);
+    }
+    if (!context.reportCorrection) {
+      assert.equal(checkpoint.id, undefined);
+      checkpoint.save(randomUUID());
+      return {};
+    }
+    assert.ok(checkpoint.id);
+    throw new CodexRpcRejection("no rollout found for thread id " + checkpoint.id);
+  });
+  const run = async () => {
+    queue.tick();
+    await queue.done();
+    assert.equal(queue.reviewDone(id), undefined);
+    const retry = runtimeEntries(f.project).find(entry => entry.task === "review-retry:" + id)?.reviewRetry;
+    assert.ok(retry);
+    f.setClock(Math.max(Date.now(), retry.notBefore));
+    return retry;
+  };
+  const overload = await run();
+  const loss = await run();
+  const delayed = await run();
+  f.restartReviewRuntime();
+  queue = schedule();
+  const stopped = await run();
+  assert.equal(stopped.exhausted, true);
+  assert.equal(overload.providerAttempts, 1);
+  assert.equal(loss.providerAttempts, 1);
+  assert.ok(loss.missingRollout);
+  assert.equal(delayed.missingRollout, loss.missingRollout);
+  assert.equal(delayed.providerAttempts, 2);
+  assert.equal(stopped.providerAttempts, 2);
+  await run();
+  assert.equal(calls, 6);
+  assert.equal(f.activeOperations(), 0);
+});
+
 test("missing rollout review never replaces an unconfirmed turn", async t => {
-  const f = fixture(t);
-  const { id } = await submitForAutoReview(f, "reviewer", false);
-  const board = (await f.cli(["list", "--compact"])).data;
+  const { f, id, board } = await rolloutReviewFixture(t);
   const thread = randomUUID();
   const turn = { clientId: randomUUID() };
   let calls = 0;
