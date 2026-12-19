@@ -380,6 +380,44 @@ function parseExpertPlan(store: BoardStore, task: Task, phase: Phase, input: Rec
   return plan;
 }
 
+// Compare literal arguments without executing or expanding shell expressions.
+export function skillCommandArgs(command: string) {
+  const args: string[] = [];
+  let word: string | undefined;
+  let quote = "";
+  const escape = process.platform === "win32" ? "`" : "\\";
+  for (let i = 0; i < command.length; i++) {
+    const char = command[i];
+    if (!quote && /\s/.test(char)) {
+      if (word !== undefined) {
+        args.push(word);
+        word = undefined;
+      }
+      continue;
+    }
+    word ??= "";
+    if (char === escape && quote !== "'") {
+      if (++i === command.length) {
+        return;
+      }
+      word += command[i];
+    } else if (char === quote) {
+      quote = "";
+    } else if (!quote && (char === '"' || char === "'")) {
+      quote = char;
+    } else {
+      word += char;
+    }
+  }
+  if (quote) {
+    return;
+  }
+  if (word !== undefined) {
+    args.push(word);
+  }
+  return args;
+}
+
 function resumeCorrectedCommand(store: BoardStore, task: Task, updated: Task) {
   const failure = task.blocked?.skillCommand;
   const settings = store.index.settings;
@@ -398,10 +436,19 @@ function resumeCorrectedCommand(store: BoardStore, task: Task, updated: Task) {
   const next = scope(updated.expertTeam?.work);
   const oldCheck = previous?.skillChecks?.[failure.skill];
   const check = next?.skillChecks?.[failure.skill];
-  if (!previous || !next || !oldCheck || !("command" in oldCheck) || oldCheck.command !== failure.command ||
+  if (!previous || !next || !oldCheck || !("command" in oldCheck) ||
       !check || !("command" in check) ||
-      ("expertId" in previous ? previous.expertId : previous.lead) !== ("expertId" in next ? next.expertId : next.lead) ||
-      check.command === failure.command || (failure.invalidOption && check.command.includes(failure.invalidOption))) {
+      ("expertId" in previous ? previous.expertId : previous.lead) !== ("expertId" in next ? next.expertId : next.lead)) {
+    return updated;
+  }
+  const failed = skillCommandArgs(failure.command);
+  const replacement = skillCommandArgs(check.command);
+  const current = skillCommandArgs(oldCheck.command);
+  const stillBlocked = failure.invalidOption
+    ? current?.includes(failure.invalidOption)
+    : isDeepStrictEqual(current, failed);
+  if (!failed || !replacement?.[0] || !stillBlocked || isDeepStrictEqual(replacement, failed) ||
+      (failure.invalidOption && replacement.includes(failure.invalidOption))) {
     return updated;
   }
   const resumed = changeTask(updated, "resume", {

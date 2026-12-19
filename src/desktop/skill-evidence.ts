@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import { locateBoard, onBoard } from "../cli/storage.ts";
 import { requireRevision, requireState, TaskboardError } from "../cli/model.ts";
 import type { ReviewSkillAttempt, SkillCheck, Task, TaskEvent } from "../cli/model.ts";
-import { reviewSkillBinding, reviewSkillTools, requireReviewSkillActions, skillProofScope, stageEpoch } from "../cli/expert-team.ts";
+import { reviewSkillBinding, reviewSkillTools, requireReviewSkillActions, skillCommandArgs, skillProofScope, stageEpoch } from "../cli/expert-team.ts";
 import { verifyReviewDecision } from "../cli/acceptance.ts";
 import { reviewArtifactFiles } from "../cli/artifacts.ts";
 import { cliFailure } from "./cli.ts";
@@ -47,10 +47,15 @@ export function registerReviewSkillAttempt(project: string, id: string, revision
 }
 
 function rejectedOption(command: string, result: { stdout: string; stderr: string }) {
-  if (result.stdout.trim()) return;
+  if (result.stdout.trim()) {
+    return;
+  }
   const diagnostic = /^(?:[^\r\n]*[/\\])?([\w.-]+): (?:bad|unknown|unrecognized) option: (--?[\w-]+)$/i.exec(result.stderr.trim());
-  if (!diagnostic) return;
-  const [program, ...args] = command.split(/\s+/);
+  const words = skillCommandArgs(command);
+  if (!diagnostic || !words?.length) {
+    return;
+  }
+  const [program, ...args] = words;
   const executable = (name: string) => name.replace(/^.*[/\\]|\.exe$/gi, "").toLowerCase();
   if (executable(program) === executable(diagnostic[1]) && args.includes(diagnostic[2])) {
     return diagnostic[2];

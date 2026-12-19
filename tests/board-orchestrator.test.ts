@@ -6892,10 +6892,25 @@ test("skill command recovery requires a matching repair and fresh proof", async 
     }] : [],
     skillChecks: { workflow: { command } },
   });
-  for (const scenario of ["timeout", "option", "reassess", "test failure", "exit only", "other command",
+  const timeouts = new Map([
+    ["timeout", corrected],
+    ["spaces", "node  --test"],
+    ["quotes", 'node\t"--test"'],
+    ["quoted spaces", "node --test 'a  b'"],
+    ["unclosed quote", 'node "--version'],
+    ["second edit", corrected],
+  ]);
+  for (const scenario of [...timeouts.keys(), "prefix", "quoted option", "option", "reassess", "test failure", "exit only", "other command",
     "paused", "held", "disabled", "extra blocker", "still invalid", "bare 124", "stale failure"]) {
     await t.test(scenario, async () => {
-      const command = scenario === "timeout" ? "node --test" : "node --bad-flag";
+      let command = "node --bad-flag";
+      if (timeouts.has(scenario)) {
+        command = scenario === "quoted spaces" ? 'node --test "a b"' : "node --test";
+      } else if (scenario === "prefix") {
+        command = "node --vers";
+      } else if (scenario === "quoted option") {
+        command = 'node "--bad-flag"';
+      }
       const thread = randomUUID();
       const task = onBoard(location, store => {
         const created = store.create({
@@ -6914,13 +6929,14 @@ test("skill command recovery requires a matching repair and fresh proof", async 
         return evidence;
       };
       const failure = await attempt().runCommand({ revision, command }, async () => {
-        if (scenario === "timeout") {
+        if (timeouts.has(scenario)) {
           return { exitCode: 124, timedOut: true, stdout: "", stderr: "" };
         }
         if (scenario === "test failure" || scenario === "exit only" || scenario === "bare 124") {
           return { exitCode: scenario === "bare 124" ? 124 : 1, stdout: scenario === "test failure" ? "not ok 1" : "", stderr: "" };
         }
-        const run = spawnSync(process.execPath, ["--bad-flag"], { cwd: f.project, encoding: "utf8", windowsHide: true });
+        const option = scenario === "prefix" ? "--vers" : "--bad-flag";
+        const run = spawnSync(process.execPath, [option], { cwd: f.project, encoding: "utf8", windowsHide: true });
         assert.equal(run.status, 9);
         return { exitCode: run.status, stdout: run.stdout, stderr: run.stderr };
       });
@@ -6938,14 +6954,21 @@ test("skill command recovery requires a matching repair and fresh proof", async 
         block.condition += " Also restore access.";
       }
       const updated = onBoard(location, store => {
-        const blocked = store.save(changeTask(store.card(id), "block", block));
+        let blocked = store.save(changeTask(store.card(id), "block", block));
         store.index.settings.autoMode = scenario !== "disabled";
         store.index.settings.reviewMode = "human";
         store.index.settings.autoQueue = {
           revision: 1, paused: scenario === "paused", held: scenario === "held" ? [id] : [], order: [],
         };
         store.saveIndex();
-        const replacement = scenario === "still invalid" ? command + " --version" : corrected;
+        if (scenario === "second edit") {
+          blocked = createExpertPlan(store, id, { ...plan("node  --test"), revision: blocked.revision }).parent;
+          assert.equal(blocked.status, "blocked");
+        }
+        let replacement = timeouts.get(scenario) ?? corrected;
+        if (scenario === "still invalid") {
+          replacement = 'node "--bad-flag" --version';
+        }
         const repair = scenario === "other command" ? plan(command, corrected) : plan(replacement);
         if (scenario === "reassess") {
           const previous = { title: task.title, description: task.description, criteria: task.criteria };
@@ -6961,7 +6984,7 @@ test("skill command recovery requires a matching repair and fresh proof", async 
       });
       const queue = runtimeEntries(f.project).filter(entry => entry.task === id);
       assert.equal(readFileSync(file, "utf8"), "unfinished work");
-      if (!["timeout", "option", "reassess"].includes(scenario)) {
+      if (!["timeout", "option", "reassess", "prefix", "quoted option", "quoted spaces", "second edit"].includes(scenario)) {
         assert.equal(updated.status, "blocked");
         assert.equal(queue.length, 0);
         return;
@@ -6986,13 +7009,17 @@ test("skill command recovery requires a matching repair and fresh proof", async 
       assert.equal(readFileSync(file, "utf8"), "unfinished work");
       assert.throws(() => requireExpertResults(updated, "work"));
       const fresh = attempt();
-      const args = { revision: updated.revision, command: corrected };
+      const args = { revision: updated.revision, command: timeouts.get(scenario) ?? corrected };
       assert.equal((await fresh.verify(args)).ok, false);
       const item = { id: randomUUID(), type: "mcpToolCall", server: "ai_taskboard",
         tool: "expert_run_skill_command", arguments: args };
       fresh.observe({ method: "item/started", params: { threadId: thread, item } }, thread);
       const success = await fresh.runCommand(args, async () => {
-        const run = spawnSync(process.execPath, ["--version"], { cwd: f.project, encoding: "utf8", windowsHide: true });
+        const argv = scenario === "quoted spaces" ? ["--test", "a  b"] : ["--version"];
+        if (scenario === "quoted spaces") {
+          await writeFile(join(f.project, "a  b"), "");
+        }
+        const run = spawnSync(process.execPath, argv, { cwd: f.project, encoding: "utf8", windowsHide: true });
         return { exitCode: run.status ?? 1, stdout: run.stdout, stderr: run.stderr };
       });
       assert.ok(success.ok);
