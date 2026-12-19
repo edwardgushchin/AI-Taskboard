@@ -1,3 +1,4 @@
+import { incompleteDraftReply } from "../src/cli/legacy-draft-discussion.ts";
 import { rpcWatchdogFixture, watchdogTransportSource } from "./fixtures/codex-rpc-watchdog.ts";
 import { activeManagerGoal, managerGoalBinding, managerGoalState } from "../src/cli/manager-goal.ts";
 import { boardReviewModeTool, reviewModeConfirmation, reviewModeQuestion, reviewModeReceipt,
@@ -1098,6 +1099,70 @@ test("release dependency repair follows the linked decision and update once", as
   assert.deepEqual(await cli(["manager-inbox"]), []);
   assert.equal((await f.draftNotice(fresh)).ok, true);
   assert.equal((await cli(["show", id])).revision, queued.revision);
+});
+
+test("invalid draft handoff retries once after manager mail and leaves approval to the owner", async t => {
+  const f = fixture(t);
+  const cli = async (args: string[], input?: unknown) => {
+    const result = await f.cli(args, input);
+    assert.equal(result.ok, true, JSON.stringify(result));
+    return result.data;
+  };
+  await cli(["init"], { git: false });
+  const { id } = await cli(["create"], plannedDraft({ title: "Export", workingDirectory: f.project }));
+  const show = () => cli(["show", id, "--compact"]);
+  const question = await cli(["expert-message", id], {
+    actor: "agent", to: "manager", kind: "question", text: "Which format?",
+  });
+  assert.equal((await show()).questionAudience, "manager");
+  const answer = await cli(["expert-message", id], {
+    actor: "manager", to: id, kind: "update", replyTo: question.sequence, text: "Use CSV.",
+  });
+  const queued = await show();
+  assert.equal(queued.questionAudience, undefined);
+  const discuss = (revision: number, phase: string, reason?: string) =>
+    cli(["draft-discussion", id], { revision, phase, reason });
+  const running = await discuss(queued.revision, "running");
+  const reason = "Codex returned an invalid task discussion result.";
+  const retry = await discuss(running.revision, "failed", reason);
+  assert.deepEqual(retry.draftDiscussion, { phase: "queued", managerReply: answer.sequence, readOnlyReplay: true });
+  assert.equal(retry.draftConfirmed, false);
+  const repeated = await discuss(retry.revision, "running");
+  const failed = await discuss(repeated.revision, "failed", reason);
+  assert.equal(failed.draftDiscussion.phase, "failed");
+  assert.equal(incompleteDraftReply((await show()).draftDiscussion), false);
+  for (const other of ["Stopped", "Quota exceeded"]) {
+    assert.equal(incompleteDraftReply({ phase: "failed", managerReply: answer.sequence, reason: other }), false);
+  }
+  assert.equal(incompleteDraftReply({ phase: "failed", reason }), false);
+
+  // Reopen a failure saved before the read-only retry was available.
+  onBoard(locateBoard(f.project), store => {
+    const task = store.card(id);
+    store.save({ ...task, draftDiscussion: { phase: "failed", reason, managerReply: answer.sequence } });
+  });
+  const saved = await show();
+  assert.equal(saved.questionAudience, undefined);
+  assert.equal(incompleteDraftReply(saved.draftDiscussion), true);
+  const resumed = await discuss(saved.revision, "queued");
+  assert.deepEqual(resumed.draftDiscussion, retry.draftDiscussion);
+  const stale = await f.cli(["draft-discussion", id], { revision: saved.revision, phase: "queued" });
+  assert.equal(stale.error.code, "REVISION_CONFLICT");
+  const correction = await discuss(resumed.revision, "running");
+  await cli(["chat", id], {
+    model: "fixture", effort: "low", actor: "agent", draftDiscussion: true, awaitingAnswer: false,
+    awaitingOwnerAnswer: false, dialogueAudience: "owner", revision: correction.revision,
+    managerReply: answer.sequence, text: "CSV export is ready for approval.",
+  });
+  const ready = await show();
+  assert.equal(ready.status, "draft");
+  assert.equal(ready.draftConfirmed, true);
+  assert.equal(ready.awaitingAnswer, false);
+  assert.equal(ready.questionAudience, undefined);
+  assert.equal(ready.draftDiscussion, undefined);
+  assert.deepEqual(ready.approvalRequirements ?? [], []);
+  assert.deepEqual(await cli(["manager-inbox"]), []);
+  assert.equal((await cli(["approve", id], { revision: ready.revision })).status, "ready");
 });
 
 test("release dependency repair survives denied manager mail, restart, busy board and stale revisions", async t => {
