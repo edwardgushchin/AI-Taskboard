@@ -28,6 +28,7 @@ import { build, stop as stopEsbuild } from "esbuild";
 import MarkdownIt from "markdown-it";
 import { kimiFiveHourMessage, KimiQuotaRejection, KimiRpcRejection } from "../src/desktop/kimi-acp.ts";
 import { waitingForKimi } from "../src/desktop/kimi-limits.ts";
+import { missingCodexThread } from "../src/desktop/codex-queued-turn.ts";
 import { boardReviewMode, taskReviewMode, taskReviewModeVersion, codexThreadPattern, defaultBoardAgents, hexTagColor, isAgentProvider, kimiSessionPattern, maxAttachmentBytes, reviewVerifier, TaskboardError, taskAgentSettings, taskIdPattern, threadAgentProvider, reviewsAcceptanceRepair, usesIndependentReviewer } from "../src/cli/model.ts";
 import { availableRoleModel, managerModelChain, roleModelChain } from "../src/desktop/agent-settings.ts";
 import { universalConversationHistory, universalSessionHistory } from "../src/desktop/universal-session.ts";
@@ -357,7 +358,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
       providerHistoryReads++;
       return legacyHistory(cursor);
     },
-    codexThreadPattern, projectIdentity: (path: string) => path, windowStates, boardMcpTools,
+    codexThreadPattern, missingCodexThread, projectIdentity: (path: string) => path, windowStates, boardMcpTools,
     Notification: class {
       static isSupported() { return true; }
       private view: (typeof questionNotifications)[number];
@@ -692,6 +693,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
         runChanged: () => { for (const listener of boardListeners) listener(watch.board); },
         reloadReviewReports: () => { watch.reviewReports = readReviewReports(folder, project); return watch.reviewReports; },
         reviewing,
+        retryState: (id: string) => runtime.frame({ project, board: watch.board, window: { webContents: {} } }).routingRetries[id],
         reviewDone: (id: string) => watch.reviewerRuns.get(id),
         refresh: async () => { watch.board = (await callCli(project, ["list", "--compact"])).data; },
         done: async () => {
@@ -4290,7 +4292,8 @@ test("Kimi resumes legacy invalid reports and backs off across restarts", { time
   assert.deepEqual(f.reviewNotices.filter(notice => notice.error), []);
 });
 
-async function submitForAutoReview(f: ReturnType<typeof fixture>, mode: "reviewer" | "manager", autoMode: boolean) {
+async function submitForAutoReview(f: ReturnType<typeof fixture>, mode: "reviewer" | "manager", autoMode: boolean,
+  requireDiff = false) {
   const git = (...args: string[]) => {
     const result = spawnSync("git", ["-C", f.project, ...args], { encoding: "utf8", windowsHide: true });
     assert.equal(result.status, 0, result.stderr);
@@ -4301,7 +4304,13 @@ async function submitForAutoReview(f: ReturnType<typeof fixture>, mode: "reviewe
   git("commit", "--allow-empty", "-m", "Initial commit");
   assert.equal((await f.cli(["init"])).ok, true);
   assert.equal((await f.cli(["settings"], { reviewMode: mode, autoMode })).ok, true);
-  const { data: task } = await f.cli(["create"], plannedDraft({ title: "Verify automatic review", criteria: ["Checked"] }));
+  const draft = plannedDraft({ title: "Verify automatic review", criteria: ["Checked"] });
+  const review = requireDiff ? {
+    ...draft.expertTeam.review,
+    skills: ["workflow"],
+    skillChecks: { workflow: { tool: "task_review_diff", arguments: { contextLines: 3 } } },
+  } : draft.expertTeam.review;
+  const { data: task } = await f.cli(["create"], { ...draft, expertTeam: { ...draft.expertTeam, review } });
   assert.equal((await f.cli(["approve", task.id])).ok, true);
   const { data: started } = await f.cli(["start", task.id]);
   await writeFile(join(started.worktree, "submission.txt"), "Reviewed\n");
@@ -6387,6 +6396,158 @@ test("a goal delegates a bounded slice, waits for submission, and reviews before
   });
   assert.equal(followUp.ok, true, JSON.stringify(followUp.error ?? followUp.data?.error));
   assert.equal(followUp.data.answer, "The prior update is still available.", followUp.data.error);
+});
+
+test("missing rollout review recovers an exhausted submission once after restart", async t => {
+  const f = fixture(t);
+  const { id } = await submitForAutoReview(f, "reviewer", false, true);
+  const { data: board } = await f.cli(["list", "--compact"]);
+  const card = board.tasks[0];
+  const reason = "no rollout found for thread id " + randomUUID();
+  const binding = JSON.stringify([card.reviewSubmissionSequence, card.reviewDecision, "reviewer",
+    taskReviewModeVersion(card, board.settings)]);
+  runtimeTransaction(f.project, entries => {
+    entries.push({
+      id: "review-retry:" + id, task: "review-retry:" + id, kind: "review-retry", owner: 0,
+      reviewRetry: {
+        binding, reason, notBefore: 0, exhausted: true,
+        reportBinding: JSON.stringify([card.revision, card.reviewTargetHead, card.reviewSubmitted]),
+      },
+    });
+  });
+  let calls = 0;
+  f.setReviewer(async (context, call, _settings, checkpoint, onAttempt) => {
+    calls++;
+    assert.equal(context.id, id);
+    assert.deepEqual(context.criteria, ["Checked"]);
+    assert.equal(checkpoint?.id, undefined);
+    assert.equal(checkpoint?.turn, undefined);
+    const { revision, targetHead } = context;
+    const reporter = phaseStageReporter(f.project, "review", id, targetHead);
+    try {
+      const agentId = randomUUID();
+      checkpoint!.save(agentId);
+      const attempt = { agentId, sessionId: reporter.sessionId };
+      registerReviewSkillAttempt(f.project, id, revision, targetHead, attempt);
+      onAttempt!(attempt);
+      const args = { id, revision, targetHead, contextLines: 3, paths: ["submission.txt"] };
+      const item = { id: randomUUID(), type: "dynamicToolCall", tool: "task_review_diff", success: true, arguments: args };
+      reporter.observe({ method: "item/started", params: { threadId: agentId, item } }, agentId);
+      const reply = await call(item.tool, args);
+      assert.ok(reply.ok, JSON.stringify(reply.error));
+      const contentItems = [{ type: "inputText", text: JSON.stringify(reply) }];
+      reporter.observe({
+        method: "item/completed",
+        params: { threadId: agentId, item: { ...item, contentItems } },
+      }, agentId);
+      const proof = await reporter.verify({ revision, targetHead });
+      assert.ok(proof.ok, JSON.stringify(proof));
+    } finally {
+      reporter.close();
+    }
+    return { summary: "Checked", evidence: ["Verified"], findings: [], needsHuman: true };
+  });
+  f.restartReviewRuntime();
+  const queue = f.schedule(board, async () => assert.fail());
+  assert.equal(queue.retryState(id).exhausted, false);
+  assert.doesNotMatch(queue.retryState(id).reason, /rollout|thread|[0-9a-f]{8}/);
+  f.setBudgetExhausted(true);
+  queue.tick();
+  await queue.done();
+  assert.equal(calls, 0);
+  f.setBudgetExhausted(false);
+  queue.tick();
+  f.cancelOperations();
+  await queue.done();
+  assert.equal(calls, 0);
+  assert.equal(f.activeOperations(), 0);
+  for (const change of [{ status: "done" }, { reviewSubmissionSequence: card.reviewSubmissionSequence + 1 }]) {
+    const stale = f.schedule({ ...board, tasks: [{ ...card, ...change }] }, async () => assert.fail());
+    assert.equal(stale.retryState(id), undefined);
+  }
+  const current = f.schedule(board, async () => assert.fail());
+  current.tick();
+  current.tick();
+  await current.done();
+  assert.equal(current.reviewDone(id), undefined);
+  assert.equal(calls, 1);
+  assert.equal((await f.cli(["show", id])).data.history.at(-1).action, "review-note", JSON.stringify(f.reviewNotices));
+  await current.refresh();
+  current.tick();
+  await current.done();
+  assert.equal(calls, 1);
+});
+
+test("missing rollout review retries a lost correction in a fresh session and stops on recurrence", async t => {
+  const f = fixture(t);
+  const { id } = await submitForAutoReview(f, "reviewer", false);
+  const board = (await f.cli(["list", "--compact"])).data;
+  const threads = [randomUUID(), randomUUID()];
+  let calls = 0;
+  f.setReviewer(async (context, _call, _settings, checkpoint) => {
+    assert.ok(checkpoint);
+    const thread = threads[Math.floor(calls++ / 2)];
+    if (!context.reportCorrection) {
+      assert.equal(checkpoint.id, undefined);
+      checkpoint.save(thread);
+      return {};
+    }
+    assert.equal(checkpoint.id, thread);
+    throw new CodexRpcRejection("no rollout found for thread id " + thread);
+  });
+  const queue = f.schedule(board, async () => assert.fail());
+  queue.tick();
+  await queue.done();
+  assert.equal(queue.retryState(id).exhausted, false);
+  queue.tick();
+  await queue.done();
+  const retry = runtimeEntries(f.project).find(entry => entry.kind === "review-retry")?.reviewRetry;
+  assert.equal(retry?.missingRollout, "no rollout found for thread id " + threads[1]);
+  f.restartReviewRuntime();
+  const restarted = f.schedule(board, async () => assert.fail());
+  assert.equal(restarted.retryState(id).exhausted, true);
+  assert.doesNotMatch(JSON.stringify([restarted.retryState(id), f.reviewNotices]), /rollout|thread|[0-9a-f]{8}/);
+  restarted.tick();
+  await restarted.done();
+  assert.equal(calls, 4);
+  assert.equal(restarted.reviewDone(id), undefined);
+});
+
+test("missing rollout review never replaces an unconfirmed turn", async t => {
+  const f = fixture(t);
+  const { id } = await submitForAutoReview(f, "reviewer", false);
+  const board = (await f.cli(["list", "--compact"])).data;
+  const thread = randomUUID();
+  const turn = { clientId: randomUUID() };
+  let calls = 0;
+  f.setReviewer(async (_context, _call, _settings, checkpoint) => {
+    assert.ok(checkpoint);
+    calls++;
+    if (calls === 1) {
+      checkpoint.save(thread);
+      checkpoint.saveTurn!(turn);
+      throw new CodexResponseTimeout();
+    }
+    assert.equal(checkpoint.id, thread);
+    assert.deepEqual(checkpoint.turn, turn);
+    throw new CodexRpcRejection("no rollout found for thread id " + thread);
+  });
+  const queue = f.schedule(board, async () => assert.fail());
+  queue.tick();
+  await queue.done();
+  const retry = runtimeEntries(f.project).find(entry => entry.kind === "review-retry")?.reviewRetry;
+  assert.ok(retry?.reconcile);
+  f.setClock(retry.notBefore);
+  queue.tick();
+  await queue.done();
+  const path = join(f.project, ".tasks", "reviewer-quota-" + id + ".json");
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")).turn, turn);
+  queue.tick();
+  await queue.done();
+  assert.equal(calls, 2);
+  assert.equal(f.activeOperations(), 0);
+  assert.equal(queue.retryState(id).exhausted, true);
+  assert.doesNotMatch(JSON.stringify(f.reviewNotices), /rollout|thread|[0-9a-f]{8}/);
 });
 
 test("a failed correction does not consume the single routing retry", { timeout: 180_000 }, async t => {
