@@ -1543,7 +1543,7 @@ function resetBoardRendering() {
   byId("board-composer").replaceChildren();
 }
 
-function switchBoardRendering(previousProject, project) {
+function switchBoardRendering(previousProject, project, tasks) {
   cardCovers.disconnect();
   laneSizes.disconnect();
   const previousComposer = byId("board-composer").firstChild;
@@ -1553,12 +1553,15 @@ function switchBoardRendering(previousProject, project) {
   previousComposer?.closeQuoteEditor?.();
   if (previousProject && (boardCards.size || boardLanes.size)) {
     boardViews.set(previousProject, {
-      cards: boardCards, lanes: boardLanes, covers: cardCoverCache, preferences: lanePreferences,
+      tasks, cards: boardCards, lanes: boardLanes, covers: cardCoverCache, preferences: lanePreferences,
       columns: [...byId("lanes").childNodes], archive: [...byId("archive-list").childNodes],
       composer: [...byId("board-composer").childNodes],
     });
   }
   const saved = boardViews.get(project);
+  if (saved) {
+    saved.tasks = undefined;
+  }
   boardCards = saved?.cards ?? new Map();
   boardLanes = saved?.lanes ?? new Map();
   cardCoverCache = saved?.covers ?? new Map();
@@ -1929,8 +1932,7 @@ function recentlyUpdatedFirst(a, b) {
     b.id.localeCompare(a.id, "en", { numeric: true });
 }
 
-function cardLayoutChanges(previousFrame, nextFrame) {
-  const previousTasks = new Map(previousFrame.board.tasks.map(task => [task.id, task]));
+function cardLayoutChanges(previousFrame, nextFrame, previousTasks) {
   const archivedIds = new Set(previousFrame.board.archived.map(task => task.id));
   const activity = new Map();
   if (!manualBoard()) {
@@ -5236,6 +5238,24 @@ async function showBoardTask(board, id) {
   }
 }
 
+function syncTaskLane(task) {
+  const cards = frame.board?.tasks;
+  const current = cards?.find(card => card.id === task.id);
+  if (!current || current.createdAt !== task.createdAt || current.revision >= task.revision ||
+      current.status === task.status || !["draft", "ready"].includes(task.status)) {
+    return;
+  }
+
+  // Details can beat the watch event. Keep history out of the compact board.
+  const { status, revision, updatedAt, draftDiscussion, draftConfirmed, awaitingAnswer, questionAudience } = task;
+  const latest = {
+    ...current, status, revision, updatedAt, draftDiscussion, draftConfirmed, awaitingAnswer, questionAudience,
+    historyLength: task.history.length,
+  };
+  frame.board.tasks = cards.map(card => card === current ? latest : card);
+  render();
+}
+
 async function showTask(id, dialogue = false, source, retryStale = true) {
   const request = ++taskSheetRequest;
   const project = frame.project;
@@ -5305,6 +5325,7 @@ async function showTask(id, dialogue = false, source, retryStale = true) {
     return;
   }
   const task = result.data;
+  syncTaskLane(task);
   const scroll = refresh ? body.scrollTop : 0;
   const previousMail = refresh ? byId("expert-team-mail") : undefined;
   const focusedMail = previousMail?.firstElementChild === document.activeElement;
@@ -7715,9 +7736,30 @@ function update(next) {
   const projectChanged = frame.project !== next.project;
   const referenceNamesChanged = JSON.stringify(frame.boardReferenceNames) !== JSON.stringify(next.boardReferenceNames);
   if (projectChanged) byId("board-composer").firstChild?.suspendBoardView?.();
+  // Details, activity-only frames and full watch snapshots arrive independently.
+  const prior = projectChanged ? boardViews.get(next.project)?.tasks : previousBoard?.tasks;
+  let previousTasks;
+  if (prior && next.board) {
+    if (next.boardUnchanged && !projectChanged) {
+      next.board.tasks = prior;
+    } else {
+      previousTasks = new Map(prior.map(task => [task.id, task]));
+      const incoming = next.board.tasks;
+      for (const [index, task] of incoming.entries()) {
+        const previous = previousTasks.get(task.id);
+        if (previous && previous.createdAt === task.createdAt && previous.revision > task.revision) {
+          if (next.board.tasks === incoming) {
+            next.board.tasks = incoming.slice();
+          }
+          next.board.tasks[index] = previous;
+        }
+      }
+    }
+  }
   let cardLayout;
   if (!projectChanged && frame.board && next.board && !archiveView && !reducedMotion.matches && !document.hidden) {
-    cardLayout = cardLayoutChanges(frame, next);
+    previousTasks ??= new Map(prior.map(task => [task.id, task]));
+    cardLayout = cardLayoutChanges(frame, next, previousTasks);
     // Read old card positions before status, chat, and board updates change the DOM.
     cardLayout.moves = captureCardMoves(cardLayout.affectedLanes);
   }
@@ -7755,7 +7797,7 @@ function update(next) {
   if (projectChanged) {
     projectGeneration++;
     taskSheetRequest++;
-    lanePreferences = switchBoardRendering(previousProject, next.project) ?? loadLanePreferences();
+    lanePreferences = switchBoardRendering(previousProject, next.project, previousBoard?.tasks) ?? loadLanePreferences();
     archiveView = false;
     if (sheet.open) sheet.close();
   }
