@@ -1,8 +1,9 @@
 import { readProjectWorklog } from "../src/cli/worklog-migration.ts";
 import { editingTask, checkEditingProof } from "./fixtures/editing-skills.ts";
 import assert from "node:assert/strict";
-import { EventEmitter } from "node:events";
-import type { ChildProcess } from "node:child_process";
+import { EventEmitter, once } from "node:events";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { createServer } from "node:http";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync, chmodSync } from "node:fs";
 import { readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -13,11 +14,14 @@ import { describe, test } from "node:test";
 import type { TestContext } from "node:test";
 import { setTimeout as delay } from "timers/promises";
 import { readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-agents.ts";
-import { initializeBoard } from "../src/cli/storage.ts";
+import { initializeBoard, locateBoard, onBoard } from "../src/cli/storage.ts";
+import { planNewTask } from "../src/cli/expert-team.ts";
+import { callCli } from "../src/desktop/cli.ts";
+import { boardActions, reviewerTools } from "../src/desktop/board-actions.ts";
 import { createTask } from "../src/cli/tasks.ts";
 import { configuredKimi, kimiCandidatePaths, kimiStatus, setKimiAuthMode, setKimiExecutable } from "../src/desktop/kimi.ts";
 import localization from "../src/desktop/localization.cjs";
-import { approvePermissionOptions, KimiAuthRequired, KimiMalformedMessage, kimiAcp } from "../src/desktop/kimi-acp.ts";
+import { acpNewSession, approvePermissionOptions, KimiAuthRequired, KimiMalformedMessage, kimiAcp } from "../src/desktop/kimi-acp.ts";
 import { startKimiRun } from "../src/desktop/kimi-run.ts";
 import { replyToBoardWithKimi } from "../src/desktop/kimi-chat.ts";
 import { listKimiModels } from "../src/desktop/kimi-models.ts";
@@ -25,7 +29,7 @@ import { universalConversationHistory, universalSessionHistory, withUniversalHis
 import { replyToTask, reviewWithCodex } from "../src/desktop/codex-chat.ts";
 import type { BoardSession } from "../src/desktop/codex-chat.ts";
 import type { ExecutorTask } from "../src/desktop/codex-run.ts";
-import type { RunActivity } from "../src/cli/model.ts";
+import type { ReviewSkillAttempt, RunActivity, Task } from "../src/cli/model.ts";
 
 // Keep Git discovery for the isolated boards inside the test temp directory.
 process.env.GIT_CEILING_DIRECTORIES = realpathSync(tmpdir());
@@ -183,8 +187,150 @@ function kimiClient(env: NodeJS.ProcessEnv = {}) {
   return { path: process.execPath, args: [fixture], version: "1.2.3", env: { ...process.env, ...env } };
 }
 
+test("fake Kimi discovers tools on one socket and reports a rejected catalog", async t => {
+  const methods: string[] = [];
+  const server = createServer(async (request, response) => {
+    let body = "";
+    for await (const chunk of request) {
+      body += chunk;
+    }
+    const { id, method } = JSON.parse(body);
+    methods.push(method);
+    if (method === "tools/list" && rejectCatalog) {
+      response.writeHead(403).end();
+      return;
+    }
+    response.end(JSON.stringify({ jsonrpc: "2.0", id, result: { tools: [] } }));
+  });
+  let rejectCatalog = false;
+  let connections = 0;
+  server.on("connection", () => {
+    connections++;
+  });
+  t.after(() => {
+    server.close();
+    server.closeAllConnections();
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const url = `http://127.0.0.1:${address.port}/mcp`;
+  const child = spawn(process.execPath, [fixture, "acp"], { windowsHide: true });
+  const closed = once(child, "close");
+  t.after(async () => {
+    child.stdin.end();
+    assert.deepEqual(await closed, [0, null]);
+  });
+  const rpc = kimiAcp(child, {}, 10_000);
+  const open = () => acpNewSession(rpc, process.cwd(), { ai_taskboard: { type: "http", url, headers: {} } });
+  await open();
+  assert.deepEqual(methods, ["initialize", "tools/list"]);
+  assert.equal(connections, 1);
+  rejectCatalog = true;
+  await assert.rejects(open(), /MCP tools\/list: HTTP 403/);
+});
+
 // Each ACP test has its own temporary board, client process and output files.
 describe("isolated Kimi sessions", { concurrency: 3 }, () => {
+  test("Kimi reviewer proves the submitted diff over MCP only in the current attempt", { timeout: 120_000 }, async t => {
+    const { root } = board(t);
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: root, encoding: "utf8", windowsHide: true }).trim();
+    git("init", "--initial-branch=main");
+    git("config", "user.name", "Taskboard");
+    git("config", "user.email", "fixture@example.invalid");
+    git("commit", "--allow-empty", "-m", "Initial");
+    const targetHead = git("rev-parse", "HEAD");
+    const location = locateBoard(root);
+    const draft = onBoard(location, store => {
+      store.index.settings.reviewMode = "reviewer";
+      const card = createTask(store.allocateId(), {
+        actor: "user", title: "Review the result", description: "Check the patch", criteria: ["Result added"],
+      });
+      planNewTask(store, card, {
+        work: { lead: "business-analyst", reason: "Prepare result", stages: [] },
+        review: {
+          lead: "qa-engineer", reason: "Check result", skills: ["workflow"],
+          skillChecks: { workflow: { tool: "task_review_diff", arguments: { contextLines: 3 } } },
+          stages: [{
+            key: "inspect", expertId: "qa-engineer", title: "Inspect", description: "Read patch",
+            inputs: ["Patch"], outputs: ["result"], criteria: ["Checked"], dependsOn: [], skills: [],
+          }],
+        },
+      });
+      return store.create({ ...card, status: "ready", draftConfirmed: true, awaitingAnswer: false });
+    });
+    const { id } = draft;
+    const ready = async <T>(command: string, input?: object) => {
+      const response = await callCli<T>(root, [command, id], input);
+      assert.ok(response.ok, JSON.stringify(response));
+      return response.data;
+    };
+    const { worktree } = await ready<{ worktree: string }>("start", { revision: draft.revision });
+    writeFileSync(join(worktree, "result.txt"), "Result added\n");
+    const { token } = await ready<{ token: string }>("preview");
+    const { revision, expertTeam } = await ready<Task>("submit", {
+      token, message: "feat: add result", summary: "Result added", checks: ["Checked result"],
+    });
+    const dump = join(root, ".tasks", "review.json");
+    const verify = { name: "expert_verify_skills", arguments: { revision } };
+    const read = { name: "task_review_diff", arguments: { id, revision, targetHead, paths: ["result.txt"], contextLines: 3 } };
+    const stage = (args: object) => ({ name: "expert_stage", arguments: { revision, key: "inspect", ...args } });
+    const attempts: ReviewSkillAttempt[] = [];
+    let thread: string | undefined;
+    const pass = async (calls: object[], expected: string[], correction = false) => {
+      const review = boardActions(root, [], [], t.signal, async () => assert.fail("Unexpected launch"),
+        () => undefined, () => false, () => () => {}, async () => false, undefined, () => t.signal,
+        async (_settings, context, call, signal, sequence) => {
+          const prompt = correction ? JSON.stringify({ ...JSON.parse(context), reportCorrection: "Return JSON" }) : context;
+          const report = await reviewWithCodex(root, root, { provider: "kimi", model: "kimi-code/k3.1-pro", effort: "high" },
+            prompt, reviewerTools, call, signal, async () => {}, id, undefined, expertTeam?.review, targetHead, sequence,
+            { id: thread, save: value => { thread = value; } }, attempt => attempts.push(attempt),
+            kimiClient({ FAKE_KIMI_DUMP: dump, FAKE_KIMI_SCENARIO: "review-skills", FAKE_REVIEW_CALLS: JSON.stringify(calls) }));
+          if (correction) {
+            assert.deepEqual(report, { summary: "Checked", evidence: ["Result added"], findings: [], needsHuman: false });
+            return report;
+          }
+          assert.equal(typeof report, "string");
+          return { summary: "Checked", evidence: ["Result added"], findings: [], needsHuman: false };
+        });
+      const response = await review("task_review", { id });
+      assert.ok(response.ok, JSON.stringify(response));
+      const received = JSON.parse(await readFile(dump, "utf8"));
+      assert.deepEqual(received.results, expected);
+      assert.ok(!received.toolNames.includes("task_accept"));
+      assert.ok(!received.toolNames.includes("expert_plan"));
+      await assert.rejects(fetch(received.mcpServers[0].url), /fetch failed/);
+    };
+    await pass([stage({ state: "running", agentId: "other" }), stage({ state: "running" }), read, verify,
+      stage({ state: "done", result: "Checked", outputs: { result: "Result added" } })],
+      ["EXPERT_AGENT_UNCONFIRMED", "ok", "ok", "ok", "ok"]);
+    await pass([{ ...read, arguments: { ...read.arguments, revision: revision - 1 } }, verify],
+      ["INVALID_INPUT", "SKILL_USE_REQUIRED"]);
+    const decision = { revision, targetHead, summary: "Checked", evidence: ["Result added"] };
+    for (const reviewAttempt of attempts) {
+      const denied = await callCli(root, ["review-approve", id], { ...decision, reviewAttempt });
+      assert.ok(!denied.ok && denied.error.code === "SKILL_USE_REQUIRED", JSON.stringify(denied));
+    }
+    const stop = new AbortController();
+    await assert.rejects(reviewWithCodex(root, root, { provider: "kimi", model: "kimi-code/k3.1-pro", effort: "high" },
+      JSON.stringify({ revision }), reviewerTools, async () => assert.fail("Unexpected read"), stop.signal,
+      async () => {}, id, () => stop.abort(), expertTeam?.review, targetHead, undefined,
+      { id: thread, save: () => assert.fail("Expected session reuse") }, () => assert.fail("Interrupted report"),
+      kimiClient({ FAKE_KIMI_DUMP: dump })), /reviewer was interrupted/);
+    assert.equal(stop.signal.aborted, true);
+    const stopped = JSON.parse(await readFile(dump, "utf8"));
+    await assert.rejects(fetch(stopped.mcpServers[0].url), /fetch failed/);
+    await pass([verify, read, verify], ["SKILL_USE_REQUIRED", "ok", "ok"], true);
+    assert.equal(new Set(attempts.map(item => item.agentId)).size, 1);
+    assert.equal(new Set(attempts.map(item => item.sessionId)).size, 3);
+    const approval = { ...decision, reviewAttempt: attempts[2] };
+    await ready("review-approve", approval);
+    await ready("review-approve", approval);
+    const history = onBoard(location, store => store.card(id).history);
+    assert.equal(history.filter(event => event.action === "review-approve").length, 1);
+  });
+
   test("task discussion starts independent Kimi turns and reports unavailable settings", async t => {
     async function send(model: string, effort: string, available = true) {
       const { root, work } = board(t);
@@ -217,7 +363,10 @@ describe("isolated Kimi sessions", { concurrency: 3 }, () => {
   });
 
   function launchTask(work: string) {
-    return { ...createTask("T-0001", { actor: "user", title: "Kimi run", description: "" }), workingDirectory: work } as unknown as ExecutorTask;
+    return onBoard(locateBoard(join(work, "..")), store => {
+      const task = createTask(store.allocateId(), { actor: "user", title: "Kimi run", description: "" });
+      return store.create({ ...task, status: "in_progress", workingDirectory: work });
+    }) as ExecutorTask;
   }
 
   test("Kimi writes one executor report in fresh ACP sessions with and without transferred history", async t => {

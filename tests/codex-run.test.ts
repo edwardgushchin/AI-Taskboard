@@ -1655,7 +1655,7 @@ async function codexLaunchFixture(t: TestContext) {
     '  const { id, method, params } = JSON.parse(line);',
     '  if (id === undefined) return;',
     '  requests.push({ method, params });',
-    '  fs.writeFileSync(capture, JSON.stringify({ cwd: process.cwd(), flags, requests, temp: process.env.TEMP, tmp: process.env.TMP, tmpdir: require("node:os").tmpdir(), electronLog: process.env.ELECTRON_LOG_FILE }));',
+    '  fs.writeFileSync(capture, JSON.stringify({ pid: process.pid, cwd: process.cwd(), flags, requests, temp: process.env.TEMP, tmp: process.env.TMP, tmpdir: require("node:os").tmpdir(), electronLog: process.env.ELECTRON_LOG_FILE }));',
     '  if (outcome === "wait:mcpServerStatus/list" && method === "mcpServerStatus/list") {',
     '    fs.writeFileSync(capture + ".discovery-pending", "");',
     '  }',
@@ -1770,6 +1770,9 @@ async function codexLaunchFixture(t: TestContext) {
     '    const response = await fetch(url, { method: "POST", headers: { authorization: "Bearer " + process.env.AI_TASKBOARD_MCP_TOKEN },',
     '      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) });',
     '    const { tools } = (await response.json()).result;',
+    '    if (outcome === "resume-worklog") {',
+    '      tools.splice(tools.findIndex(tool => tool.name === "team_inbox"), 1);',
+    '    }',
     '    const first = requests.filter(request => request.method === method).length === 1;',
     '    if (outcome === "no-worklog" || (outcome === "late-worklog" && first)) {',
     '      tools.splice(tools.findIndex(tool => tool.name === "worklog_record"), 1);',
@@ -2251,7 +2254,10 @@ test("the executor startup deadline distinguishes preflight calls from an unconf
         assert.ok(saved.ok);
         assert.deepEqual(saved.data.history.at(-1)?.providerDiscovery, expected);
       }
-      const { requests, temp } = JSON.parse(readFileSync(capture, "utf8"));
+      const { requests, temp, pid } = JSON.parse(readFileSync(capture, "utf8"));
+      if (discoveryAttempt !== undefined) {
+        assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+      }
       assert.equal(requests.filter((r: { method: string }) => r.method === "turn/start").length, method === "turn/start" ? 1 : 0);
       if (process.platform === "win32") assert.equal(existsSync(temp), false);
     } finally {
@@ -2259,6 +2265,41 @@ test("the executor startup deadline distinguishes preflight calls from an unconf
       await failure;
     }
   }
+});
+
+test("the startup deadline during MCP overload backoff is still a preflight timeout", async t => {
+  const { folder, worktree, capture, task, client } = await codexLaunchFixture(t);
+  const originalTimer = setTimeout;
+  let expire: (() => void) | undefined;
+  t.mock.method(globalThis, "setTimeout", (callback: () => void, ms: number, ...args: unknown[]) => {
+    if (ms === 60_000) {
+      expire = callback;
+    }
+    return originalTimer(callback, ms, ...args);
+  });
+  // Discovery draws jitter after receiving -32001 and before requesting another page.
+  const random = Math.random;
+  t.mock.method(Math, "random", () => {
+    if (expire && existsSync(capture) && readFileSync(capture, "utf8").includes("mcpServerStatus/list")) {
+      queueMicrotask(expire);
+      expire = undefined;
+    }
+    return random();
+  });
+  const launch = startCodexRun(client("discovery-overload"), folder, worktree, task);
+  await assert.rejects(launch, {
+    code: "CODEX_PREFLIGHT_TIMEOUT",
+    details: {
+      method: "mcpServerStatus/list",
+      stage: "request",
+      code: "CODEX_PREFLIGHT_TIMEOUT",
+      reason: "executor startup deadline expired",
+      attempt: 2,
+    },
+  });
+  const { requests, pid } = JSON.parse(readFileSync(capture, "utf8"));
+  assert.equal(requests.at(-1).method, "mcpServerStatus/list");
+  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
 });
 
 test("parallel executor startup deadlines report each pending RPC and release its process and probe files", async t => {
@@ -2500,7 +2541,13 @@ for (const [outcome, stage, code, reason, attempt, pages] of [
     const launch = startCodexRun(client(outcome), folder, worktree, scheduled);
     const error = await launch.then(() => assert.fail("Expected discovery failure"),
       (failure: Error & { code: string; details: unknown }) => failure);
-    const { requests } = JSON.parse(readFileSync(capture, "utf8")) as { requests: { method: string }[] };
+    const { requests, flags, pid } = JSON.parse(readFileSync(capture, "utf8")) as {
+      requests: { method: string }[];
+      flags: string[];
+      pid: number;
+    };
+    assert.ok(flags.some(flag => flag.startsWith("permissions.ai-taskboard=")));
+    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
     const method = "mcpServerStatus/list";
     assert.equal(requests.filter(request => request.method === method).length, pages);
     assert.ok(!requests.some(request => request.method === "turn/start"));
@@ -2683,6 +2730,7 @@ test("executor Worklog uses the current Codex inventory on resume, replacement a
     const endpoint = flags.find(flag => flag.startsWith("mcp_servers.ai_taskboard="))!.match(/http[^"]+/)![0];
     await assert.rejects(fetch(endpoint), /fetch failed/);
     const prompt = requests.at(-1).params.input[0].text;
+    assert.equal(prompt.includes("tools.mcp__ai_taskboard__team_inbox"), outcome !== "resume-worklog");
     const blocks = readProjectWorklog(folder, { taskId: task.id, search: "Исполнитель записал результат" });
     if (outcome === "no-worklog") {
       assert.equal(blocks.length, 0);
@@ -2831,7 +2879,10 @@ test("the Codex launch applies settings, and monitors the turn", async t => {
   assert.doesNotMatch(started.params.developerInstructions, /humanizer-ru|Codex Worklog/);
   assert.match(started.params.developerInstructions, /Use built-in web search for relevant public sources/);
   assert.match(started.params.developerInstructions, /github_create_milestone.*github_set_milestone_due.*without a shell `gh auth status` preflight/);
-  assert.match(started.params.developerInstructions, /CLI launch array.*\[.+--disable-warning|CLI launch array.*ai-taskboard(?:\.exe)?"/);
+  assert.match(started.params.developerInstructions, /CLI launch array.*ai_taskboard_cli/);
+  const launchJson = turn.params.additionalContext.ai_taskboard_cli.value.split("\n").at(-1);
+  assert.ok(JSON.parse(launchJson).length > 0);
+  assert.equal(started.params.developerInstructions.includes(launchJson), false);
   assert.doesNotMatch(started.params.developerInstructions, /__AI_TASKBOARD_CLI__/);
   assert.match(started.params.developerInstructions, /Exercise the specified public API, scenario and runtime profile.*SDK and dependencies.*clean environment/);
   assert.match(turn.params.input[0].text, /сопоставь каждый критерий.*на более ранней ревизии.*повтори затронутую проверку/);
@@ -3064,7 +3115,7 @@ test("the Codex launch applies settings, and monitors the turn", async t => {
     assert.equal(context.kind, "application");
     const launch = JSON.parse(context.value.split("\n").at(-1));
     assert.ok(launch.length);
-    assert.ok(started.params.developerInstructions.includes(JSON.stringify(launch)));
+    assert.equal(started.params.developerInstructions.includes(JSON.stringify(launch)), false);
   }
 
   const skippedLog = await startCodexRun(client("legacy-worklog"), folder, worktree, { ...task, codexThreadId: thread });
@@ -3086,7 +3137,9 @@ test("the Codex launch applies settings, and monitors the turn", async t => {
   assert.match(spaceReply.data.warning, /requesting 9007199254740991 bytes/);
   assert.match(worklog, /mcp__ai_taskboard__worklog_record.*entries/);
   const unavailable = "01234567-1234-5678-1234-000000000001";
-  const recovered = await startCodexRun(client("missing"), folder, worktree, { ...task, codexThreadId: unavailable },
+  const recovered = await startCodexRun(client("missing"), folder, worktree, {
+    ...task, codexThreadId: unavailable, fallbackHistory: "Completed step one", requireIdleSavedChat: "confirmed",
+  },
     undefined, undefined, undefined, async id => assert.equal(id, thread));
   assert.equal(recovered.threadId, thread);
   assert.equal(await recovered.completion, undefined);
@@ -3094,6 +3147,8 @@ test("the Codex launch applies settings, and monitors the turn", async t => {
   assert.deepEqual(recoveredCalls.map((req: { method: string }) => req.method),
     ["initialize", "command/exec", "config/read", "thread/resume", "thread/start", "mcpServerStatus/list", "turn/start"]);
   assert.match(recoveredCalls[6].params.input[0].text, /Прочитай через show T-0001 --compact/);
+  assert.match(recoveredCalls[6].params.input[0].text, /Completed step one/);
+  assert.match(recoveredCalls[6].params.input[0].text, /установи его перед повтором/);
   assert.equal(recoveredCalls[3].params.threadId, unavailable);
   assert.equal(recoveredCalls[4].params.cwd, worktree);
   assert.ok(!("projectId" in recoveredCalls[4].params));

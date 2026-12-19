@@ -301,7 +301,7 @@ type ReviewThread = {
   id?: string;
   save: (id: string) => void;
   turn?: ReviewTurn;
-  retryInterrupted?: boolean;
+  beforeResumeInterrupted?: () => Promise<void>;
   saveTurn?: (turn?: ReviewTurn) => void;
 };
 
@@ -366,7 +366,7 @@ export async function reviewWithCodex(profile: string, project: string, settings
     threadAgentProvider(reviewThread.id) !== (settings?.provider ?? "codex");
   let universalHistory: string | undefined;
   if (providerChanged && reviewThread) {
-    reviewThread = { ...reviewThread, id: undefined, turn: undefined, retryInterrupted: undefined };
+    reviewThread = { ...reviewThread, id: undefined, turn: undefined };
     if (taskId) {
       const full = await callCli<Task>(project, ["show", taskId]);
       if (!full.ok) throw new TaskboardError(full.error.code, full.error.message, full.error.details);
@@ -411,6 +411,17 @@ export async function reviewWithCodex(profile: string, project: string, settings
       taskScoped: Boolean(taskId), stages: Boolean(stages && plan?.stages.length), skillChecks: Boolean(stages && plan?.skills?.length),
     }),
   };
+  const expertAction: RunAction = async (name, args) => {
+    if (name === "expert_stage" && stages) {
+      return stages.report(args);
+    }
+    if (name === "expert_verify_skills" && stages) {
+      return stages.verify(args);
+    }
+    const scoped = name.startsWith("team_") || name === "expert_skill";
+    return callCli(project, [expertCommands[name], ...(taskId && scoped ? [taskId] : [])],
+      { ...args as object, actor: "reviewer", ...(name === "expert_skill" ? { source: "tool" } : {}) });
+  };
   const { mcpTools, ...replyOptions } = options;
   if (settings?.provider === "kimi") {
     replyOptions.instructions += "\nReturn only JSON matching " + JSON.stringify(replyOptions.finalAnswerSchema);
@@ -422,20 +433,40 @@ export async function reviewWithCodex(profile: string, project: string, settings
     ? (async () => {
       if (!kimiClient) throw new TaskboardError("KIMI_UNAVAILABLE", "Choose the Kimi executable in AI Taskboard settings.");
       const session: BoardSession = {
-        id: reviewThread?.id, role: "reviewer", settings, mcpTools, universalHistory,
+        id: reviewThread?.id, role: "reviewer", settings, universalHistory,
+        mcpTools: [...mcpTools.filter(tool => tool.name !== worklogTool.name), ...tools],
         save: reviewThread?.save ?? (() => {}), title: "Reviewer",
         onActivity: onActivity ?? (() => {}), onControl: options.onControl ?? (() => {}), onWaiting: () => {},
         stageReporter: stages, bindProvider: stages?.bind, reviewSkill: options.reviewSkill,
       };
-      return replyToBoardWithKimi(project, context, [], runAction, tools, replyOptions.instructions, signal, session, kimiClient);
+      const dispatch: RunAction = async (name, args, toolSignal) => {
+        if (mcpTools.some(tool => tool.name === name)) {
+          return expertAction(name, args);
+        }
+        if (!attempt || !stages || !reviewSkillTools.some(tool => tool === name)) {
+          return runAction(name, args, toolSignal);
+        }
+        // ACP lacks Codex item events. Only the scoped board read can attest the result.
+        const threadId = attempt.agentId;
+        const item = { id: randomUUID(), type: "mcpToolCall", server: "ai_taskboard", tool: name, arguments: args };
+        stages.observe({ method: "item/started", params: { threadId, item } }, threadId);
+        const reply = await runAction(name, args, toolSignal);
+        signal.throwIfAborted();
+        toolSignal?.throwIfAborted();
+        const content = name === "task_review_diff" ? [{ type: "text", text: boardToolContent(name, reply).text }] : [];
+        stages.observe({
+          method: "item/completed",
+          params: { threadId, item: { ...item, status: "completed", result: { isError: !reply.ok, content } } },
+        }, threadId);
+        return reply;
+      };
+      return replyToBoardWithKimi(project, context, [], dispatch, tools, replyOptions.instructions, signal, session, kimiClient)
+        .finally(() => stages?.close());
     })()
     : withBoardMcp([...mcpTools, ...stageReads], async (name, args) => {
       if (stageReads.some(tool => tool.name === name)) return worklog.remind(await runAction(name, args));
       if (name === worklogTool.name) return worklog.submit(args);
-      if (name === "expert_stage" && stages) return worklog.remind(await stages.report(args));
-      if (name === "expert_verify_skills" && stages) return worklog.remind(await stages.verify(args));
-      return worklog.remind(await callCli(project, [expertCommands[name], ...(taskId && (name.startsWith("team_") || name === "expert_skill") ? [taskId] : [])],
-        { ...args as object, actor: "reviewer", ...(name === "expert_skill" ? { source: "tool" } : {}) }));
+      return worklog.remind(await expertAction(name, args));
     }, (config, env) =>
       reply(profile, project, context, [], runAction, { ...replyOptions, worklog, mcp: { config, env } }))).finally(async () => {
     stopMail?.();
@@ -1788,16 +1819,19 @@ function reply(profile: string, project: string, prompt: string, images: string[
         signal?.throwIfAborted();
         const reviewThread = options.reviewThread;
         if (reviewThread?.turn) {
-          const saved = await findQueuedTurn(request, thread.id, { ...reviewThread.turn, requireCompletion: true });
-          if (!saved || saved.status === "inProgress") {
+          const saved = await findQueuedTurn(request, thread.id, {
+            ...reviewThread.turn, requireCompletion: true, requireTerminal: true, resumedReviewer: true,
+          });
+          if (!saved || !["completed", "failed", "interrupted"].includes(saved.status)) {
             throw Object.assign(new Error("Codex has not confirmed the reviewer turn's completion."),
               { code: "CODEX_START_UNCONFIRMED" });
           }
           const recovered = tokens.recover(thread.id, saved);
           tokens.save(await tokens.recoverRollout(thread.path, thread.id, saved) ?? recovered, onTokenUsage);
           if (isRoutingDiscoveryFailure(saved)) throw new CodexRoutingRetry(saved.error!.message!);
-          if (saved.status === "interrupted" && reviewThread.retryInterrupted) {
-            reviewThread.saveTurn?.(undefined);
+          if (saved.status === "interrupted" && reviewThread.beforeResumeInterrupted) {
+            // Keep the old reference until saveTurn atomically replaces it before turn/start.
+            await reviewThread.beforeResumeInterrupted();
           } else {
             if (saved.status !== "completed") {
               const overload = codexOverload(saved.error);

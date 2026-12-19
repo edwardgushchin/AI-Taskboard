@@ -299,7 +299,13 @@ export type DraftDiscussion = (
   { phase: "running"; checkpoints?: true; request?: DraftDiscussionRequest } |
   { phase: "recovering"; reason: string; request?: DraftDiscussionRequest; legacyTurn?: true } |
   { phase: "failed"; reason: string }
-) & { managerReply?: number; readOnlyReplay?: true; timeoutReplay?: true; replayInput?: Pick<DraftDiscussionRequest, "clientId" | "model" | "effort"> };
+) & {
+  usageRecovery?: true;
+  managerReply?: number;
+  readOnlyReplay?: true;
+  timeoutReplay?: true;
+  replayInput?: Pick<DraftDiscussionRequest, "clientId" | "model" | "effort">;
+};
 
 export interface Task {
   awaitingAnswer?: boolean;
@@ -326,7 +332,7 @@ export interface Task {
   nextExpertWork?: ExpertPhase;
   expertStage?: { parentId: string; key: string; inputs: string[]; outputs: string[] };
   expertStages?: { key: string; taskId: string; expertId: string; title: string; inputs: string[]; outputs: string[]; dependsOn: string[] }[];
-  acceptanceRepair?: { phase: "queued" | "running" | "checking" | "failed"; reviewModeVersion?: number; targetHead: string; attempts: number; message: string; reason?: string };
+  acceptanceRepair?: { phase: "queued" | "running" | "checking" | "failed"; actor?: "user" | "manager"; reviewModeVersion?: number; targetHead: string; attempts: number; message: string; reason?: string };
   acceptanceWait?: {
     fingerprint: string;
     reviewModeVersion?: number;
@@ -446,8 +452,9 @@ export function taskReviewModeVersion(task: Pick<Task, "reviewModeOverride">, se
 }
 
 export function reviewsAcceptanceRepair(task: Pick<Task, "acceptanceRepair" | "reviewModeOverride">, settings: BoardSettings): boolean {
-  return taskReviewMode(task, settings) === "reviewer-human" && task.acceptanceRepair?.phase === "checking" &&
-    task.acceptanceRepair.reviewModeVersion === taskReviewModeVersion(task, settings);
+  const mode = taskReviewMode(task, settings);
+  return task.acceptanceRepair?.phase === "checking" && (mode === "reviewer" ||
+    (mode === "reviewer-human" && task.acceptanceRepair.reviewModeVersion === taskReviewModeVersion(task, settings)));
 }
 
 export function boardReviewMode(settings: Pick<BoardSettings, "reviewMode" | "autoReview">): ReviewMode {

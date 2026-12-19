@@ -9,9 +9,9 @@ import { onBoard } from "./storage.ts";
 import { taskQuestionState } from "./task-messages.ts";
 import { taskWithCurrentWorktree } from "./worktree.ts";
 
-export function readTaskDetails(location: BoardLocation, id: string, timeoutMs?: number) {
+export function readTaskDetails(location: BoardLocation, id: string, timeoutMs?: number, view?: "board") {
   const { store, task, backup, details } = onBoard(location, store => {
-    const task = readTask(store, id);
+    const task = readTask(store, id, view);
     const details = {
       artifacts: task.status === "review" ? reviewArtifactFiles(store, task) : allTaskArtifacts(store, task.id),
       ...taskQuestionState(task),
