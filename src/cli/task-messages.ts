@@ -209,7 +209,7 @@ export function taskQuestionState(task: Task): {
   if (task.status === "cancelled") return { openOwnerQuestionSequences };
   task = withDraftQuestionMail(task);
   let draftManagerQuestionText: string | undefined;
-  let waitingForManager = task.status === "draft" && task.draftDiscussion?.managerReply !== undefined;
+  let waitingForManager = false;
   const answered = new Set<number>();
   for (let index = task.history.length - 1; index >= 0; index--) {
     const event = task.history[index];
