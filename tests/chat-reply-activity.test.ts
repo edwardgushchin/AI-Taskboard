@@ -1,6 +1,7 @@
 import { activeManagerGoal, managerGoalState } from "../src/cli/manager-goal.ts";
 import localization from "../src/desktop/localization.cjs";
 import { activeRunSummary } from "../src/desktop/active-runs.ts";
+import { acceptanceActivity, duringAcceptance } from "../src/desktop/cli.ts";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -134,6 +135,7 @@ function fixture(options: {
       },
       entries: (project: string) => sharedRuns.get(project) ?? [],
     },
+    acceptanceActivity,
     registerRuntime: () => () => {}, matchesQueuedExecutor, activeRunSummary, basename, extname, join, performance, projectLabels, AbortController, AbortSignal, wait, subscriptions,
     isManual: () => options.manual, runtimeLocation: (project: string) => project, readBoardSettings: () => ({}),
     runtimeEntries: (project: string) => savedRuns.get(project) ?? sharedRuns.get(project) ?? [],
@@ -558,6 +560,22 @@ test("a dependency pause keeps the spinner until release and ignores late local 
   f.task.status = "review";
   f.sharedRuns.set(project, [slot, { ...slot, id: "review", role: "reviewer", task: "review:" + f.task.id }]);
   assert.equal(f.runtime.frame(state).reviewingTasks[f.task.id], "reviewer");
+});
+
+test("acceptance hourglass survives a new subscription only on the accepting board", async () => {
+  const f = fixture();
+  const status = (index: number) => f.runtime.frame(f.windows[index].state).reviewingTasks[f.task.id];
+  await duringAcceptance("project-a", f.task.id, async () => {
+    assert.equal(status(0), "accepting");
+    f.subscriptions.set("project-a", {
+      board: f.windows[0].state.board,
+      tabs: new Set(),
+      listeners: [],
+    });
+    assert.equal(status(1), "accepting");
+    assert.equal(status(2), undefined);
+  });
+  assert.equal(status(0), undefined);
 });
 
 test("opening frames share the saved queue until the first worker update", () => {

@@ -8,7 +8,7 @@ import { hasPendingMaintenance } from "../src/cli/maintenance-state.ts";
 import { captureFileLink, isFileLink, verifyFileLink } from "../src/cli/attachment-links.ts";
 import localization from "../src/desktop/localization.cjs";
 import { activeRunSummary } from "../src/desktop/active-runs.ts";
-import { waitForBoard } from "../src/desktop/cli.ts";
+import { acceptanceActivity, waitForBoard } from "../src/desktop/cli.ts";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash, hash, randomUUID } from "node:crypto";
@@ -322,6 +322,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
     scheduleAutoBoard: () => {}, scheduleDraftDiscussions: () => {}, scheduleLimitChat: () => {},
     scheduleDraftDiscussionChecks: () => {},
     boardIsVisible, OwnerNotifications, windowsOwnerToast, hiddenCheckWindows: false, syncTrayMenu: () => {},
+    acceptanceActivity,
     activeRunSummary, discussionActivityByTask: new Map(), runActivityByTask: new Map(), replyingTasks: new Set(), projectLabels: () => [], recentBoards: [], russian: true, theme: "dark",
     captureFileLink, isFileLink, verifyFileLink, AbortSignal, AbortController, ArrayBuffer, Buffer, Error, basename, dirname, extname, join, writeFile, maxAttachmentBytes, boardActions, boardInstructions, boardTools, callCli,
     githubReadTool, readBoardGitHub: (cwd: string, args: unknown) => callCli(cwd, ["github-read"], args),
@@ -3433,7 +3434,7 @@ async function verifyIndependentReviewReconciliation(t: TestContext, closeTransp
       reviewRetry: { binding, reason: "Initial reviewer exhaustion", notBefore: 0, exhausted: true },
     });
   });
-  const source = { clientId: "manual-client", turnId: closeTransport ? "closed-review" : "manual-turn" };
+  let source = { clientId: "manual-client", turnId: closeTransport ? "closed-review" : "manual-turn" };
   const observed: string[] = [];
   let late = false;
   let otherId: string;
@@ -3465,6 +3466,18 @@ async function verifyIndependentReviewReconciliation(t: TestContext, closeTransp
     if (!late) {
       throw Object.assign(new Error("The previous turn is still running"), { code: "CODEX_START_UNCONFIRMED" });
     }
+    if (closeTransport) {
+      await checkpoint.beforeResumeInterrupted!();
+      const firstResume = source.turnId === "closed-review";
+      source = firstResume
+        ? { clientId: "replacement-client", turnId: "replacement-review" }
+        : { clientId: "final-client", turnId: "final-review" };
+      checkpoint.saveTurn!(source);
+      observed.push("started " + source.turnId);
+      if (firstResume) {
+        throw Object.assign(new Error("The Codex process closed."), { code: "CODEX_PROCESS_CLOSED" });
+      }
+    }
     return {
       summary: "Recovered the late review",
       findings: closeTransport ? ["The required evidence is missing."] : [],
@@ -3481,7 +3494,7 @@ async function verifyIndependentReviewReconciliation(t: TestContext, closeTransp
   assert.deepEqual(Object.keys(watch.reviewing()), []);
   const waitEntry = () => runtimeEntries(f.project).find(entry => entry.task === "review-retry:" + id)?.reviewRetry;
   assert.equal(waitEntry()?.reconcile, true);
-  assert.match(waitEntry()!.reason, closeTransport ? /Codex process closed/ : /Codex did not respond in time/);
+  assert.match(waitEntry()!.reason, /checking the saved turn/);
   const saved = readJson(join(f.project, ".tasks", "reviewer-quota-" + id + ".json")) as { binding: string };
   assert.equal(JSON.parse(saved.binding).at(-1), "manual");
 
@@ -3499,21 +3512,45 @@ async function verifyIndependentReviewReconciliation(t: TestContext, closeTransp
   assert.equal(otherFailure.reason, closeTransport ? "The Codex process closed." : permanent);
   assert.equal(otherFailure.reconcile, undefined);
 
+  if (closeTransport) {
+    runtimeTransaction(f.project, entries => {
+      const retry = entries.find(entry => entry.task === "review-retry:" + id)!.reviewRetry!;
+      retry.exhausted = true;
+      retry.providerAttempts = 4;
+      retry.reason = "The Codex process closed.";
+    });
+  }
   const { data: reopenedBoard } = await f.cli(["list", "--compact"]);
   const reopened = f.schedule(reopenedBoard, reply);
-  f.setClock(waitEntry()!.notBefore);
+  const due = waitEntry()!.notBefore;
+  f.setClock(due);
   reopened.tick();
   await reopened.done();
+  assert.equal(waitEntry()?.exhausted, undefined);
+  assert.equal(waitEntry()?.notBefore, due + (closeTransport ? 32_000 : 4_000));
+  assert.deepEqual(Object.keys(reopened.reviewing()), []);
   const reconciliation = "reconciled " + source.turnId;
   assert.equal(observed.at(-1), reconciliation);
   late = true;
   f.setClock(waitEntry()!.notBefore);
   reopened.tick();
   await reopened.done();
-  await reopened.refresh();
-  reopened.tick();
-  await reopened.done();
-  assert.deepEqual(observed, ["manual start", "second submission", reconciliation, reconciliation]);
+  const expected = ["manual start", "second submission", reconciliation, reconciliation];
+  let finalWatch = reopened;
+  if (closeTransport) {
+    assert.equal(waitEntry()?.notBefore, due + 32_000 + 60_000);
+    assert.deepEqual(Object.keys(reopened.reviewing()), []);
+    finalWatch = f.schedule(reopenedBoard, reply);
+    f.setClock(waitEntry()!.notBefore);
+    finalWatch.tick();
+    await finalWatch.done();
+    expected.push("started replacement-review", "reconciled replacement-review", "started final-review");
+  }
+  await finalWatch.refresh();
+  finalWatch.tick();
+  await finalWatch.done();
+  assert.deepEqual(observed, expected);
+  assert.deepEqual(f.reviewNotices.filter(notice => notice.id === id && notice.error), []);
   const { data: reviewed } = await f.cli(["show", id]);
   assert.equal(reviewed.status, closeTransport ? "in_progress" : "review");
   const decisions = reviewed.history.filter((event: { action: string }) =>

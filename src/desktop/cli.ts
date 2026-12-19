@@ -58,6 +58,9 @@ function cliChild(project: string, args: string[], onError: (error: Error) => vo
 
 // Both the manager tools and the desktop scheduler use the same CLI bridge.
 export const acceptanceActivity = {
+  has(project: string, id: string) {
+    return pendingAcceptances.has(project + "\0" + id);
+  },
   changed: undefined as ((project: string, id: string, active: boolean) => void) | undefined,
 };
 
