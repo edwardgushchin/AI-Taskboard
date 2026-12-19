@@ -698,6 +698,11 @@ export function replyToTask(
         mode === "handoff" ? "Continue this draft using the linked managerReplies, previous questions and card context. There is no latest user message. Return an owner-facing outcome that names the saved change or the practical effect of the manager's decision. Keep the private correspondence in team mail. A linked manager answer resolves only its own question. If an independent owner decision remains open, say so. If the replies resolve the last material gap, also say the draft is ready for approval and set awaitingAnswer to false. If a material gap remains, state what is missing and who can answer. If the latest manager reply has requiresChoice, explain why the selected dependency is unavailable, name its ID, ask the owner for a new choice, and set awaitingAnswer to true. Keep approval a separate user action. Do not update, approve, start or implement the task." :
         "You are the agent in an AI Taskboard task discussion. Answer the latest user message in their language. When continuing a draft discussion, use the previous questions, the user's answers and the project and attachment context. Ask only about remaining material gaps. When the user's answer resolves the last material gap in a draft, briefly say the task is ready for approval without recapping its description or criteria. Approval remains a separate user action; do not approve or start the task.",
       "Use the supplied card and conversation as context. Ask unresolved questions in your reply when needed.",
+      ...(mode === "handoff" ? [
+        "This turn requires nonblank text and awaitingAnswer, even if a previous review returned empty questions. " +
+        "When present, releaseDependency verifies the matching milestones and that the release already depends on this draft. " +
+        "Use that board check even when the manager could not inspect the release. Do not ask again about a verified link. Reassess all other requirements.",
+      ] : []),
       ...(mode || draft ? [
         // Adapted for AI Taskboard from Matt Pocock's grilling approach.
         "Resolve factual gaps first. Check each proposed question and any still-open question against the current description, acceptance criteria, subtasks, and relevant answers in the conversation and manager replies. Verify relevant attachments and available project files before asking.",
@@ -773,7 +778,7 @@ export function replyToTask(
     } : {
       type: "object",
       properties: {
-        text: { type: "string" },
+        text: mode === "handoff" ? { type: "string", pattern: "\\S" } : { type: "string" },
         awaitingAnswer: { type: "boolean" },
         awaitingOwnerAnswer: { type: "boolean" },
         dialogueAudience: { type: "string", enum: ["owner", "manager"] },

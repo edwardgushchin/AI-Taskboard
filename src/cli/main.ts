@@ -368,6 +368,26 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
   };
 }
 
+function releaseDirective(store: BoardStore) {
+  const rules = readBoardProjectRules(store.location.root).text;
+  const directives = [...rules.matchAll(/(?:^|\.\s+)До приёмки (T-\d{4,}) добавляй каждое новое исправление (\S+) в её зависимости(?=[,.]|$)/gmu)];
+  if (directives.length === 1) {
+    return { id: directives[0][1], version: directives[0][2] };
+  }
+}
+
+function confirmedReleaseDependency(store: BoardStore, draft: Task) {
+  if (!draft.milestone) return;
+  const rule = releaseDirective(store);
+  if (!rule || rule.version !== draft.milestone.title || draft.dependencies?.includes(rule.id) ||
+      !Object.hasOwn(store.index.tasks, rule.id)) return;
+  const release = store.card(rule.id);
+  if (!release.closedAt && release.status !== "cancelled" && release.dependencies?.includes(draft.id) &&
+      isDeepStrictEqual(release.milestone, draft.milestone)) {
+    return { release: release.id, revision: release.revision, dependsOn: draft.id };
+  }
+}
+
 function repairReleaseDependency(store: BoardStore, id: string, input: Record<string, unknown>, verified?: GitHubMilestone) {
   const source = store.card(id);
   const replyTo = number(input.replyTo, "replyTo");
@@ -381,12 +401,11 @@ function repairReleaseDependency(store: BoardStore, id: string, input: Record<st
   requireRevision(release, input.releaseRevision, true);
 
   // Mail selects the pair. The managed rule and release milestone must independently agree.
-  const rules = readBoardProjectRules(store.location.root).text;
-  const directives = [...rules.matchAll(/(?:^|\.\s+)До приёмки (T-\d{4,}) добавляй каждое новое исправление (\S+) в её зависимости(?=[,.]|$)/gmu)];
+  const directive = releaseDirective(store);
   const milestone = release.milestone;
   const version = question.releaseVersion;
-  if (directives.length !== 1 || directives[0][1] !== target || !milestone ||
-      milestone.title !== directives[0][2] || (version && version !== milestone.title) ||
+  if (!directive || directive.id !== target || !milestone ||
+      milestone.title !== directive.version || (version && version !== milestone.title) ||
       (source.milestone ? !isDeepStrictEqual(source.milestone, milestone) : !version) ||
       source.closedAt || release.closedAt || (version && (source.draftConfirmed || source.awaitingOwnerAnswer)) ||
       !["draft", "ready"].includes(release.status)) {
@@ -1665,7 +1684,11 @@ function run(
       draftDiscussion = { phase: "queued", managerReply, replayInput, readOnlyReplay,
         timeoutReplay: input.timeoutRequestId !== undefined ? true : timeoutReplay };
     }
-    return store.save(record({ ...task, draftDiscussion, draftConfirmed: false }, "draft-discussion-" + input.phase, "agent"));
+    // Include the reverse link only in this turn's context. Recheck it on every retry.
+    const releaseDependency = input.phase === "running" && managerReply !== undefined
+      ? confirmedReleaseDependency(store, task) : undefined;
+    const saved = store.save(record({ ...task, draftDiscussion, draftConfirmed: false }, "draft-discussion-" + input.phase, "agent"));
+    return releaseDependency ? { ...saved, releaseDependency } : saved;
   }
   if (command === "run-log") {
     const logged = recordRunLog(task, input);

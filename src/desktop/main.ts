@@ -2260,7 +2260,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
     let { model, effort } = request;
     const { text, files, retryAt } = request;
     signal.throwIfAborted();
-    let reply: CliReply<Task>;
+    let reply: CliReply<Task & { releaseDependency?: { release: string; revision: number; dependsOn: string } }>;
     if (automatic) {
       const current = await callCli<Task>(project, ["show", id]);
       signal.throwIfAborted();
@@ -2503,6 +2503,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
         schedule: task.schedule, workingDirectory: task.workingDirectory, execution: task.execution, agents: task.agents, expertTeam: task.expertTeam,
         expertPlanReview: task.expertPlanReview, summary: task.summary, nextStep: task.nextStep },
       dependencyContext: context,
+      releaseDependency: task.releaseDependency,
       managerReplies,
       history: task.history.slice(historyStart, automatic ? undefined : last).map((event, index) => ({
         actor: event.actor, action: event.action, text: event.text, from: event.from, to: event.to, files: event.chat?.files,

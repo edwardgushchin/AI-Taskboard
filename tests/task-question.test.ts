@@ -1041,6 +1041,10 @@ test("automatic discussion modes can use team mail and require a concrete handof
   const handoff = providerResult({ text: '{"text":"Ready for approval.","awaitingAnswer":false}' }, "handoff");
   await initial.pending;
   assert.equal((await handoff.pending).awaitingAnswer, false);
+  const pattern = new RegExp(handoff.options().finalAnswerSchema.properties.text.pattern);
+  assert.equal(pattern.test(" \n "), false);
+  assert.equal(pattern.test("Готово."), true);
+  assert.match(handoff.options().instructions, /releaseDependency/);
   for (const session of [initial, handoff]) {
     assert.deepEqual(Array.from(session.tools()), ["team_inbox", "team_message"]);
     assert.equal(session.options().tools.length, 0);
