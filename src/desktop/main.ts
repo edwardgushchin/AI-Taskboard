@@ -260,7 +260,6 @@ interface BoardWatch {
   shared?: { runtime: string; context?: string; goalRunning: boolean; activity: string; queue: number; history: number;
     binding: number; iteration: number; unread: number };
   reviewReports: Map<string, ReviewedSubmission>;
-  acceptingTasks?: Set<string>;
   reviewerRuns: Map<string, Promise<void>>;
 }
 
@@ -590,7 +589,9 @@ function frame(state: ProjectTab) {
   })));
   const reviewingTasks = Object.fromEntries(state.board?.tasks.flatMap(task => {
     if (task.status !== "review") return [];
-    if (watch?.acceptingTasks?.has(task.id)) return [[task.id, "accepting"]];
+    if (state.project && acceptanceActivity.has(state.project, task.id)) {
+      return [[task.id, "accepting"]];
+    }
     if (reviewerRuns?.has(task.id) || sharedRuns.some(entry => entry.kind === "slot" && entry.role === "reviewer" && entry.task === "review:" + task.id)) return [[task.id, "reviewer"]];
     if (request?.reviewing?.has(task.id) || work?.reviewing?.has(task.id) || sharedRuns.some(entry => entry.state?.reviewing?.includes(task.id))) return [[task.id, "manager"]];
     return [];
@@ -855,11 +856,7 @@ observeActiveRuns(() => {
   for (const { active } of windowStates.values()) send(active);
 });
 
-acceptanceActivity.changed = (project, id, active) => {
-  const watch = subscriptions.get(project);
-  if (!watch) return;
-  if (active) (watch.acceptingTasks ??= new Set()).add(id);
-  else watch.acceptingTasks?.delete(id);
+acceptanceActivity.changed = project => {
   for (const { active: tab } of windowStates.values()) {
     if (tab.project === project) send(tab);
   }
