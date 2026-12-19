@@ -9371,6 +9371,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     const execution = await preferredRoleModel(role, taskAgentSettings(current.data, role, boardSettings), boardSettings);
     const roleProvider = execution?.provider ?? "codex";
     let providerHistory: string | undefined;
+    let fallbackHistory: string | undefined;
     const readProviderHistory = async () => {
       const full = await callCli<Task>(project, ["show", id]);
       if (!full.ok) throw new TaskboardError(full.error.code, full.error.message, full.error.details);
@@ -9472,6 +9473,13 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       routingRetryAt = pending.routingRetryAt;
       writerRetryAt = pending.writerRetryAt;
       continuation = pending.continuation ?? continuation;
+      // Only an unbound launch can move to another chat. Even an unsent client ID belongs to its original thread.
+      if (!kimiLaunch && !providerChanged && task.codexThreadId && (restart || manualRetry || earlyThreadId) &&
+          !pending.turnRequest && !confirmPreviousTurn && !pending.linkedThread && !threadChoice &&
+          !returnTask && !writeProbeRetry && !continuation.afterMalformedMessage &&
+          writerRetryAt === undefined && routingRetryAt === undefined) {
+        fallbackHistory = await readProviderHistory();
+      }
       if (pending.routingRetryFailure) return await blockRoutingRetry(task.revision, pending.routingRetryFailure);
       if (!returnTask && writeProbeRetry?.unconfirmedTurn && writeProbeRetry.failure) {
         return await blockUnconfirmedTurn(task.revision, writeProbeRetry.failure);
@@ -9680,6 +9688,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     const fullAccess = executorFullAccess(desktopProfile, project, started.data.task);
     const waitForReturnedChat = Boolean(returnTask && !confirmPreviousTurn);
     const task = { ...started.data.task, execution: execution ?? started.data.task.execution, universalHistory: providerHistory,
+      fallbackHistory,
       fullAccess: writeProbeRetry?.fullAccess ?? fullAccess,
       requireIdleSavedChat: unsentThreadId || terminalRestart?.requireFreshTurn || continuation.afterMalformedMessage ||
         (automaticContinuation && threadChoice !== "missing") ||
@@ -9795,7 +9804,8 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       ? await releaseSlot.run(() => startKimiRun(kimiClient!, project, cwd, task, trackRunActivity, signal, linkRunThread))
       : await releaseSlot.run(() => startCodexRun(client!, project, cwd, task, trackRunActivity,
         usageWriter(project, report => saveTaskTokenUsage(project, id, role, report)), signal, linkRunThread, desktopProfile, recoveringThreadId,
-    Boolean(unsentThreadId || returnTask || restart || earlyThreadId || continuation.afterMalformedMessage || retrySavedChat), clientId => {
+    fallbackHistory === undefined && Boolean(unsentThreadId || returnTask || restart || earlyThreadId ||
+      continuation.afterMalformedMessage || retrySavedChat), clientId => {
       const reply = pendingReplies.get(clientId);
       if (!reply) return;
       pendingReplies.delete(clientId);

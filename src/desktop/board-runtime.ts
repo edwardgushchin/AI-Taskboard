@@ -355,7 +355,10 @@ export function matchesQueuedExecutor(entry: RuntimeEntry, task: QueuedTask) {
   if (entry.reviewReturn) return task.reviewReturn !== undefined && entry.revision === task.reviewReturn;
   if (entry.kimiRejectedAt && entry.linkedThread?.revision === task.revision &&
       entry.linkedThread.codexThreadId === task.codexThreadId) return true;
-  if (entry.restart) return entry.restart.threadId === task.codexThreadId && (entry.revision ?? Infinity) <= task.revision;
+  if (entry.restart) {
+    return (entry.restart.threadId === task.codexThreadId && (entry.revision ?? Infinity) <= task.revision) ||
+      (!entry.turnRequest && entry.linkedThread?.revision === task.revision && entry.linkedThread.codexThreadId === task.codexThreadId);
+  }
   if (entry.writeProbeRetry) {
     return entry.revision !== undefined && entry.revision <= task.revision &&
       (entry.writeProbeRetry.threadId === task.codexThreadId || entry.linkedThread?.codexThreadId === task.codexThreadId &&
@@ -538,6 +541,9 @@ export function prepareQueuedTurn(project: string, task: QueuedTask, threadId: s
     const entry = entries.find(entry => matchesQueuedExecutor(entry, task));
     if (!entry) return;
     const previous = entry.turnRequest;
+    if (!previous && entry.restart && task.codexThreadId === threadId && entry.linkedThread?.codexThreadId === threadId) {
+      entry.restart.threadId = threadId;
+    }
     const unsent = queuedTurnNotDispatched(entry);
     const requireTerminal = previous && !unsent && (entry.confirmPreviousTurn || entry.turnDispatched === true);
     if (unsent) clearQueuedTurnRecovery(entry);

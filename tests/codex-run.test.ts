@@ -3137,7 +3137,9 @@ test("the Codex launch applies settings, and monitors the turn", async t => {
   assert.match(spaceReply.data.warning, /requesting 9007199254740991 bytes/);
   assert.match(worklog, /mcp__ai_taskboard__worklog_record.*entries/);
   const unavailable = "01234567-1234-5678-1234-000000000001";
-  const recovered = await startCodexRun(client("missing"), folder, worktree, { ...task, codexThreadId: unavailable },
+  const recovered = await startCodexRun(client("missing"), folder, worktree, {
+    ...task, codexThreadId: unavailable, fallbackHistory: "Completed step one", requireIdleSavedChat: "confirmed",
+  },
     undefined, undefined, undefined, async id => assert.equal(id, thread));
   assert.equal(recovered.threadId, thread);
   assert.equal(await recovered.completion, undefined);
@@ -3145,6 +3147,8 @@ test("the Codex launch applies settings, and monitors the turn", async t => {
   assert.deepEqual(recoveredCalls.map((req: { method: string }) => req.method),
     ["initialize", "command/exec", "config/read", "thread/resume", "thread/start", "mcpServerStatus/list", "turn/start"]);
   assert.match(recoveredCalls[6].params.input[0].text, /Прочитай через show T-0001 --compact/);
+  assert.match(recoveredCalls[6].params.input[0].text, /Completed step one/);
+  assert.match(recoveredCalls[6].params.input[0].text, /установи его перед повтором/);
   assert.equal(recoveredCalls[3].params.threadId, unavailable);
   assert.equal(recoveredCalls[4].params.cwd, worktree);
   assert.ok(!("projectId" in recoveredCalls[4].params));

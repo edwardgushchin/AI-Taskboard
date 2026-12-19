@@ -221,6 +221,7 @@ export type ExecutorTask = Pick<Task, "expertId" | "expertTeam" | "expertStage" 
     confirmLatestTurn?: boolean;
     confirmQueuedTurn?: TurnReference;
     universalHistory?: string;
+    fallbackHistory?: string;
   };
 
 export function executorCardReference(task: ExecutorTask, resumed: boolean) {
@@ -767,7 +768,9 @@ export async function startCodexRun(client: Client, project: string, cwd: string
           await request("thread/unarchive", { threadId: existing });
           started = await request<ThreadReply>("thread/resume", params);
         } else {
-          if (!missingCodexThread(message, existing) || requireSavedThread) throw error;
+          if (!(error instanceof CodexRpcRejection) || !missingCodexThread(message, existing) || requireSavedThread) {
+            throw error;
+          }
           if (recoveringThreadId) throw Object.assign(error as Error, { code: "CODEX_START_UNCONFIRMED" });
           signal?.throwIfAborted();
           existing = undefined;
@@ -776,7 +779,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     }
     started ??= await request<ThreadReply>("thread/start", threadOptions);
     const savedChatStatus = started.thread.status?.type;
-    if (task.requireIdleSavedChat === "confirmed" && savedChatStatus !== "idle" && savedChatStatus !== "active") {
+    if (existing && task.requireIdleSavedChat === "confirmed" && savedChatStatus !== "idle" && savedChatStatus !== "active") {
       throw Object.assign(new Error("Codex did not confirm that the saved chat is idle."),
         { code: "CODEX_CHAT_IDLE_UNCONFIRMED" });
     }
@@ -825,10 +828,11 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     const queued = linkBeforeTools ? earlyLink : await beforeTurn?.(threadId, !existing);
     signal?.throwIfAborted();
     timeout.refresh();
+    const history = task.universalHistory ?? (existing ? undefined : task.fallbackHistory);
     const prompt = [
       "Выполни задачу AI Taskboard " + task.id + " в назначенной рабочей папке.",
       "Корень доски: " + project,
-      ...(task.universalHistory ? ["Продолжение предыдущей сессии. История карточки и предыдущей работы:\n" + task.universalHistory] : []),
+      ...(history ? ["Продолжение предыдущей сессии. История карточки и предыдущей работы:\n" + history] : []),
       ...(fullAccess ? ["Для этого сеанса исполнителя включён полный доступ с правами текущего пользователя системы. Выполняй действия в рамках карточки."] : []),
       ...(task.workingDirectory ? [
         "Папка задачи: " + cwd,
@@ -839,7 +843,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
         "Для чтения почты используй await tools.mcp__ai_taskboard__team_inbox({}) или передай {afterSequence}. " +
         "Для подтверждённых инструментов доски не повторяй поиск в ALL_TOOLS, если вызов доступен.",
       ] : []),
-      ...(existing ? [
+      ...(task.codexThreadId || history ? [
         "При продолжении сверяй сохранённый этап и изменения в рабочей копии. Если исход начатого действия неизвестен, установи его перед повтором.",
       ] : []),
       ...(localTools.includes(accessTool.name) ? [
