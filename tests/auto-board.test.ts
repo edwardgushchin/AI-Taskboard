@@ -18,7 +18,7 @@ import { planAccountQuota, quotaViewPaused, quotaViewState } from "../src/deskto
 import { isDeepStrictEqual } from "node:util";
 import { availableRoleModel } from "../src/desktop/agent-settings.ts";
 import { launchableTasks, needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
-import { isManualExecutorRequest, matchesQueuedExecutor, type RuntimeEntry } from "../src/desktop/board-runtime.ts";
+import { isManualExecutorRequest, matchesQueuedExecutor, turnRecoveryDue, turnRecoveryExhausted, waitingForWriter, type RuntimeEntry } from "../src/desktop/board-runtime.ts";
 import { intervalDeadline, iterativeEnabled, type IterativeGoalState } from "../src/desktop/iterative-goal.ts";
 import { confirmExecutorTurn } from "../src/desktop/codex-queued-turn.ts";
 import { CodexRpcRejection } from "../src/desktop/codex-rpc.ts";
@@ -186,7 +186,8 @@ function fixture(mode = "human", readVersion?: () => Promise<string | undefined>
       entry.reviewReturnFailure = failure;
       return true;
     },
-    isManualExecutorRequest, matchesQueuedExecutor, queuedRecoveryDelay: new Set(), projectIdentity: (path: string) => path,
+    isManualExecutorRequest, matchesQueuedExecutor, turnRecoveryDue, turnRecoveryExhausted, waitingForWriter,
+    queuedRecoveryDelay: new Set(), projectIdentity: (path: string) => path,
     executorBusy: (_: string, id: string) => busy.has(id), t: (key: string) => localization.text(key, {}, "en"),
     broadcastBoardChat: (_: string, __: string, value: any) => errors.push(value.error),
     reserveAgent: (_: string, role: "reviewer", _task: string, _revision: number | undefined, review: { id: string; mode: string }) =>
@@ -650,6 +651,77 @@ test("the executor active before reopening resumes ahead of older pending reques
   f.finish("T-0002");
   await f.tick();
   assert.deepEqual(f.launches, ["T-0002", "T-0001"]);
+});
+
+for (const code of ["BOARD_BUSY", "REVISION_CONFLICT"]) {
+  test("two reopened executors keep their slots through " + code, async () => {
+    const f = fixture();
+    f.board.settings.taskLimits.executor = 2;
+    for (const id of ["T-0001", "T-0002"]) {
+      f.add(id, { status: "in_progress", codexThreadId: id, revision: 33 });
+      f.queued.push({
+        id, owner: 0, kind: "queue", task: id, revision: 32, resumeOnReopen: true,
+        restart: { threadId: id, cwd: id },
+      });
+    }
+    f.add("T-0003", { status: "in_progress", reviewReturn: 1 });
+    f.queued.push({ id: "return", owner: 0, kind: "queue", task: "T-0003", revision: 1, reviewReturn: true });
+    f.add("T-0004", { priority: "urgent" });
+    f.waitForQuotaPlan(true);
+    await f.tick();
+    assert.deepEqual(f.launchRequests, []);
+    f.waitForQuotaPlan(false);
+    f.failLaunch(code);
+    await f.tick();
+    assert.deepEqual(f.launchRequests, ["T-0001", "T-0002"]);
+    assert.deepEqual(f.launches, ["T-0002"]);
+    f.board.tasks[0].revision++;
+    await f.tick();
+    await f.tick();
+    assert.deepEqual(f.launches, ["T-0002", "T-0001"]);
+    assert.equal(f.board.tasks[3].status, "ready");
+    f.finish("T-0002");
+    await f.tick();
+    assert.deepEqual(f.launches, ["T-0002", "T-0001", "T-0004"]);
+    f.finish("T-0001");
+    await f.tick();
+    assert.deepEqual(f.launches, ["T-0002", "T-0001", "T-0004", "T-0003"]);
+  });
+}
+
+test("recovery waiting for another writer leaves the executor slot free", async () => {
+  const f = fixture();
+  f.add("T-0001", { status: "in_progress", codexThreadId: "chat" });
+  f.queued.push({
+    id: "restart", owner: 0, kind: "queue", task: "T-0001", revision: 1, resumeOnReopen: true,
+    confirmPreviousTurn: true, turnRequest: { threadId: "chat", clientId: "client", turnId: "turn" },
+    restart: { threadId: "chat", cwd: "worktree" },
+    turnRecovery: { attempts: 1, notBefore: Date.now() + 60_000, writerBusy: true },
+  });
+  f.add("T-0002");
+  await f.tick();
+  assert.deepEqual(f.launchRequests, ["T-0002"]);
+  assert.equal(f.queued[0].task, "T-0001");
+});
+
+test("only pending recovery reserves capacity and exhaustion leaves the reason visible", async () => {
+  const f = fixture();
+  f.board.settings.taskLimits.executor = 2;
+  f.add("T-0001", { status: "in_progress", codexThreadId: "chat" });
+  const recovery = { attempts: 1, notBefore: Date.now() + 60_000, reason: "History unavailable" };
+  f.queued.push({
+    id: "restart", owner: 0, kind: "queue", task: "T-0001", revision: 1, resumeOnReopen: true,
+    confirmPreviousTurn: true, turnRequest: { threadId: "chat", clientId: "client", turnId: "turn" },
+    restart: { threadId: "chat", cwd: "worktree" }, turnRecovery: recovery,
+  });
+  f.add("T-0002");
+  f.add("T-0003");
+  await f.tick();
+  assert.deepEqual(f.launches, ["T-0002"]);
+  recovery.attempts = 4;
+  await f.tick();
+  assert.deepEqual(f.launches, ["T-0002", "T-0003"]);
+  assert.equal(f.queued[0].turnRecovery?.reason, "History unavailable");
 });
 
 test("a long deferred queue skips newer revisions and preserves urgent priority and FIFO order", async () => {

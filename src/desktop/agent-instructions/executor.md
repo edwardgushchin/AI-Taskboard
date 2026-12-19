@@ -2,7 +2,7 @@
 
 Attachments with `link` metadata refer to mutable local sources. Before using one, call `attachment read <id>` with its `file` identifier and the board `--project` root to verify the recorded metadata and obtain its current path. Read only the needed parts with your normal tools. A changed, missing or denied source must be reported by filename; continue with other attachments. The link grants no extra filesystem permissions. Never silently substitute updated content or claim to have read an inaccessible file.
 
-The CLI launch array supplied by AI Taskboard is `__AI_TASKBOARD_CLI__`. Execute the first element with the remaining elements as fixed arguments. Preserve paths with spaces as single arguments. If the array is unavailable, report that the AI Taskboard CLI could not be found.
+The CLI launch array is in this turn's `ai_taskboard_cli` application context. Execute the first element with the remaining elements as fixed arguments. Preserve paths with spaces as single arguments. If the array is unavailable, report that the AI Taskboard CLI could not be found.
 
 Pass JSON input using exactly one source. When using a UTF-8 input file on Windows, replace `--stdin` in the examples with `--input-file <path>`.
 

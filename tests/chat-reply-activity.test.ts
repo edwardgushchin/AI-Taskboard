@@ -82,6 +82,7 @@ function fixture(options: {
   const runtime = runInNewContext(stripTypeScriptTypes(activitySource.replace("function scheduleAgentWork() {", "function scheduleAgentWork() { if (!subscriptions.size) { noteSchedule(); return; }")) +
     `\n({ sendChat, stopChat, returnTaskToDraft, activeAgents, frame, windowStates, runningTasks, launchingTasks,
       notifyRunChange, chatRuns, replyingTasks, taskOperations, projectOperations, scheduleAgentWork, scheduleLimitChat, limitChatRetries })`, {
+    process: { pid: process.pid },
     currentActiveGoal: activeManagerGoal,
     readAutoBoardVersion: async () => undefined,
     currentManagerGoal: managerGoalState,
@@ -231,12 +232,13 @@ function fixture(options: {
   });
   const windows = ["project-a", "project-a", "project-b"].map((project, index) => {
     const updates: string[][] = [];
+    const running: string[][] = [];
     const discussion: unknown[] = [];
     const state = { project, board: { project, settings: {}, tasks: [task, { ...task, id: "T-0002" }] }, window: {
       isDestroyed: () => false, setTitle: () => {}, webContents: {
         id: index,
         isLoadingMainFrame: () => false,
-        send: (channel: string, frame: { replyingTasks: string[]; items?: RunActivity[]; type?: string }) => {
+        send: (channel: string, frame: { replyingTasks: string[]; runningTasks: string[]; items?: RunActivity[]; type?: string }) => {
           if (channel === "chat:update") {
             assert.equal(frame.type, "discussion");
             discussion.push(structuredClone(frame.items));
@@ -244,11 +246,12 @@ function fixture(options: {
           }
           assert.equal(channel, "board:changed");
           updates.push(Array.from(frame.replyingTasks));
+          running.push(Array.from(frame.runningTasks));
         },
       },
     } };
     runtime.windowStates.set(index, { window: state.window, tabs: [state], active: state });
-    return { state, updates, discussion };
+    return { state, updates, discussion, running };
   });
   if (options.attachmentFailure) {
     task.attachments.push({ file: "missing", name: "missing.png", bytes: 1, sha256: "0".repeat(64) });
@@ -371,6 +374,54 @@ test("a confirmed correction survives reply-storage failure and a resumed discus
   });
   assert.equal((await resumed("task_request_changes", { reason: "Решётка должна быть частью гиперссылки" }) as any).error.code, "INVALID_TRANSITION");
   assert.equal(f.corrections.length, 1);
+});
+
+test("a dependency pause keeps the spinner until release and ignores late local slots", () => {
+  const f = fixture();
+  const project = "project-a";
+  const key = project + "\0" + f.task.id;
+  const slot: RuntimeEntry = { id: "first", kind: "slot", role: "executor", owner: process.pid, task: f.task.id };
+  const publish = (expected: string[]) => {
+    f.runtime.notifyRunChange(project);
+    for (const window of f.windows.slice(0, 2)) {
+      assert.deepEqual(window.running.at(-1), expected);
+    }
+  };
+  f.task.status = "in_progress";
+  f.runtime.launchingTasks.add(key);
+  f.sharedRuns.set(project, [slot]);
+  publish([f.task.id]);
+  f.runtime.runningTasks.add(key);
+  Object.assign(f.task, changeTask(f.task, "pause", {
+    revision: f.task.revision, dependencies: ["T-0002"], reason: "Wait for acceptance",
+  }));
+  assert.equal(f.task.status, "ready");
+  publish([f.task.id]);
+  f.runtime.runningTasks.delete(key);
+  f.runtime.launchingTasks.delete(key);
+  publish([]);
+  f.sharedRuns.set(project, []);
+  publish([]);
+  f.sharedRuns.set(project, [slot]);
+  publish([]);
+  assert.deepEqual(f.task.dependencies, ["T-0002"]);
+
+  const { state } = f.windows[0];
+  f.subscriptions.set(project, { board: state.board, tabs: new Set(), listeners: [] });
+  f.savedRuns.set(project, [slot]);
+  assert.deepEqual(Array.from(f.runtime.frame(state).runningTasks), []);
+  f.subscriptions.delete(project);
+  f.task.status = "in_progress";
+  f.sharedRuns.set(project, []);
+  f.runtime.runningTasks.add(key);
+  publish([f.task.id]);
+  f.runtime.runningTasks.delete(key);
+  publish([]);
+  f.sharedRuns.set(project, [{ ...slot, id: "remote", owner: process.pid + 1 }]);
+  publish([f.task.id]);
+  f.task.status = "review";
+  f.sharedRuns.set(project, [slot, { ...slot, id: "review", role: "reviewer", task: "review:" + f.task.id }]);
+  assert.equal(f.runtime.frame(state).reviewingTasks[f.task.id], "reviewer");
 });
 
 test("opening frames share the saved queue until the first worker update", () => {

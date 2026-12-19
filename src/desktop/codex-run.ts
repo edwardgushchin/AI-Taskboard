@@ -64,14 +64,14 @@ type QueuedTurn = {
 const taskProfile = "ai-taskboard";
 const instructions = new URL("./agent-instructions/", import.meta.url);
 
-export function executorInstructions(cliLaunch = taskboardCliLaunch(bundled, entry)) {
+export function executorInstructions() {
   const readInstructions = (name: string) => readFileSync(new URL(name + ".md", instructions), "utf8").trim();
   return boardAgentInstructions("executor", [
     "AI Taskboard has already started this card and assigned its working directory. Work there using the linked card. Pass --project with the board root in every CLI invocation. After a restart use the current TEMP for disposable files; the previous run's temporary directory has been retired.",
     "If a provider MCP tool is missing, use task_tool_request with server, tool and a reason. The manager discovers tools with provider_tools and saves an assignment with task_tool_grant. Assignments apply on the next task run. Keep working on independent steps. If the missing tool prevents further work on a required step, record that blocker and the condition for resuming.",
     checkWaitInstructions,
     "Before starting a check with a known space requirement, call check_executor_space with the absolute output path and the estimated bytes. Without an estimate, run the check as usual.",
-    readInstructions("executor").replace("__AI_TASKBOARD_CLI__", () => JSON.stringify(cliLaunch)),
+    readInstructions("executor"),
     readInstructions("task-writing"),
   ].join("\n\n"));
 }
@@ -294,7 +294,15 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   }
   const skills = specialization?.ok
     ? await leadSkillInstructions(project, task.id, specialization.data[0], plan, "agent") : [];
-  const developerInstructions = executorInstructions(cliLaunch) + (specialization?.ok ? "\nAssigned expert package for this run:\n" + JSON.stringify(specialization.data) : "") +
+  const experts = specialization?.data.map(expert => ({
+    ...expert,
+    skills: expert.skills.map(skill => {
+      const loaded = skill.content && skills.some(text =>
+        text.startsWith("Loaded board skill " + skill.id + " (") && text.endsWith("\n" + skill.content));
+      return loaded ? { ...skill, content: undefined } : skill;
+    }),
+  }));
+  const developerInstructions = executorInstructions() + (experts ? "\nAssigned expert package for this run:\n" + JSON.stringify(experts) : "") +
     (skills.length ? "\n" + skills.join("\n\n") : "") +
     (plan ? "\n" + leadInstructions + "\nAssigned work plan: " + JSON.stringify(plan) : "") +
     (hasSkillCommand ? "\nFor a command in skillChecks, call expert_run_skill_command with its exact text and the current revision. For a stage, bind the specialist first and have that agent call the tool with the stage key. This route produces a verifiable board tool event even when a provider shell wrapper does not expose a command execution event. If verification rejects the proof, retry only the assigned check and verify again before submitting." : "") +
@@ -794,8 +802,13 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     // Codex returns its ID, before tool discovery can be interrupted by closing.
     const earlyLink = linkBeforeTools ? await beforeTurn?.(threadId, !existing) : undefined;
     signal?.throwIfAborted();
-    const discoveryRequest = <T>(method: string, params: object) =>
-      request<T>(method, params, toolDiscoveryPageTimeoutMs);
+    const discoveryRequest = <T>(method: string, params: object) => {
+      // Discovery is still preflight during the backoff between page requests.
+      if (!recoverTurnWithoutProbe) {
+        preflight = { method, since: performance.now() };
+      }
+      return rpc.request<T>(method, params, undefined, toolDiscoveryPageTimeoutMs);
+    };
     const discover = () => verifyExecutorTools(discoveryRequest, threadId, task.toolGrants, [
       ...(assigned.size ? executorExpertTools.map(tool => tool.name) : []), ...(task.schedule ? [recurringChildTool.name] : []),
       ...(hasSkillCommand ? [skillCommandTool.name] : [])], signal);
@@ -803,6 +816,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     if (!localTools.includes(worklogTool.name)) {
       localTools = await discover();
     }
+    preflight = undefined;
     const hasWorklog = localTools.includes(worklogTool.name);
     worklog.setToolListed(hasWorklog);
     const githubTools = localTools.filter(name => name.startsWith("github_") || name === milestonesListTool.name);
@@ -821,6 +835,10 @@ export async function startCodexRun(client: Client, project: string, cwd: string
         "У задачи нет отдельной ветки или worktree. Используй сценарий сдачи результата вне Git из инструкции.",
       ] : []),
       executorCardReference(task, Boolean(existing)),
+      ...(localTools.includes("team_inbox") ? [
+        "Для чтения почты используй await tools.mcp__ai_taskboard__team_inbox({}) или передай {afterSequence}. " +
+        "Для подтверждённых инструментов доски не повторяй поиск в ALL_TOOLS, если вызов доступен.",
+      ] : []),
       ...(existing ? [
         "При продолжении сверяй сохранённый этап и изменения в рабочей копии. Если исход начатого действия неизвестен, установи его перед повтором.",
       ] : []),

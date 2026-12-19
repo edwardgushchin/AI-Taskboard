@@ -136,8 +136,20 @@ const previousBuiltinProfiles = new Map([
   ]],
 ]);
 
-function removePreviousBuiltinProfile(path: string, key: string) {
-  const known = previousBuiltinProfiles.get(key);
+// Stock desktop profiles copied before adding the hidden-check skills.
+// As above, the two digests cover LF and CRLF source checkouts.
+const previousDesktopProfiles = new Map([
+  ["cross-desktop-developer", [
+    "2887843316987e3807b1aa3389c7e1f65f767884ee67939e5f6b46b3873d276a",
+    "88b6b1ed228fcd923c78e3597108fde866bcdd2ae360783ffaf15502d980fb4c",
+  ]],
+  ["desktop-qa", [
+    "ad28cd4e7395e31b58b397ffc2d85330d52ca11d09116d7ed81deaf73a814ddf",
+    "ef795d3ead929939972e974c8002bfd570a8a19e80e14a1b1a99334f1ac8c3a8",
+  ]],
+]);
+
+function removePreviousBuiltinProfile(path: string, known: string[] | undefined) {
   const file = toNamespacedPath(path);
   if (!known || !lstatSync(file, { throwIfNoEntry: false })?.isFile()) return;
   const digest = createHash("sha256").update(readFileSync(file)).digest("hex");
@@ -200,14 +212,20 @@ export function migrateExperts(store: BoardStore) {
     migrateLegacyExperts(store, root);
     writeAtomic(marker, "1\n");
   }
-  const upgrade = join(store.location.directory, "expert-storage-v2");
-  if (exists(upgrade) || !exists(expertRoot(store, true))) return;
+  if (!exists(expertRoot(store, true))) return;
   // v1 compared against the current checkout, so it could preserve a stock
   // profile as an override when the copied profile used other line endings.
-  for (const key of previousBuiltinProfiles.keys()) {
-    removePreviousBuiltinProfile(join(expertFolder(store, key, true), "expert.json"), key);
+  migrateBuiltinOverrides(store, 2, previousBuiltinProfiles);
+  migrateBuiltinOverrides(store, 3, previousDesktopProfiles);
+}
+
+function migrateBuiltinOverrides(store: BoardStore, version: number, profiles: Map<string, string[]>) {
+  const marker = join(store.location.directory, "expert-storage-v" + version);
+  if (exists(marker)) return;
+  for (const [key, digests] of profiles) {
+    removePreviousBuiltinProfile(join(expertFolder(store, key, true), "expert.json"), digests);
   }
-  writeAtomic(upgrade, "2\n");
+  writeAtomic(marker, version + "\n");
 }
 
 function migrateLegacyExperts(store: BoardStore, root: string) {
@@ -242,7 +260,7 @@ function migrateLegacyExperts(store: BoardStore, root: string) {
     pruneLegacySkills(path, [expert, shipped].filter(profile => profile !== undefined), packages);
     if (shipped) {
       removeMatchingFile(profile, Buffer.from(JSON.stringify(shipped, null, 2) + "\n"));
-      removePreviousBuiltinProfile(profile, key);
+      removePreviousBuiltinProfile(profile, previousBuiltinProfiles.get(key) ?? previousDesktopProfiles.get(key));
       if (expert && exists(profile)) {
         const override = join(expertFolder(store, key, true, true), "expert.json");
         if (!exists(override)) renameSync(toNamespacedPath(profile), toNamespacedPath(override));

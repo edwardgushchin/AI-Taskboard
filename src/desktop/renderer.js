@@ -358,7 +358,20 @@ function boardError(error) {
 }
 
 function protect(callback) {
-  return (...args) => { Promise.resolve().then(() => callback(...args)).catch(error => notice(error.message)); };
+  let pending = false;
+  return async (...args) => {
+    const target = args[0]?.type === "click" ? args[0].currentTarget : undefined;
+    if (target && pending) return;
+    if (target) pending = true;
+    try {
+      await Promise.resolve();
+      await callback(...args);
+    } catch (error) {
+      notice(error.message);
+    } finally {
+      if (target) pending = false;
+    }
+  };
 }
 
 function button(label, click, kind = "") {
@@ -1163,6 +1176,16 @@ function quotaPlanPauseLabel() {
   return reason && reason !== "unsupported" ? t(kimi ? "limits.pacing.kimi." + reason : "limits.pacing." + reason) : "";
 }
 
+function showQueueHourglass(target, queueLabel) {
+  // Request text presentation of U+231B.
+  const hourglass = element("span", "\u231B\uFE0E", "task-queue-indicator");
+  hourglass.setAttribute("role", "img");
+  bindLocalized(hourglass, "title", queueLabel);
+  bindLocalized(hourglass, "aria-label", queueLabel, true);
+  target.replaceChildren(hourglass);
+  target.hidden = false;
+}
+
 function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
   const boardTask = frame.board?.tasks.find(card => card.id === task.id) ?? task;
   if (boardTask.status === "review" && boardTask.expertPlanPending) {
@@ -1172,6 +1195,15 @@ function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
     return;
   }
   const review = frame.reviewingTasks?.[task.id];
+  if (review === "accepting") {
+    const label = () => t("ui.accepting_task_39473c27");
+    if (compactQueue) showQueueHourglass(target, label);
+    else {
+      target.textContent = label();
+      target.hidden = false;
+    }
+    return;
+  }
   const stagePause = boardTask?.reviewStagePause;
   const routingRetry = frame.routingRetries?.[task.id] ?? (stagePause && {
     reason: t("ui.review_waiting_for_stages", { stages: stagePause.missingStages.map(stage => stage.title).join(", ") }),
@@ -1250,13 +1282,7 @@ function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
       } else {
         const queueLabel = () => t(waitsForReview ? reviewerSlotLabel : "ui.waiting_for_an_available_executor_cc0934a8");
         if (compactQueue) {
-          // Request text presentation of U+231B.
-          const hourglass = element("span", "\u231B\uFE0E", "task-queue-indicator");
-          hourglass.setAttribute("role", "img");
-          bindLocalized(hourglass, "title", queueLabel);
-          bindLocalized(hourglass, "aria-label", queueLabel, true);
-          target.replaceChildren(hourglass);
-          target.hidden = false;
+          showQueueHourglass(target, queueLabel);
           return;
         }
         status = queueLabel();
@@ -1543,7 +1569,7 @@ function resetBoardRendering() {
   byId("board-composer").replaceChildren();
 }
 
-function switchBoardRendering(previousProject, project) {
+function switchBoardRendering(previousProject, project, tasks) {
   cardCovers.disconnect();
   laneSizes.disconnect();
   const previousComposer = byId("board-composer").firstChild;
@@ -1553,12 +1579,15 @@ function switchBoardRendering(previousProject, project) {
   previousComposer?.closeQuoteEditor?.();
   if (previousProject && (boardCards.size || boardLanes.size)) {
     boardViews.set(previousProject, {
-      cards: boardCards, lanes: boardLanes, covers: cardCoverCache, preferences: lanePreferences,
+      tasks, cards: boardCards, lanes: boardLanes, covers: cardCoverCache, preferences: lanePreferences,
       columns: [...byId("lanes").childNodes], archive: [...byId("archive-list").childNodes],
       composer: [...byId("board-composer").childNodes],
     });
   }
   const saved = boardViews.get(project);
+  if (saved) {
+    saved.tasks = undefined;
+  }
   boardCards = saved?.cards ?? new Map();
   boardLanes = saved?.lanes ?? new Map();
   cardCoverCache = saved?.covers ?? new Map();
@@ -1929,8 +1958,7 @@ function recentlyUpdatedFirst(a, b) {
     b.id.localeCompare(a.id, "en", { numeric: true });
 }
 
-function cardLayoutChanges(previousFrame, nextFrame) {
-  const previousTasks = new Map(previousFrame.board.tasks.map(task => [task.id, task]));
+function cardLayoutChanges(previousFrame, nextFrame, previousTasks) {
   const archivedIds = new Set(previousFrame.board.archived.map(task => task.id));
   const activity = new Map();
   if (!manualBoard()) {
@@ -5236,6 +5264,24 @@ async function showBoardTask(board, id) {
   }
 }
 
+function syncTaskLane(task) {
+  const cards = frame.board?.tasks;
+  const current = cards?.find(card => card.id === task.id);
+  if (!current || current.createdAt !== task.createdAt || current.revision >= task.revision ||
+      current.status === task.status || !["draft", "ready"].includes(task.status)) {
+    return;
+  }
+
+  // Details can beat the watch event. Keep history out of the compact board.
+  const { status, revision, updatedAt, draftDiscussion, draftConfirmed, awaitingAnswer, questionAudience } = task;
+  const latest = {
+    ...current, status, revision, updatedAt, draftDiscussion, draftConfirmed, awaitingAnswer, questionAudience,
+    historyLength: task.history.length,
+  };
+  frame.board.tasks = cards.map(card => card === current ? latest : card);
+  render();
+}
+
 async function showTask(id, dialogue = false, source, retryStale = true) {
   const request = ++taskSheetRequest;
   const project = frame.project;
@@ -5263,12 +5309,14 @@ async function showTask(id, dialogue = false, source, retryStale = true) {
   close.before(loading);
 
   let result;
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let delay = 150; ; delay = Math.min(delay * 2, 2000)) {
     result = await api.command("show", id).catch(error => ({
       ok: false, error: { code: "IO_ERROR", message: error.message ?? String(error) },
     }));
     if (!isCurrentRequest()) return;
     if (result.ok || result.error.code !== "BOARD_BUSY") break;
+    await new Promise(resolve => setTimeout(resolve, delay));
+    if (!isCurrentRequest()) return;
   }
   loading.remove();
   if (source && ((!result.ok && result.error.code === "TASK_NOT_FOUND") ||
@@ -5305,6 +5353,7 @@ async function showTask(id, dialogue = false, source, retryStale = true) {
     return;
   }
   const task = result.data;
+  syncTaskLane(task);
   const scroll = refresh ? body.scrollTop : 0;
   const previousMail = refresh ? byId("expert-team-mail") : undefined;
   const focusedMail = previousMail?.firstElementChild === document.activeElement;
@@ -5419,7 +5468,7 @@ async function showTask(id, dialogue = false, source, retryStale = true) {
   const actions = element("div", undefined, "sheet-actions");
   const act = async (name, input) => {
     const result = await command(name, task.id, { revision: task.revision, ...input });
-    if (result) await showTask(task.id);
+    if (result && sheet.open && sheetKind === "task" && taskInSheet?.id === task.id) await showTask(task.id);
   };
   if (task.schedule && !["done", "cancelled"].includes(task.status)) {
     actions.append(button(() => t(task.schedule.paused ? "ui.resume_schedule" : "ui.pause_schedule"),
@@ -5427,7 +5476,7 @@ async function showTask(id, dialogue = false, source, retryStale = true) {
   }
   if (task.status === "draft") {
     if (task.questionAudience || task.awaitingAnswer === true || !manualBoard() && !hasDraftConfirmation(task)) {
-      const phase = task.draftDiscussion?.phase;
+      const phase = draftDiscussionPhase(task.draftDiscussion);
       const label = task.questionAudience === "manager" ? "task_question.approval_waiting_for_manager" :
         task.questionAudience === "owner" ? "task_question.approval_blocked" :
         phase === "recovering" ? "draft_discussion.recovering_" + task.draftDiscussion.reason :
@@ -7715,9 +7764,30 @@ function update(next) {
   const projectChanged = frame.project !== next.project;
   const referenceNamesChanged = JSON.stringify(frame.boardReferenceNames) !== JSON.stringify(next.boardReferenceNames);
   if (projectChanged) byId("board-composer").firstChild?.suspendBoardView?.();
+  // Details, activity-only frames and full watch snapshots arrive independently.
+  const prior = projectChanged ? boardViews.get(next.project)?.tasks : previousBoard?.tasks;
+  let previousTasks;
+  if (prior && next.board) {
+    if (next.boardUnchanged && !projectChanged) {
+      next.board.tasks = prior;
+    } else {
+      previousTasks = new Map(prior.map(task => [task.id, task]));
+      const incoming = next.board.tasks;
+      for (const [index, task] of incoming.entries()) {
+        const previous = previousTasks.get(task.id);
+        if (previous && previous.createdAt === task.createdAt && previous.revision > task.revision) {
+          if (next.board.tasks === incoming) {
+            next.board.tasks = incoming.slice();
+          }
+          next.board.tasks[index] = previous;
+        }
+      }
+    }
+  }
   let cardLayout;
   if (!projectChanged && frame.board && next.board && !archiveView && !reducedMotion.matches && !document.hidden) {
-    cardLayout = cardLayoutChanges(frame, next);
+    previousTasks ??= new Map(prior.map(task => [task.id, task]));
+    cardLayout = cardLayoutChanges(frame, next, previousTasks);
     // Read old card positions before status, chat, and board updates change the DOM.
     cardLayout.moves = captureCardMoves(cardLayout.affectedLanes);
   }
@@ -7755,7 +7825,7 @@ function update(next) {
   if (projectChanged) {
     projectGeneration++;
     taskSheetRequest++;
-    lanePreferences = switchBoardRendering(previousProject, next.project) ?? loadLanePreferences();
+    lanePreferences = switchBoardRendering(previousProject, next.project, previousBoard?.tasks) ?? loadLanePreferences();
     archiveView = false;
     if (sheet.open) sheet.close();
   }

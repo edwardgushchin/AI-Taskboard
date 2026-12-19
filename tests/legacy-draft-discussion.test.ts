@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
 import { test } from "node:test";
-import { legacyDraftTurn, recoveringLegacyDraftTurn, resumeLegacyDraft } from "../src/cli/legacy-draft-discussion.ts";
+import { legacyDraftTurn, recoveringLegacyDraftTurn, restoreUsageFailure, resumeLegacyDraft } from "../src/cli/legacy-draft-discussion.ts";
 import { record, type Task } from "../src/cli/model.ts";
 import { createTask } from "../src/cli/tasks.ts";
 
@@ -71,4 +72,66 @@ test("a question sent by the interrupted attempt waits for its manager and a lat
   assert.equal(handoff.draftDiscussion.managerReply, managerReply);
   assert.equal(handoff.draftDiscussion.readOnlyReplay, undefined);
   assert.deepEqual(handoff.history.slice(0, -1), card.history);
+});
+
+test("a foreign usage failure checks the previous turn and respects owner questions and later activity", () => {
+  const task = oldDraft();
+  const reason = "Invalid token usage for T-0050.";
+  task.draftDiscussion = { phase: "failed", reason };
+  const turn = legacyDraftTurn(task);
+  assert.ok(turn);
+  const waiting = { ...task, awaitingOwnerAnswer: true };
+  restoreUsageFailure(waiting);
+  assert.equal(waiting.draftDiscussion?.phase, "failed");
+  const edited = record(task, "update", "user");
+  restoreUsageFailure(edited);
+  assert.equal(edited.draftDiscussion?.phase, "failed");
+  const ambiguous = structuredClone(task);
+  const rows = ambiguous.tokenUsage!.reports[0].records;
+  rows.push({ ...rows[0], turnId: randomUUID() });
+  restoreUsageFailure(ambiguous);
+  assert.equal(ambiguous.draftDiscussion?.phase, "recovering");
+  assert.equal(recoveringLegacyDraftTurn(ambiguous), undefined);
+  restoreUsageFailure(task);
+  assert.equal(task.draftDiscussion?.phase, "recovering");
+  assert.deepEqual(recoveringLegacyDraftTurn(task), turn);
+});
+
+test("watch events defer only the affected draft and resume it after a minute", async () => {
+  const source = readFileSync(new URL("../src/desktop/main.ts", import.meta.url), "utf8");
+  const scheduler = source.slice(source.indexOf("function scheduleDraftDiscussions()"),
+    source.indexOf("let checkingDraftDiscussions"));
+  const now = Date.now();
+  const draft = {
+    id: "T-0001", status: "draft", updatedAt: new Date(now).toISOString(),
+    draftDiscussion: { phase: "queued", usageRecovery: true },
+  };
+  const other = { ...draft, id: "T-0002", draftDiscussion: { phase: "queued" } };
+  const tasks = [draft, other];
+  const started: string[] = [];
+  let elapsed = 0;
+  const schedule = runInNewContext(scheduler + "\nscheduleDraftDiscussions", {
+    subscriptions: new Map([["project", { board: { project: "project", tasks } }]]),
+    restoredDraftDiscussions: 0,
+    maxRestoredDraftDiscussions: 1,
+    lastDraftDiscussionProject: undefined,
+    agentSlots: { entries: () => [] },
+    isManual: () => false,
+    projectClosing: () => false,
+    quotaPlanPaused: () => false,
+    boardBudgetFailure: () => false,
+    Date: { now: () => now + elapsed, parse: Date.parse },
+    runDraftDiscussion: async (_project: string, id: string) => {
+      started.push(id);
+    },
+  });
+  schedule();
+  await new Promise(resolve => setImmediate(resolve));
+  tasks.pop();
+  for (elapsed = 0; elapsed < 60_000; elapsed += 1000) {
+    schedule();
+  }
+  assert.deepEqual(started, [other.id]);
+  schedule();
+  assert.deepEqual(started, [other.id, draft.id]);
 });

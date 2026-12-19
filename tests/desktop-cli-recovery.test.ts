@@ -265,6 +265,63 @@ test("task token usage survives temporary failures writing and removing its jour
   assert.equal(card.tokenUsage?.byModel[0].totalTokens, 17);
 });
 
+test("delivered task usage stops retrying a locked journal until restart", async t => {
+  const scratch = mkdtempSync(join(tmpdir(), "taskboard-token-locked-journal-"));
+  t.after(() => rmSync(scratch, { recursive: true, force: true }));
+  const board = join(scratch, "board");
+  mkdirSync(board);
+  childProcess.execFileSync("git", ["init", "--quiet"], { cwd: board, windowsHide: true });
+  await successful(board, ["init"]);
+  const task = await successful<Task>(board, ["create"], plannedDraft({ title: "Locked report" }));
+  const profile = join(scratch, "profile");
+  const pending = join(profile, "pending-token-usage");
+  const report = {
+    id: "journal-locked",
+    sequence: 1,
+    records: [
+      { ...emptyTokenCounts(), totalTokens: 17, threadId: "thread", turnId: "turn", model: "model", incomplete: true },
+    ],
+  };
+  const unlink = fs.unlinkSync;
+  let blocked = true;
+  let removals = 0;
+  const cleanup = t.mock.method(fs, "unlinkSync", (path: string) => {
+    if (blocked && path.startsWith(pending) && path.endsWith(".json")) {
+      removals++;
+      throw Object.assign(new Error("Persistent removal failure"), { code: "EBUSY" });
+    }
+    unlink(path);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    cleanup.mock.restore();
+    syncBuiltinESMExports();
+  });
+  let saved = 0;
+  const queue = new TokenUsageQueue(profile, [10, 20], undefined, undefined, () => saved++);
+  await queue.enqueue(board, task.id, report);
+  await until(() => saved === 1);
+  assert.equal(readdirSync(pending).length, 1);
+  await until(() => removals === 3);
+  await wait(50);
+  assert.equal(removals, 3);
+  assert.equal(saved, 1);
+  const before = await successful<Task>(board, ["show", task.id]);
+  assert.equal(before.tokenUsage?.reports.length, 1);
+  assert.equal(before.tokenUsage?.byModel[0].totalTokens, 17);
+  assert.equal(readdirSync(pending).length, 1);
+
+  blocked = false;
+  const delivered: boolean[] = [];
+  const restored = new TokenUsageQueue(profile, [], undefined, undefined, (_project, changed) => delivered.push(changed));
+  restored.restore();
+  await until(() => readdirSync(pending).length === 0);
+  const after = await successful<Task>(board, ["show", task.id]);
+  assert.equal(after.tokenUsage?.reports.length, 1);
+  assert.equal(after.tokenUsage?.byModel[0].totalTokens, 17);
+  assert.deepEqual(delivered, [false]);
+});
+
 test("queued duplicates reuse current totals across open and closed boards", async t => {
   const root = mkdtempSync(join(tmpdir(), "taskboard-usage-replay-"));
   t.after(() => rmSync(root, { recursive: true }));

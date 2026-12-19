@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { readdirSync, watchFile, unwatchFile, writeFileSync } from "node:fs";
+import { readdirSync, writeFileSync } from "node:fs";
+import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import { directory, exists, removeFile } from "../cli/storage.ts";
 import { callCli, cliFailure } from "./cli.ts";
@@ -66,11 +67,43 @@ export const executorExpertTools = Object.entries(expertActions).filter(([name])
     required: action.required.filter(name => name !== "id"), additionalProperties: false } };
 });
 
-type MailReader = { parentId: string; historyLength?: number; wake: () => void };
-const mailReaders = new Map<string, Set<MailReader>>();
+type MailReader = { parentId: string; historyLength?: number; stamp?: string; wake: () => void };
+const mailBoards = new Map<string, { readers: Set<MailReader>; timer: NodeJS.Timeout }>();
+
+async function mailStamp(project: string, id: string) {
+  const path = join(project, ".tasks", "tasks", id + ".json");
+  const file = await stat(path, { bigint: true }).catch(() => undefined);
+  return file && [file.ino, file.mtimeNs, file.size].join(":");
+}
+
+function watchMailBoard(project: string) {
+  const readers = new Set<MailReader>();
+  let checking = false;
+  const timer = setInterval(async () => {
+    if (checking) return;
+    checking = true;
+    try {
+      const parents = Map.groupBy(readers, reader => reader.parentId);
+      await Promise.all(Array.from(parents, async ([id, group]) => {
+        const stamp = await mailStamp(project, id);
+        if (!stamp) return;
+        for (const reader of group) {
+          if (reader.parentId === id && reader.stamp !== stamp) {
+            reader.wake();
+          }
+        }
+      }));
+    } finally {
+      checking = false;
+    }
+  }, 2000).unref();
+  const board = { readers, timer };
+  mailBoards.set(project, board);
+  return board;
+}
 
 export function notifyTeamMail(project: string, tasks: readonly { id: string; historyLength?: number }[]) {
-  const readers = mailReaders.get(project);
+  const readers = mailBoards.get(project)?.readers;
   if (!readers) return;
   for (const reader of readers) {
     const length = tasks.find(task => task.id === reader.parentId)?.historyLength;
@@ -83,17 +116,14 @@ export function notifyTeamMail(project: string, tasks: readonly { id: string; hi
 
 export function watchTeamMail(project: string, taskId: string, control: AgentControl, actor: "agent" | "reviewer", afterSequence = 0) {
   if (!taskIdPattern.test(taskId)) throw new TaskboardError("INVALID_INPUT", "Invalid team mail task ID.");
-  const readers = mailReaders.get(project) ?? new Set<MailReader>();
+  const board = mailBoards.get(project) ?? watchMailBoard(project);
   const results = join(project, ".tasks", "team-mail-results");
   const prefix = taskId + "." + actor + ".";
   const reader: MailReader = { parentId: taskId, wake };
-  let path = join(project, ".tasks", "tasks", taskId + ".json");
   let reading: Promise<void> | undefined;
   let dirty = false;
   let stopped = false;
   let retry: NodeJS.Timeout | undefined;
-  // Poll only file metadata as a fallback for missed board updates and detached agents.
-  const options = { persistent: false, interval: 2000 };
 
   function wake() {
     if (stopped) return;
@@ -122,6 +152,9 @@ export function watchTeamMail(project: string, taskId: string, control: AgentCon
         }
       }
       if (stopped) return;
+      // Sample before claiming so a concurrent write remains visible to recovery.
+      reader.stamp = await mailStamp(project, reader.parentId);
+      if (stopped) return;
       const claim = await callCli<ReturnType<typeof claimTeamMailNotification>>(project, ["expert-notify", taskId],
         { actor, afterSequence, includeMailbox: true, reserve: true });
       if (!claim.ok) throw new Error(claim.error.message);
@@ -132,10 +165,7 @@ export function watchTeamMail(project: string, taskId: string, control: AgentCon
       }
       reader.historyLength = historyLength;
       if (!stopped && parentId && parentId !== reader.parentId && taskIdPattern.test(parentId)) {
-        unwatchFile(path, wake);
         reader.parentId = parentId;
-        path = join(project, ".tasks", "tasks", parentId + ".json");
-        watchFile(path, options, wake);
         dirty = true; // Cover mail written before we learned the legacy child's parent.
       }
       if (sequence !== null && token) {
@@ -181,16 +211,15 @@ export function watchTeamMail(project: string, taskId: string, control: AgentCon
     }, 5000).unref();
   }
 
-  readers.add(reader);
-  mailReaders.set(project, readers);
-  watchFile(path, options, wake);
+  board.readers.add(reader);
   wake();
   return () => {
     stopped = true;
-    unwatchFile(path, wake);
     clearTimeout(retry);
-    readers.delete(reader);
-    if (!readers.size && mailReaders.get(project) === readers) mailReaders.delete(project);
+    if (board.readers.delete(reader) && !board.readers.size) {
+      clearInterval(board.timer);
+      mailBoards.delete(project);
+    }
     return reading;
   };
 }

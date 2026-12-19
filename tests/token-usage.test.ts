@@ -5,7 +5,7 @@ import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { CodexTokenUsage } from "../src/desktop/codex-token-usage.ts";
 import { recordTokenUsage, taskMetrics, totalTokenUsage } from "../src/cli/token-usage.ts";
 import type { TokenUsageRecord, TokenUsageReport } from "../src/cli/token-usage.ts";
@@ -557,7 +557,7 @@ test("turn changes retain the thread baseline and a route before usage leaves on
   assert.deepEqual(totalTokenUsage(collector.finish()!.records), [{ ...counts(130, 25), model: "actual", incomplete: false }]);
 });
 
-test("CLI persists idempotent reports per task, validates counters and preserves them through archive", t => {
+function usageBoard(t: TestContext) {
   const temp = realpathSync(tmpdir());
   const root = mkdtempSync(join(temp, "ai-taskboard-usage-"));
   const env = { ...process.env, GIT_CEILING_DIRECTORIES: temp };
@@ -571,6 +571,67 @@ test("CLI persists idempotent reports per task, validates counters and preserves
     return result.data;
   };
   assert.equal(cli(["init"]).project, root);
+  return { cli, root };
+}
+
+test("unrelated damaged usage cannot stop drafts or cause a second dispatch after restart", t => {
+  const { cli, root } = usageBoard(t);
+  const other = cli(["create"], plannedDraft({ title: "Telemetry" }));
+  const draft = cli(["create"], plannedDraft({ title: "Review", dependencies: [other.id] }));
+  const path = join(root, ".tasks", "tasks", other.id + ".json");
+  const original = readFileSync(path, "utf8");
+  const damaged = JSON.parse(original);
+  damaged.tokenUsage = { reports: [{ id: "broken", sequence: 1, records: [] }], byModel: [] };
+  const bytes = JSON.stringify(damaged);
+  writeFileSync(path, bytes);
+  const reason = "Invalid token usage for " + other.id + ".";
+  assert.deepEqual(cli(["doctor"]).issues, [{ id: other.id, problem: reason }]);
+  cli(["show", other.id], undefined, "CORRUPT_STORAGE");
+  assert.equal(cli(["show", other.id, "--compact"]).title, other.title);
+  assert.equal(cli(["list"]).tasks.length, 2);
+  const queued = () => cli(["list", "--compact"]).tasks.find((task: { id: string }) => task.id === draft.id);
+  assert.deepEqual(queued().draftDiscussion, { phase: "queued" });
+  const command = ["draft-discussion", draft.id];
+  const start = { revision: cli(["show", draft.id]).revision, phase: "running", checkpoints: true };
+  const running = cli(command, start);
+  const retry = cli(command, { revision: running.revision, phase: "failed", reason });
+  assert.deepEqual(retry.draftDiscussion, { phase: "queued", usageRecovery: true });
+  assert.equal(retry.awaitingOwnerAnswer === true, false);
+  assert.equal(readFileSync(path, "utf8"), bytes);
+  damaged.history.push({ action: "comment", durationMs: -1 });
+  writeFileSync(path, JSON.stringify(damaged));
+  cli(["list", "--compact"], undefined, "CORRUPT_STORAGE");
+  writeFileSync(path, original);
+
+  // A previous installation persisted this failure without a request.
+  const draftPath = join(root, ".tasks", "tasks", draft.id + ".json");
+  const old = JSON.parse(readFileSync(draftPath, "utf8"));
+  old.draftDiscussion = { phase: "failed", reason };
+  old.history.at(-1).action = "draft-discussion-failed";
+  writeFileSync(draftPath, JSON.stringify(old));
+  assert.deepEqual(queued().draftDiscussion, { phase: "queued", usageRecovery: true });
+  const claim = { ...start, revision: queued().revision };
+  const resumed = cli(command, claim);
+  cli(command, claim, "REVISION_CONFLICT");
+  cli(["approve", draft.id], { revision: resumed.revision }, "DRAFT_DISCUSSION_REQUIRED");
+  const request = {
+    threadId: "00000000-0000-4000-8000-000000000001",
+    clientId: "00000000-0000-4000-8000-000000000002",
+    model: "fixture",
+    effort: "low",
+  };
+  const sent = cli(command, {
+    revision: resumed.revision, request,
+    snapshot: { prompt: "Review", files: [], images: [] },
+  });
+  const check = cli(command, { revision: sent.revision, phase: "failed", reason });
+  assert.equal(check.draftDiscussion.phase, "recovering");
+  assert.equal(queued().draftDiscussion.request.clientId, request.clientId);
+  cli(command, { ...claim, revision: check.revision }, "CHAT_CHANGED");
+});
+
+test("CLI persists idempotent reports per task, validates counters and preserves them through archive", t => {
+  const { cli, root } = usageBoard(t);
   assert.deepEqual(cli(["manager-usage"]), { reports: 0, total: null, incomplete: true, byModel: [] });
   assert.equal(cli(["project-usage"]).total, null);
   const first = cli(["create"], plannedDraft({ title: "First task" }));
@@ -633,6 +694,8 @@ test("CLI persists idempotent reports per task, validates counters and preserves
   assert.deepEqual(cli(["show", first.id]).tokenUsage, current.tokenUsage);
   const corrupt = structuredClone(current);
   corrupt.tokenUsage.byModel[0].totalTokens++;
+  assert.deepEqual(validateCard(corrupt, first.id).tokenUsage, current.tokenUsage);
+  corrupt.tokenUsage.reports.push(corrupt.tokenUsage.reports[0]);
   assert.throws(() => validateCard(corrupt, first.id), /Invalid token usage/);
   cli(["cancel", first.id], { reason: "Archive check", actor: "user" });
   // A card generated by the previous version stores the sum of both reports.
