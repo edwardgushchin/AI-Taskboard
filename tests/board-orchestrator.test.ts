@@ -42,7 +42,7 @@ import type { RunActivity, Task } from "../src/cli/model.ts";
 import type { BoardAgentSettings, BoardSettings, ChatSettings } from "../src/cli/model.ts";
 import type { CliReply } from "../src/desktop/cli.ts";
 import { directory as storageDirectory, locateBoard, onBoard, readBoardSettings, readJson, withProjectRulesLock, writeJson } from "../src/cli/storage.ts";
-import { matchesQueuedExecutor, queueMissingExecutorContinuations, registerRuntime, runtimeEntries, runtimeLocation, runtimeTransaction,
+import { isManualExecutorRequest, matchesQueuedExecutor, queueMissingExecutorContinuations, registerRuntime, runtimeEntries, runtimeLocation, runtimeTransaction,
   taskWriterId } from "../src/desktop/board-runtime.ts";
 import { CodexResponseTimeout, type BoardActivity, type BoardGoal, type BoardGoalAction, type BoardSession, type readBoardHistory,
   type reviewWithCodex } from "../src/desktop/codex-chat.ts";
@@ -62,7 +62,7 @@ import { goalActionTools, runGoalAction } from "../src/desktop/goal-actions.ts";
 import { appendRuleTool, goalChatTools, goalWorkTools, managerRequestContext, managerRequestInstructions,
   migrateRulesTool } from "../src/desktop/manager-request-context.ts";
 import { russianWriting } from "../src/desktop/russian-writing.ts";
-import { autoQueueSettings, earliestOpenRelease, releaseWait, updateAutoQueue } from "../src/cli/auto-queue.ts";
+import { autoQueuePaused, autoQueueSettings, earliestOpenRelease, releaseWait, updateAutoQueue } from "../src/cli/auto-queue.ts";
 import { launchableTasks, needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
 import { acknowledgeInterval, advanceInterval, goalQueueCondition, intervalDeadline, iterativeEnabled, ownerIterationDirective,
   goalEventConditions, goalReserveTarget, iterationDirectiveAfterEdit, normalizeGoalRules,
@@ -101,7 +101,7 @@ const dispatcherSource = stripTypeScriptTypes(main.statements.map(node => node.g
   text.startsWith("function autoBoardState(") ||
   text.startsWith("function managerQuotaPaused(") ||
   text.startsWith("const queuedRecoveryDelay =") || text.startsWith("function nextDeferredExecutor(") ||
-  text.startsWith("function restoreMissingExecutorContinuations(") ||
+  text.startsWith("function deferredExecutorGate(") || text.startsWith("function restoreMissingExecutorContinuations(") ||
   text.startsWith("async function launchDeferredExecutor(") ||
   text.startsWith("const projectClosing =") || text.startsWith("let restartQuiescing =") ||
   text.startsWith("function scheduleAutoBoard(")).join("\n"));
@@ -6108,6 +6108,105 @@ test("manager launches multiple tasks through the task start path and reports ea
   assert.deepEqual(Array.from(result.data.changes, (change: { id: string; action: string }) => [change.id, change.action]),
     [[first.id, "start"], [second.id, "start"], [first.id, "start"]]);
   assert.deepEqual(readJson(f.chatBinding), { provider: "codex", id: f.threadId });
+});
+
+test("resume owner question links only the selected answer and dispatches the saved worktree once", async t => {
+  const f = fixture(t);
+  const cli = async (args: string[], input?: unknown) => {
+    const result = await f.cli(args, input);
+    assert.ok(result.ok, JSON.stringify(result.error));
+    return result.data;
+  };
+  const git = (...args: string[]) => {
+    const result = spawnSync("git", args, { cwd: f.project, encoding: "utf8", windowsHide: true });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  git("init", "-b", "main");
+  git("-c", "user.name=Taskboard", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "Initial");
+  await cli(["init"]);
+  const { id } = await cli(["create"], plannedDraft({ title: "Publish report" }));
+  const ready = await cli(["approve", id]);
+  const { task } = await cli(["start", id], { revision: ready.revision });
+  const show = () => cli(["show", id, "--compact"]);
+  const [first, second, ambiguous, one, two] = onBoard(locateBoard(f.project), store => {
+    const card = store.card(id);
+    const at = card.createdAt;
+    const ask = (text: string) => card.history.push({ at, text, action: "coordination", actor: "agent",
+      messageKind: "question", expertMessage: { from: id, to: "owner" } });
+    const answer = (quote: string) => card.history.push({ at, action: "chat", actor: "user",
+      chat: { model: "fixture", effort: "low" }, text: ["Yes", "Quote 1:", "```", quote, "```"].join("\n") });
+    const sequences = [ask("Publish report?"), ask("Archive report?"), answer("report?"), answer("Publish"), answer("Archive")];
+    store.save({ ...card, codexThreadId: f.threadId });
+    return sequences;
+  });
+  const edited = await cli(["update", id], { actor: "user", note: "Approved", criteria: ["Publish and archive"] });
+  assert.equal((await show()).questionAudience, "owner");
+  await cli(["expert-reassess", id], {
+    revision: edited.revision, outcome: "editorial", reason: "Same report and verification.",
+  });
+  const blocked = await cli(["block", id], { actor: "user", reason: "Stop", condition: "Resume", executorStopped: true });
+  const stopped = await f.cli(["resume", id], {
+    revision: blocked.revision, actor: "manager", replyTo: first, ownerAnswerSequence: one,
+  });
+  assert.equal(stopped.error.code, "INVALID_TRANSITION");
+  await cli(["resume", id], { revision: blocked.revision, actor: "user", reason: "Continue", queueExecutor: true });
+  const before = await show();
+  assert.equal(before.questionAudience, "owner");
+  const launches: string[] = [];
+  const dispatch = async (slots: number, paused = false) => {
+    const board = await cli(["list", "--compact"]);
+    const agentSlots = createAgentSlots(true);
+    const runtime = runInNewContext(dispatcherSource + "\n({ nextDeferredExecutor, launchDeferredExecutor })", {
+      ...dispatcherRecovery, agentSlots, matchesQueuedExecutor, isManualExecutorRequest, autoQueuePaused,
+      quotaWait: paused, quotaPlanPaused: () => false, executorBusy: () => false,
+      launchTask: async (project: string, key: string) => {
+        const entry = runtimeEntries(project).find(item => item.task === key && item.kind === "queue");
+        assert.equal(entry?.restart?.threadId, f.threadId);
+        assert.ok(entry?.restart);
+        launches.push(entry.restart.cwd);
+        agentSlots.defer(project, key, undefined, entry.revision);
+        return { ok: true };
+      },
+    });
+    const { candidate } = runtime.nextDeferredExecutor(board, {}, { executor: slots, reviewer: 0 }, new Map());
+    if (candidate) {
+      await runtime.launchDeferredExecutor(f.project, candidate);
+    }
+  };
+  await dispatch(1);
+  const result = await f.run("Resume the report", async act => {
+    const resume = (revision: number, replyTo: number, ownerAnswerSequence: unknown) =>
+      act("task_start", { id, revision, replyTo, ownerAnswerSequence });
+    for (const invalid of [ambiguous, two, "1e2", one + "x", undefined]) {
+      assert.equal((await resume(before.revision, first, invalid)).error.code, "INVALID_INPUT");
+    }
+    const pause = await cli(["auto-queue"], { revision: 0, paused: true });
+    assert.equal((await resume(before.revision, first, one)).error.code, "AUTO_QUEUE_PAUSED");
+    await cli(["auto-queue"], { revision: pause.revision, paused: false });
+    const partial = await resume(before.revision, first, one);
+    assert.ok(partial.ok, JSON.stringify(partial.error));
+    assert.equal(partial.data.queued, true);
+    assert.deepEqual((await show()).openOwnerQuestionSequences, [second]);
+    await dispatch(1);
+    const last = await resume(partial.data.revision, second, two);
+    assert.equal(last.data.queued, true);
+    assert.equal((await resume(partial.data.revision, second, two)).error.code, "REVISION_CONFLICT");
+    return { text: "Linked answers." };
+  });
+  assert.ok(result.ok, JSON.stringify(result.error));
+  assert.equal((await show()).questionAudience, undefined);
+  const saved = await cli(["show", id]);
+  assert.deepEqual(saved.history.filter((event: Task["history"][number]) => event.expertMessage?.ownerAnswerSequence)
+    .map((event: Task["history"][number]) => event.expertMessage), [
+    { from: "manager", to: id, replyTo: first, ownerAnswerSequence: one },
+    { from: "manager", to: id, replyTo: second, ownerAnswerSequence: two },
+  ]);
+  await dispatch(0);
+  await dispatch(1, true);
+  assert.deepEqual(launches, []);
+  await dispatch(1);
+  await dispatch(1);
+  assert.deepEqual(launches, [task.git.worktree]);
 });
 
 test("manager can create and dispatch a task in an existing working directory", async t => {

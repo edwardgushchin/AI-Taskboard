@@ -31,7 +31,7 @@ import type { BoardSettings, GitHubMilestone, Task } from "./model.ts";
 import { codexThreadPattern } from "./model.ts";
 import { draftReplayInputUnavailable, draftReplayUnavailable, exists, initializeBoard, locateBoard, onBoard, readBoardSettings, sha256, withMilestoneLinksLock, withTaskStartLock } from "./storage.ts";
 import { inheritedLimits, recordPendingLimits, recordSettings } from "./settings-notices.ts";
-import { requireAutoQueue, requireReleaseTurn, updateAutoQueue } from "./auto-queue.ts";
+import { autoQueuePaused, requireAutoQueue, requireReleaseTurn, updateAutoQueue } from "./auto-queue.ts";
 import type { BoardLocation, BoardStore } from "./storage.ts";
 import { discoverRepository, invokeGit, resolveCommit, scheduleGitMaintenance, useWatchGitInvoker, type GitResult } from "./git.ts";
 import { boardGitInfo, changeRepository, createGitHubMilestone, deleteGitHubMilestone, githubMilestones, githubRepository, inspectRepository, manageRepositoryBranches, publishRepository, pushRepositoryBranch, readGitHub, repositoryRefs, setGitHubMilestoneDueDate, updateGitHubMilestone } from "./repository.ts";
@@ -47,7 +47,7 @@ import { buildWorktree, checkoutTaskWorktree, cleanTaskWorktree, finishTaskStart
 import { prepareBuild } from "./build-output.ts";
 import { hasMultipleReviewSubmissions, openReviewArtifact, readReviewArtifact, reviewArtifactFiles } from "./artifacts.ts";
 import { readTaskDetails } from "./task-details.ts";
-import { acknowledgeTaskMessages, currentReviewApproval, draftDependencyDecision, draftDependencyRequest, draftManagerQuestion, draftManagerReply, linkedDraftManagerReply, managerInbox, matchesDraftDependency, pendingDraftDependency, sendTaskMessage, taskMessages, taskNoticeHistory, taskQuestionAudience } from "./task-messages.ts";
+import { acknowledgeTaskMessages, currentReviewApproval, draftDependencyDecision, draftDependencyRequest, draftManagerQuestion, draftManagerReply, linkedDraftManagerReply, managerInbox, matchesDraftDependency, matchesOwnerAnswer, taskQuestionState, pendingDraftDependency, sendTaskMessage, taskMessages, taskNoticeHistory, taskQuestionAudience } from "./task-messages.ts";
 import { taskActivity } from "./task-activity.ts";
 import packageInfo from "../../package.json" with { type: "json" };
 import { grantTaskTool, requestTaskTool } from "./task-tools.ts";
@@ -1683,6 +1683,31 @@ function run(
   }
   if (command === "approve" && task.status === "draft") {
     requireDraftApprovalPlan(task, store.index.settings);
+  }
+  if (command === "resume" && (input.replyTo !== undefined || input.ownerAnswerSequence !== undefined)) {
+    requireRevision(task, input.revision, true);
+    const replyTo = number(input.replyTo, "replyTo");
+    const ownerAnswerSequence = number(input.ownerAnswerSequence, "ownerAnswerSequence");
+    const sender = task.history[replyTo - 1]?.expertMessage?.from;
+    if (input.actor !== "manager" || !sender || sender === "manager" ||
+        !taskQuestionState(task).openOwnerQuestionSequences.includes(replyTo) ||
+        !matchesOwnerAnswer(task.history, replyTo, ownerAnswerSequence, task.history.length + 1)) {
+      throw new TaskboardError("INVALID_INPUT", "Use an open owner question and a saved owner reply quoting only that question.");
+    }
+    if (autoQueuePaused(store.index.settings, id) || task.schedule?.paused) {
+      throw new TaskboardError("AUTO_QUEUE_PAUSED", "The automatic queue or task is paused by its manager.");
+    }
+    // Keep the original restart binding and all quota/slot gates. A relay cannot start a stopped executor.
+    const pending = runtimeEntries(store.location.root).find(entry => matchesQueuedExecutor(entry, task));
+    if (!pending?.manualStart) {
+      throw new TaskboardError("INVALID_TRANSITION", "An owner answer requires a pending manual resume.");
+    }
+    const linked = record(task, "coordination", "manager", task.status, task.history[ownerAnswerSequence - 1].text);
+    const event = linked.history.at(-1)!;
+    event.messageKind = "decision";
+    event.expertMessage = { from: "manager", to: sender, replyTo, ownerAnswerSequence };
+    const saved = store.save(linked);
+    return filters.compact ? { ...taskLaunchState(saved), queued: true } : saved;
   }
   let updated = changeTask(task, command, discussionReturn ? { ...input, actor: "agent" } : input);
   if (command === "block" && input.providerDiscovery !== undefined) {
