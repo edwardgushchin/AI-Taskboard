@@ -1186,7 +1186,7 @@ function showQueueHourglass(target, queueLabel) {
   target.hidden = false;
 }
 
-function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
+function renderAgentRunStatus(target, task, { compactQueue = false, meta } = {}) {
   const boardTask = frame.board?.tasks.find(card => card.id === task.id) ?? task;
   if (boardTask.status === "review" && boardTask.expertPlanPending) {
     const status = t(boardTask.expertPlanMissing ? "ui.expert_reassessment_blocked" : "ui.expert_reassessment_waiting");
@@ -1239,6 +1239,13 @@ function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
       status = routingRetry.reason;
     } else if ((budgetPaused || queuePause) && (compactQueue || !routingRetry?.exhausted)) {
       status = pauseLabel;
+      if (budgetPaused && meta) {
+        const badge = taskStatusBadge("debug-pause", "ui.waiting_to_resume", "task-resume");
+        badge.title = pauseLabel;
+        meta.append(badge);
+        target.hidden = true;
+        return;
+      }
       if (compactQueue) {
         const pause = icon("debug-pause");
         pause.classList.add("task-budget-pause");
@@ -1358,6 +1365,23 @@ function cardCover(task) {
   return showCover ? selectedCover(task, (task.attachments ?? []).filter(isImageAttachment)) : undefined;
 }
 
+function draftApprovalState(task) {
+  if (task.status !== "draft") return;
+  if (task.questionAudience || task.awaitingAnswer === true || (!manualBoard() && !hasDraftConfirmation(task))) {
+    return "discussion";
+  }
+  if (task.expertPlanPending || task.expertPlanReview || task.approvalRequirements?.length) {
+    return "incomplete";
+  }
+  return "ready";
+}
+
+function taskStatusBadge(glyph, label, className) {
+  const badge = element("span", undefined, "task-status-badge task-stat " + className);
+  badge.append(icon(glyph), element("span", () => t(label)));
+  return badge;
+}
+
 function cardSignature(task, cover) {
   // Only visible card data belongs in this key: chat/log/revision updates must not rebuild it.
   const waitsForExecutor = frame.waitingTasks?.includes(task.id) ?? false;
@@ -1371,6 +1395,7 @@ function cardSignature(task, cover) {
     task.reviewModeOverride?.mode ?? frame.board?.settings.reviewMode, task.reviewApproved,
     task.unfinishedDependencies, task.blocked, task.subtasks?.map(entry => entry.done),
     task.attachments?.length, task.priority, task.dueDate, task.milestone, task.schedule, task.questionAudience,
+    !manualBoard() && draftApprovalState(task) === "ready",
     manualColumns().find(c => c.id === task.status)]);
 }
 
@@ -1441,11 +1466,12 @@ function card(task) {
   const id = element("span", task.id, "task-id task-stat");
   meta.append(id);
   if (audience) {
-    const question = element("span", undefined, "task-question task-stat");
     const label = audience === "owner" ? "task_question.needs_answer" : "task_question.waiting_for_manager";
-    question.append(icon("question"), element("span", () => t(label)));
+    const question = taskStatusBadge("question", label, "task-question");
     bindLocalized(question, "title", () => t(questionDescription));
     meta.append(question);
+  } else if (!manualBoard() && draftApprovalState(task) === "ready") {
+    meta.append(taskStatusBadge("check", "ui.waiting_for_approval", "task-approval"));
   }
   if (task.milestone) {
     const { title, repository, number } = task.milestone;
@@ -1485,7 +1511,7 @@ function card(task) {
     bindLocalized(indicator, "title", label);
     runStatus.append(indicator);
   } else {
-    renderAgentRunStatus(runStatus, task, { compactQueue: true });
+    renderAgentRunStatus(runStatus, task, { compactQueue: true, meta });
   }
   if (task.unfinishedDependencies?.length && task.status === "draft") {
     meta.append(taskIndicator("link", task.unfinishedDependencies.length,
@@ -5579,7 +5605,8 @@ async function showTask(id, dialogue = false, source, retryStale = true, approva
       () => act("update", { schedulePaused: !task.schedule.paused })));
   }
   if (task.status === "draft") {
-    if (task.questionAudience || task.awaitingAnswer === true || !manualBoard() && !hasDraftConfirmation(task)) {
+    const approval = draftApprovalState(task);
+    if (approval === "discussion") {
       const phase = draftDiscussionPhase(task.draftDiscussion);
       const label = task.questionAudience === "manager" ? "task_question.approval_waiting_for_manager" :
         task.questionAudience === "owner" ? "task_question.approval_blocked" :
@@ -5592,7 +5619,7 @@ async function showTask(id, dialogue = false, source, retryStale = true, approva
       if (task.questionAudience !== "manager") {
         actions.append(button(() => t("task_question.open_dialogue_button"), () => showTask(task.id, true)));
       }
-    } else if (!task.approvalRequirements?.length) {
+    } else if (approval === "ready") {
       const approve = button(() => t("ui.approve_535c27a7"), () => approveFromSheet(task, approve), "primary");
       approve.id = "task-approve";
       actions.append(approve);

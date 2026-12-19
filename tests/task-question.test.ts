@@ -447,14 +447,15 @@ test("a draft chat question survives comments and restart and queues only one cu
   assert.equal(state.questionAudience, "manager");
   assert.equal(state.draftManagerQuestionText, text);
   const renderer = readFileSync(new URL("../src/desktop/renderer.js", import.meta.url), "utf8");
-  const start = renderer.indexOf("    if (task.questionAudience ||");
+  const start = renderer.indexOf("    const approval = draftApprovalState(task);");
+  const approval = renderer.slice(renderer.indexOf("function draftApprovalState("), renderer.indexOf("function taskStatusBadge("));
   const end = renderer.indexOf('  if (["ready", "in_progress"', start);
   const chat = readFileSync(new URL("../src/desktop/chat.js", import.meta.url), "utf8");
   const phase = chat.slice(chat.indexOf("function draftDiscussionPhase("), chat.indexOf("function taskChat("));
   const confirmation = renderer.match(/^const hasDraftConfirmation = .*$/m)![0];
   const render = (task = read()) => {
     const visible: string[] = [];
-    runInNewContext(phase + confirmation + "\n{" + renderer.slice(start, end), {
+    runInNewContext(phase + confirmation + "\n" + approval + "{" + renderer.slice(start, end), {
       task: { ...task, ...taskQuestionState(task) },
       manualBoard: () => false,
       body: { append: (value: string) => visible.push(value) },

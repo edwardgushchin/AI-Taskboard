@@ -158,7 +158,7 @@ void (async () => {
         input.dispatchEvent(new Event('input', { bubbles: true }));
         input.form.requestSubmit();
       })()`);
-      await until(() => evaluate("window.taskboard.bootstrap().then(f => !f.replyingTasks?.includes('T-0001'))"), "reply completes");
+      await until(() => evaluate(`!chatDrafts.get(frame.project + "\\0T-0001")?.requests?.size`), "reply completes");
     };
     const keyboard = async keyCode => {
       window.webContents.focus();
@@ -189,8 +189,8 @@ void (async () => {
         text: ${card}.textContent,
         description: ${card}.getAttribute('aria-description')
       })`);
-      assert.doesNotMatch(metadata.text, /Нужен ответ/);
-      assert.doesNotMatch(metadata.description, /Нужен ответ|Открыть диалог/);
+      assert.doesNotMatch(metadata.text, /Есть вопрос/);
+      assert.doesNotMatch(metadata.description, /Есть вопрос|Открыть диалог/);
       assert.match(metadata.description, /0\/1/);
       assert.equal(show().awaitingAnswer, true);
       assert.match(show().history.find(event => event.text?.includes("Какой формат"))?.text, /Какой формат/);
@@ -230,7 +230,7 @@ void (async () => {
           icon: q.querySelector('.codicon').className,
           glyph: getComputedStyle(q.querySelector('.codicon'), '::before').content }; })()`);
       assert.ok(layout.cardWidth < 260 && layout.inside && !layout.overflow, JSON.stringify(layout));
-      assert.match(layout.metadata, /T-0001.*Нужен ответ.*2026-12-01/);
+      assert.match(layout.metadata, /T-0001.*Есть вопрос.*2026-12-01/);
       assert.match(layout.icon, /codicon-question/);
       assert.equal(layout.glyph, '"\ueb32"');
       log("PASS dark narrow column retains question, ID, due date and subtask progress: " + JSON.stringify(layout));
@@ -281,7 +281,7 @@ void (async () => {
         };
       })()`);
       assert.ok(light.inside);
-      assert.equal(light.text, "Нужен ответ");
+      assert.equal(light.text, "Есть вопрос");
       log("PASS the open-question badge remains legible in the light narrow column: " + JSON.stringify(light));
       await capture("task-question-light.png");
       await evaluate(`showTask('T-0001', true)`);
@@ -317,6 +317,20 @@ void (async () => {
         await until(() => evaluate(`Boolean([...document.querySelectorAll('.task-card')].find(c => c.querySelector('.task-id')?.textContent === 'T-0002')?.querySelector('.task-question')) === ${awaitingAnswer}`), text);
       }
       log("PASS ordinary text, readiness and punctuation do not mark a card; a new explicit question and its withdrawal update only that card.");
+      const draft = card.replace("T-0001", "T-0002");
+      const user = cli(["chat", "T-0002"], { ...settings, text: "Проверь постановку" });
+      cli(["chat", "T-0002"], {
+        ...settings, actor: "agent", text: "Постановка подтверждена", awaitingAnswer: false,
+        confirmsDraft: true, replyTo: user.history.length - 1, revision: user.revision,
+      });
+      await until(() => evaluate(`${draft}?.querySelector('.task-meta .task-approval')?.textContent === 'Ждет утверждения'`),
+        "confirmed draft badge");
+      await evaluate("showTask('T-0002', false)");
+      await evaluate("document.querySelector('#task-approve').click()");
+      await until(() => evaluate(`${draft}?.dataset.state === 'ready' && !${draft}.querySelector('.task-approval')`),
+        "approval removes the badge on the open board");
+      assert.equal(cli(["show", "T-0002"]).status, "ready");
+      log("PASS confirming the draft shows the badge and approving it moves the card to ready without the badge.");
       log("Platform matrix: Windows x64 — runtime verified; Linux and macOS — not run. State uses existing platform-neutral CLI storage and native HTML button activation; no path, process-launch or packaging behavior changed.");
     }
   } catch (error) {

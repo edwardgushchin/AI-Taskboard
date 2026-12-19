@@ -254,8 +254,7 @@ async function run() {
     source = source.replace(pattern, value);
   };
   replace("codexStatus, configuredCodex,", "codexStatus, configuredCodex as unusedConfiguredCodex,");
-  replace('import { callCli, cliFailure } from "./cli.ts";',
-    'import { callCli as realCallCli, cliFailure } from "./cli.ts";');
+  replace("callCli, cliFailure", "callCli as realCallCli, cliFailure");
   replace('cachedProviderLimits("Kimi", readKimiLimits)', 'cachedProviderLimits("Kimi", async () => undefined)');
   replace('cachedProviderLimits("Codex", readCodexLimits)', `cachedProviderLimits("Codex", async () => ({
     provider: "Codex", state: "ready", observedAt: Date.now(), resetObservationAccount: "fixture-account",
@@ -313,7 +312,7 @@ async function run() {
     const node = [...document.querySelectorAll(".task-card")].find(card => card.innerText.includes(${JSON.stringify(title)}));
     return node && {
       spinner: node.querySelector(".agent-spinner")?.getAttribute("aria-label"),
-      budgetPause: Boolean(node.querySelector(".task-card-footer .codicon-debug-pause")),
+      budgetPause: node.querySelector(".task-meta .task-resume")?.textContent === "Ждёт продолжения",
       text: node.innerText,
     };
   })()`);
