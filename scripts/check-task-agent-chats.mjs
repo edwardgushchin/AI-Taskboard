@@ -49,11 +49,17 @@ function transcript(name, threadId, started, extras = {}) {
     source.at(-1).text = rawStageResult;
   }
   if (name === "ИСПОЛНИТЕЛЬ") {
+    source[0].content[0].text += "\n\nПроверь команды и состояние сборки.".repeat(100);
     source[0].content.push({ type: "image", url: "data:image/png;base64," + pixel });
     const turn = uuid(20);
     source[2].turnId = turn;
     source.splice(3, 0,
       { ...source[2], tool: "second", arguments: { index: 2 } },
+      { type: "reasoning", summary: [], turnId: turn },
+      { type: "commandExecution", command: "npm test", aggregatedOutput: "Не найден пакет", exitCode: 1, turnId: turn },
+      { type: "webSearch", query: "npm test", turnId: turn },
+      { type: "agentMessage", text: "Проверю зависимости проекта.", phase: "commentary", turnId: turn },
+      { ...source[2], tool: "dependencies" },
       { ...source[2], tool: "third", arguments: { index: 3 }, turnId: uuid(21) },
     );
   }
@@ -241,10 +247,10 @@ app.whenReady().then(async () => {
     await evaluate(`updateChat({ project: frame.project, id: card.id,
       type: ${JSON.stringify(type)}, items: ${JSON.stringify(items ?? [])}, runThreadId: ${JSON.stringify(uuid(1))} }); void 0`);
   }
-  async function capture(name, width) {
+  async function capture(name, width, height = 900) {
     await settle();
     const image = await contents.capturePage(undefined, { stayHidden: true });
-    assert.deepEqual(image.getSize(), { width, height: 900 });
+    assert.deepEqual(image.getSize(), { width, height });
     const bytes = image.toPNG();
     assert.ok(bytes.length > 20_000 && bytes.length <= 4 * 1024 * 1024);
     writeFileSync(join(artifacts, name), bytes);
@@ -276,7 +282,7 @@ app.whenReady().then(async () => {
     const metadata = {
       id: (message ? "message:" : "item:") + (reviewId ? reviewId + ":" + item.threadId + ":" : "") + item.id,
       title: item.title,
-      text: item.text,
+      text: item.type === "reasoning" && !item.text ? "Нет вывода." : item.text,
       at: ["userMessage", "agentMessage"].includes(item.type) ? item.at ?? null : null,
       attachments: item.inputImages?.map((image, index) => image.path ?? `${index + 1}.png`) ??
         (item.type === "imageView" ? [JSON.parse(item.text).path] : []),
@@ -378,25 +384,39 @@ app.whenReady().then(async () => {
     assert.equal(await evaluate(`document.querySelector("${firstSelector}").open`), false);
     (report.diffGroups ??= {})[sample] = { sourceIds: expected, dom: actual };
   }
+  const assignment = `${work} .chat-assignment[data-item="message:ИСПОЛНИТЕЛЬ-0"]`;
+  const mixedGroup = `${work} .chat-run-group[data-item="group:ИСПОЛНИТЕЛЬ-2"]`;
   async function verifyExecutorToolGroup(sample) {
-    const expected = executor.slice(2, 5).map(item => recordForDom(item).id);
+    const expected = executor.slice(2, 10).map(item => recordForDom(item).id);
     const actual = await evaluate(`(() => {
-      const groups = [...document.querySelectorAll("${work} > .chat-run .chat-run-group")];
-      const firstId = ${JSON.stringify(expected[0])};
-      const group = groups.find(node => node.querySelector("[data-item]")?.dataset.item === firstId);
-      if (!group) return null;
+      const group = document.querySelector('${mixedGroup}');
+      const prompt = document.querySelector('${assignment}');
+      const message = group.nextElementSibling;
       return {
         ids: [...group.querySelectorAll(":scope > .chat-run-children > [data-item]")].map(node => node.dataset.item),
-        following: group.nextElementSibling?.dataset.item,
-        followingGrouped: group.nextElementSibling?.matches(".chat-run-group"),
+        following: [message, message.nextElementSibling, message.nextElementSibling.nextElementSibling].map(node => node.dataset.item),
+        compact: !prompt.open && prompt.offsetHeight < 70 && !group.open && group.offsetHeight < 70,
+        label: group.querySelector(".chat-run-label").textContent,
+        error: group.querySelector(".chat-run-state").textContent,
       };
     })()`);
     assert.deepEqual(actual, {
-      ids: expected.slice(0, 2),
-      following: expected[2],
-      followingGrouped: false,
+      ids: expected.slice(0, 5),
+      following: expected.slice(5),
+      compact: true,
+      label: "4 действия · 2 вызова инструмента · 1 команда · 1 поиск",
+      error: "Ошибок: 1",
     }, `${sample}: adjacent executor calls group only within one turn`);
     (report.executorToolGroup ??= {})[sample] = actual;
+  }
+  async function toggleWithKeyboard(selector, keyCode, open) {
+    await evaluate(`document.querySelector('${selector} > summary').focus({ preventScroll: true })`);
+    contents.sendInputEvent({ type: "keyDown", keyCode });
+    if (keyCode === "Enter") {
+      contents.sendInputEvent({ type: "char", keyCode: "\r" });
+    }
+    contents.sendInputEvent({ type: "keyUp", keyCode });
+    await wait(`document.querySelector('${selector}').open === ${open}`, selector);
   }
   async function verifyUndatedSpecialist() {
     const id = "T-0002";
@@ -673,7 +693,30 @@ app.whenReady().then(async () => {
     await verifyReviewDiffGroups(activeReview, oldReviews, "reopened");
     await verifyExecutorToolGroup("reopened");
     assert.deepEqual(report.executorToolGroup.live, report.executorToolGroup.reopened);
-    pass("У исполнителя два соседних вызова одного хода сгруппированы до и после переоткрытия. Следующий ход показан отдельно.");
+    pass("Два вызова, команда с ошибкой и поиск сгруппированы до и после переоткрытия. Пустая запись не меняет счётчик. Реплика и другой ход разделяют действия.");
+    const alignExecutor = () => evaluate(`document.querySelector('${assignment}').closest(".chat-run").scrollIntoView({ block: "start" })`);
+    await alignExecutor();
+    report.artifacts["collapsed.png"] = {
+      ...await capture("collapsed.png", 1440),
+      width: 1440, height: 900, sample: "reopened", open: false,
+    };
+    window.setContentSize(1024, 768);
+    await settle();
+    await toggleWithKeyboard(assignment, "Enter", true);
+    assert.equal(await evaluate(`document.querySelector('${assignment} .chat-text').innerText`), executor[0].text);
+    await toggleWithKeyboard(assignment, "Space", false);
+    await toggleWithKeyboard(mixedGroup, "Space", true);
+    const failedCommand = `${mixedGroup} [data-item="item:ИСПОЛНИТЕЛЬ-5"]`;
+    await toggleWithKeyboard(failedCommand, "Enter", true);
+    await alignExecutor();
+    await settle();
+    assert.equal(await evaluate(`document.querySelector('${failedCommand} .chat-run-output').innerText`), executor[5].text);
+    assert.equal(await evaluate(`document.querySelector("${work}").scrollWidth <= document.querySelector("${work}").clientWidth + 1`), true);
+    report.artifacts["expanded.png"] = {
+      ...await capture("expanded.png", 1024, 768),
+      width: 1024, height: 768, sample: "reopened", open: true,
+    };
+    pass("Enter и Space раскрыли задание, группу и результат команды. При 1024×768 нет горизонтальной прокрутки.");
     await verifyBlocks(expectedSaved, "saved");
     pass("Соседние вызовы просмотра diff объединены по ходу ревьюера, ошибка учтена. Сообщение, другой ход и отдельный чат разрывают группу. Раскрытие и сворачивание работают до и после переоткрытия.");
     assert.deepEqual(report.chats.saved, report.chats.withReviewer);
@@ -721,6 +764,7 @@ app.whenReady().then(async () => {
     const geometry = await evaluate(`(() => {
       const log = document.querySelector("${work}");
       const prompt = log.querySelector('[data-item="message:СПЕЦИАЛИСТ-0"] .chat-text');
+      prompt.closest("details")?.setAttribute("open", "");
       const command = log.querySelector('[data-item="item:СПЕЦИАЛИСТ-3"]');
       command.open = true;
       command.renderOpenRunOutput?.();
@@ -749,6 +793,9 @@ app.whenReady().then(async () => {
     const before = await evaluate(measure);
     await evaluate(`[...document.querySelectorAll("${work} .task-work-controls button")].find(button => !button.hidden).click()`);
     await wait(inWork("Старый отчёт 0"), "Earlier reviews");
+    for (const selector of [mixedGroup, failedCommand]) {
+      assert.equal(await evaluate(`document.querySelector('${selector}').open`), true);
+    }
     const after = await evaluate(measure);
     assert.ok(Math.abs(before - after) < 4, `Pagination shifted anchor: ${before} to ${after}`);
     const olderReview = savedPages[savedPages.latest.before].attempts[0];
@@ -757,7 +804,7 @@ app.whenReady().then(async () => {
     allSavedBlocks.splice(allSavedBlocks.length - oldReviewBlocks.length - 1, 0,
       block(names.reviewer + " · #1", olderReview.items, { reviewId: olderReview.id, incomplete: true }));
     await verifyBlocks(allSavedBlocks, "savedAfterPagination");
-    pass(`Подгрузка более раннего ревью сохранила якорь чтения. Смещение ${Math.abs(before - after)} px.`);
+    pass(`Подгрузка более раннего ревью сохранила раскрытие группы, команды и якорь чтения. Смещение ${Math.abs(before - after)} px.`);
 
     const rendererPid = contents.getOSProcessId();
     const samples = [];
@@ -799,7 +846,7 @@ app.whenReady().then(async () => {
     pass("Освобождение ресурсов. Восемь циклов с GC, одно окно и тот же renderer PID. Удержание положительного контроля обнаружено в девятом цикле и исчезло после удаления ссылки.");
     await verifyUndatedSpecialist();
     report.environment = { os: process.platform, arch: process.arch, electron: process.versions.electron, node: process.versions.node };
-    report.command = "node scripts/check-task-agent-chats.mjs --artifacts .tasks/qa/T-0415";
+    report.command = "node scripts/check-task-agent-chats.mjs --artifacts .tasks/qa/feed";
     report.environment.launcherNode = execFileSync(process.env.TASKBOARD_CHECK_NODE, ["-p", "process.version"], { encoding: "utf8" }).trim();
     report.revision = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
     report.representation = "SHA-256 файлов рабочего дерева; CRLF нормализован в LF для текстовых файлов";
@@ -818,7 +865,7 @@ app.whenReady().then(async () => {
       + "Локальное изображение восстановленного запуска через штатный IPC проверяется отдельным сценарием. "
       + "Linux, macOS и внешний провайдер не запускались.";
     writeFileSync(join(artifacts, "report.json"), JSON.stringify(report, null, 2) + "\n");
-    if (keepArtifacts) console.log("Saved live.png, saved.png, report.json");
+    if (keepArtifacts) console.log("Saved live.png, saved.png, collapsed.png, expanded.png, report.json");
     window.destroy();
     app.exit(0);
   } catch (error) {

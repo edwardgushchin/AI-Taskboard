@@ -627,6 +627,9 @@ function renderRunActivity(container, items, completed = false, durationMs, task
   }
   let operations = [];
   const workTimeline = context?.taskWork;
+  const assignment = workTimeline && !context.reviewerAttempt && !context.discussionRun
+    ? items.find(item => item.type === "userMessage")
+    : undefined;
   function operation(item) {
     const kind = activityKind(item);
     const labels = {
@@ -849,9 +852,17 @@ function renderRunActivity(container, items, completed = false, durationMs, task
           stageResultMessage(item, attempt, messageContext) ?? chatText(item.text, messageContext);
         let entry = message;
         if (item.type === "userMessage") {
-          entry = element("div", undefined, "chat-entry");
+          if (item === assignment) {
+            entry = element("details", undefined, "chat-entry chat-assignment");
+            entry.open = previous.get("message:" + item.id) ?? false;
+            const summary = element("summary");
+            summary.append(element("span", () => t("work.assignment")), icon("chevron"));
+            entry.append(summary, message);
+          } else {
+            entry = element("div", undefined, "chat-entry");
+            entry.append(element("span", () => t("work.assignment"), "chat-author"), message);
+          }
           entry.dataset.actor = "user";
-          entry.append(element("span", () => t("work.assignment"), "chat-author"), message);
           appendInputImages(entry, item.inputImages);
         } else if (context?.taskDiscussion && item.type === "agentMessage") {
           entry = element("div", undefined, "chat-entry");
@@ -880,9 +891,8 @@ function renderRunActivity(container, items, completed = false, durationMs, task
       const row = operation(item);
       nodes.push(row);
       taskEventRows.add(row);
-    } else if (workTimeline && !(item.providerTurnId &&
-        (["mcpToolCall", "dynamicToolCall"].includes(item.type) ||
-          (context.reviewerAttempt && item.type === "commandExecution")))) {
+    } else if (workTimeline && (!item.providerTurnId ||
+        !["mcpToolCall", "dynamicToolCall", "commandExecution", "webSearch"].includes(item.type))) {
       flush();
       nodes.push(operation(item));
     } else {
@@ -1802,6 +1812,7 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
           renderRunActivity(row, items, false, event.durationMs, task.id, {
             taskId: task.id,
             taskWork: true,
+            discussionRun: true,
             workAuthor: () => t("ui.agent_262834de"),
           });
         });
