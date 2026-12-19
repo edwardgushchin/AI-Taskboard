@@ -3580,10 +3580,16 @@ function nextDeferredExecutor(board: Board, watch: BoardWatch, available: { exec
   const { project, tasks, settings } = board;
   const candidates: DeferredCandidate[] = [];
   const now = Date.now();
-  const paced = (task: Board["tasks"][number], rejectedAt?: number) => {
+  const paced = (task: Board["tasks"][number], entry?: RuntimeEntry) => {
     const provider = taskQuotaProvider(task, settings);
-    return (quotaWait && provider === "Codex") || quotaPlanPaused(now, provider) ||
-      (provider === "Kimi" && rejectedAt !== undefined && waitingForKimi(rejectedAt, latestProviderLimits, now));
+    if (quotaWait && provider === "Codex") {
+      return true;
+    }
+    if (entry && !entry.kimiRejectedAt && isManualExecutorRequest(entry)) {
+      return false;
+    }
+    return quotaPlanPaused(now, provider) ||
+      (provider === "Kimi" && entry?.kimiRejectedAt !== undefined && waitingForKimi(entry.kimiRejectedAt, latestProviderLimits, now));
   };
   const queued = agentSlots.entries(project).filter((entry): entry is RuntimeEntry & { task: string; revision: number } =>
     entry.kind === "queue" && !!entry.task && entry.revision !== undefined && attempted.get(entry.task) !== "skip");
@@ -3608,7 +3614,7 @@ function nextDeferredExecutor(board: Board, watch: BoardWatch, available: { exec
       candidates.push({ task, entry });
       continue;
     }
-    if ((paced(task, entry.kimiRejectedAt) && (entry.kimiRejectedAt || !isManualExecutorRequest(entry))) ||
+    if (paced(task, entry) ||
         task.expertPlanPending || entry.recoveryPlan?.refusal?.revision === task.revision || deferredExecutorGate(settings, id, entry) ||
         (quotaPaused && !entry.kimiRejectedAt && !settings.autoMode && !reviewReturn && !earlyLaunch && !isManualExecutorRequest(entry) &&
         !writeProbeRetry && !routingRetryAt && writerRetryAt === undefined && !entry.confirmPreviousTurn) ||
