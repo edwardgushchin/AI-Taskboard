@@ -31,7 +31,8 @@ import { beginTurnRecovery, bindRecoveredExecutorTurn, exhaustExecutorRoutingRet
   queueMissingExecutorContinuations, queueWriteProbeRetry, queuedTurnNotDispatched, recordReviewReturnFailure, recordWriteProbeRetryFailure,
   recordTurnRecoveryFailure, registerRuntime, rememberExecutor, rememberExecutorTurn, runtimeEntries, runtimeLocation, runtimeTransaction,
   legacyAutomaticContinuation, legacyRecoveryPlanRefusal, settleCrashedExecutorTurn, taskWriterId, turnRecoveryDue, turnRecoveryExhausted, waitingForWriter,
-  waitForRecoveryPlan } from "./board-runtime.ts";
+  reviewOutcome, waitForRecoveryPlan } from "./board-runtime.ts";
+import { recordBoardChange, recordProvider } from "../cli/timeline.ts";
 import type { ExecutorFollowUp, ExecutorRequeueReason, RuntimeEntry } from "./board-runtime.ts";
 import { queuedRequestMissing, type RolloutEvidence, type TurnReference } from "./codex-queued-turn.ts";
 import { app, BrowserWindow, dialog, ipcMain as electronIpc, Menu, nativeImage, nativeTheme, Notification, protocol, session, shell, Tray } from "electron";
@@ -4784,6 +4785,7 @@ function saveBoardGoal(path: string, goal: BoardGoal | null, required = false,
           ? thread.budgetCompletedTurnId : undefined,
         interruptedTurnId: snapshot?.status === "active" && snapshot.objective === thread.goal?.objective && !edit
           ? thread.interruptedTurnId : undefined });
+      recordBoardChange(dirname(dirname(path)), "goal");
     }
   } catch (error) {
     if (required) throw error;
@@ -7063,6 +7065,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
           writeJson(binding, { ...saved, goal: snapshot, goalId, goalChangeId: changeId, ownerObjective: requestText,
             ownerIteration: undefined, dialogueEditFingerprint: undefined, budgetDeferred: undefined,
             budgetCompletedTurnId: undefined, interruptedTurnId: undefined, resumeRunId: undefined });
+          recordBoardChange(project, "goal");
         },
         onGoalSet: () => {
           goalSet = true;
@@ -8090,7 +8093,13 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
               },
             }, attempt => { skillAttempt = attempt; },
             selected?.provider === "kimi" ? await configuredKimiProfile(app.getPath("userData")) : undefined)
+            .then(report => {
+              reviewOutcome(project, id, "completed");
+              return report;
+            })
             .catch(error => {
+              reviewOutcome(project, id, reviewSignal.aborted ? "interrupted" :
+                error instanceof CodexRpcRejection ? "rejected" : "unknown");
               recoverMissingThread = !reviewSignal.aborted && !retry?.missingRollout && error instanceof CodexRpcRejection &&
                 missingCodexThread(error.message, resumeId);
               throw error;
@@ -9777,6 +9786,8 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
           return undefined;
         });
         signal.throwIfAborted();
+        recordProvider(project, id, releaseSlot.id, verdict === "active" ? "running" :
+          verdict === "crashed" ? "failed" : verdict === "without-execution" ? "rejected" : "unknown");
         observedActiveReturn = Boolean(returnTask && verdict === "active");
         if (verdict === "crashed" || verdict === "without-execution" || !reference) {
           if (returnTask && verdict === "crashed") {
@@ -10114,6 +10125,8 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       }
     };
     void completion.then(async outcome => {
+      recordProvider(project, id, slotId, outcome?.unconfirmed ? "unknown" :
+        outcome?.interrupted || stopRequested || signal.aborted ? "interrupted" : outcome ? "failed" : "completed");
       turnSettled = !outcome?.unconfirmed;
       const reply = steeredReply;
       steeredReply = undefined;
@@ -10368,6 +10381,9 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     const providerDiscovery = (code === "PROVIDER_TOOLS_UNAVAILABLE" || code === "TOOL_UNAVAILABLE" || code === preflightTimeoutCode
       ? launchError.details : undefined) ?? writeProbeRetry?.providerDiscovery;
     turnStartRejected = launchError.turnStartRejected === true;
+    if (release && !monitoring) {
+      recordProvider(project, id, release.id, turnStartRejected ? "rejected" : signal.aborted ? "interrupted" : "unknown");
+    }
     turnStartUnconfirmed = code === "CODEX_START_UNCONFIRMED";
     if (turnStartUnconfirmed && signal.reason instanceof DesktopRestartInterruption) {
       signal.reason.failures.push("Codex did not confirm the executor turn for " + id + ".");

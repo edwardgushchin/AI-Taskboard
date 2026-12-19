@@ -1,0 +1,235 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
+import { gzipSync } from "node:zlib";
+import { claimTeamMailNotification, finishTeamMailNotification, sendTeamMessage } from "../src/cli/expert-team.ts";
+import { initializeBoard, locateBoard, onBoard } from "../src/cli/storage.ts";
+import { recordProvider } from "../src/cli/timeline.ts";
+import { createAgentSlots } from "../src/desktop/agent-limits.ts";
+import { beginTurnRecovery, registerRuntime, reviewOutcome, runtimeEntries, runtimeTransaction } from "../src/desktop/board-runtime.ts";
+import { saveIterativeGoal } from "../src/desktop/iterative-goal.ts";
+import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
+
+const cli = fileURLToPath(new URL("../src/cli/main.ts", import.meta.url));
+const secret = "PRIVATE_TOKEN_7910";
+const task = "T-0001";
+
+interface Entry {
+  id: string;
+  source: string;
+  event: string;
+  at: string;
+  task?: string;
+  attempt?: string;
+  result: string;
+  reason?: string;
+}
+
+function fixture(t: TestContext) {
+  const project = mkdtempSync(join(tmpdir(), "taskboard-timeline-"));
+  t.after(() => rmSync(project, { recursive: true, maxRetries: 5 }));
+  initializeBoard(locateBoard(project, true), () => {});
+  const board = join(project, ".tasks");
+  const db = join(board, "timeline.sqlite");
+  function run(args: string[], input?: object, valid = true) {
+    const result = spawnSync(process.execPath,
+      [cli, "--project", project, "--json", ...args, ...(input ? ["--stdin"] : [])],
+      { encoding: "utf8", input: input && JSON.stringify(input), windowsHide: true, maxBuffer: 8 * 1024 * 1024 });
+    assert.equal(result.status === 0, valid, result.stdout.slice(0, 500) || result.stderr);
+    const response = JSON.parse(result.stdout);
+    assert.equal(response.ok, valid);
+    return response.data;
+  }
+  function query(id?: string, filter?: object): { events: Entry[]; ranges: object; gaps: unknown[] } {
+    const result = run(["timeline", ...(id ? [id] : [])], filter);
+    assert.ok(!JSON.stringify(result).includes(secret));
+    return result;
+  }
+  return { project, board, db, run, query };
+}
+
+test("timeline reads pre-update cards and compressed runs in place, without inventing outcomes", t => {
+  const { board, db, run, query } = fixture(t);
+  run(["create"], plannedDraft({ title: secret }));
+  const path = join(board, "tasks", task + ".json");
+  const card = JSON.parse(readFileSync(path, "utf8"));
+  card.history = [
+    { action: "create", actor: "user", at: "2026-11-27T00:00:00.000Z" },
+    { action: "resume", actor: "user", at: "2026-11-28T00:00:00.000Z", reason: secret },
+  ];
+  writeFileSync(path, JSON.stringify(card));
+  const at = "2026-11-29T00:00:00.000Z";
+  const attempt = "00000000-0000-0000-0000-000000000001";
+  const work = join(board, "stage-run-history", task, "work");
+  mkdirSync(work, { recursive: true });
+  const item = { at, id: "1", type: "commandExecution", status: "inProgress", title: secret, text: secret };
+  writeFileSync(join(work, attempt + ".json.gz"), gzipSync(JSON.stringify([item])));
+  writeFileSync(join(work, randomUUID() + ".json"), "{");
+  const snapshot = () => readdirSync(board, { recursive: true, encoding: "utf8" })
+    .filter(name => statSync(join(board, name)).isFile())
+    .map(name => [name, readFileSync(join(board, name)), statSync(join(board, name)).mtimeMs]);
+  const before = snapshot();
+  const result = query(task);
+  assert.deepEqual(result.events.map(entry => [entry.source, entry.at, entry.event, entry.result]), [
+    ["history", card.history[0].at, "create", "recorded"],
+    ["history", card.history[1].at, "resume", "recorded"],
+    ["work", at, "commandExecution", "inProgress"],
+  ]);
+  assert.equal(result.events.filter(entry => entry.source === "work").length, 1);
+  assert.equal(result.events.length, card.history.length + 1);
+  assert.ok(result.gaps.includes("work:unavailable"));
+  assert.ok(result.gaps.includes("legacy:transitions-not-guaranteed"));
+  assert.ok(result.gaps.includes("runtime:unavailable"));
+  assert.deepEqual(result.ranges, {
+    history: { from: card.history[0].at, to: card.history[1].at },
+    work: { from: at, to: at },
+  });
+  assert.deepEqual(query(undefined, { from: at, to: at }).events, result.events.filter(entry => entry.at === at));
+  for (const filter of [{ from: "2026-02-30T00:00:00.000Z" }, { attempt: "../x" }, { to: "1e2" }]) {
+    run(["timeline"], filter, false);
+  }
+  assert.deepEqual(query(undefined, { attempt }).events, result.events.filter(entry => entry.at === at));
+  assert.deepEqual(snapshot(), before);
+  assert.equal(existsSync(db), false);
+  t.diagnostic(JSON.stringify(result));
+});
+
+test("timeline joins two shared slot clients, recovery, board changes and archived history", t => {
+  const { project, run, query, db } = fixture(t);
+  run(["create"], plannedDraft({ title: secret, workingDirectory: project }));
+  confirmFixtureDraft(project, task);
+  run(["approve", task]);
+  onBoard(locateBoard(project), store => {
+    sendTeamMessage(store, task, "manager", { text: secret, to: task });
+    const { token } = claimTeamMailNotification(store, task, "agent", 0, false, true);
+    assert.ok(token);
+    finishTeamMailNotification(store, task, "agent", token, "confirmed");
+    finishTeamMailNotification(store, task, "agent", token, "confirmed");
+    assert.equal(claimTeamMailNotification(store, task, "agent", 0).sequence, null);
+  });
+  run(["settings"], { archiveAfterDays: 0 });
+  saveIterativeGoal(project, { goalId: randomUUID(), questions: [] });
+  const first = createAgentSlots(true);
+  const second = createAgentSlots(true);
+  first.remember(project);
+  second.remember(project);
+  const release = first.acquire(project, "executor", undefined, task);
+  assert.ok(release?.id);
+  assert.equal(second.acquire(project, "executor", undefined, task), undefined);
+  recordProvider(project, task, release.id, "completed");
+  release();
+  release();
+  const review = second.acquire(project, "reviewer", undefined, "review:" + task);
+  assert.ok(review?.id);
+  review.run(() => reviewOutcome(project, task, "failed"));
+  review();
+  for (const status of ["unknown", "interrupted"] as const) {
+    const finish = registerRuntime(project, {
+      kind: "slot", role: "executor", task, revision: 1, restart: { cwd: secret, threadId: randomUUID() },
+    });
+    assert.ok(finish);
+    if (status === "interrupted") {
+      recordProvider(project, task, finish.id, status);
+    } else {
+      for (let i = 0; i < 20; i++) {
+        recordProvider(project, task, finish.id, "running");
+      }
+    }
+    finish(status === "interrupted" ? "reopen" : false);
+  }
+  assert.ok(runtimeEntries(project).some(entry => entry.kind === "queue" && entry.resumeOnReopen));
+  const threadId = randomUUID();
+  const previous = { threadId, clientId: secret, turnId: secret };
+  const stale = { id: "T-0002", revision: 4, status: "in_progress" as const, codexThreadId: threadId };
+  runtimeTransaction(project, entries => {
+    entries.push({
+      id: "queue:" + stale.id, kind: "queue", owner: 0, task: stale.id, revision: stale.revision,
+      restart: { threadId, cwd: project }, turnRequest: previous, confirmPreviousTurn: true,
+    });
+  });
+  const recover = second.acquire(project, "executor", undefined, stale.id, stale.revision);
+  assert.ok(recover);
+  assert.ok(beginTurnRecovery(project, recover.id, stale, previous, false));
+  recover();
+  run(["cancel", task], { reason: secret });
+  const before = query(task);
+  assert.deepEqual(run(["archive", "sweep"]).archived, [task]);
+  const after = query(task);
+  assert.deepEqual(after, query(task));
+  assert.deepEqual(after.events, before.events);
+  const { events } = query();
+  assert.ok(events.every(entry => entry.source && entry.at && entry.id && entry.result));
+  assert.equal(new Set(events.map(entry => entry.id)).size, events.length);
+  for (const source of ["history", "runtime", "goal", "settings"]) {
+    assert.ok(events.some(entry => entry.source === source), source);
+  }
+  assert.equal(events.filter(entry => entry.event === "coordination").length, 1);
+  assert.deepEqual(events.filter(entry => entry.event === "delivery").map(entry => entry.result), ["confirmed"]);
+  assert.ok(events.some(entry => entry.event === "recovery" && entry.task === stale.id));
+  assert.ok(after.events.some(entry => entry.event === "admission" && entry.result === "busy"));
+  for (const status of ["completed", "failed", "unknown", "interrupted"]) {
+    const outcome = after.events.find(entry => entry.event === "provider" && entry.result === status);
+    assert.ok(outcome?.attempt, status);
+    const attempt = after.events.filter(entry => entry.attempt === outcome.attempt);
+    assert.equal(attempt.filter(entry => entry.result === "running").length, status === "unknown" ? 1 : 0);
+    const entries = attempt.filter(entry => entry.result !== "running");
+    assert.deepEqual(entries.map(entry => entry.event), ["request", "admission", "provider", "release", "retry"]);
+    assert.equal(entries[1].result, "granted");
+    assert.equal(entries[4].result, status === "interrupted" ? "queued" : "none");
+    assert.ok(entries[4].reason);
+  }
+  assert.deepEqual(query(undefined, { attempt: release.id }).events, after.events.filter(e => e.attempt === release.id));
+  assert.ok(!readFileSync(db).includes(secret));
+  t.diagnostic(JSON.stringify(after.events.filter(entry => entry.attempt === release.id)));
+});
+
+test("an unavailable journal leaves a gap without blocking dispatch", t => {
+  const { project, db, board, query } = fixture(t);
+  mkdirSync(db);
+  const release = registerRuntime(project, { kind: "slot", role: "executor", task });
+  assert.ok(release);
+  release();
+  assert.ok(!runtimeEntries(project).some(item => item.kind === "slot"));
+  assert.ok(existsSync(join(board, "timeline.gap")));
+  rmSync(db, { recursive: true });
+  recordProvider(project, task, randomUUID(), "rejected");
+  const result = query();
+  assert.ok(result.events.some(entry => entry.result === "rejected"));
+  assert.ok(result.gaps.includes("runtime:write-failed"));
+});
+
+test("dispatcher rotates old transitions and skips unchanged snapshots", t => {
+  const { project, db, query } = fixture(t);
+  const slots = createAgentSlots(true);
+  slots.remember(project);
+  const rss = process.memoryUsage().rss;
+  const samples: number[] = [];
+  const sizes: number[] = [];
+  for (let i = 1; i <= 900; i++) {
+    const start = performance.now();
+    const release = slots.acquire(project, "executor", undefined, task);
+    assert.ok(release?.id);
+    samples.push(performance.now() - start);
+    release();
+    if (i % 300 === 0) {
+      sizes.push(statSync(db).size);
+    }
+  }
+  const delta = process.memoryUsage().rss - rss;
+  samples.sort((a, b) => a - b);
+  t.diagnostic(JSON.stringify({ sizes, delta, p50: samples[450], p95: samples[855] }));
+  const snapshot = readFileSync(db);
+  for (let i = 0; i < 100; i++) {
+    runtimeTransaction(project, () => {});
+    slots.available(project, "executor");
+  }
+  assert.deepEqual(readFileSync(db), snapshot);
+  const result = query(task);
+  assert.equal(result.events.length, 4096);
+  assert.ok(result.gaps.includes("runtime:rotated"));
+});

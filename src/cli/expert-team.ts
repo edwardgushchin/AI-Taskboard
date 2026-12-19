@@ -1,3 +1,4 @@
+import { recordDelivery } from "./timeline.ts";
 import { alive } from "./maintenance-state.ts";
 import { randomUUID } from "node:crypto";
 import { taskReviewMode, taskReviewModeVersion, invalidateDraftDiscussion, member, object, strings, text, number, record, requireRevision, requireState, reviewsAcceptanceRepair, TaskboardError, usesIndependentReviewer } from "./model.ts";
@@ -877,6 +878,7 @@ export function finishTeamMailNotification(store: BoardStore, taskId: string, ro
     task.teamMailNotifiedThrough = { ...task.teamMailNotifiedThrough, [role]: attempt.sequence };
   }
   store.save(task);
+  recordDelivery(store.location.root, taskId, attempt.sequence, outcome);
   return null;
 }
 

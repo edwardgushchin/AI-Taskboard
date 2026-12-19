@@ -876,10 +876,33 @@ test("runtime events skip card scans without losing mixed or missed updates", { 
   }
   assert.ok(JSON.parse(initial.snapshot).ok, initial.snapshot);
 
+  // Drain the initial limits notification before registering the first slot.
+  worker.postMessage([]);
+  let ready = await next();
+  while (ready.runtime) {
+    assert.ok(ready.runtime.every((entry: { kind: string }) => entry.kind === "defaults"));
+    ready = await next();
+  }
+  assert.deepEqual(ready, { scans: 0 });
+
   const slot = registerRuntime(project, { kind: "slot", role: "executor", task: "T-0001" })!;
-  worker.postMessage(["runtime.json", 20, "runtime.json", 5]);
-  assert.ok((await next()).runtime.some((entry: { id: string }) => entry.id === slot.id));
-  assert.deepEqual(await next(), { scans: 0 });
+  // Windows checks PID creation times asynchronously. The runtime, board and
+  // scan counter can arrive in any order, but each must arrive exactly once.
+  async function refresh(steps: (number | string | null)[], scans: number) {
+    worker.postMessage(steps);
+    const updates = [await next(), await next()];
+    if (scans) {
+      updates.push(await next());
+    }
+    assert.deepEqual(updates.find(update => "scans" in update), { scans });
+    const runtime = updates.find(update => "runtime" in update)?.runtime;
+    assert.ok(Array.isArray(runtime));
+    const snapshot = updates.find(update => "snapshot" in update)?.snapshot;
+    assert.equal(Boolean(snapshot), Boolean(scans));
+    return { runtime, snapshot };
+  }
+  const acquired = await refresh(["runtime.json", "timeline.sqlite", "timeline.sqlite-journal", 20, "runtime.json", 5], 0);
+  assert.ok(acquired.runtime.some(entry => entry.id === slot.id));
 
   onBoard(location, store => {
     const task = createTask(store.allocateId(), { actor: "user", title: "Mixed" });
@@ -887,27 +910,24 @@ test("runtime events skip card scans without losing mixed or missed updates", { 
     store.create(task);
   });
   slot();
-  worker.postMessage(["board.json", "T-0001.json", 10, "runtime.json", 15]);
-  assert.ok(!(await next()).runtime.some((entry: { id: string }) => entry.id === slot.id));
-  const mixed = JSON.parse((await next()).snapshot).data;
+  const released = await refresh(["board.json", "T-0001.json", 10, "runtime.json", 15], 1);
+  assert.ok(!released.runtime.some(entry => entry.id === slot.id));
+  const mixed = JSON.parse(released.snapshot).data;
   assert.equal(mixed.tasks[0].title, "Mixed");
   assert.notEqual(mixed.cardUsageStamp, JSON.parse(initial.snapshot).data.cardUsageStamp);
-  assert.deepEqual(await next(), { scans: 1 });
 
   onBoard(location, store => store.save({ ...store.card("T-0001"), title: "Missed" }));
   const missed = registerRuntime(project, { kind: "task", task: "T-0002" })!;
-  worker.postMessage([1450]);
-  assert.ok((await next()).runtime.some((entry: { id: string }) => entry.id === missed.id));
-  assert.equal(JSON.parse((await next()).snapshot).data.tasks[0].title, "Missed");
-  assert.deepEqual(await next(), { scans: 1 });
+  const reconciled = await refresh([1450], 1);
+  assert.ok(reconciled.runtime.some(entry => entry.id === missed.id));
+  assert.equal(JSON.parse(reconciled.snapshot).data.tasks[0].title, "Missed");
 
   // An event without a filename can include a board change.
   missed();
   onBoard(location, store => store.save({ ...store.card("T-0001"), title: "Unknown file" }));
-  worker.postMessage(["runtime.json", 10, null, 25]);
-  assert.ok(!(await next()).runtime.some((entry: { id: string }) => entry.id === missed.id));
-  assert.equal(JSON.parse((await next()).snapshot).data.tasks[0].title, "Unknown file");
-  assert.deepEqual(await next(), { scans: 1 });
+  const unknown = await refresh(["runtime.json", 10, null, 25], 1);
+  assert.ok(!unknown.runtime.some(entry => entry.id === missed.id));
+  assert.equal(JSON.parse(unknown.snapshot).data.tasks[0].title, "Unknown file");
 });
 
 test("manager context and reviewer capacity are shared with another process", t => {

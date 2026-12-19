@@ -1,3 +1,4 @@
+import { recordBusy, recordProvider, recordTransitions } from "../cli/timeline.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
@@ -319,7 +320,10 @@ export function runtimeTransaction<T>(project: string, action: (entries: Runtime
     const before = JSON.stringify(entries);
     const kept = liveEntries(entries, births);
     const result = action(kept);
-    if (JSON.stringify(kept) !== before) writeJson(path, kept);
+    if (JSON.stringify(kept) !== before) {
+      writeJson(path, kept);
+      recordTransitions(project, JSON.parse(before), kept);
+    }
     return result;
   }, timeoutMs);
 }
@@ -761,6 +765,10 @@ export function taskWriterId(task: string | undefined) {
   return task?.replace(/^(review|draft):/, "");
 }
 
+export function reviewOutcome(project: string, task: string, status: string) {
+  recordProvider(project, task, context.getStore(), status);
+}
+
 export function registerRuntime(project: string, value: Omit<RuntimeEntry, "id" | "owner">,
   accept: (entries: RuntimeEntry[]) => boolean = () => true) {
   const id = randomUUID();
@@ -777,7 +785,10 @@ export function registerRuntime(project: string, value: Omit<RuntimeEntry, "id" 
       startedAt: Date.now(), ...value, id, owner: process.pid });
     return true;
   });
-  if (!accepted) return;
+  if (!accepted) {
+    if (value.kind === "slot") recordBusy(project, value.task, id);
+    return;
+  }
   const release = (restart: ExecutorRequeueReason = false, budgetPaused = false, turnSettled = false,
     followUp?: ExecutorFollowUp) => runtimeTransaction(project, entries => {
     const index = entries.findIndex(entry => entry.id === id);
