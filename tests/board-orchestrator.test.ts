@@ -996,6 +996,24 @@ test("release dependency repair requires an unambiguous manager confirmation of 
   };
   assert.equal(inbox(question, reply)[0].releaseTarget, "T-0102");
   const confirmation = "Да, подтверждаю именно эту правку. Нет доступа к записи.";
+  for (const approval of ["T-0102 должна ждать T-0101.", "Да, подтверждаю именно эту правку."]) {
+    const denied = approval + " Нет доступа к записи.";
+    assert.equal(inbox(question, denied)[0]?.releaseTarget, "T-0102");
+    assert.equal(inbox(question, approval + " Нет прав на редактирование.")[0]?.releaseTarget, "T-0102");
+    const rejected = [
+      approval + " Нет доступа к логам.",
+      approval + " Нет доступа к записи логов.",
+      approval + " Нет прав на чтение.",
+      approval + " В доступе отказано.",
+      denied + " Но только после согласования.",
+      "После одобрения владельца. " + denied,
+      approval + " Если будет согласование. Нет доступа к записи.",
+      approval + " Нет доступа к записи до согласования.",
+      denied + " Дождитесь решения владельца.",
+    ];
+    assert.deepEqual(rejected.filter(answer => inbox(question, answer).length), []);
+    assert.deepEqual(inbox(question + " Только после согласования.", denied), []);
+  }
   assert.equal(inbox(question, confirmation)[0]?.releaseTarget, "T-0102");
   assert.equal(inbox(question, "Нет прав на запись. Подтверждаю эту правку.")[0]?.releaseTarget, "T-0102");
   assert.deepEqual(inbox("Верна ли зависимость T-0101 от выпуска T-0102?", confirmation), []);
@@ -1014,7 +1032,6 @@ test("release dependency repair requires an unambiguous manager confirmation of 
     "Да, подтверждаю ошибку. Нет доступа к записи.",
     "Не подтверждаю эту правку. Нет доступа к записи.",
     confirmation + " Для T-0103.",
-    confirmation + " Но только после согласования.",
     "Зависимость T-0101 и T-0102 неверна. Нет доступа.",
     "T-0102 должна ждать T-0101.",
     "T-0101 должна ждать T-0102. Нет доступа.",
