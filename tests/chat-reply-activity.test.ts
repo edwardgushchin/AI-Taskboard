@@ -7,6 +7,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
 import { initializeBoard, BoardStore } from "../src/cli/storage.ts";
+import { readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-agents.ts";
 import { readTask } from "../src/cli/archive.ts";
 import { sendTeamMessage } from "../src/cli/expert-team.ts";
 import { incompleteDraftReply } from "../src/cli/legacy-draft-discussion.ts";
@@ -300,7 +301,15 @@ test("T-0218 sendChat retries an invalid draft handoff with saved mail and steer
   const read = () => readTask(new BoardStore(location), id);
   const draft = createTask(id, { actor: "user", title: "Publication" });
   draft.history.push({ actor: "agent", action: "comment", text: "Already discussed", at: new Date().toISOString() });
-  store.create({ ...draft, draftDiscussion: { phase: "running" }, awaitingAnswer: true });
+  const milestone = { repository: "owner/example", number: 2, title: "0.2.0-alpha" };
+  store.create({ ...draft, milestone, draftDiscussion: { phase: "running" }, awaitingAnswer: true });
+  const release = store.create({
+    ...createTask("T-0219", { actor: "user", title: "Release" }), milestone, dependencies: [id],
+  });
+  writeBoardProjectRules(root, {
+    revision: readBoardProjectRules(root).revision,
+    text: `До приёмки ${release.id} добавляй каждое новое исправление ${milestone.title} в её зависимости.`,
+  });
   const question = sendTeamMessage(store, id, id, { to: "manager", kind: "question", text: "Which format?" });
   const waiting = read();
   store.save({ ...waiting, draftDiscussion: undefined, draftThread: { id: threadId, through: waiting.history.length } });
@@ -379,6 +388,9 @@ test("T-0218 sendChat retries an invalid draft handoff with saved mail and steer
   await send("queued");
   assert.equal(read().draftDiscussion?.phase, "recovering");
   assert.equal(JSON.parse(prompts[0]).managerReplies.length, 1);
+  assert.deepEqual(JSON.parse(prompts[0]).releaseDependency, {
+    release: release.id, revision: release.revision, dependsOn: id,
+  });
   assert.doesNotMatch(prompts[0], /Already discussed/);
   await send("recovering");
   assert.equal(read().draftDiscussion?.phase, "queued");
@@ -388,6 +400,7 @@ test("T-0218 sendChat retries an invalid draft handoff with saved mail and steer
   assert.equal(f.claimedWriters.size, 0);
 
   const queued = read();
+  new BoardStore(location).save({ ...release, revision: release.revision + 1, dependencies: [] });
   new BoardStore(location).save(changeTask(queued, "update", {
     revision: queued.revision, actor: "manager", title: "Updated publication",
   }));
@@ -396,6 +409,7 @@ test("T-0218 sendChat retries an invalid draft handoff with saved mail and steer
   completed.items[1].text = JSON.stringify({ text: "Ready.", awaitingAnswer: false });
   await send("queued");
   assert.match(prompts[1], /Updated publication/);
+  assert.equal(JSON.parse(prompts[1]).releaseDependency, undefined);
   assert.deepEqual(JSON.parse(prompts[1]).managerReplies, JSON.parse(prompts[0]).managerReplies);
   await send("recovering");
   assert.equal(read().draftThread?.turnId, completed.id);

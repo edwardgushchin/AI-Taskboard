@@ -1145,6 +1145,70 @@ test("release dependency repair follows the linked decision and update once", as
   assert.equal((await cli(["show", id])).revision, queued.revision);
 });
 
+test("late draft manager reply checks the release again before confirming the current brief", async t => {
+  const f = fixture(t);
+  const cli = async (args: string[], input?: unknown) => {
+    const result = await f.cli(args, input);
+    assert.equal(result.ok, true, JSON.stringify(result));
+    return result.data;
+  };
+  await cli(["init"], { git: false });
+  const create = (title: string) => cli(["create"], plannedDraft({ title, workingDirectory: f.project }));
+  const release = await create("Release");
+  const { id } = await create("Fix");
+  const milestone = { repository: "owner/example", number: 2, title: "0.2.0-alpha" };
+  writeBoardProjectRules(f.project, {
+    revision: readBoardProjectRules(f.project).revision,
+    text: `До приёмки ${release.id} добавляй каждое новое исправление ${milestone.title} в её зависимости.`,
+  });
+  const show = () => cli(["show", id]);
+  const discuss = async (phase: string, reason?: string) =>
+    cli(["draft-discussion", id], { revision: (await show()).revision, phase, reason });
+  await discuss("running");
+  onBoard(locateBoard(f.project), store => {
+    const fix = store.card(id);
+    store.save({ ...fix, revision: fix.revision + 1, milestone });
+    store.save({ ...store.card(release.id), revision: release.revision + 1, milestone, dependencies: [id] });
+  });
+  const question = await cli(["expert-message", id], {
+    actor: "agent", to: "manager", kind: "question",
+    text: `Закреплена ли ${id} за выпуском ${milestone.title} и включена ли в зависимости ${release.id}?`,
+  });
+  await discuss("queued");
+  const review = await discuss("running");
+  const ready = {
+    actor: "agent", model: "fixture", effort: "low", draftDiscussion: true,
+    awaitingAnswer: false, awaitingOwnerAnswer: false, dialogueAudience: "owner", text: "Задача готова к утверждению.",
+  };
+  await cli(["chat", id], { ...ready, revision: review.revision });
+  assert.equal((await show()).draftConfirmed, true);
+  const mail = {
+    actor: "manager", to: id, replyTo: question.sequence, kind: "update",
+    text: `Веха ${milestone.title} назначена. Проверить зависимости ${release.id} не удалось. Доступен только назначенный черновик.`,
+  };
+  const answer = await cli(["expert-message", id], mail);
+  const link = { release: release.id, revision: release.revision + 1, dependsOn: id };
+  const handoff = await discuss("running");
+  assert.deepEqual(handoff.releaseDependency, link);
+  assert.equal((await show()).releaseDependency, undefined);
+  const reason = "Codex returned an invalid task discussion result.";
+  const retry = await discuss("failed", reason);
+  assert.equal(retry.draftConfirmed, false);
+  assert.deepEqual(retry.draftDiscussion, { phase: "queued", managerReply: answer.sequence, readOnlyReplay: true });
+  const corrected = await discuss("running");
+  assert.deepEqual(corrected.releaseDependency, link);
+  await cli(["chat", id], { ...ready, revision: corrected.revision, managerReply: answer.sequence });
+  const confirmed = await show();
+  assert.equal(confirmed.status, "draft");
+  assert.equal(confirmed.draftConfirmed, true);
+  assert.equal(confirmed.draftDiscussion, undefined);
+  assert.equal(confirmed.awaitingAnswer, false);
+  assert.deepEqual((await cli(["show", id, "--compact"])).approvalRequirements ?? [], []);
+  assert.deepEqual(await cli(["manager-inbox"]), []);
+  assert.equal((await cli(["expert-message", id], mail)).sequence, answer.sequence);
+  assert.deepEqual(await show(), confirmed);
+});
+
 test("invalid draft handoff retries once after manager mail and leaves approval to the owner", async t => {
   const f = fixture(t);
   const cli = async (args: string[], input?: unknown) => {
