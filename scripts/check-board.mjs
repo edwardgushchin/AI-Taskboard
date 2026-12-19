@@ -851,15 +851,15 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
     await evaluate(`fixture.budgetPausedTasks = ['T-0096']; push(); void 0`);
     await check(`(() => {
       const card = findCard('T-0096');
-      const footer = card.querySelector('.task-card-footer');
-      const status = footer?.querySelector('.task-run-status');
-      const pause = status?.querySelector('.codicon-debug-pause');
-      return Boolean(pause) && !status.hidden && !status.textContent &&
-        pause.title === 'Ждёт продолжения' && pause.getAttribute('aria-label') === pause.title &&
-        !card.querySelector('.task-queue-indicator') &&
-        Math.abs(footer.getBoundingClientRect().right - status.getBoundingClientRect().right) <= 1 &&
-        Math.abs(footer.getBoundingClientRect().bottom - status.getBoundingClientRect().bottom) <= 1;
-    })()`, 'confirmed budget interruption shows an accessible pause icon at the bottom right');
+      const badge = card.querySelector('.task-meta .task-resume');
+      return badge?.textContent === 'Ждёт продолжения' &&
+        badge.querySelector('.codicon-debug-pause') &&
+        !card.querySelector('.task-run-status, .task-queue-indicator');
+    })()`, 'confirmed budget interruption shows a resume badge in the metadata only');
+    await evaluate(`fixture.runningTasks = ['T-0096']; push(); void 0`);
+    await check(`!findCard('T-0096').querySelector('.task-resume') && runIconSize('.agent-spinner') === queueIconSize`,
+      'actual execution supersedes a pending budget pause');
+    await evaluate(`fixture.runningTasks = []; push(); void 0`);
     await evaluate(`fixture.budgetPausedTasks = []; fixture.waitingTasks = []; push(); void 0`);
     await check(`!findCard('T-0096').querySelector('.task-queue-indicator, .task-budget-pause') &&
       findCard('T-0096').querySelector('.task-run-status').textContent === 'Запуск с доски не активен'`,

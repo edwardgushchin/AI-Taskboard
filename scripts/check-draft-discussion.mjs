@@ -1443,7 +1443,7 @@ try {
     };
     if (ownerAnswer) {
       const { saveManagerHistory, readDialogueReference } = await import("../src/desktop/manager-history.ts");
-      const needsAnswer = () => evaluate("document.body.innerText.includes('Нужен ответ')");
+      const needsAnswer = () => evaluate("document.body.innerText.includes('Есть вопрос')");
       if (!restart) {
         const draft = cli(["create"], plannedDraft({
           title: "Согласовать оснащение для прыжкового модуля",
