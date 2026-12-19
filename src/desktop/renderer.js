@@ -183,9 +183,12 @@ function releaseLocalizedTree(root) {
   }
 }
 const lanes = [
-  ["draft", "ui.draft_c685cd08"], ["ready", "ui.ready_83de5408"],
-  ["in_progress", "ui.in_progress_59da65c9"], ["blocked", "ui.blocked_bd8f5170"],
-  ["review", "ui.in_review_65e2fab2"], ["done", "ui.done_8167d158"],
+  ["draft", "ui.draft_c685cd08"],
+  ["ready", "ui.ready_83de5408"],
+  ["in_progress", "ui.in_progress_59da65c9"],
+  ["review", "ui.in_review_65e2fab2"],
+  ["done", "ui.done_8167d158"],
+  ["blocked", "ui.blocked_bd8f5170"],
   ["cancelled", "ui.cancelled_0ec9befc"],
 ];
 
