@@ -1650,12 +1650,15 @@ pre { max-height: 290px; margin: 0; overflow: auto; background: var(--lane); pad
 #provider-limits section + [role="status"] { margin-top: var(--surface-section-gap); }
 #provider-limits :not(.limits-header) + .limits-quota-plan { margin-top: calc(2 * var(--surface-section-gap)); }
 #provider-limits .limits-quota-plan label { align-items: center; }
+#provider-limits .limits-common-actions,
 #provider-limits .limits-reset-count {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
 }
+#provider-limits [data-common-budget] { overflow-wrap: anywhere; }
+#provider-limits .limits-common-reset,
 #provider-limits .limits-account-reset { flex-shrink: 0; }
 #provider-limits .limits-reset-credits {
   margin: 4px 0 0;

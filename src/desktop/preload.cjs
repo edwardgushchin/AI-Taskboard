@@ -98,6 +98,7 @@ contextBridge.exposeInMainWorld("taskboard", {
   codexBudget: value => ipcRenderer.invoke("providers:commonBudget", value),
   defaultBoardBudget: value => ipcRenderer.invoke("providers:defaultBoardBudget", value),
   onCommonBudgetChanged: listener => { ipcRenderer.on("providers:commonBudgetChanged", (_event, budget) => listener(budget)); },
+  resetCommonBudget: project => ipcRenderer.invoke("providers:resetCommonBudget", project),
   resetBoardBudget: project => ipcRenderer.invoke("providers:resetBoardBudget", project),
   roleModelChain: role => ipcRenderer.invoke("agents:chain", role),
   setRoleModelChain: (role, chain) => ipcRenderer.invoke("agents:setChain", role, chain),

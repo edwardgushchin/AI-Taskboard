@@ -10879,6 +10879,13 @@ ipcMain.handle("providers:resetCodex", async (event, expected: unknown) => {
     confirmingCodexReset = false;
   }
 });
+ipcMain.handle("providers:resetCommonBudget", (event, project: unknown) => {
+  const active = stateOf(event);
+  if (!active.board || active.project !== project) return false;
+  if (!commonCodexUsage().reset()) return false;
+  updateCommonBudget(active.board.project, true);
+  return true;
+});
 ipcMain.handle("providers:resetBoardBudget", (event, project: unknown) => {
   const active = stateOf(event);
   if (!active.board || active.project !== project) return false;

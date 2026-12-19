@@ -69,6 +69,7 @@ if (typeof document !== "undefined") {
   const requestedQuotaPlans = { Codex: undefined, Kimi: undefined };
   const quotaPlanSaveFailed = { Codex: false, Kimi: false };
   let project;
+  const commonReset = { pending: false, failed: false };
   let boardReset = { pending: false, failed: false };
   let displayedLocale;
   let resettingCodex = false;
@@ -404,9 +405,39 @@ if (typeof document !== "undefined") {
       meter.setAttribute("aria-label", title.textContent);
       const remaining = document.createElement("small");
       remaining.className = "limits-budget-remaining";
-      remaining.textContent = budgetRemaining(budget);
+      remaining.textContent = budgetRemaining(budget, scope);
       quota.append(title, meter, remaining);
-      appendCountdown(quota, budget.resetsAt, now);
+      if (scope === "common" && project) {
+        const openedProject = project;
+        const row = document.createElement("div");
+        row.className = "limits-common-actions";
+        appendCountdown(row, budget.resetsAt, now);
+        const reset = createResetButton("limits-common-reset", "limits.common.reset_label", commonReset.pending);
+        reset.addEventListener("click", async () => {
+          if (commonReset.pending || project !== openedProject) return;
+          commonReset.pending = true;
+          commonReset.failed = false;
+          reset.setAttribute("aria-disabled", "true");
+          try {
+            commonReset.failed = !await window.taskboard.resetCommonBudget(openedProject);
+          } catch {
+            commonReset.failed = true;
+          } finally {
+            commonReset.pending = false;
+            render();
+          }
+        });
+        row.append(reset);
+        quota.append(row);
+        if (commonReset.failed) {
+          const status = document.createElement("p");
+          status.setAttribute("role", "alert");
+          status.textContent = t("limits.common.reset_failed");
+          quota.append(status);
+        }
+      } else {
+        appendCountdown(quota, budget.resetsAt, now);
+      }
       if (budget.reason) {
         const reason = document.createElement("p");
         reason.textContent = t("limits." + scope + "." + budget.reason);
@@ -459,7 +490,7 @@ if (typeof document !== "undefined") {
     if (restoreResetFocus) {
       const selector = focused.classList.contains("limits-board-reset")
         ? ".limits-board-reset"
-        : ".limits-account-reset";
+        : focused.classList.contains("limits-common-reset") ? ".limits-common-reset" : ".limits-account-reset";
       panel.querySelector(selector)?.focus({ preventScroll: true });
     }
     if (panel.matches(":popover-open") && Number.isFinite(nextWeeklyBoundary)) {
@@ -517,8 +548,16 @@ if (typeof document !== "undefined") {
     render();
     void refresh();
   });
-  function budgetRemaining(budget) {
+  function budgetRemaining(budget, scope) {
     const format = new Intl.NumberFormat(localization.locale);
+    if (scope === "common") {
+      const plural = new Intl.PluralRules(localization.locale).select(budget.remaining);
+      const form = plural === "one" || plural === "few" ? plural : "other";
+      return t("limits.common.remaining." + form, {
+        remaining: format.format(budget.remaining),
+        limit: format.format(budget.limit),
+      });
+    }
     return t("limits.budget_remaining", { remaining: format.format(budget.remaining), limit: format.format(budget.limit) });
   }
   function updateBudget(budget, previous, scope) {
@@ -529,7 +568,7 @@ if (typeof document !== "undefined") {
       const section = panel.querySelector("[data-" + scope + "-budget]");
       if (!section) return;
       section.querySelector("meter").value = budget.remaining;
-      section.querySelector(".limits-budget-remaining").textContent = budgetRemaining(budget);
+      section.querySelector(".limits-budget-remaining").textContent = budgetRemaining(budget, scope);
     }
   }
   window.taskboard.onBoardBudgetChanged(budget => {

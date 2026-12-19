@@ -477,6 +477,53 @@ test("registering another board reads only its journal until the budget window c
   assert.deepEqual(reads, [...projects, added]);
 });
 
+test("manual reset uses completion time and delivery order across both journals after reopening", t => {
+  const root = mkdtempSync(join(tmpdir(), "common-manual-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const first = join(root, "first");
+  const second = join(root, "second");
+  const ledgers = new Map<string, BoardCodexUsage>();
+  for (const project of [first, second]) {
+    mkdirSync(join(project, ".tasks"), { recursive: true });
+    ledgers.set(project, new BoardCodexUsage(project));
+  }
+  const at = new Date(2026, 10, 29, 10).getTime();
+  const budget = new CommonCodexBudget(root, project => ledgers.get(project)!);
+  budget.register([first, second]);
+  assert.equal(budget.reset(at), false);
+  budget.setLimit(100, at - 10);
+  budget.finishLegacyImport();
+
+  function deliver(project: string, turn: string, completed: number, tokens: number, delivery = at) {
+    const report = terminalReport("thread", turn, completed, tokens);
+    const changed = recordCodexDailyUsage(project, "manager", report, undefined, undefined, budget.eventTime(delivery));
+    if (changed) {
+      ledgers.get(project)!.invalidateLegacy();
+      budget.update(project);
+    }
+    return changed;
+  }
+
+  assert.ok(deliver(first, "before", at, 100));
+  const exhausted = budget.get(at)!;
+  assert.equal(exhausted.reason, "exhausted");
+  assert.ok(budget.reset(budget.eventTime(at)));
+  assert.equal(budget.get(at)?.remaining, 100);
+  assert.ok(deliver(second, "late", at - 1, 17));
+  assert.equal(deliver(first, "before", at, 100), false);
+  assert.equal(budget.get(at)?.remaining, 100);
+  assert.ok(deliver(second, "boundary", at, 8));
+  assert.ok(deliver(first, "new", at + 1, 5, at + 2));
+  assert.equal(deliver(second, "late", at - 1, 17, at + 3), false);
+  assert.equal(budget.get(at + 3)?.remaining, 87);
+  const reopened = new CommonCodexBudget(root, project => new BoardCodexUsage(project));
+  assert.deepEqual(reopened.get(at + 4), budget.get(at + 4));
+  assert.equal(new BoardCodexUsage(first).get(200, at + 4).spent, 105);
+  assert.equal(new BoardCodexUsage(second).get(200, at + 4).spent, 25);
+  assert.equal(reopened.get(at + 4)?.resetsAt, exhausted.resetsAt);
+  assert.equal(reopened.get(exhausted.resetsAt)?.remaining, 100);
+});
+
 test("terminal-only and reconciled charges use delivery order at a same-millisecond cutoff", t => {
   const root = mkdtempSync(join(tmpdir(), "common-codex-terminal-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));

@@ -103,14 +103,21 @@ function loadDesktop(unrelatedThread) {
   // Use Node from the launcher for source CLI children in the hidden test profile.
   const cliFixture = cliSource
     .replace(command, "const command = packaged ? bundled : process.env.TASKBOARD_CHECK_NODE;")
+    .replace('"./cli-snapshot.ts"', JSON.stringify(new URL("./cli-snapshot.ts", cliUrl).href))
     .replaceAll("import.meta.url", JSON.stringify(cliUrl.href));
   writeFileSync(cliProcess, transformSync(cliFixture, { loader: "ts", format: "esm" }).code);
   let source = readFileSync(sourceUrl, "utf8").replaceAll("\r\n", "\n");
+  globalThis.budgetQuotaFixture = () => ({
+    provider: "Codex",
+    state: "ready",
+    observedAt: Date.now(),
+    windows: [{ name: "Primary", remaining: Date.now() < resetsAt ? 0 : 75 }],
+  });
   // Use the real renderer and scheduler, with no calls to the provider.
   for (const [before, after] of [
     ["readTaskRunHistory, replyToBoard, replyToTask", "readTaskRunHistory, replyToTask"],
     ["readLastTaskTurn,", ""],
-    ['readCodexProviderLimits()', 'Promise.resolve({ provider: "Codex", state: "unknown", windows: [] })'],
+    ['readCodexProviderLimits()', 'Promise.resolve(globalThis.budgetQuotaFixture())'],
     ['applicationUpdates.check(true)', 'Promise.resolve()'],
     ['const client = await configuredCodex(profile);\n  if (!client) return false;\n  return await withAccountServer(client, rpc => discoverBudgetBoards',
       'return await globalThis.budgetDiscoveryFixture(rpc => discoverBudgetBoards'],
@@ -144,6 +151,7 @@ function loadDesktop(unrelatedThread) {
   };
   source = "const replyToBoard = (...args) => globalThis.resumeFixture(...args);\n" +
     "const readLastTaskTurn = (...args) => globalThis.budgetTurnFixture(...args);\n" + source
+    .replace('"markdown-it"', JSON.stringify(import.meta.resolve("markdown-it")))
     .replaceAll("import.meta.url", JSON.stringify(sourceUrl.href))
     .replace(/from "(\.\.?\/[^"\n]+)"/g, (_, path) => {
       const dependency = path === "./cli.ts" ? pathToFileURL(cliProcess) : new URL(path, sourceUrl);
@@ -164,6 +172,7 @@ async function setClock(windows, now) {
     await inWindow(window, `Date.now = () => ${now}; undefined`);
   }
   Date.now = () => now;
+  await inWindow(windows[0], "taskboard.providerLimits()");
 }
 
 async function expectGoalStatus(window, key) {
@@ -176,6 +185,7 @@ async function expectGoalStatus(window, key) {
 }
 
 async function expectBudget(windows, scope, limit, remaining, resetsAt) {
+  const label = scope === "common" ? "limits.common.remaining.other" : "limits.budget_remaining";
   await until(scope + " panel " + JSON.stringify({ limit, remaining, resetsAt }), async () => {
     for (const window of windows) {
       const matches = await inWindow(window, `(() => {
@@ -189,7 +199,7 @@ async function expectBudget(windows, scope, limit, remaining, resetsAt) {
         const format = new Intl.NumberFormat(localization.locale);
         const time = globalThis.providerLimitResetDuration(${resetsAt}, Date.now(), localization.locale);
         return meter.max === ${limit} && meter.value === ${remaining} &&
-          section.querySelector(".limits-budget-remaining").textContent === localization.text("limits.budget_remaining", {
+          section.querySelector(".limits-budget-remaining").textContent === localization.text("${label}", {
             remaining: format.format(${remaining}), limit: format.format(${limit}),
           }) && section.querySelector(".limits-reset").textContent === localization.text("limits.reset_countdown", { time });
       })()`);
