@@ -323,6 +323,14 @@ export interface Task {
   draftManagerReplyThrough?: number;
   expertId?: string;
   expertTeam?: { work?: ExpertPhase; review?: ExpertPhase };
+  skillCommandFailure?: {
+    key?: string;
+    skill: string;
+    command: string;
+    invalidOption?: string;
+    reason: string;
+    condition: string;
+  };
   expertPlanReview?: {
     previous: NonNullable<TaskEvent["submissionBrief"]>;
     missing?: string;
@@ -384,6 +392,7 @@ export interface Task {
   reviewReturn?: number;
   childWork?: { key: string; basis: string; id: string }[];
   blocked?: { reason: string; condition: string; previousStatus?: "draft" | "ready"; retryExecutor?: true; unconfirmedTurn?: true; executorStopped?: true;
+    skillCommand?: Task["skillCommandFailure"];
     turnRequest?: { threadId: string; clientId: string; turnId?: string } };
   result?: { summary: string; checks: string[]; limitations: string[]; noChanges?: { head: string | null };
     artifactEvidence?: { stage: string; output: string; kind: ArtifactKind; source: string; sha256: string }[];
@@ -642,6 +651,7 @@ export function record(
     ...(next !== "in_progress" && task.discussionReturn !== undefined ? { discussionReturn: undefined } : {}),
     ...(next !== "in_progress" && task.reviewReturn !== undefined ? { reviewReturn: undefined } : {}),
     status: next,
+    ...(task.skillCommandFailure ? { skillCommandFailure: undefined } : {}),
     revision: task.revision + 1,
     updatedAt: at,
     ...(next === "done" || next === "cancelled" ? { closedAt: at } : {}),

@@ -114,8 +114,9 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
       });
       return { exitCode: 0, stdout: result.stdout, stderr: result.stderr };
     } catch (error) {
-      const failure = error as Error & { code?: number; stdout?: string; stderr?: string };
+      const failure = error as Error & { code?: number; stdout?: string; stderr?: string; killed?: boolean };
       return {
+        timedOut: failure.killed && failure.code == null,
         exitCode: typeof failure.code === "number" ? failure.code : 1,
         stdout: failure.stdout ?? "", stderr: failure.stderr ?? failure.message,
       };

@@ -32,8 +32,9 @@ import { boardReviewMode, taskReviewMode, taskReviewModeVersion, codexThreadPatt
 import { availableRoleModel, managerModelChain, roleModelChain } from "../src/desktop/agent-settings.ts";
 import { universalConversationHistory, universalSessionHistory } from "../src/desktop/universal-session.ts";
 import { managerInbox, matchesDraftDependency, needsManagerAttention } from "../src/cli/task-messages.ts";
-import { createTask } from "../src/cli/tasks.ts";
-import { reviewDecisionSequence, reviewSkillActionIssue } from "../src/cli/expert-team.ts";
+import { changeTask, createTask } from "../src/cli/tasks.ts";
+import { skillEvidence } from "../src/desktop/skill-evidence.ts";
+import { createExpertPlan, reassessExpertPlan, requireExpertResults, reviewDecisionSequence, reviewSkillActionIssue } from "../src/cli/expert-team.ts";
 import { usageKey } from "../src/cli/token-usage.ts";
 import type { RunActivity, Task } from "../src/cli/model.ts";
 import type { BoardAgentSettings, BoardSettings, ChatSettings } from "../src/cli/model.ts";
@@ -6875,6 +6876,132 @@ test("orchestrator discusses a board, remembers the turn, and cancels the origin
   });
   assert.equal(returned.data.changes[0].action, "return_to_draft");
   assert.equal((await f.cli(["show", task.id])).data.closedAt, undefined);
+});
+
+test("skill command recovery requires a matching repair and fresh proof", async t => {
+  const f = fixture(t);
+  assert.ok((await f.cli(["init"])).ok);
+  const location = locateBoard(f.project);
+  const corrected = "node --version";
+  const plan = (command: string, other?: string) => ({
+    lead: "qa-engineer", reason: "Verify the runtime", skills: ["workflow"],
+    replace: true,
+    stages: other ? [{
+      key: "inspect", expertId: "product-owner", title: "Inspect", criteria: ["Checked"],
+      outputs: ["result"], skills: ["workflow"], skillChecks: { workflow: { command: other } },
+    }] : [],
+    skillChecks: { workflow: { command } },
+  });
+  for (const scenario of ["timeout", "option", "reassess", "test failure", "exit only", "other command",
+    "paused", "held", "disabled", "extra blocker", "still invalid", "bare 124", "stale failure"]) {
+    await t.test(scenario, async () => {
+      const command = scenario === "timeout" ? "node --test" : "node --bad-flag";
+      const thread = randomUUID();
+      const task = onBoard(location, store => {
+        const created = store.create({
+          ...createTask(store.allocateId(), { actor: "user", title: scenario }),
+          status: "in_progress", workingDirectory: f.project, codexThreadId: thread,
+        });
+        const original = plan(command, scenario === "other command" ? "node --help" : undefined);
+        return createExpertPlan(store, created.id, { ...original, revision: created.revision }).parent;
+      });
+      const { id, revision } = task;
+      const file = join(f.project, id + ".txt");
+      await writeFile(file, "unfinished work");
+      const attempt = () => {
+        const evidence = skillEvidence(f.project, "work", randomUUID(), id);
+        evidence.bind(async <T>() => ({ data: [], nextCursor: null }) as T, thread);
+        return evidence;
+      };
+      const failure = await attempt().runCommand({ revision, command }, async () => {
+        if (scenario === "timeout") {
+          return { exitCode: 124, timedOut: true, stdout: "", stderr: "" };
+        }
+        if (scenario === "test failure" || scenario === "exit only" || scenario === "bare 124") {
+          return { exitCode: scenario === "bare 124" ? 124 : 1, stdout: scenario === "test failure" ? "not ok 1" : "", stderr: "" };
+        }
+        const run = spawnSync(process.execPath, ["--bad-flag"], { cwd: f.project, encoding: "utf8", windowsHide: true });
+        assert.equal(run.status, 9);
+        return { exitCode: run.status, stdout: run.stdout, stderr: run.stderr };
+      });
+      assert.ok(!failure.ok);
+      const details = failure.error.details as { block: { reason: string; condition: string } } | undefined;
+      assert.equal(Boolean(details), !["test failure", "exit only", "bare 124"].includes(scenario));
+      if (scenario === "stale failure") {
+        const retry = await attempt().runCommand({ revision, command }, async () => ({
+          exitCode: 1, stdout: "not ok 1", stderr: "",
+        }));
+        assert.ok(!retry.ok);
+      }
+      const block = details?.block ?? { reason: "Failed test", condition: "Fix the code" };
+      if (scenario === "extra blocker") {
+        block.condition += " Also restore access.";
+      }
+      const updated = onBoard(location, store => {
+        const blocked = store.save(changeTask(store.card(id), "block", block));
+        store.index.settings.autoMode = scenario !== "disabled";
+        store.index.settings.reviewMode = "human";
+        store.index.settings.autoQueue = {
+          revision: 1, paused: scenario === "paused", held: scenario === "held" ? [id] : [], order: [],
+        };
+        store.saveIndex();
+        const replacement = scenario === "still invalid" ? command + " --version" : corrected;
+        const repair = scenario === "other command" ? plan(command, corrected) : plan(replacement);
+        if (scenario === "reassess") {
+          const previous = { title: task.title, description: task.description, criteria: task.criteria };
+          store.save({ ...blocked, expertPlanReview: { previous } });
+          return reassessExpertPlan(store, id, {
+            revision: blocked.revision, work: repair, outcome: "reviewed", reason: "Fix the option",
+          });
+        }
+        const edit = { ...repair, revision: blocked.revision };
+        const saved = createExpertPlan(store, id, edit).parent;
+        assert.equal(createExpertPlan(store, id, edit).parent.revision, saved.revision);
+        return saved;
+      });
+      const queue = runtimeEntries(f.project).filter(entry => entry.task === id);
+      assert.equal(readFileSync(file, "utf8"), "unfinished work");
+      if (!["timeout", "option", "reassess"].includes(scenario)) {
+        assert.equal(updated.status, "blocked");
+        assert.equal(queue.length, 0);
+        return;
+      }
+      assert.equal(updated.status, "in_progress");
+      assert.equal(updated.history.filter(event => event.action === "resume").length, 1);
+      assert.equal(queue.length, 1);
+      assert.ok(matchesQueuedExecutor(queue[0], updated));
+      assert.equal(queue[0].automaticContinuation, true);
+      assert.deepEqual(queue[0].restart, { cwd: f.project, threadId: thread });
+      const start = { revision: updated.revision, queuedExecutor: true, autoMode: true };
+      if (scenario === "timeout") {
+        const pause = await f.cli(["auto-queue"], { revision: 1, paused: true });
+        assert.ok(pause.ok, JSON.stringify(pause));
+        const denied = await f.cli(["start", id], start);
+        assert.equal(denied.error.code, "AUTO_QUEUE_PAUSED");
+        assert.ok((await f.cli(["auto-queue"], { revision: 2, paused: false })).ok);
+      }
+      const launched = await f.cli(["start", id], start);
+      assert.ok(launched.ok, JSON.stringify(launched));
+      assert.equal(launched.data.cwd, f.project);
+      assert.equal(readFileSync(file, "utf8"), "unfinished work");
+      assert.throws(() => requireExpertResults(updated, "work"));
+      const fresh = attempt();
+      const args = { revision: updated.revision, command: corrected };
+      assert.equal((await fresh.verify(args)).ok, false);
+      const item = { id: randomUUID(), type: "mcpToolCall", server: "ai_taskboard",
+        tool: "expert_run_skill_command", arguments: args };
+      fresh.observe({ method: "item/started", params: { threadId: thread, item } }, thread);
+      const success = await fresh.runCommand(args, async () => {
+        const run = spawnSync(process.execPath, ["--version"], { cwd: f.project, encoding: "utf8", windowsHide: true });
+        return { exitCode: run.status ?? 1, stdout: run.stdout, stderr: run.stderr };
+      });
+      assert.ok(success.ok);
+      fresh.observe({ method: "item/completed", params: { threadId: thread,
+        item: { ...item, status: "completed", result: { isError: false } } } }, thread);
+      assert.ok((await fresh.verify(args)).ok);
+      onBoard(location, store => requireExpertResults(store.card(id), "work"));
+    });
+  }
 });
 
 test("the project manager can revise an approved task and resolve its blocker from a discussion", async t => {

@@ -343,6 +343,7 @@ export function runtimeEntries(project: string) {
 }
 
 export type DeferredExecutor = Pick<RuntimeEntry,
+  "automaticContinuation" |
   "continuation" | "quotaPaused" | "newThread" | "reviewReturn" | "earlyLaunch" | "restart" | "manualRetry" | "manualStart"> & { revision: number };
 
 export function isManualExecutorRequest(entry: RuntimeEntry) {

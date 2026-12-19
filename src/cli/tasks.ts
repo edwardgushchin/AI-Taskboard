@@ -387,8 +387,13 @@ export function changeTask(task: Task, action: string, input: Record<string, unk
       const retryExecutor = input.retryExecutor === true ? true : undefined;
       const unconfirmedTurn = input.unconfirmedTurn === true ? true : undefined;
       const executorStopped = input.executorStopped === true && !unconfirmedTurn ? true : undefined;
-      return record({ ...task, blocked: { reason, condition, previousStatus, retryExecutor, unconfirmedTurn, executorStopped } },
-        action, boardActor(input), "blocked", reason);
+      const actor = boardActor(input);
+      const failure = task.skillCommandFailure;
+      const skillCommand = actor === "agent" && failure?.reason === reason && failure.condition === condition
+        ? failure : undefined;
+      return record({ ...task, blocked: {
+        reason, condition, previousStatus, retryExecutor, unconfirmedTurn, executorStopped, skillCommand,
+      } }, action, actor, "blocked", reason);
     }
     case "resume":
     case "unblock": {
