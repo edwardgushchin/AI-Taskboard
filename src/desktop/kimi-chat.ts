@@ -163,6 +163,7 @@ export async function replyToBoardWithKimi(
       }
     }
     session.bindProvider?.((method, params) => rpc.request(method, params), sessionId);
+    session.reviewSkill?.select({ agentId: sessionId, sessionId: session.reviewSkill.sessionId }, false);
     const control = {
       async steer(text: string, steeringImages: string[]) {
         pending.push(await contentBlocks(text, steeringImages));
@@ -191,7 +192,6 @@ export async function replyToBoardWithKimi(
       session.onTurnInterrupted?.();
       return { text: replyText, interrupted: true, model };
     }
-    if (session.reviewSkill) session.reviewSkill.select({ agentId: sessionId, sessionId: session.reviewSkill.sessionId }, false);
     return { text: replyText, model,
       ...(session.goal || session.resumeGoal || session.iterativeGoal ? { goalStatus: "active" as const } : {}) };
   } finally {

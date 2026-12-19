@@ -161,8 +161,8 @@ export function saveArchivedUsage(store: BoardStore, task: Task): void {
   if (link.usageVersion !== undefined) removeFile(store.archivedUsagePath(task.id, link.usageVersion));
 }
 
-export function readTask(store: BoardStore, id: string): Task {
-  if (!isArchived(store, id)) return store.card(id);
+export function readTask(store: BoardStore, id: string, view?: "board"): Task {
+  if (!isArchived(store, id)) return store.card(id, view);
   const link = store.index.archive[id];
   const { task } = openArchive(store, id, link);
   if (link.codexServiceThreads) task.codexServiceThreads = link.codexServiceThreads;
@@ -207,7 +207,7 @@ export function setAttachmentCover(store: BoardStore, task: Task, input: Record<
 
 export function upgradeTagCatalog(store: BoardStore, persist = true): BoardTag[] {
   if (store.index.tags !== undefined) return store.index.tags;
-  const names = Object.keys(store.index.tasks).flatMap(id => store.card(id).tags);
+  const names = Object.keys(store.index.tasks).flatMap(id => store.card(id, "board").tags);
   for (const [id, link] of Object.entries(store.index.archive)) {
     if (link.tags === undefined) {
       try {

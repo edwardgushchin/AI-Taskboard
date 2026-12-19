@@ -15,6 +15,7 @@ const context = new AsyncLocalStorage<string>();
 export interface RuntimeEntry {
   id: string;
   owner: number;
+  ownerReplaced?: true;
   kind: "slot" | "provider" | "turn" | "task" | "defaults" | "queue" | "executor-release" | "review-retry";
   role?: keyof AgentLimits;
   maintenanceTask?: string;
@@ -123,14 +124,19 @@ export function isRuntimeRecord(entry: RuntimeEntry) {
     entry.kind === "executor-release" || entry.kind === "review-retry";
 }
 
-function liveEntries(entries: RuntimeEntry[]) {
+function liveEntries(entries: RuntimeEntry[], births?: ReadonlyMap<number, number>) {
   const processes = new Map<number, boolean>();
+  const replaced = (pid: number, startedAt?: number) => {
+    const birth = births?.get(pid);
+    return birth !== undefined && typeof startedAt === "number" && startedAt > 0 && birth > startedAt;
+  };
   const isAlive = (pid: number) => {
     if (!processes.has(pid)) processes.set(pid, alive(pid));
     return processes.get(pid);
   };
   // A surviving provider protects its reservation and its turns after desktop exit.
-  const providers = new Set(entries.filter(entry => entry.kind === "provider" && entry.pid && isAlive(entry.pid)));
+  const providers = new Set(entries.filter(entry =>
+    entry.kind === "provider" && entry.pid && !replaced(entry.pid, entry.startedAt) && isAlive(entry.pid)));
   const protectedIds = new Set([...providers].map(entry => entry.id));
   for (const provider of providers) {
     let entry: RuntimeEntry | undefined = provider;
@@ -142,7 +148,12 @@ function liveEntries(entries: RuntimeEntry[]) {
   const live = entries.filter(entry => {
     if (isRuntimeRecord(entry)) return true;
     if (entry.kind === "provider") return providers.has(entry);
-    return isAlive(entry.owner) || protectedIds.has(entry.id) || (entry.parent && protectedIds.has(entry.parent));
+    // Remember a confirmed replacement even while a surviving provider protects this entry.
+    if (replaced(entry.owner, entry.startedAt)) {
+      entry.ownerReplaced = true;
+    }
+    return (!entry.ownerReplaced && isAlive(entry.owner)) || protectedIds.has(entry.id) ||
+      (entry.parent && protectedIds.has(entry.parent));
   });
   const retained = new Set(live);
   for (const entry of entries) {
@@ -297,13 +308,14 @@ export function queueEarlyExecutor(project: string, task: QueuedTask, slotId: st
   });
 }
 
-export function runtimeTransaction<T>(project: string, action: (entries: RuntimeEntry[]) => T, timeoutMs: 0 | 15_000 = 15_000): T {
+export function runtimeTransaction<T>(project: string, action: (entries: RuntimeEntry[]) => T,
+  timeoutMs: 0 | 15_000 = 15_000, births?: ReadonlyMap<number, number>): T {
   const { directory } = runtimeLocation(project);
   const path = join(directory, "runtime.json");
   return withRuntimeLock(directory, () => {
     const entries = readEntries(path);
-    const kept = liveEntries(entries);
     const before = JSON.stringify(entries);
+    const kept = liveEntries(entries, births);
     const result = action(kept);
     if (JSON.stringify(kept) !== before) writeJson(path, kept);
     return result;
