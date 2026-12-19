@@ -2993,7 +2993,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
         now < idle.until && !agentSlots.entries(project).some(entry => entry.kind === "queue") &&
         !currentActiveGoal(project)) return;
     queue.idle = undefined;
-    const attemptedDeferred = new Set<string>();
+    const attemptedDeferred = new Map<string, "reserve" | "skip">();
     const deferredIntegrations = new Set<string>();
     // Read again before every decision; watch snapshots can lag a CLI write.
     for (;;) {
@@ -3063,7 +3063,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
         }
         return true;
       };
-      const dispatch = async (deferred: DeferredCandidate | undefined) => {
+      const dispatch = async ({ candidate: deferred, reserved }: ReturnType<typeof nextDeferredExecutor>) => {
         const decisionTime = Date.now();
         const launchable = launchableTasks(eligibleTasks, decisionTime, controls, board.tasks)
           .filter(task => (!quotaWait || taskQuotaProvider(task, board.settings) === "Kimi") &&
@@ -3077,7 +3077,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           }
         }
         const ready = launchable.filter(task =>
-          available[task.mergeRepair ? "reviewer" : "executor"] && !executorBusy(project, task.id) &&
+          (task.mergeRepair ? available.reviewer : available.executor > reserved) && !executorBusy(project, task.id) &&
           !queue.launches.has(launchKey(task)));
         const scheduled = board.settings.autoMode ? [] : ready.filter(task => task.schedule);
         const canRefreshMilestones = decisionTime - queue.milestonesAt >= 60_000;
@@ -3088,9 +3088,10 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           (next?.priority === "urgent" ? next : scheduled[0] ?? next);
         const loadMilestones = task && (board.settings.autoMode || !task.schedule) && automatic.some(candidate => candidate.milestone &&
           (candidate.priority === "urgent") === (task.priority === "urgent"));
-        if (deferred && (!task || deferred.task.priority === "urgent" || task.priority !== "urgent")) {
-          attemptedDeferred.add(deferred.task.id);
-          await launchDeferredExecutor(project, deferred, board.settings.autoMode ? controls?.revision ?? 0 : undefined);
+        if (deferred && (deferred.entry?.resumeOnReopen || !task || deferred.task.priority === "urgent" || task.priority !== "urgent")) {
+          const reserve = await launchDeferredExecutor(project, deferred,
+            board.settings.autoMode ? controls?.revision ?? 0 : undefined);
+          attemptedDeferred.set(deferred.task.id, reserve ? "reserve" : "skip");
           return true;
         }
         if (!task) return false;
@@ -3124,7 +3125,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
       };
       // Persisted continuations used to be dispatched ahead of the board work below.
       const deferred = hardPause ? undefined : nextDeferredExecutor(board, watch, available, attemptedDeferred);
-      if (deferred) {
+      if (deferred?.candidate) {
         if (await dispatch(deferred)) continue;
         if (turnsPaused(board.settings)) continue;
         return;
@@ -3533,7 +3534,8 @@ function restoreMissingExecutorContinuations(board: Board) {
 }
 
 function nextDeferredExecutor(board: Board, watch: BoardWatch, available: { executor: number; reviewer: number },
-  attempted: ReadonlySet<string>) {
+  attempted: ReadonlyMap<string, "reserve" | "skip">) {
+  let reserved = 0;
   const { project, tasks, settings } = board;
   const candidates: DeferredCandidate[] = [];
   const now = Date.now();
@@ -3543,7 +3545,7 @@ function nextDeferredExecutor(board: Board, watch: BoardWatch, available: { exec
       (provider === "Kimi" && rejectedAt !== undefined && waitingForKimi(rejectedAt, latestProviderLimits, now));
   };
   const queued = agentSlots.entries(project).filter((entry): entry is RuntimeEntry & { task: string; revision: number } =>
-    entry.kind === "queue" && !!entry.task && entry.revision !== undefined && !attempted.has(entry.task));
+    entry.kind === "queue" && !!entry.task && entry.revision !== undefined && attempted.get(entry.task) !== "skip");
   // Small queues avoid allocating an index. Larger queues index only the requested cards.
   const queuedTasks = queued.length >= 8
     ? new Map<string, Board["tasks"][number] | undefined>(queued.map(entry => [entry.task, undefined])) : undefined;
@@ -3569,10 +3571,17 @@ function nextDeferredExecutor(board: Board, watch: BoardWatch, available: { exec
         task.expertPlanPending || entry.recoveryPlan?.refusal?.revision === task.revision || deferredExecutorGate(settings, id, entry) ||
         (quotaPaused && !entry.kimiRejectedAt && !settings.autoMode && !reviewReturn && !earlyLaunch && !isManualExecutorRequest(entry) &&
         !writeProbeRetry && !routingRetryAt && writerRetryAt === undefined && !entry.confirmPreviousTurn) ||
-        Math.max(writeProbeRetry?.notBefore ?? 0, routingRetryAt ?? 0, writerRetryAt ?? 0) > now ||
-        (writerRetryAt !== undefined && task.schedule?.paused) ||
-        queuedRecoveryDelay.has(project + "\0" + id) || (entry.turnRecovery && !turnRecoveryDue(entry, now)) ||
         !available[task.mergeRepair ? "reviewer" : "executor"] || executorBusy(project, id)) continue;
+    if (attempted.has(id) || Math.max(writeProbeRetry?.notBefore ?? 0, routingRetryAt ?? 0, writerRetryAt ?? 0) > now ||
+        (writerRetryAt !== undefined && task.schedule?.paused) ||
+        queuedRecoveryDelay.has(project + "\0" + id) || (entry.turnRecovery && !turnRecoveryDue(entry, now))) {
+      // Keep capacity across snapshots without claiming a runtime slot during backoff.
+      if (entry.resumeOnReopen && !task.mergeRepair && !writerRetryAt &&
+          !waitingForWriter(entry) && !turnRecoveryExhausted(entry)) {
+        reserved++;
+      }
+      continue;
+    }
     candidates.push({ task, entry });
   }
   if (available.executor) {
@@ -3585,8 +3594,11 @@ function nextDeferredExecutor(board: Board, watch: BoardWatch, available: { exec
       candidates.push({ task });
     }
   }
-  return candidates.find(candidate => candidate.entry?.resumeOnReopen) ??
-    candidates.find(candidate => candidate.task.priority === "urgent") ?? candidates[0];
+  const eligible = available.executor > reserved ? candidates : candidates.filter(({ task, entry }) =>
+    task.mergeRepair || entry?.resumeOnReopen || entry?.reviewReturnFailure);
+  const candidate = eligible.find(candidate => candidate.entry?.resumeOnReopen) ??
+    eligible.find(candidate => candidate.task.priority === "urgent") ?? eligible[0];
+  return { candidate, reserved };
 }
 
 async function launchDeferredExecutor(project: string, { task, entry }: DeferredCandidate, queueRevision?: number) {
@@ -3603,7 +3615,14 @@ async function launchDeferredExecutor(project: string, { task, entry }: Deferred
     false, false, false, Boolean(automatic), false,
     entry?.reviewReturn ? queueRevision : autoQueueRevision, entry?.revision,
     entry ? undefined : task.discussionReturn);
-  if (result.ok) return;
+  // Confirming a crashed turn succeeds but leaves the restart queued for the next pass.
+  if (result.ok) {
+    return entry?.resumeOnReopen;
+  }
+  if (entry?.resumeOnReopen &&
+      ["BOARD_BUSY", "REVISION_CONFLICT", "CODEX_START_UNCONFIRMED", "AUTO_QUEUE_CHANGED"].includes(result.error.code)) {
+    return true;
+  }
   if (result.error.code === "EXPERT_PLAN_REQUIRED" && entry?.restart && entry.turnRequest) return;
   if (entry && !["EXECUTOR_LIMIT", "REVIEWER_LIMIT", "BOARD_BUSY", "CHAT_BUSY", "BOARD_CODEX_BUDGET",
     "LAUNCH_IN_PROGRESS", "PROJECT_CLOSING", "REVISION_CONFLICT", "INVALID_TRANSITION", "CODEX_START_UNCONFIRMED", "PROVIDER_QUOTA",

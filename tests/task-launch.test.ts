@@ -990,6 +990,73 @@ test("a desktop restart resumes the active executor before an older urgent reque
   }
 });
 
+test("cold start reserves both executor slots until the previous turn is confirmed", async () => {
+  const project = "project";
+  const taskLimits = { executor: 2, reviewer: 1 };
+  const first = fixture("started", undefined, true);
+  first.setSlotLimits(taskLimits);
+  first.task.status = "in_progress";
+  first.task.revision = 33;
+  const other: Task = {
+    ...createTask("T-0002", { actor: "user", title: "Second interrupted task" }),
+    status: "in_progress",
+    codexThreadId: nextThread,
+    git: { ...first.task.git!, branch: "refs/heads/ai-taskboard/T-0002", worktree: "other-worktree" },
+  };
+  const returned: Task = {
+    ...createTask("T-0003", { actor: "user", title: "Review return" }),
+    status: "in_progress",
+    revision: 1, reviewReturn: 1,
+  };
+  const ready = {
+    ...createTask("T-0004", { actor: "user", title: "New work", priority: "urgent" }),
+    expertWorkPlanned: true, expertReviewPlanned: true,
+    status: "ready",
+  };
+  runtimeTransaction(first.location(project), entries => {
+    entries.push(
+      { id: "review", owner: 0, kind: "queue", task: returned.id, revision: 1, reviewReturn: true },
+      { id: "one", owner: 0, kind: "queue", task: first.task.id, revision: 32, resumeOnReopen: true,
+        restart: { threadId: previousThread, cwd: "worktree" }, confirmPreviousTurn: true,
+        turnRequest: { threadId: previousThread, clientId: "client", turnId: "previous" } },
+      { id: "two", owner: 0, kind: "queue", task: other.id, revision: other.revision, resumeOnReopen: true,
+        restart: { threadId: nextThread, cwd: "other-worktree" } },
+    );
+  });
+  const f = fixture("started", undefined, true, first);
+  f.openBoard({ autoMode: true, taskLimits });
+  f.subscriptions.get(project).board.tasks.push(other, returned, ready);
+  f.recovery.reason = "History unavailable";
+  f.runtime.scheduleAgentWork();
+  await waitFor(() => f.runtime.activeAgents.size === 1 && f.recovery.reads === 1, "one executor and one retry");
+  const slots = () => f.slots.entries(project).filter(entry => entry.kind === "slot" && entry.role === "executor");
+  assert.deepEqual(slots().map(entry => entry.task), [other.id]);
+  assert.deepEqual(f.sentTurns, [nextThread]);
+  runtimeTransaction(f.location(project), entries => {
+    const retry = entries.find(entry => entry.task === first.task.id && entry.kind === "queue")!;
+    assert.equal(retry.turnRecovery?.reason, f.recovery.reason);
+    retry.turnRecovery!.notBefore = 0;
+  });
+  f.recovery.reason = "";
+  f.recovery.verdict = "crashed";
+  f.runtime.scheduleAgentWork();
+  await waitFor(() => f.runtime.activeAgents.size === 2, "both interrupted executors resumed");
+  f.runtime.scheduleAgentWork();
+  assert.deepEqual(slots().map(entry => entry.task).sort(), [first.task.id, other.id]);
+  assert.deepEqual(f.sentTurns, [nextThread, previousThread]);
+  assert.equal(f.recovery.reads, 2);
+  assert.equal(ready.status, "ready");
+  assert.deepEqual(f.calls.filter(call => call.args[0] === "start").map(call => call.args[1]), [other.id, first.task.id]);
+  assert.ok(f.slots.entries(project).some(entry => matchesQueuedExecutor(entry, returned)));
+  f.runtime.beginRestart();
+  other.status = "review";
+  first.task.status = "review";
+  f.completion.resolve(undefined);
+  f.retryCompletion.resolve(undefined);
+  await waitFor(() => f.runtime.projectOperations.size === 0, "both slots released");
+  assert.equal(slots().length, 0);
+});
+
 test("a saved restart observes a late pause and can then launch from a second process", async () => {
   const project = "project";
   const secondProcess = process.env.TASK_LAUNCH_DEFERRED_HANDOFF;
@@ -1008,7 +1075,7 @@ test("a saved restart observes a late pause and can then launch from a second pr
     const result = JSON.parse(output);
     assert.equal(result.ok, true, result.error?.message);
   };
-  const pick = () => f.runtime.nextDeferredExecutor(f.subscriptions.get(project).board, {}, { executor: 1, reviewer: 1 }, new Set());
+  const pick = () => f.runtime.nextDeferredExecutor(f.subscriptions.get(project).board, {}, { executor: 1, reviewer: 1 }, new Map()).candidate;
   const pending = () => f.slots.entries(project).find(entry => matchesQueuedExecutor(entry, f.task));
   if (secondProcess) {
     f.openBoard(controls());
