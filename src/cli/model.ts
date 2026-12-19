@@ -7,7 +7,7 @@ export const legacyTagColors = {
   pink: "#F196B2",
   green: "#86CFAD",
 } as const;
-const tagColors = Object.values(legacyTagColors);
+const topicColors = [legacyTagColors.cyan, legacyTagColors.blue, legacyTagColors.purple];
 export const hexTagColor = /^#[0-9a-fA-F]{6}$/;
 export const maxAttachmentBytes = 64 * 1024 * 1024;
 export const codexThreadPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -48,10 +48,53 @@ export function tagKey(name: string): string {
   return name.trim().normalize().toLowerCase();
 }
 
-function defaultTagColor(name: string): string {
+// Keep the catalog's RGB values in sync with the lane and priority accents in themes.css and styles.css.
+function defaultTagColor(key: string): string {
+  switch (key) {
+    case "критично":
+    case "критический":
+    case "critical":
+    case "срочно":
+    case "срочный":
+    case "urgent":
+      return "#FF7466";
+    case "важно":
+    case "важный":
+    case "important":
+    case "высокий":
+    case "high":
+    case "на проверке":
+    case "in review":
+    case "review":
+      return "#EAC584";
+    case "заблокировано":
+    case "blocked":
+      return "#FF9BA6";
+    case "готово к работе":
+    case "ready":
+      return legacyTagColors.purple;
+    case "в работе":
+    case "in progress":
+    case "in_progress":
+      return legacyTagColors.blue;
+    case "завершено":
+    case "done":
+      return legacyTagColors.green;
+    case "черновик":
+    case "draft":
+    case "отменено":
+    case "cancelled":
+    case "низкий":
+    case "low":
+    case "обычный":
+    case "normal":
+      return "#A4ACC3";
+  }
   let color = 0;
-  for (const character of name) color = (color * 31 + character.codePointAt(0)!) % tagColors.length;
-  return tagColors[color];
+  for (const character of key) {
+    color = (color * 31 + character.codePointAt(0)!) % topicColors.length;
+  }
+  return topicColors[color];
 }
 
 export function registerTags(tags: BoardTag[], names: string[]): string[] {
@@ -61,7 +104,7 @@ export function registerTags(tags: BoardTag[], names: string[]): string[] {
     const key = tagKey(name);
     let tag = byName.get(key);
     if (!tag) {
-      tag = { name, color: defaultTagColor(name) };
+      tag = { name, color: defaultTagColor(key) };
       byName.set(key, tag);
       tags.push(tag);
     }

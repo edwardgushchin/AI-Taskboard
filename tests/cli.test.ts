@@ -3412,6 +3412,51 @@ test("doctor restores an unindexed task with its tags and numbering does not reu
   assert.equal(snapshot.tags[0].name, "Orphan");
 });
 
+test("tag colors follow exact names only on first registration by a user or manager", t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const card = cli(root, ["create"], {
+    title: "Card editor",
+    actor: "user",
+    tags: ["КРИТИЧНО", "Важно", "В работе", "Критический путь", "Документация"],
+  });
+  const managed = cli(root, ["create"], plannedDraft({
+    title: "Manager",
+    actor: "manager",
+    tags: ["critical", "High", "черновик", "Ready", "Blocked", "На проверке", "Done", "Отменено", "в РАБОТЕ"],
+  }));
+  assert.equal(managed.tags.at(-1), "В работе");
+  const catalog = () => Object.fromEntries(cli(root, ["list"]).tags.map(
+    ({ name, color }: { name: string; color: string }) => [name, color],
+  ));
+  const colors = catalog();
+  assert.equal(colors.КРИТИЧНО, "#FF7466");
+  assert.equal(colors.critical, colors.КРИТИЧНО);
+  assert.equal(colors.Важно, "#EAC584");
+  assert.equal(colors.High, colors.Важно);
+  assert.equal(colors.черновик, "#A4ACC3");
+  assert.equal(colors.Ready, "#C0A5F4");
+  assert.equal(colors["В работе"], "#91B6F9");
+  assert.equal(colors.Blocked, "#FF9BA6");
+  assert.equal(colors["На проверке"], "#EAC584");
+  assert.equal(colors.Done, "#86CFAD");
+  assert.equal(colors.Отменено, "#A4ACC3");
+  for (const name of ["Критический путь", "Документация"]) {
+    assert.ok(["#7FC8D6", "#91B6F9", "#C0A5F4"].includes(colors[name]));
+  }
+
+  cli(root, ["tag", "set"], { name: "критично", color: "#123456" });
+  const updated = cli(root, ["update", card.id], {
+    revision: card.revision,
+    priority: "low",
+    tags: ["Критично", "Важно", "В работе"],
+  });
+  assert.equal(updated.priority, "low");
+  const closed = cli(root, ["cancel", card.id], { reason: "Finished checking colors" });
+  assert.equal(closed.status, "cancelled");
+  assert.deepEqual(catalog(), { ...colors, КРИТИЧНО: "#123456" });
+});
+
 test("the board tag catalog migrates older tasks and shares names and colors across cards", t => {
   const root = fixture(t);
   cli(root, ["init"]);
