@@ -1,6 +1,11 @@
 import { codexThreadPattern, record, type Task } from "./model.ts";
 import { draftManagerQuestion, draftManagerReply, linkedDraftManagerReply } from "./task-messages.ts";
 
+export function incompleteDraftReply(state: Task["draftDiscussion"], reason?: unknown) {
+  if (!state || state.readOnlyReplay || state.timeoutReplay || state.replayInput) return false;
+  return (state.phase === "failed" ? state.reason : reason) === "Codex did not complete the reply.";
+}
+
 // Old automatic discussions did not save dispatch IDs. Accept a usage
 // candidate only from the interrupted attempt. Later edits invalidate its answer.
 export function legacyDraftTurn(task: Task) {

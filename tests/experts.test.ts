@@ -273,13 +273,43 @@ test("a legacy child receives team mail written during delivery and after a miss
     notifyTeamMail(f.root, [{ id: parent.id, historyLength: second }]);
     resume.resolve();
     assert.match(await received[1].promise, new RegExp("sequence " + second + "\\b"));
+    const started = performance.now();
     const third = await post("Only the external writer sees this change");
     assert.match(await received[2].promise, new RegExp("sequence " + third + "\\b"));
+    const elapsed = performance.now() - started;
+    t.diagnostic(`Missed mail delivered in ${elapsed} ms including CLI write`);
+    assert.ok(elapsed <= 30_000);
     await stop();
     assert.equal(f.run(store => store.card(child.id).teamMailNotifiedThrough?.agent), third);
   } finally {
     resume.resolve();
     stop();
+  }
+});
+
+test("team mail shares one recovery timer per board until the last turn ends", async t => {
+  const f = fixture(t);
+  const timers = t.mock.method(globalThis, "setInterval");
+  const cleared = t.mock.method(globalThis, "clearInterval");
+  const stops = Array.from({ length: 8 }, (_, index) => {
+    const task = f.run(store => store.create(createTask(store.allocateId(), {
+      actor: "user", title: "Mailbox " + index,
+    })));
+    return watchTeamMail(f.root, task.id, {
+      interrupt: async () => {},
+      steer: async () => assert.fail(),
+    }, "agent");
+  });
+  try {
+    assert.equal(timers.mock.callCount(), 1);
+    await Promise.all(stops.slice(1).map(stop => stop()));
+    const timer = timers.mock.calls[0].result;
+    const releases = () => cleared.mock.calls.filter(call => call.arguments[0] === timer).length;
+    assert.equal(releases(), 0);
+    await stops[0]();
+    assert.equal(releases(), 1);
+  } finally {
+    await Promise.all(stops.map(stop => stop()));
   }
 });
 
@@ -290,7 +320,7 @@ test("unchanged team mail does not spawn CLI processes after the initial claim",
   syncBuiltinESMExports();
   const stop = watchTeamMail(f.root, task.id, { interrupt: async () => {}, steer: async () => assert.fail() }, "agent");
   try {
-    assert.equal(spawn.mock.callCount(), 1);
+    await t.waitFor(() => assert.equal(spawn.mock.callCount(), 1));
     await once(spawn.mock.calls[0].result!, "close");
     const snapshot = [{ id: task.id, historyLength: task.history.length }];
     for (let tick = 0; tick < 3; tick++) {
@@ -655,6 +685,77 @@ test("board-local expert packages can be edited, disabled and extended without c
   f.run(store => assert.equal(readExpert(store, "product-owner").prompt, "Our own product rules"));
   assert.deepEqual(readdirSync(join(f.location.directory, "experts")), ["custom-editor"]);
   assert.equal(existsSync(join(f.root, ".codex")), false); assert.equal(existsSync(join(f.root, ".claude")), false);
+});
+
+test("desktop skill updates replace stock copies and preserve custom profiles and active assignments", t => {
+  const ids = ["cross-desktop-developer", "desktop-qa"];
+  const electron = "vercel-labs--agent-browser--skill-data--electron";
+  const diagnostic = "obra--superpowers--skills--systematic-debugging";
+  const verification = "obra--superpowers--skills--verification-before-completion";
+  const fresh = fixture(t);
+  const factory = fresh.run(store => expertContext(store, ids));
+
+  for (const migrated of [false, true]) {
+    for (const newline of ["\n", "\r\n"]) {
+      const f = fixture(t);
+      const storage = f.location.directory;
+      const shelf = migrated ? "expert-overrides" : "experts";
+      if (migrated) {
+        writeFileSync(join(storage, "expert-storage-v1"), "1\n");
+        writeFileSync(join(storage, "expert-storage-v2"), "2\n");
+      }
+      for (const profile of factory) {
+        const workflow = profile.skills.find(skill => skill.id === "workflow")!;
+        const old = {
+          ...profile,
+          prompt: profile.prompt.replace(/\r?\n/g, newline),
+          skills: [
+            { ...workflow, content: workflow.content!.replace(/\r?\n/g, newline) },
+            profile.skills.find(skill => skill.id === electron)!,
+          ],
+        };
+        const directory = join(storage, shelf, profile.id);
+        mkdirSync(directory, { recursive: true });
+        writeJson(join(directory, "expert.json"), old);
+      }
+      const plan = {
+        lead: ids[0],
+        reason: "Keep the existing assignment",
+        skills: [electron],
+        skillChecks: { [electron]: { command: "agent-browser snapshot -i" } },
+        skillExpertRevision: 1,
+        stages: [brief("qa", ids[1])],
+      };
+      const card = f.run(store => store.create({
+        ...createTask(store.allocateId(), { actor: "user", title: "Existing desktop assignment" }),
+        status: "in_progress",
+        expertTeam: { work: plan },
+      }));
+      f.run(store => {
+        assert.deepEqual(expertContext(store, ids), factory);
+        for (const id of ids) {
+          assert.ok(!existsSync(join(storage, shelf, id, "expert.json")));
+        }
+        const saved = store.card(card.id);
+        assert.deepEqual(saved.expertTeam?.work, plan);
+        assert.deepEqual(skillProofScope(store, saved, "work")?.skillChecks, plan.skillChecks);
+      });
+    }
+  }
+  const customized = fixture(t);
+  const custom = customized.run(store => saveExpert(store, {
+    ...readExpert(store, ids[1]),
+    prompt: "Board-specific desktop QA",
+    skills: factory[1].skills.filter(skill => skill.id === "workflow" || skill.id === electron),
+  }));
+  customized.run(store => assert.deepEqual(readExpert(store, custom.id), custom));
+  fresh.run(store => {
+    for (const profile of factory) {
+      assert.deepEqual(profile.skills.map(skill => skill.id), ["workflow", electron, diagnostic, verification]);
+      assert.match(expertSkill(store, profile.id, diagnostic).content, /# Systematic Debugging/);
+      assert.match(expertSkill(store, profile.id, verification).content, /# Verification Before Completion/);
+    }
+  });
 });
 
 test("existing board profiles keep their assigned IDs when matching builtins ship", t => {
@@ -1888,15 +1989,30 @@ for (const mode of ["reviewer", "manager"] as const) {
       reporter.observe({ method: "item/completed", params: { threadId, item } }, lead);
     const begin = (reporter: ReturnType<typeof phaseStageReporter>, threadId: string, item: object, lead = "lead") =>
       reporter.observe({ method: "item/started", params: { threadId, item } }, lead);
-    const workSkill = "anthropics--knowledge-work-plugins--product-management--skills--write-spec";
-    const stageSkill = "anthropics--skills--skills--webapp-testing";
+    const workSkill = "obra--superpowers--skills--systematic-debugging";
+    const stageSkill = "obra--superpowers--skills--verification-before-completion";
     const reviewSkill = "anthropics--knowledge-work-plugins--design--skills--accessibility-review";
     await ready("settings", { reviewMode: mode });
-    const base = { actor: "user", title: "Verify assigned skills", description: "Use observable actions.", criteria: ["Checked"], workingDirectory: f.root };
-    const work = { lead: "product-owner", reason: "Coordinate and verify the test.", skills: [workSkill],
-      skillChecks: { [workSkill]: { tool: "trace", server: "fixture", arguments: { case: "lead" } } },
-      stages: [{ ...brief("verify", "qa-engineer"), skills: [stageSkill],
-        skillChecks: { [stageSkill]: { command: "node check.mjs" } } }] };
+    const base = {
+      actor: "user",
+      title: "Verify assigned skills",
+      description: "Use observable actions.",
+      criteria: ["Checked"],
+      workingDirectory: f.root,
+    };
+    const work = {
+      lead: "cross-desktop-developer",
+      reason: "Coordinate and verify the test.",
+      skills: [workSkill],
+      skillChecks: {
+        [workSkill]: { tool: "trace", server: "fixture", arguments: { case: "lead" } },
+      },
+      stages: [{
+        ...brief("verify", "desktop-qa"),
+        skills: [stageSkill],
+        skillChecks: { [stageSkill]: { command: "node check.mjs" } },
+      }],
+    };
     const review = { lead: "accessibility-tester", reason: "Inspect the submitted evidence.", skills: [reviewSkill],
       skillChecks: {
         [reviewSkill]: mode === "reviewer"
@@ -1914,7 +2030,7 @@ for (const mode of ["reviewer", "manager"] as const) {
     const workExpert = f.run(store => readExpert(store, work.lead));
     const workInstructions = await leadSkillInstructions(f.root, task.id, workExpert, task.expertTeam?.work, "agent");
     assert.equal(workInstructions.length, 2);
-    assert.match(workInstructions[1], /# Write Spec\b/);
+    assert.match(workInstructions[1], /# Systematic Debugging/);
 
     const report = phaseStageReporter(f.root, "work", task.id);
     const command = { id: "command", type: "commandExecution", status: "completed", exitCode: 0,
@@ -1929,7 +2045,7 @@ for (const mode of ["reviewer", "manager"] as const) {
     assert.ok(start.ok && "assignedSkills" in start.data);
     const assigned = start.data.assignedSkills as ReturnType<typeof expertSkill>[];
     assert.deepEqual(assigned.map(skill => skill.skillId), ["workflow", stageSkill]);
-    assert.match(assigned[1].content, /Reconnaissance-Then-Action Pattern/);
+    assert.match(assigned[1].content, /# Verification Before Completion/);
     assert.ok(assigned[1].sourceUrl);
     const complete = { revision, key: "verify", state: "done", agentId: "child", result: "Checked", outputs };
     observe(report, "lead", { type: "collabAgentToolCall", tool: "spawnAgent", status: "completed", receiverThreadIds: ["child"] });
@@ -2166,14 +2282,14 @@ for (const mode of ["reviewer", "manager"] as const) {
       return skill && skill.skillId !== "workflow" ? [[event.actor, skill.expertId, skill.skillId, skill.source]] : [];
     }), [
       ["agent", work.lead, workSkill, "plan"],
-      ...Array.from({ length: 3 }, () => ["agent", "qa-engineer", stageSkill, "plan"]),
+      ...Array.from({ length: 3 }, () => ["agent", work.stages[0].expertId, stageSkill, "plan"]),
       ...(mode === "reviewer" ? [["reviewer", review.lead, reviewSkill, "plan"]] : []),
     ]);
     assert.deepEqual(historyAfterReview.flatMap(event => {
       const proof = event.expertSkillProof;
       return proof ? [[proof.phase, proof.key, proof.expertId, proof.agentId, proof.items]] : [];
     }), [
-      ["work", "verify", "qa-engineer", "child", { [stageSkill]: "command" }],
+      ["work", "verify", work.stages[0].expertId, "child", { [stageSkill]: "command" }],
       ["work", undefined, work.lead, "lead", { [workSkill]: "correct" }],
       ["review", undefined, review.lead, reviewerId, { [reviewSkill]: "reviewed" }],
       ...(mode === "reviewer" ? [["review", undefined, review.lead, reviewerId, { [reviewSkill]: "reviewed-again" }]] : []),

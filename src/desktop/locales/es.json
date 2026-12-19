@@ -1332,6 +1332,7 @@
   "limits.pacing.exhausted": "Se agotó la parte de hoy de la cuota semanal de Codex. Los inicios automáticos están en pausa.",
   "limits.pacing.unsupported": "El reparto está disponible para cuentas de Codex con una cuota semanal de suscripción.",
   "limits.pacing.save_failed": "No se pudo guardar el ajuste de reparto de cuota.",
+  "limits.kimi.five_hour": "Se alcanzó el límite de cinco horas de Kimi.",
   "limits.pacing.kimi.waiting": "Los inicios automáticos de Kimi esperan a que se actualice la cuota restante.",
   "limits.pacing.kimi.exhausted": "Se agotó la cuota de Kimi para hoy. Los inicios automáticos de Kimi están en pausa.",
   "limits.pacing.kimi.unsupported": "La API de Moonshot no permite distribuir la cuota de la suscripción a lo largo del tiempo.",

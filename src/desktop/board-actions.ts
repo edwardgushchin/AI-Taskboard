@@ -152,7 +152,7 @@ const actions = {
     properties: { ...taskReference, reason, condition: reason }, required: ["id", "revision", "reason", "condition"] },
   task_unblock: { description: "Remove a resolved blocker, or replace a blocker that only needs another card to be accepted with task dependencies. Restore a draft or return the task to ready without starting work. If supplied, dependencies replaces the full list.",
     properties: { ...taskReference, reason, dependencies: managerTaskFields.dependencies }, required: ["id", "revision", "reason"] },
-  task_start: { description: "Start or resume an executor. If its slot is occupied, the board saves the request and returns queued: true. The same queue handles blocked tasks with retryExecutor permission. For 'no rollout found for thread id', pass only id and revision to recover in the same worktree. For an active writer, keep the original chat and wait for the board to confirm the previous turn. For a conflicting Git submission in review, pass resolveConflicts: true with its current revision to reopen the same card and worktree for repair and resubmission using a reviewer slot and its provider/model/effort. A persisted user acceptanceRepair stays in review for the existing manager context using shared reviewer capacity. Do not reopen it, launch another context or repeat acceptance.",
+  task_start: { description: "Start or resume an executor. If its slot is occupied, the board saves the request and returns queued: true. The same queue handles blocked tasks with retryExecutor permission. For 'no rollout found for thread id', pass only id and revision to recover in the same worktree. For an active writer, keep the original chat and wait for the board to confirm the previous turn. For a conflicting Git submission in review, pass resolveConflicts: true with its current revision to reopen the same card and worktree for repair and resubmission using a reviewer slot and its provider/model/effort. A persisted acceptanceRepair stays in review and is dispatched once through the same executor. Do not launch another context or repeat acceptance.",
     properties: { ...taskReference, newThread: { type: "boolean" }, resolveConflicts: { type: "boolean" } }, required: ["id", "revision"] },
   task_start_batch: { description: "Start several approved, independent tasks concurrently in separate executor chats. Check dependencies and overlapping work before selecting the batch. Returns each launch outcome.",
     properties: { tasks: { type: "array", minItems: 1, items: { type: "object", properties: taskReference,
@@ -967,7 +967,7 @@ export function boardActions(project: string, attachments: { path: string; name:
           }
           if (error instanceof CodexRoutingRetry) return cliFailure("CODEX_ROUTING_RETRY", error.message);
           const code = (error as { code?: string }).code;
-          if (code === "CODEX_START_UNCONFIRMED" || code === "CODEX_REVIEW_INTERRUPTED" || code === "CODEX_REVIEW_OVERLOAD") {
+          if (code === "KIMI_QUOTA" || code === "CODEX_START_UNCONFIRMED" || code === "CODEX_REVIEW_INTERRUPTED" || code === "CODEX_REVIEW_OVERLOAD") {
             return cliFailure(code, (error as Error).message);
           }
           return cliFailure("REVIEW_FAILED", (error as Error).message);

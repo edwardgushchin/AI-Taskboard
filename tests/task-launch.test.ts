@@ -1,4 +1,5 @@
 import localization from "../src/desktop/localization.cjs";
+import { waitingForKimi } from "../src/desktop/kimi-limits.ts";
 import { confirmedQuota, type ProviderLimits } from "../src/desktop/provider-limits.ts";
 import { isManual } from "../src/cli/manual-board.ts";
 import { autoQueuePaused } from "../src/cli/auto-queue.ts";
@@ -24,7 +25,7 @@ import { missingCodexThread, preflightTimeoutCode, writeProbeTimeoutCode, type E
 import { CodexRpcRejection, dailyBudgetInterruption, DesktopRestartInterruption, ProjectClosed } from "../src/desktop/codex-rpc.ts";
 import { createAgentSlots, parseAgentLimits } from "../src/desktop/agent-limits.ts";
 import type { DeferredExecutor } from "../src/desktop/board-runtime.ts";
-import { beginTurnRecovery, bindRecoveredExecutorTurn, deferExecutor, forgetExecutor, isManualExecutorRequest, legacyRecoveryPlanRefusal, linkQueuedExecutor, markQueuedExecutorManual,
+import { beginTurnRecovery, bindRecoveredExecutorTurn, deferExecutor, forgetExecutor, isManualExecutorRequest, legacyAutomaticContinuation, legacyRecoveryPlanRefusal, linkQueuedExecutor, markQueuedExecutorManual,
   matchesQueuedExecutor, prepareQueuedTurn,
   queueExecutorWriterRetry, queueMissingExecutorContinuations, queueWriteProbeRetry, queuedTurnNotDispatched, recordWriteProbeRetryFailure,
   recordReviewReturnFailure, recordTurnRecoveryFailure, rememberExecutor, runtimeEntries, runtimeTransaction,
@@ -94,7 +95,10 @@ function visibleRunStatus(frame: object, task: Task, compactQueue: boolean) {
   const render = runInNewContext(renderStatusSource + "\nrenderAgentRunStatus", {
     frame,
     t: russian,
-    element: (_tag: string, textContent: string) => ({ textContent }),
+    element: (_tag: string, textContent: string) => ({ textContent, setAttribute() {} }),
+    bindLocalized: (node: { title?: string }, property: string, render: () => string) => {
+      if (property === "title") node.title = render();
+    },
     button: () => ({ dataset: {} }),
   });
   const target = {
@@ -102,7 +106,12 @@ function visibleRunStatus(frame: object, task: Task, compactQueue: boolean) {
     get childNodes() { return this.textContent ? [this.textContent] : []; },
     firstElementChild: null,
     querySelector: () => null,
-    replaceChildren(label: { textContent: string }, retry: { dataset: object }) {
+    replaceChildren(label: { textContent: string; title?: string }, retry?: { dataset: object }) {
+      if (label.title) {
+        this.textContent = label.title;
+        return;
+      }
+      assert.ok(retry);
       assert.ok(retry.dataset);
       this.textContent = label.textContent;
     },
@@ -112,6 +121,32 @@ function visibleRunStatus(frame: object, task: Task, compactQueue: boolean) {
   assert.equal(target.hidden, false);
   return target.textContent;
 }
+test("acceptance hourglass follows the last overlapping operation and clears on failure", async () => {
+  const { acceptanceActivity, duringAcceptance } = await import("../src/desktop/cli.ts");
+  const task = { ...createTask("T-0001", { actor: "user", title: "Merge" }), status: "review" as const };
+  const events: string[] = [];
+  const previous = acceptanceActivity.changed;
+  acceptanceActivity.changed = (project, id, active) => {
+    events.push(project + ":" + active);
+    if (active) {
+      const frame = { reviewingTasks: { [id]: "accepting" }, waitingReviewTasks: [id] };
+      for (const compact of [true, false]) {
+        assert.equal(visibleRunStatus(frame, task, compact), russian("ui.accepting_task_39473c27"));
+      }
+    }
+  };
+  try {
+    await duringAcceptance("a", task.id, async () => {
+      await duringAcceptance("a", task.id, async () => {});
+      await duringAcceptance("b", task.id, async () => {});
+    });
+    await assert.rejects(duringAcceptance("a", task.id, async () => { throw Error("conflict"); }), /conflict/);
+    assert.deepEqual(events, ["a:true", "b:true", "b:false", "a:false", "a:true", "a:false"]);
+  } finally {
+    acceptanceActivity.changed = previous;
+  }
+});
+
 test("a ready skill retry shows the reviewer slot wait until capacity returns", () => {
   const task = { ...createTask("T-0001", { actor: "user", title: "Review" }), status: "review" as const };
   const routingRetries = { [task.id]: { reason: "Missing proof", exhausted: false } };
@@ -173,6 +208,7 @@ function fixture(outcome: "busy" | "missing" | "missing-rollout" | "failed" | "s
   const planningRequests: string[] = [];
   const access = { full: false };
   const quota = {
+    kimi: false,
     snapshots: [] as ProviderLimits[],
     now: undefined as number | undefined,
     firstRead: undefined as Promise<void> | undefined,
@@ -189,6 +225,7 @@ function fixture(outcome: "busy" | "missing" | "missing-rollout" | "failed" | "s
   const previousTurn = { status: "completed", completedAt: 1 as number | null, reads: 0 };
   const recovery = {
     reads: 0,
+    unavailable: false,
     verdict: "terminal",
     reason: "",
     wait: undefined as Promise<void> | undefined,
@@ -198,7 +235,7 @@ function fixture(outcome: "busy" | "missing" | "missing-rollout" | "failed" | "s
     resumedRequest: undefined as Parameters<typeof confirmExecutorTurn>[0] | undefined,
   };
   const startupFailures: Array<Error & { afterLink?: boolean }> = [];
-  type Completion = { reason: string; disconnected?: boolean; interrupted?: boolean; unconfirmed?: boolean } | undefined;
+  type Completion = { reason: string; kimiQuota?: true; disconnected?: boolean; interrupted?: boolean; unconfirmed?: boolean } | undefined;
   const completion = Promise.withResolvers<Completion>();
   const retryCompletion = Promise.withResolvers<Completion>();
   const finalCompletion = Promise.withResolvers<Completion>();
@@ -233,7 +270,7 @@ function fixture(outcome: "busy" | "missing" | "missing-rollout" | "failed" | "s
   };
   const runtime = runInNewContext(stripTypeScriptTypes(lifecycle) +
     `\n({launchTask, launchManagerTask, returnTaskToDraft, scheduleAgentWork, scheduleRecurringTasks, beginOperation, confirmProjectClose,
-      closingProjects, projectOperations, runningTasks, activeAgents, stopChat, stopProjectOperations,
+      closingProjects, projectOperations, runningTasks, replyingTasks, activeAgents, stopChat, stopProjectOperations,
       beginRestart: () => { restartQuiescing = true; }, nextDeferredExecutor, launchDeferredExecutor,
       installRuntimePoll: ${installRuntimePoll},
       waitingTasks: ${frameValue("waitingTasks")}, routingRetries: ${frameValue("routingRetries")}})`, {
@@ -252,7 +289,15 @@ function fixture(outcome: "busy" | "missing" | "missing-rollout" | "failed" | "s
       }
       return settings;
     },
-    configuredKimiProfile: async () => undefined, isKimiQuotaError: () => false,
+    waitingForKimi,
+    configuredKimiProfile: async () => quota.kimi ? {} : undefined, isKimiQuotaError: () => false,
+    startKimiRun: async (_client: unknown, _project: string, cwd: string, snapshot: ExecutorTask,
+      _activity: unknown, _signal: AbortSignal, link: (id: string, created: boolean) => Promise<void>) => {
+      const threadId = "session_" + crypto.randomUUID();
+      launched.push({ ...snapshot, cwd, threadId });
+      await link(threadId, true);
+      return { threadId, completion: completions[launched.length - 1].promise };
+    },
     threadAgentProvider, kimiSessionPattern, universalSessionHistory,
     CodexRpcRejection, TaskboardError, ProjectClosed, dailyBudgetInterruption, DesktopRestartInterruption, routingRetryDelayMs, preflightTimeoutCode, writeProbeTimeoutCode,
     queuedRequestMissing,
@@ -290,7 +335,7 @@ function fixture(outcome: "busy" | "missing" | "missing-rollout" | "failed" | "s
     },
     queueMissingExecutorContinuations: (project: string, tasks: Task[]) =>
       queueMissingExecutorContinuations(location(project), tasks),
-    legacyRecoveryPlanRefusal, queuedTurnNotDispatched, turnRecoveryDue, turnRecoveryExhausted, waitingForWriter,
+    legacyAutomaticContinuation, legacyRecoveryPlanRefusal, queuedTurnNotDispatched, turnRecoveryDue, turnRecoveryExhausted, waitingForWriter,
     bindRecoveredExecutorTurn: (project: string, ...args: Parameters<typeof bindRecoveredExecutorTurn> extends [string, ...infer Rest] ? Rest : never) =>
       bindRecoveredExecutorTurn(location(project), ...args),
     reviewRetryFor: () => undefined,
@@ -333,7 +378,8 @@ function fixture(outcome: "busy" | "missing" | "missing-rollout" | "failed" | "s
       return { response: 1 };
     } },
     executorFullAccess: () => access.full, process: { platform: process.platform, pid: process.pid },
-    configuredCodex: async () => ({}), runLog: (items: Map<string, unknown>) => [...items.values()], rm: async () => {},
+    configuredCodex: async () => recovery.unavailable ? undefined : {},
+    runLog: (items: Map<string, unknown>) => [...items.values()], rm: async () => {},
     readLastTaskTurn: async (_profile: string, _project: string, threadId: string) => {
       assert.equal(threadId, previousThread);
       previousTurn.reads++;
@@ -432,7 +478,8 @@ function fixture(outcome: "busy" | "missing" | "missing-rollout" | "failed" | "s
           task.status = task.acceptanceRepair ? "review" : "in_progress";
           if (task.acceptanceRepair) task.acceptanceRepair.phase = "running";
           task.revision++;
-          task.mergeRepair = true;
+          if (task.acceptanceRepair) delete task.mergeRepair;
+          else task.mergeRepair = true;
         }
         const execution = task.execution ?? { provider: "codex", model: "executor-model", effort: "low" };
         const feedback = task.history.findLast(event => event.action === "request-changes")?.text;
@@ -588,6 +635,29 @@ test("merge conflict repair and its next turn use reviewer capacity while the ex
   assert.equal(f.slots.available("project", "reviewer", taskLimits), 1);
   assert.equal(f.slots.available("project", "executor", taskLimits), 0);
   executor();
+});
+
+test("acceptance repair uses executor capacity while the reviewer pool is full", async () => {
+  const f = fixture("disconnect", undefined, true);
+  const taskLimits = { executor: 1, reviewer: 1 };
+  f.task.acceptanceRepair = { phase: "queued", targetHead: "a".repeat(40), attempts: 0, message: "fix: integrate" };
+  f.openBoard({ taskLimits });
+  f.setSlotLimits(taskLimits);
+  const executor = f.slots.acquire("project", "executor", taskLimits)!;
+  const reviewer = f.slots.acquire("project", "reviewer", taskLimits)!;
+  const repair = () => f.runtime.launchTask("project", f.task.id, undefined, false, f.task.revision, undefined, false, true);
+  assert.equal((await repair()).error.code, "EXECUTOR_LIMIT");
+  assert.equal(f.task.status, "review");
+  assert.equal(f.calls.some(call => call.args[0] === "start"), false);
+  executor();
+  assert.equal((await repair()).ok, true);
+  assert.equal(f.slots.available("project", "reviewer", taskLimits), 0);
+  assert.equal(f.slots.available("project", "executor", taskLimits), 0);
+  f.completion.resolve(undefined);
+  await waitFor(() => f.runtime.projectOperations.size === 0, "acceptance repair released its executor");
+  assert.equal(f.slots.available("project", "executor", taskLimits), 1);
+  assert.equal(f.slots.available("project", "reviewer", taskLimits), 0);
+  reviewer();
 });
 
 test("the scheduler launches a due approved card once, waits for an executor slot and returns it to ready", async () => {
@@ -920,6 +990,73 @@ test("a desktop restart resumes the active executor before an older urgent reque
   }
 });
 
+test("cold start reserves both executor slots until the previous turn is confirmed", async () => {
+  const project = "project";
+  const taskLimits = { executor: 2, reviewer: 1 };
+  const first = fixture("started", undefined, true);
+  first.setSlotLimits(taskLimits);
+  first.task.status = "in_progress";
+  first.task.revision = 33;
+  const other: Task = {
+    ...createTask("T-0002", { actor: "user", title: "Second interrupted task" }),
+    status: "in_progress",
+    codexThreadId: nextThread,
+    git: { ...first.task.git!, branch: "refs/heads/ai-taskboard/T-0002", worktree: "other-worktree" },
+  };
+  const returned: Task = {
+    ...createTask("T-0003", { actor: "user", title: "Review return" }),
+    status: "in_progress",
+    revision: 1, reviewReturn: 1,
+  };
+  const ready = {
+    ...createTask("T-0004", { actor: "user", title: "New work", priority: "urgent" }),
+    expertWorkPlanned: true, expertReviewPlanned: true,
+    status: "ready",
+  };
+  runtimeTransaction(first.location(project), entries => {
+    entries.push(
+      { id: "review", owner: 0, kind: "queue", task: returned.id, revision: 1, reviewReturn: true },
+      { id: "one", owner: 0, kind: "queue", task: first.task.id, revision: 32, resumeOnReopen: true,
+        restart: { threadId: previousThread, cwd: "worktree" }, confirmPreviousTurn: true,
+        turnRequest: { threadId: previousThread, clientId: "client", turnId: "previous" } },
+      { id: "two", owner: 0, kind: "queue", task: other.id, revision: other.revision, resumeOnReopen: true,
+        restart: { threadId: nextThread, cwd: "other-worktree" } },
+    );
+  });
+  const f = fixture("started", undefined, true, first);
+  f.openBoard({ autoMode: true, taskLimits });
+  f.subscriptions.get(project).board.tasks.push(other, returned, ready);
+  f.recovery.reason = "History unavailable";
+  f.runtime.scheduleAgentWork();
+  await waitFor(() => f.runtime.activeAgents.size === 1 && f.recovery.reads === 1, "one executor and one retry");
+  const slots = () => f.slots.entries(project).filter(entry => entry.kind === "slot" && entry.role === "executor");
+  assert.deepEqual(slots().map(entry => entry.task), [other.id]);
+  assert.deepEqual(f.sentTurns, [nextThread]);
+  runtimeTransaction(f.location(project), entries => {
+    const retry = entries.find(entry => entry.task === first.task.id && entry.kind === "queue")!;
+    assert.equal(retry.turnRecovery?.reason, f.recovery.reason);
+    retry.turnRecovery!.notBefore = 0;
+  });
+  f.recovery.reason = "";
+  f.recovery.verdict = "crashed";
+  f.runtime.scheduleAgentWork();
+  await waitFor(() => f.runtime.activeAgents.size === 2, "both interrupted executors resumed");
+  f.runtime.scheduleAgentWork();
+  assert.deepEqual(slots().map(entry => entry.task).sort(), [first.task.id, other.id]);
+  assert.deepEqual(f.sentTurns, [nextThread, previousThread]);
+  assert.equal(f.recovery.reads, 2);
+  assert.equal(ready.status, "ready");
+  assert.deepEqual(f.calls.filter(call => call.args[0] === "start").map(call => call.args[1]), [other.id, first.task.id]);
+  assert.ok(f.slots.entries(project).some(entry => matchesQueuedExecutor(entry, returned)));
+  f.runtime.beginRestart();
+  other.status = "review";
+  first.task.status = "review";
+  f.completion.resolve(undefined);
+  f.retryCompletion.resolve(undefined);
+  await waitFor(() => f.runtime.projectOperations.size === 0, "both slots released");
+  assert.equal(slots().length, 0);
+});
+
 test("a saved restart observes a late pause and can then launch from a second process", async () => {
   const project = "project";
   const secondProcess = process.env.TASK_LAUNCH_DEFERRED_HANDOFF;
@@ -938,7 +1075,7 @@ test("a saved restart observes a late pause and can then launch from a second pr
     const result = JSON.parse(output);
     assert.equal(result.ok, true, result.error?.message);
   };
-  const pick = () => f.runtime.nextDeferredExecutor(f.subscriptions.get(project).board, {}, { executor: 1, reviewer: 1 }, new Set());
+  const pick = () => f.runtime.nextDeferredExecutor(f.subscriptions.get(project).board, {}, { executor: 1, reviewer: 1 }, new Map()).candidate;
   const pending = () => f.slots.entries(project).find(entry => matchesQueuedExecutor(entry, f.task));
   if (secondProcess) {
     f.openBoard(controls());
@@ -1401,6 +1538,58 @@ test("an approved snapshot skips the redundant card read while the CLI checks th
   await new Promise(resolve => setImmediate(resolve));
 });
 
+for (const provider of ["kimi", "codex"] as const) {
+  test("Kimi five-hour executor wait resumes once after restart with " + provider, async () => {
+    const first = fixture("started", undefined, true);
+    const { task, quota } = first;
+    task.status = "in_progress";
+    task.execution = { provider: "kimi", model: "kimi-code/k3.1-pro", effort: "high" };
+    quota.kimi = true;
+    quota.snapshots.push({ provider: "Kimi", state: "ready", observedAt: Date.now(),
+      windows: [{ name: "limit5h", remaining: 1 }] });
+    first.openBoard({ autoMode: true });
+    const result = await first.runtime.launchTask("project", task.id);
+    assert.ok(result.ok, JSON.stringify(result.error));
+    first.completion.resolve({ reason: "Kimi", kimiQuota: true });
+    await waitFor(() => first.runtime.projectOperations.size === 0, "Kimi slot released");
+    const entries = first.slots.entries("project");
+    assert.ok(!entries.some(entry => entry.kind === "slot"));
+    const pending = entries.find(entry => matchesQueuedExecutor(entry, task));
+    assert.ok(pending?.kimiRejectedAt);
+    assert.equal(pending.restart?.threadId, first.launched[0].threadId);
+    assert.equal(first.launched.length, 1);
+    const reopened = fixture("started", undefined, true, first);
+    reopened.openBoard({ autoMode: true });
+    reopened.quota.kimi = true;
+    reopened.quota.snapshots.push({ provider: "Kimi", state: "ready", observedAt: Date.now(),
+      windows: [{ name: "limit5h", remaining: 0 }] });
+    reopened.runtime.scheduleAgentWork();
+    assert.equal(reopened.launched.length, 0);
+    if (provider === "kimi") {
+      reopened.quota.snapshots[0].windows[0].remaining = 90;
+      reopened.quota.snapshots[0].observedAt = Date.now();
+    } else {
+      task.execution = { provider, model: "executor-model", effort: "low" };
+    }
+    reopened.runtime.scheduleAgentWork();
+    reopened.runtime.scheduleAgentWork();
+    await waitFor(() => reopened.launched.length === 1, "resumed after Kimi quota");
+    assert.equal(reopened.launched[0].execution.provider, provider);
+    const link = reopened.calls.find(call => call.args[0] === "update");
+    assert.ok(link);
+    assert.ok(link.input.note.includes(first.launched[0].threadId));
+    assert.doesNotMatch(link.input.note, /Codex/);
+    if (provider === "codex") {
+      assert.equal(reopened.sentTurns.length, 1);
+    }
+    task.status = "review";
+    reopened.completion.resolve(undefined);
+    await waitFor(() => reopened.runtime.projectOperations.size === 0, "resumed executor released");
+    assert.equal(reopened.launched.length, 1);
+    assert.ok(!reopened.slots.entries("project").some(entry => entry.kind === "queue" || entry.kind === "slot"));
+  });
+}
+
 test("ordinary executor checkpoints keep the task running in the same chat until submission", async () => {
   const f = fixture("started", undefined, true);
   f.task.status = "in_progress";
@@ -1585,8 +1774,9 @@ test("a block and resume during the turn preserve the follow-up with auto mode o
         reopened.openBoard({ autoMode: false });
         const frame = { board: reopened.subscriptions.get(project).board };
         const routingRetries = reopened.runtime.routingRetries(frame, reopened.slots.entries(project), russian);
+        const waitingTasks = reopened.runtime.waitingTasks(frame, reopened.slots.entries(project), russian);
         for (const compactQueue of [true, false]) {
-          assert.match(visibleRunStatus({ ...frame, routingRetries }, task, compactQueue), /Missing terminal response/);
+          assert.equal(visibleRunStatus({ ...frame, routingRetries, waitingTasks }, task, compactQueue), "В очереди");
         }
       } else {
         assert.equal(pending?.turnRequest, undefined);
@@ -1719,7 +1909,9 @@ test("a reopened dispatcher checks missing work while preserving a neighboring r
   assert.equal(reopened.launched.length + peer.launched.length, 0);
   const frame = { board: reopened.subscriptions.get(project).board };
   const routingRetries = reopened.runtime.routingRetries(frame, reopened.slots.entries(project), russian);
-  assert.equal(visibleRunStatus({ ...frame, routingRetries }, task, true), "The previous turn has no terminal record");
+  const waitingTasks = reopened.runtime.waitingTasks(frame, reopened.slots.entries(project), russian);
+  assert.equal(pending()?.turnRecovery?.reason, "The previous turn has no terminal record");
+  assert.equal(visibleRunStatus({ ...frame, routingRetries, waitingTasks }, task, true), "В очереди");
 
   runtimeTransaction(reopened.location(project), entries => {
     entries.find(entry => entry.task === task.id)!.turnRecovery!.notBefore = 0;
@@ -2150,6 +2342,106 @@ test("the dispatcher keeps the original plan recovery request when resumed histo
   }
 });
 
+test("a reopened review return confirms the interrupted turn before sending once", async t => {
+  for (const scenario of ["crash", "exhausted", "live writer", "newer turn", "changed revision",
+    "changed return", "missing start", "terminal"]) {
+    await t.test(scenario, async () => {
+      const project = "project";
+      const first = fixture("started", undefined, true);
+      const { task } = first;
+      task.status = "in_progress";
+      task.reviewReturn = task.revision;
+      const cwd = task.git!.worktree!;
+      const reference = { threadId: previousThread, clientId: "saved-client", turnId: "saved-turn" };
+      const reason = "Codex has not confirmed the queued turn's completion.";
+      runtimeTransaction(first.location(project), entries => {
+        entries.push({
+          id: "returned", owner: 0, kind: "queue", task: task.id, revision: task.revision,
+          reviewReturn: true, resumeOnReopen: true, restart: { cwd, threadId: previousThread },
+          turnRequest: reference, turnDispatched: true, confirmPreviousTurn: true,
+          turnRecovery: { attempts: scenario === "crash" ? 1 : 4, notBefore: 0, reason },
+        });
+      });
+      const path = join(first.registry, "returned.jsonl");
+      const records = [{ type: "session_meta", payload: { id: previousThread } },
+        { type: "event_msg", payload: { type: "task_started", turn_id: reference.turnId } }];
+      if (scenario === "missing start") {
+        records.pop();
+      }
+      writeFileSync(path, records.map(record => JSON.stringify(record)).join("\n") + "\n");
+      const terminal = scenario === "terminal";
+      const f = fixture(terminal ? "recovered" : "started", undefined, true, first);
+      f.openBoard();
+      f.setSlotLimits({ executor: 1, reviewer: 1 });
+      const occupied = f.slots.acquire(project, "executor");
+      assert.ok(occupied);
+      const pending = () => f.slots.entries(project).find(entry => entry.kind === "queue");
+      const frame = { project, board: f.subscriptions.get(project).board };
+      const retries = () => f.runtime.routingRetries(frame, f.slots.entries(project), russian);
+      let resumed = false;
+      f.recovery.request = async <R>(method: string) => {
+        const thread = { id: previousThread, path, status: { type: "idle" } };
+        if (method === "thread/read") {
+          return { thread } as R;
+        }
+        if (method === "thread/resume") {
+          resumed = true;
+          if (scenario === "live writer") {
+            throw new CodexRpcRejection("thread " + previousThread + " already has an active writer");
+          }
+          if (scenario === "changed revision" || scenario === "changed return") {
+            task.revision++;
+          }
+          if (scenario === "changed return") {
+            task.reviewReturn = task.revision;
+          }
+          return { thread } as R;
+        }
+        assert.equal(method, "thread/turns/list");
+        const turn = {
+          id: resumed && scenario === "newer turn" ? "newer" : reference.turnId,
+          status: terminal ? "completed" : "interrupted", completedAt: terminal ? 42 : null,
+          itemsView: "full", items: [{ type: "userMessage", clientId: reference.clientId }, { type: "agentMessage" }],
+        };
+        return { data: [turn] } as R;
+      };
+      f.runtime.scheduleAgentWork();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(f.recovery.reads, 0);
+      assert.equal(pending()?.reviewReturn, true);
+      const waitingTasks = f.runtime.waitingTasks(frame, f.slots.entries(project), russian);
+      assert.ok(waitingTasks.includes(task.id));
+      assert.equal(visibleRunStatus({ ...frame, waitingTasks, routingRetries: retries() }, task, false),
+        [russian("ui.executor_turn_unconfirmed"), russian("ui.executor_latest_turn_unconfirmed")].join("\n\n"));
+      occupied();
+      f.runtime.scheduleAgentWork();
+      if (scenario !== "crash" && scenario !== "exhausted" && !terminal) {
+        await waitFor(() => f.recovery.reads > 0 && f.runtime.projectOperations.size === 0, "confirmation finished");
+        assert.equal(resumed, scenario !== "missing start");
+        assert.equal(f.launched.length, 0);
+        assert.equal(f.sentTurns.length, 0);
+        return;
+      }
+      await waitFor(() => f.preparedTurns.length === 1, "returned executor prepared");
+      assert.equal(f.launched[0].codexThreadId, previousThread);
+      assert.equal(f.launched[0].git.worktree, cwd);
+      assert.equal(f.preparedTurns[0].recover, terminal);
+      assert.equal(resumed, !terminal);
+      assert.ok(f.runtime.runningTasks.has(project + "\0" + task.id));
+      assert.ok(!f.runtime.waitingTasks(frame, f.slots.entries(project), russian).includes(task.id));
+      if (!terminal) {
+        assert.equal(retries()[task.id], undefined);
+      }
+      task.status = "review";
+      f.completion.resolve(undefined);
+      await waitFor(() => f.runtime.projectOperations.size === 0, "return completed");
+      assert.deepEqual(f.sentTurns, terminal ? [] : [previousThread]);
+      assert.equal(pending(), undefined);
+      assert.equal(retries()[task.id], undefined);
+    });
+  }
+});
+
 test("two reopened windows reconcile a four-attempt checkpoint before sending any new turn", async t => {
   for (const scenario of ["terminal", "unsent", "late interrupted with live writer"]) {
     await t.test(scenario, async () => {
@@ -2358,6 +2650,106 @@ test("a saved unsent request stays bound to its original chat", async t => {
       await waitFor(() => f.slots.entries(project).every(entry => entry.kind !== "slot"), "executor slot released");
       assert.deepEqual(f.sentTurns, [previousThread]);
     });
+  }
+});
+
+test("automatic continuation after Kimi waits across restart and sends once in the assigned worktree", async () => {
+  const project = "project";
+  const taskLimits = { executor: 2, reviewer: 1 };
+  for (const scenario of ["kimi", "missing", "active"]) {
+    const first = fixture("started", undefined, true);
+    const { task } = first;
+    const cwd = mkdtempSync(join(scratch, "saved worktree-"));
+    task.git!.worktree = cwd;
+    const edit = join(cwd, "source.txt");
+    writeFileSync(edit, "unsubmitted edit");
+    task.status = "in_progress";
+    if (scenario === "kimi") {
+      task.codexThreadId = "session_" + previousThread;
+    }
+    task.history.push({ at: new Date().toISOString(), actor: "agent", action: "progress", text: "Kimi checkpoint" });
+    first.setSlotLimits(taskLimits);
+    const releases = Array.from({ length: 2 }, () => first.slots.acquire(project, "executor", taskLimits)!);
+    runtimeTransaction(first.location(project), entries => {
+      entries.push({
+        id: "saved", owner: 0, kind: "queue", task: task.id, revision: task.revision,
+        automaticContinuation: true,
+        ...(scenario === "missing" ? { newThread: "missing" as const } : {
+          confirmPreviousTurn: true,
+          restart: { cwd, threadId: task.codexThreadId! },
+          turnRecovery: { attempts: 0, notBefore: 0 },
+        }),
+      });
+    });
+    const checkWaiting = (f: typeof first) => {
+      const frame = { project, board: f.subscriptions.get(project).board };
+      const entries = f.slots.entries(project);
+      const waitingTasks = f.runtime.waitingTasks(frame, entries, russian);
+      const routingRetries = f.runtime.routingRetries(frame, entries, russian);
+      for (const compact of [true, false]) {
+        assert.equal(visibleRunStatus({ ...frame, waitingTasks, routingRetries }, task, compact),
+          russian("ui.waiting_for_an_available_executor_cc0934a8"));
+      }
+    };
+    const reopened = fixture("started", undefined, true, first);
+    for (const f of [first, reopened]) {
+      f.openBoard({ autoMode: true, taskLimits });
+      f.runtime.scheduleAgentWork();
+      await wait(20);
+      assert.equal(f.recovery.reads, 0);
+      assert.equal(f.launched.length, 0);
+      checkWaiting(f);
+      f.runtime.replyingTasks.add(project + "\0" + task.id);
+      checkWaiting(f);
+      f.runtime.replyingTasks.clear();
+    }
+    if (scenario === "active") {
+      task.revision++;
+      reopened.recovery.reason = "Codex has not confirmed the queued turn's completion.";
+    } else {
+      reopened.recovery.unavailable = true;
+    }
+    releases[0]();
+    const dispatch = () => reopened.runtime.scheduleAgentWork();
+    const pending = () => reopened.slots.entries(project).find(entry => entry.kind === "queue");
+    const board = reopened.subscriptions.get(project).board;
+    const card = board.tasks[0];
+    card.questionAudience = "owner";
+    dispatch();
+    await wait(30);
+    assert.equal(pending()?.turnRecovery?.reason, undefined);
+    assert.equal(reopened.launched.length, 0);
+    delete card.questionAudience;
+    dispatch();
+    await waitFor(() => Boolean(pending()?.turnRecovery?.reason), "persist diagnosis");
+    checkWaiting(reopened);
+    dispatch();
+    await wait(30);
+    assert.equal(reopened.recovery.reads, scenario === "active" ? 1 : 0);
+    assert.equal(turnRecoveryDue(pending()!, Date.now()), false);
+    assert.deepEqual(reopened.automationErrors, []);
+    assert.equal(reopened.launched.length, 0);
+    assert.equal(reopened.slots.entries(project).filter(entry => entry.kind === "slot").length, 1);
+    reopened.recovery.reason = "";
+    reopened.recovery.unavailable = false;
+    runtimeTransaction(first.location(project), entries => {
+      entries.find(entry => entry.kind === "queue")!.turnRecovery!.notBefore = 0;
+    });
+    dispatch();
+    await waitFor(() => reopened.sentTurns.length > 0, scenario);
+    dispatch();
+    releases[1]();
+    assert.deepEqual(reopened.sentTurns, [scenario === "active" ? previousThread : nextThread]);
+    assert.equal(reopened.launched.length, 1);
+    assert.equal(reopened.launched[0].cwd, cwd);
+    assert.equal(readFileSync(edit, "utf8"), "unsubmitted edit");
+    if (scenario !== "active") {
+      assert.match(reopened.launched[0].universalHistory, /Kimi checkpoint/);
+    }
+    task.status = "review";
+    reopened.completion.resolve(undefined);
+    await waitFor(() => !reopened.runtime.activeAgents.size, "release executor");
+    assert.ok(reopened.slots.entries(project).every(entry => entry.kind !== "slot" && entry.kind !== "queue"));
   }
 });
 
@@ -2934,13 +3326,14 @@ test("the first writer refusal queues the same chat and only resumes after histo
   assert.equal(f.calls.findLast(call => call.args[0] === "start")?.input.autoQueueRevision, 12);
   assert.ok(pending()!.writerRetryAt! > Date.now());
   assert.equal(pending()?.turnRequest, undefined);
-  await assertReopenedStatus("Codex не подтвердил завершение последнего хода.");
+  assert.equal(pending()?.writerRetryReason, "CODEX_START_UNCONFIRMED");
+  await assertReopenedStatus("В очереди");
   assert.deepEqual(reads, [latest]);
   assert.equal(f.preparedTurns.length, 0);
   runtimeTransaction(f.location(project), entries => {
     delete entries.find(entry => entry.kind === "queue")!.writerRetryReason;
   });
-  await assertReopenedStatus("Ожидание повтора Codex");
+  await assertReopenedStatus("В очереди");
   completedAt = 123;
   makeDue();
   await tick();
@@ -3161,11 +3554,16 @@ test("restored acceptance completes checked results once and stops an orphaned r
 });
 
 
-test("a pending acceptance cannot launch a separate executor or reviewer context", async () => {
+test("a pending acceptance allows its executor repair but rejects another context", async () => {
   const f = fixture("started");
   f.task.acceptanceRepair = { phase: "queued", targetHead: "a".repeat(40), attempts: 0, message: "fix: integrate" };
-  const result = await f.runtime.launchTask("project", f.task.id, undefined, false, f.task.revision, {}, false, true);
+  const repaired = await f.runtime.launchTask("project", f.task.id, undefined, false, f.task.revision, {}, false, true);
+  assert.equal(repaired.ok, true);
+  assert.equal(f.task.acceptanceRepair.phase, "running");
+  assert.equal(f.calls.filter(call => call.args[0] === "start").length, 1);
+  f.completion.resolve(undefined);
+  await waitFor(() => f.runtime.projectOperations.size === 0, "acceptance repair released its executor");
+  const result = await f.runtime.launchTask("project", f.task.id, undefined, false, f.task.revision, {}, false, false);
   assert.equal(result.error.code, "ACCEPTANCE_PENDING");
-  assert.equal(f.launched.length, 0);
-  assert.equal(f.calls.filter(call => call.args[0] === "start").length, 0);
+  assert.equal(f.calls.filter(call => call.args[0] === "start").length, 1);
 });

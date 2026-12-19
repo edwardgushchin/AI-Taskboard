@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { legacyDraftTurn, recoveringLegacyDraftTurn, resumeLegacyDraft } from "./legacy-draft-discussion.ts";
+import { incompleteDraftReply, legacyDraftTurn, recoveringLegacyDraftTurn, resumeLegacyDraft } from "./legacy-draft-discussion.ts";
 import { draftOwnerAnswers, markOwnerDecision } from "./draft-owner-answer.ts";
 import { beginBoardOperation } from "../desktop/board-worklog.ts";
 import { recoverStageJournal } from "../desktop/stage-run-recovery.ts";
@@ -41,6 +41,7 @@ import type { ReviewDecisionTiming } from "./token-usage.ts";
 import { projectUsage } from "./project-usage.ts";
 import { managerUsage } from "./manager-usage.ts";
 import { dependencyStatus, unfinishedDependencies, validateDependencies } from "./dependencies.ts";
+import { readBoardProjectRules } from "./board-agents.ts";
 import { buildWorktree, checkoutTaskWorktree, cleanTaskWorktree, finishTaskStart, hasPending, inspectCleanup, prepareTaskStart, taskWithCurrentWorktree } from "./worktree.ts";
 import { prepareBuild } from "./build-output.ts";
 import { hasMultipleReviewSubmissions, openReviewArtifact, readReviewArtifact, reviewArtifactFiles } from "./artifacts.ts";
@@ -59,6 +60,7 @@ import { requestDesktopRestart } from "../desktop/desktop-restart.ts";
 import { deferExecutor, forgetExecutor, isManualExecutorRequest, linkQueuedExecutor, markQueuedExecutorManual, matchesQueuedExecutor,
   preserveLegacyFirstLaunch, queueEarlyExecutor, registerRuntime, runtimeEntries } from "../desktop/board-runtime.ts";
 import { boardWatchHandoffMs } from "../desktop/board-watch-protocol.ts";
+import { runtimeProcessCheck } from "../desktop/runtime-processes.ts";
 import type { BoardWatchGitReply, BoardWatchGitResult, BoardWatchWorkerUpdate } from "../desktop/board-watch-protocol.ts";
 import type { WatchGitRunner } from "./watch-git.ts";
 import { migrateSharedBoard, migrateSharedBoardChat, sharedBoardRequest } from "./shared-board.ts";
@@ -134,12 +136,12 @@ function readInput(fromStdin: boolean | undefined, file: string | undefined): Re
 type CompactTask = ReturnType<typeof compactTask>;
 
 function isMergeRepair(task: Task) {
-  return Boolean(task.acceptanceRepair && task.status === "review" || task.git?.submission && ["ready", "in_progress", "blocked"].includes(task.status) &&
+  return Boolean(task.git?.submission && ["ready", "in_progress", "blocked"].includes(task.status) &&
     task.history.findLast(event => event.action === "resolve-conflicts" || event.to === "review" || event.to === "draft")?.action === "resolve-conflicts");
 }
 
 function requireDraftApprovalPlan(task: Task, settings: BoardSettings) {
-  if (taskMessages(task, "manager").some(message => message.draftDependencyPending)) {
+  if (taskMessages(task, "manager").some(message => message.draftDependencyPending || message.releaseTarget)) {
     throw new TaskboardError("PENDING_OPERATION", "Finish saving the draft dependency before approval.");
   }
   requireApprovalPlan(task, settings);
@@ -363,6 +365,59 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
     tasks: board.tasks.map(task => task.dependencies?.length
       ? { ...task, unfinishedDependencies: unfinishedDependencies(task, id => statuses.get(id)) } : task),
   };
+}
+
+function repairReleaseDependency(store: BoardStore, id: string, input: Record<string, unknown>, verified?: GitHubMilestone) {
+  const source = store.card(id);
+  const replyTo = number(input.replyTo, "replyTo");
+  const question = taskMessages(source, "manager").find(message => message.sequence === replyTo);
+  const target = question?.releaseTarget;
+  if (!target || question.expertMessage?.from !== id || isManual(store.index.settings)) {
+    throw new TaskboardError("INVALID_INPUT", "Expected a pending release dependency question from this draft.");
+  }
+  const release = store.card(target);
+  requireRevision(source, input.revision, true);
+  requireRevision(release, input.releaseRevision, true);
+
+  // Mail selects the pair. The managed rule and release milestone must independently agree.
+  const rules = readBoardProjectRules(store.location.root).text;
+  const directives = [...rules.matchAll(/(?:^|\.\s+)До приёмки (T-\d{4,}) добавляй каждое новое исправление (\S+) в её зависимости(?=[,.]|$)/gmu)];
+  const milestone = release.milestone;
+  const version = question.releaseVersion;
+  if (directives.length !== 1 || directives[0][1] !== target || !milestone ||
+      milestone.title !== directives[0][2] || (version && version !== milestone.title) ||
+      (source.milestone ? !isDeepStrictEqual(source.milestone, milestone) : !version) ||
+      source.closedAt || release.closedAt || (version && (source.draftConfirmed || source.awaitingOwnerAnswer)) ||
+      !["draft", "ready"].includes(release.status)) {
+    throw new TaskboardError("USER_DIRECTION_REQUIRED", `${id} → ${target}: нет действующего разрешения на запись зависимости выпуска. Запрос остаётся в очереди.`);
+  }
+
+  const remaining = (source.dependencies ?? []).filter(value => value !== target);
+  const required = [...new Set([...(release.dependencies ?? []), id])];
+  validateDependencies(store, { ...release, dependencies: required }, { ...source, dependencies: remaining });
+  if (!source.milestone) {
+    if (!verified) return { lookup: milestone };
+    if (!isDeepStrictEqual(verified, milestone) || githubRepository(store.location) !== milestone.repository ||
+        hasPending(store, source) || hasPending(store, release)) {
+      throw new TaskboardError("REVISION_CONFLICT", "Recheck the release milestone before linking.");
+    }
+    store.save(record({ ...source, milestone }, "milestone", "manager", source.status, milestone.title));
+  }
+  for (const [task, dependencies] of [[source, remaining], [release, required]] as const) {
+    if (!isDeepStrictEqual(task.dependencies ?? [], dependencies)) {
+      run(store, "update", task.id, undefined, { revision: store.card(task.id).revision, actor: "manager", dependencies }, {}, 0);
+    }
+  }
+  const saved = store.card(id);
+  const savedRelease = store.card(target);
+  if (!isDeepStrictEqual(saved.milestone, savedRelease.milestone) ||
+      !isDeepStrictEqual(saved.dependencies ?? [], remaining) || !isDeepStrictEqual(savedRelease.dependencies, required)) {
+    throw new TaskboardError("REVISION_CONFLICT", "Recheck the release dependencies before confirming.");
+  }
+  return sendTeamMessage(store, id, "manager", {
+    to: id, replyTo, kind: "decision",
+    text: `Проверены обе карточки. Веха ${milestone.title} назначена. ${target} ждёт ${id}, обратной зависимости нет.`,
+  });
 }
 
 function draftDependency(store: BoardStore, id: string, input: Record<string, unknown>) {
@@ -678,6 +733,7 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
   };
   let previous: string | undefined;
   let refreshTimer: NodeJS.Timeout | undefined;
+  let runtimeTimer: NodeJS.Timeout | undefined;
   let interval: NodeJS.Timeout | undefined;
   const watchers: FSWatcher[] = [];
   async function refreshGitInfo() {
@@ -694,11 +750,16 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
     gitPending = false;
   }
 
+  const flushRuntime = () => {
+    clearTimeout(runtimeTimer);
+    runtimeTimer = undefined;
+    refreshRuntime?.();
+  };
   const refresh = (refreshGit: boolean) => {
     if (refreshTimer) clearTimeout(refreshTimer);
     refreshTimer = undefined;
     if (gitWork.signal.aborted) return;
-    refreshRuntime?.();
+    flushRuntime();
     let current: string;
     try {
       current = JSON.stringify(read(refreshGit));
@@ -723,6 +784,13 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
   const observe = (path: string, relevant: (name: string) => boolean, gitEvent = false, recursive = false) => {
     try {
       const watcher = watch(path, { recursive }, (_event, filename) => {
+        if (refreshRuntime && path === location.directory && filename === "runtime.json") {
+          // Bound slot latency even during continuous writes. A full refresh also drains this timer.
+          if (!gitWork.signal.aborted) {
+            runtimeTimer ??= setTimeout(flushRuntime, 25);
+          }
+          return;
+        }
         if (!filename || relevant(filename)) schedule(gitEvent);
       });
       watcher.on("error", () => {
@@ -750,6 +818,7 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
   const stop = () => {
     gitWork.abort();
     clearInterval(interval);
+    clearTimeout(runtimeTimer);
     if (refreshTimer) clearTimeout(refreshTimer);
     for (const watcher of watchers) watcher.close();
   };
@@ -761,7 +830,7 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
         if (!refreshRuntime || !(error instanceof TaskboardError && error.code === "BOARD_BUSY")) throw error;
       }
     }
-    observe(location.directory, name => name === "board.json" || Boolean(refreshRuntime && name === "runtime.json"));
+    observe(location.directory, name => name === "board.json");
     observe(join(location.directory, "tasks"), name => /^T-[0-9]{4,}\.json$/.test(name));
     interval = setInterval(refresh, 1500, true);
     // Install subscriptions before the early revision can signal readiness.
@@ -1219,7 +1288,8 @@ function run(
             taskReviewModeVersion(task, store.index.settings))) {
       throw new TaskboardError("REVIEW_MODE_CHANGED", "The board's review mode changed. Review the submission again.");
     }
-    if (command === "accept" && mode === "reviewer" && task.status === "review") {
+    if (command === "accept" && mode === "reviewer" && task.status === "review" &&
+        (!task.acceptanceRepair || input.continueRepair === true)) {
       requireRevision(task, input.revision, true);
       const approval = currentReviewApproval(task, store.index.settings)?.reviewApproval;
       if (!approval || approval.targetHead !== input.targetHead) {
@@ -1463,10 +1533,11 @@ function run(
     const canRecheck = input.phase === "queued" && phase === undefined && task.status === "draft" &&
       task.awaitingAnswer && task.awaitingOwnerAnswer && draftOwnerAnswers(store.location.root, task).complete;
     const canRecover = (phase === "running" || phase === "failed") && input.phase === "recovering";
+    const retrySaved = input.phase === "queued" && incompleteDraftReply(discussion);
     const canFinish = (phase === "running" || phase === "recovering") &&
       (input.phase === "failed" || input.phase === "completed" || input.phase === "queued");
     if (isManual(store.index.settings) || task.status !== "draft" || task.closedAt ||
-        !(canStart || canRecheck || canRecover || canFinish)) {
+        !(canStart || canRecheck || canRecover || canFinish || retrySaved)) {
       throw new TaskboardError("CHAT_CHANGED", "The draft discussion is no longer in this state.");
     }
     if (input.unsentClientId !== undefined && (input.phase !== "queued" || discussion?.phase !== "running" ||
@@ -1518,6 +1589,10 @@ function run(
         replayInput: sameBrief && usable ? checkpoint : undefined,
       };
       return store.save(record({ ...task, draftConfirmed: false, draftDiscussion }, "draft-discussion-queued", "agent"));
+    }
+    if (retrySaved || (input.phase === "failed" && incompleteDraftReply(discussion, input.reason))) {
+      // Rebuild from the current brief once. Never resend mail from the interrupted turn.
+      return store.save(resumeLegacyDraft(task, managerReply === undefined));
     }
     if (input.phase === "recovering" || input.phase === "failed") {
       const reason = text(input.reason, "reason", true).slice(0, 1500);
@@ -1983,6 +2058,19 @@ async function main() {
         } else if (command === "milestones") {
           if (id !== undefined || Object.keys(input).length) throw new TaskboardError("INVALID_INPUT", "Milestones takes no arguments.");
           data = await githubMilestones(location);
+        } else if (command === "draft-release-dependency") {
+          const taskId = text(id, "task ID", true);
+          const repair = (verified?: GitHubMilestone) =>
+            onBoard(location, store => repairReleaseDependency(store, taskId, input, verified));
+          const result = repair();
+          data = "lookup" in result ? await withMilestoneLinksLock(location, async () => {
+            const selected = result.lookup;
+            const { milestones } = await githubMilestones(location, selected);
+            if (milestones[0]?.number !== selected.number || milestones[0].title !== selected.title) {
+              throw new TaskboardError("GITHUB_MILESTONES_FAILED", "Release milestone changed.");
+            }
+            return repair(selected);
+          }) : result;
         } else if (command === "milestone" || command === "milestone-batch") {
           const batch = command === "milestone-batch";
           if (batch ? id !== undefined || !Array.isArray(input.tasks) || !input.tasks.length : !id) {
@@ -2239,9 +2327,11 @@ async function watchInWorker(port: NonNullable<typeof parentPort>, project: stri
     const syncSettingsDefaults = reconcileSettingsDefaults(project, error => console.warn("Could not synchronize manager settings.", project, error));
     let initialized = false;
     let previous: ReturnType<typeof runtimeEntries> | undefined;
-    const refreshRuntime = () => {
+    const checkProcesses = process.platform === "win32" ? runtimeProcessCheck(project) : undefined;
+    const refreshRuntime = async () => {
       try {
-        const entries = runtimeEntries(project);
+        const snapshot = runtimeEntries(project);
+        const entries = checkProcesses ? await checkProcesses(snapshot) : snapshot;
         if (!isDeepStrictEqual(previous, entries)) {
           previous = entries;
           publish({ runtime: entries });
@@ -2255,7 +2345,7 @@ async function watchInWorker(port: NonNullable<typeof parentPort>, project: stri
         console.warn("Could not read board runtime.", project, error);
       }
     };
-    refreshRuntime();
+    await refreshRuntime();
     await watchBoard(location, true, snapshot => publish({ snapshot }), runGit, refreshRuntime, preparing);
   } catch (error) {
     const snapshot = JSON.stringify({ ok: false, error: describe(error) });

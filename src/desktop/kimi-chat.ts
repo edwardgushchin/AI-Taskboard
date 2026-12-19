@@ -10,7 +10,7 @@ import { cliFailure } from "./cli.ts";
 import { kimiSpawn } from "./kimi.ts";
 import type { KimiClient } from "./kimi.ts";
 import { acpAuthenticate, acpCancel, acpCloseSession, acpInitialize, acpLoadSession, acpNewSession, acpPrompt,
-  acpSetConfigOption, acpSetMode, acpSetModel, approvePermissionOptions, kimiAcp, KimiAuthRequired } from "./kimi-acp.ts";
+  acpSetConfigOption, acpSetMode, acpSetModel, approvePermissionOptions, kimiAcp, KimiAuthRequired, KimiQuotaRejection } from "./kimi-acp.ts";
 import type { AcpContentBlock, AcpSessionUpdate, AcpToolCall } from "./kimi-acp.ts";
 import type { BoardActivity, BoardSession, RunAction } from "./codex-chat.ts";
 import { kimiSessionPattern } from "../cli/model.ts";
@@ -29,6 +29,7 @@ async function contentBlocks(text: string, images: string[]): Promise<AcpContent
 }
 
 export function isKimiQuotaError(error: unknown): boolean {
+  if (error instanceof KimiQuotaRejection) return true;
   const value = error as { dataCode?: unknown; message?: string };
   return /quota|rate.?limit|usage.?limit|429|insufficient/i.test(String(value?.dataCode ?? "") + " " + String(value?.message ?? ""));
 }

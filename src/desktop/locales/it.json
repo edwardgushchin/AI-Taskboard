@@ -1332,6 +1332,7 @@
   "limits.pacing.exhausted": "La parte di oggi della quota settimanale Codex è esaurita. Gli avvii automatici sono in pausa.",
   "limits.pacing.unsupported": "La distribuzione è disponibile per gli account Codex con una quota di abbonamento settimanale.",
   "limits.pacing.save_failed": "Impossibile salvare la distribuzione della quota.",
+  "limits.kimi.five_hour": "È stato raggiunto il limite di cinque ore di Kimi.",
   "limits.pacing.kimi.waiting": "Gli avvii automatici di Kimi sono in attesa dell’aggiornamento della quota residua.",
   "limits.pacing.kimi.exhausted": "La quota di Kimi per oggi è esaurita. Gli avvii automatici di Kimi sono sospesi.",
   "limits.pacing.kimi.unsupported": "La distribuzione nel tempo della quota dell’abbonamento non è disponibile per l’API Moonshot.",

@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { directory, exists, locateBoard, readJson, withRuntimeLock, writeJson } from "../cli/storage.ts";
-import { TaskboardError } from "../cli/model.ts";
+import { TaskboardError, threadAgentProvider } from "../cli/model.ts";
 import type { BoardLocation } from "../cli/storage.ts";
 import type { AgentLimits, RunActivity, Task } from "../cli/model.ts";
 import type { PendingLimitChange } from "../cli/settings-notices.ts";
@@ -15,6 +15,7 @@ const context = new AsyncLocalStorage<string>();
 export interface RuntimeEntry {
   id: string;
   owner: number;
+  ownerReplaced?: true;
   kind: "slot" | "provider" | "turn" | "task" | "defaults" | "queue" | "executor-release" | "review-retry";
   role?: keyof AgentLimits;
   maintenanceTask?: string;
@@ -54,6 +55,7 @@ export interface RuntimeEntry {
     invalidReports?: true;
     pauseRevision?: number;
     skillRetry?: boolean;
+    kimiRejectedAt?: number;
     providerAttempts?: number;
     reconcile?: true;
   };
@@ -73,6 +75,7 @@ export interface RuntimeEntry {
   };
   launchStopped?: true;
   continuation?: { afterDisconnect?: boolean; afterMalformedMessage?: boolean; withoutProgress?: boolean };
+  kimiRejectedAt?: number;
   quotaPaused?: boolean;
   budgetPaused?: true;
   reviewReturn?: true;
@@ -98,7 +101,7 @@ export type ExecutorFollowUp = Pick<RuntimeEntry, "continuation" | "automaticCon
   binding: { revision: number; restart: NonNullable<RuntimeEntry["restart"]> };
   unconfirmedReason?: string;
 };
-export type ExecutorRequeueReason = boolean | "quota" | "budget" | "reopen";
+export type ExecutorRequeueReason = boolean | "quota" | "kimi-quota" | "budget" | "reopen";
 
 function alive(pid: number) {
   try { process.kill(pid, 0); return true; }
@@ -121,14 +124,19 @@ export function isRuntimeRecord(entry: RuntimeEntry) {
     entry.kind === "executor-release" || entry.kind === "review-retry";
 }
 
-function liveEntries(entries: RuntimeEntry[]) {
+function liveEntries(entries: RuntimeEntry[], births?: ReadonlyMap<number, number>) {
   const processes = new Map<number, boolean>();
+  const replaced = (pid: number, startedAt?: number) => {
+    const birth = births?.get(pid);
+    return birth !== undefined && typeof startedAt === "number" && startedAt > 0 && birth > startedAt;
+  };
   const isAlive = (pid: number) => {
     if (!processes.has(pid)) processes.set(pid, alive(pid));
     return processes.get(pid);
   };
   // A surviving provider protects its reservation and its turns after desktop exit.
-  const providers = new Set(entries.filter(entry => entry.kind === "provider" && entry.pid && isAlive(entry.pid)));
+  const providers = new Set(entries.filter(entry =>
+    entry.kind === "provider" && entry.pid && !replaced(entry.pid, entry.startedAt) && isAlive(entry.pid)));
   const protectedIds = new Set([...providers].map(entry => entry.id));
   for (const provider of providers) {
     let entry: RuntimeEntry | undefined = provider;
@@ -140,7 +148,12 @@ function liveEntries(entries: RuntimeEntry[]) {
   const live = entries.filter(entry => {
     if (isRuntimeRecord(entry)) return true;
     if (entry.kind === "provider") return providers.has(entry);
-    return isAlive(entry.owner) || protectedIds.has(entry.id) || (entry.parent && protectedIds.has(entry.parent));
+    // Remember a confirmed replacement even while a surviving provider protects this entry.
+    if (replaced(entry.owner, entry.startedAt)) {
+      entry.ownerReplaced = true;
+    }
+    return (!entry.ownerReplaced && isAlive(entry.owner)) || protectedIds.has(entry.id) ||
+      (entry.parent && protectedIds.has(entry.parent));
   });
   const retained = new Set(live);
   for (const entry of entries) {
@@ -149,7 +162,7 @@ function liveEntries(entries: RuntimeEntry[]) {
   return live;
 }
 
-function queueRestart(entries: RuntimeEntry[], slot: RuntimeEntry, reason?: "quota" | "budget" | "reopen",
+function queueRestart(entries: RuntimeEntry[], slot: RuntimeEntry, reason?: "quota" | "kimi-quota" | "budget" | "reopen",
   budgetPaused = false, turnSettled = false, followUp?: ExecutorFollowUp) {
   const { task, continuation, newThread, automaticContinuation } = slot;
   const revision = followUp?.binding.revision ?? slot.revision;
@@ -173,7 +186,11 @@ function queueRestart(entries: RuntimeEntry[], slot: RuntimeEntry, reason?: "quo
   }
   if (reason === "reopen" && slot.role === "executor") queue.resumeOnReopen = true;
   if (limit) {
-    queue.quotaPaused = limit === "quota" || undefined;
+    queue.quotaPaused = limit === "quota" || limit === "kimi-quota" || undefined;
+    if (limit === "kimi-quota") {
+      queue.kimiRejectedAt = Date.now();
+      queue.restart = restart;
+    }
     if (budgetPaused) queue.budgetPaused = true;
   }
   if (turnSettled) {
@@ -291,13 +308,14 @@ export function queueEarlyExecutor(project: string, task: QueuedTask, slotId: st
   });
 }
 
-export function runtimeTransaction<T>(project: string, action: (entries: RuntimeEntry[]) => T, timeoutMs: 0 | 15_000 = 15_000): T {
+export function runtimeTransaction<T>(project: string, action: (entries: RuntimeEntry[]) => T,
+  timeoutMs: 0 | 15_000 = 15_000, births?: ReadonlyMap<number, number>): T {
   const { directory } = runtimeLocation(project);
   const path = join(directory, "runtime.json");
   return withRuntimeLock(directory, () => {
     const entries = readEntries(path);
-    const kept = liveEntries(entries);
     const before = JSON.stringify(entries);
+    const kept = liveEntries(entries, births);
     const result = action(kept);
     if (JSON.stringify(kept) !== before) writeJson(path, kept);
     return result;
@@ -335,6 +353,8 @@ type QueuedTask = Pick<Task, "id" | "revision" | "status" | "codexThreadId" | "r
 export function matchesQueuedExecutor(entry: RuntimeEntry, task: QueuedTask) {
   if (entry.kind !== "queue" || entry.stoppedTurn || entry.task !== task.id || task.status !== "in_progress") return false;
   if (entry.reviewReturn) return task.reviewReturn !== undefined && entry.revision === task.reviewReturn;
+  if (entry.kimiRejectedAt && entry.linkedThread?.revision === task.revision &&
+      entry.linkedThread.codexThreadId === task.codexThreadId) return true;
   if (entry.restart) return entry.restart.threadId === task.codexThreadId && (entry.revision ?? Infinity) <= task.revision;
   if (entry.writeProbeRetry) {
     return entry.revision !== undefined && entry.revision <= task.revision &&
@@ -503,6 +523,11 @@ export function linkQueuedExecutor(project: string, task: QueuedTask, updated: Q
     if (!entry.reviewReturn && updated.revision !== task.revision && updated.codexThreadId) {
       if (!entry.earlyLaunch && !entry.manualRetry) entry.revision = task.revision;
       entry.linkedThread = { revision: updated.revision, codexThreadId: updated.codexThreadId };
+      if (legacyAutomaticContinuation(entry) && threadAgentProvider(task.codexThreadId) === "kimi" &&
+          threadAgentProvider(updated.codexThreadId) === "codex") {
+        delete entry.restart;
+        clearQueuedTurnRecovery(entry);
+      }
     }
     return true;
   });
@@ -588,13 +613,19 @@ function legacyMissingRequest(entry: RuntimeEntry) {
     entry.turnRecovery?.reason === "The queued request was not found in the Codex turn history.";
 }
 
-function legacyAutomaticContinuation(entry: RuntimeEntry) {
+export function legacyAutomaticContinuation(entry: RuntimeEntry) {
   return Boolean(entry.automaticContinuation && entry.restart && entry.confirmPreviousTurn && !entry.turnRequest &&
     !entry.reviewReturn && !entry.writeProbeRetry && entry.routingRetryAt === undefined);
 }
 
 function needsLegacyCrashCheck(entry: RuntimeEntry) {
   const reason = entry.turnRecovery?.reason;
+  if (entry.reviewReturn) {
+    return Boolean(entry.restart && entry.turnRequest?.threadId === entry.restart.threadId &&
+      (entry.confirmPreviousTurn || entry.turnDispatched) && !entry.turnRecovery?.legacyCrashChecked &&
+      !entry.writeProbeRetry && entry.routingRetryAt === undefined &&
+      reason === "Codex has not confirmed the queued turn's completion.");
+  }
   return legacyAutomaticContinuation(entry) && !entry.turnRecovery?.legacyCrashChecked &&
     (reason === lastTurnUnconfirmed || reason === "thread not loaded" ||
       reason === "thread not loaded: " + entry.restart?.threadId ||

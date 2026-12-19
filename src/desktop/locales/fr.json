@@ -1332,6 +1332,7 @@
   "limits.pacing.exhausted": "La part du jour du quota Codex hebdomadaire est épuisée. Les lancements automatiques sont en pause.",
   "limits.pacing.unsupported": "La répartition est disponible pour les comptes Codex avec un quota d’abonnement hebdomadaire.",
   "limits.pacing.save_failed": "Impossible d’enregistrer le réglage de répartition du quota.",
+  "limits.kimi.five_hour": "La limite de cinq heures de Kimi est atteinte.",
   "limits.pacing.kimi.waiting": "Les lancements automatiques de Kimi attendent la mise à jour du quota restant.",
   "limits.pacing.kimi.exhausted": "Le quota Kimi pour aujourd’hui est épuisé. Les lancements automatiques de Kimi sont suspendus.",
   "limits.pacing.kimi.unsupported": "La répartition du quota de l’abonnement dans le temps est indisponible pour l’API Moonshot.",

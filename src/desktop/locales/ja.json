@@ -1332,6 +1332,7 @@
   "limits.pacing.exhausted": "Codex の週間クォータの本日分を使い切りました。自動起動は一時停止中です。",
   "limits.pacing.unsupported": "配分は週間クォータのあるサブスクリプションの Codex アカウントで利用できます。",
   "limits.pacing.save_failed": "クォータ配分の設定を保存できませんでした。",
+  "limits.kimi.five_hour": "Kimi の5時間の利用上限に達しました。",
   "limits.pacing.kimi.waiting": "Kimi の自動起動は、最新の利用枠の残量を取得するまで待機します。",
   "limits.pacing.kimi.exhausted": "本日分の Kimi の利用枠を使い切りました。Kimi の自動起動を一時停止しています。",
   "limits.pacing.kimi.unsupported": "Moonshot API ではサブスクリプションの利用枠を日ごとに配分できません。",

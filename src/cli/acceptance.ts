@@ -858,12 +858,12 @@ export async function applyDesktopAcceptance(location: BoardLocation, id: string
       }
       return executeAcceptance(store, task, decision, true);
     }, 0);
-    const deadline = performance.now() + 15_000;
-    for (;;) {
+    for (let delay = 150; ; delay = Math.min(delay * 2, 2000)) {
+      if (window.isDestroyed() || !stillCurrent()) throw cancel();
       try { data = accept(); break; }
       catch (error) {
-        if (!(error instanceof TaskboardError) || error.code !== "BOARD_BUSY" || performance.now() >= deadline) throw error;
-        await wait(100);
+        if (!(error instanceof TaskboardError) || error.code !== "BOARD_BUSY") throw error;
+        await wait(delay);
       }
     }
   } catch (error) {
@@ -935,8 +935,8 @@ function executeAcceptance(store: BoardStore, task: Task, input: Record<string, 
       return store.save(sendTaskMessage(record({ ...task, acceptanceRepair: { ...task.acceptanceRepair, phase: "failed", reason } },
         "acceptance-failed", "agent"), { kind: "question", text: reason }, "agent"));
     }
-    userAcceptance = true;
-    input = { actor: "user", revision: task.revision, targetHead: input.targetHead,
+    userAcceptance = task.acceptanceRepair.actor !== "manager";
+    input = { actor: userAcceptance ? "user" : "manager", revision: task.revision, targetHead: input.targetHead,
       reviewModeVersion: repairVersion, message: task.acceptanceRepair.message };
   } else if (input.continueRepair === true) throw new TaskboardError("REPAIR_CANCELLED", "Acceptance was cancelled.");
   if (input.autoMode === true && (!store.index.settings.autoMode || taskReviewMode(task, store.index.settings) !== "reviewer")) {
@@ -948,19 +948,25 @@ function executeAcceptance(store: BoardStore, task: Task, input: Record<string, 
   try {
     return acceptTask(store, task, input, userAcceptance);
   } catch (error) {
-    if (input.actor === "user" && error instanceof TaskboardError && error.code === "MERGE_CONFLICT") {
+    if ((input.actor === "user" || input.actor === "manager") &&
+        error instanceof TaskboardError && error.code === "MERGE_CONFLICT") {
       const review = inspectReview(store, task, reviewDetails(store, task, true), true);
       const previous = task.acceptanceRepair;
       const exhausted = previous && previous.attempts >= 2;
+      const actor: "user" | "manager" = input.actor;
       const requested = record({ ...task, acceptanceRepair: {
+        actor,
         phase: exhausted ? "failed" as const : "queued" as const, attempts: previous?.attempts ?? 0,
         reviewModeVersion: taskReviewMode(task, store.index.settings) === "reviewer-human" ? taskReviewModeVersion(task, store.index.settings) : undefined,
-        targetHead: review.targetHead!, message: text(input.message, "message", true),
-        ...(exhausted ? { reason: "Repeated merge conflict; a decision is required." } : {}),
-      } }, "acceptance-requested", "user");
+        targetHead: review.targetHead!,
+        message: text(input.message ?? reviewed(task).submission.message, "message", true),
+        ...(exhausted ? { reason: "Merge conflict after two repairs. Which changes should take precedence?" } : {}),
+      } }, "acceptance-requested", actor);
       return store.save(exhausted ? sendTaskMessage(requested, { kind: "question", text: requested.acceptanceRepair!.reason }, "agent") : requested);
     }
+    // The dispatcher reports a stale worktree and retries. A coordination event would invalidate approval.
     if (store.index.settings.autoMode && error instanceof TaskboardError &&
+        !(input.autoMode === true && error.code === "STALE_SUBMISSION") &&
         !["AUTO_REVIEW_DISABLED", "HUMAN_ACCEPTANCE_REQUIRED", "REVIEW_MODE_CHANGED", "REVISION_CONFLICT", "REVIEW_REQUIRED"].includes(error.code)) {
       const message = "AI Taskboard integration: " + error.code + "\n" + error.message + "\n" + JSON.stringify(error.details ?? {}).slice(0, 1800);
       const latest = store.card(task.id);
