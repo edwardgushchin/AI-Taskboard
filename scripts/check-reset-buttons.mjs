@@ -100,7 +100,7 @@ async function run() {
   const mainUrl = new URL("../src/desktop/main.ts", import.meta.url);
   let source = readFileSync(mainUrl, "utf8");
   for (const [before, after] of [
-    ['readCodexLimits(app.getPath("userData"))', "globalThis.resetButtonsFixture.read()"],
+    ['cachedProviderLimits("Codex", readCodexLimits)', 'cachedProviderLimits("Codex", globalThis.resetButtonsFixture.read)'],
     ['consumeCodexReset(app.getPath("userData"), expected, randomUUID())',
       'globalThis.resetButtonsFixture.redeem(app.getPath("userData"), expected, randomUUID())'],
     ['return await withAccountServer(client, rpc => discoverBudgetBoards(now,',
@@ -109,7 +109,8 @@ async function run() {
     assert.ok(source.includes(before), "Не найдена точка подключения стенда: " + before);
     source = source.replace(before, after);
   }
-  source = source.replaceAll("import.meta.url", JSON.stringify(mainUrl.href))
+  source = source.replace('"markdown-it"', JSON.stringify(import.meta.resolve("markdown-it")))
+    .replaceAll("import.meta.url", JSON.stringify(mainUrl.href))
     .replace(/from "(\.\.?\/[^"\n]+)"/g, (_, path) => "from " + JSON.stringify(new URL(path, mainUrl).href))
     + "\nglobalThis.resetButtonsApp = { usageForBoard, budgetUpdated, resetProviderLimits };\n";
   const entry = join(scratch, "main-under-test.mjs");
@@ -179,6 +180,9 @@ async function run() {
   }
   async function checkFocus(selector, accessibleName) {
     await key("Tab", 9);
+    while (await panel('document.activeElement.matches(".limits-quota-plan input")')) {
+      await key("Tab", 9);
+    }
     const focused = await panel('find("' + selector + '") === document.activeElement && document.activeElement.matches(":focus-visible")');
     assert.equal(focused, true, accessibleName);
     const { nodes } = await debug.sendCommand("Accessibility.getFullAXTree");
@@ -197,6 +201,7 @@ async function run() {
   await checkLayout(1440);
   await evaluate('document.getElementById("provider-limits").focus()');
   await checkFocus(".limits-account-reset", "Сбросить лимиты Codex");
+  await checkFocus(".limits-common-reset", "Сбросить общий суточный расход Codex");
   await checkFocus(".limits-board-reset", "Сбросить суточный расход Codex этой доски");
   pass("Tab различает кнопки по реальным доступным именам и показывает фокус.");
   await capture("board-limit-present.png");
