@@ -17,7 +17,7 @@ import { rename, rm, symlink, writeFile } from "node:fs/promises";
 import { createAttachmentScratch, removeAttachmentScratch } from "../src/desktop/attachment-scratch.ts";
 import { stripTypeScriptTypes } from "node:module";
 import { tmpdir } from "node:os";
-import { basename, dirname, extname, join } from "node:path";
+import { basename, delimiter, dirname, extname, join } from "node:path";
 import { after, describe, test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import type { TestContext } from "node:test";
@@ -154,7 +154,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
   const project = join(folder, "project");
   const attachmentProfile = join(project, ".tasks", "test-profile");
   mkdirSync(project);
-  const env = { ...process.env, GIT_CEILING_DIRECTORIES: folder };
+  const env: NodeJS.ProcessEnv = { ...process.env, GIT_CEILING_DIRECTORIES: folder };
   const cliCalls: string[][] = [];
   const busyDecisions = new Map<string, number>();
   const reviewNotices: { id?: string; error?: string }[] = [];
@@ -581,7 +581,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
   const reviewing = () => runtime.frame({ project, board: subscriptions.get(project)?.board, window: { webContents: {} } }).reviewingTasks;
   return {
     folder, project, threadId, dialogueId, binding, chatBinding, idleGoalActions, cliCalls, boardListeners, executorNotifications, managerNotifications,
-    reviewing, agentSlots,
+    reviewing, agentSlots, env,
     pauses: () => runtime.frame({ project, board: subscriptions.get(project)?.board, window: { webContents: {} } }).queuePauses,
     waitingReviews: () => runtime.frame({ project, board: subscriptions.get(project)?.board, window: { webContents: {} } }).waitingReviewTasks,
     onPrepareProvider: (prepare: () => Promise<void>) => {
@@ -801,6 +801,7 @@ test("release dependency repair leaves ordinary dependency questions with the ma
     "Нужно ли исправить направление зависимости T-0101 от выпуска T-0102?",
     "Исправить направление зависимости T-0101 от выпуска T-0102?",
     "Исправь направление зависимости T-0101 от выпуска T-0102. Пока ничего не меняй.",
+    "Исправь направление зависимости T-0101 от выпуска T-0102. Не менять зависимости.",
     "Можешь проверить, нужно ли исправить направление зависимости T-0101 от выпуска T-0102?",
     "Is the release dependency direction between T-0101 and T-0102 correct?",
     "Should we reverse the release dependency between T-0101 and T-0102?",
@@ -840,6 +841,12 @@ test("release dependency repair recognizes direct instructions and the original 
       expertMessage: { from: draft.id, to: "manager" },
     });
     assert.equal(managerInbox([draft])[0].releaseTarget, "T-0102", text);
+    draft.history.push({
+      action: "coordination", actor: "manager", at: draft.createdAt, messageKind: "update",
+      text: "Нет инструмента task_show. Не менять зависимости.",
+      expertMessage: { from: "manager", to: draft.id, replyTo: draft.history.length },
+    });
+    assert.deepEqual(managerInbox([draft]), [], text);
   }
 });
 
@@ -860,13 +867,112 @@ test("release dependency repair escalates a denied milestone check but not an or
   const [pending] = managerInbox([draft]);
   assert.equal(pending.releaseTarget, "T-0102");
   assert.equal(pending.releaseVersion, "3.1-beta");
-  for (const extra of [" T-0103", " Или 3.2-beta?", " Не меняй зависимости."]) {
+  for (const extra of [" T-0103", " Или 3.2-beta?", " Не меняй зависимости.", " Не менять зависимости."]) {
     draft.history[replyTo - 1].text = question + extra;
     assert.equal(managerInbox([draft]).length, 0);
   }
   draft.history[replyTo - 1].text = question;
+  const denial = draft.history.at(-1)!;
+  const original = denial.text;
+  for (const extra of [
+    " Или T-0103.", " Или 3.2-beta.", " Не меняйте зависимости.", " Не менять зависимости.",
+    " Только проверь.", " Без изменений.",
+  ]) {
+    denial.text = original + extra;
+    assert.equal(managerInbox([draft]).length, 0, extra);
+  }
+  denial.text = "Доступ к T-0102 не ограничен. Для версии 3.1-beta нет правок.";
+  assert.equal(managerInbox([draft]).length, 0);
+  denial.text = "Нет инструмента task_show_extra. Проверьте T-0102 и версию 3.1-beta.";
+  assert.equal(managerInbox([draft]).length, 0);
+  for (const missing of [
+    "Нет инструмента task_show", "Отсутствует инструмент `task_show`",
+    "Нет инструментов task_update", "Отсутствует task_show",
+  ]) {
+    denial.text = missing + ". Проверьте T-0102 и версию 3.1-beta.";
+    assert.deepEqual(managerInbox([draft]), [pending], missing);
+    denial.text += " Не менять зависимости.";
+    assert.equal(managerInbox([draft]).length, 0, missing);
+  }
+  denial.text = original;
   draft.history.push({ ...draft.history.at(-1)!, messageKind: "decision", text: "Связь проверена." });
   assert.equal(managerInbox([draft]).length, 0);
+});
+
+test("release dependency repair verifies a missing milestone after denied tool access and resumes once", async t => {
+  const f = fixture(t);
+  const cli = async (args: string[], input?: unknown) => {
+    const result = await f.cli(args, input);
+    assert.equal(result.ok, true, JSON.stringify(result));
+    return result.data;
+  };
+  await cli(["init"], { git: true });
+  const remote = spawnSync("git", ["remote", "add", "origin", "https://github.com/owner/example.git"], {
+    cwd: f.project, windowsHide: true, encoding: "utf8",
+  });
+  assert.equal(remote.status, 0, remote.stderr);
+  const release = await cli(["create"], plannedDraft({ title: "Release" }));
+  const fix = await cli(["create"], plannedDraft({ title: "Fix" }));
+  const milestone = { repository: "owner/example", number: 7, title: "4.2.0-alpha" };
+  onBoard(locateBoard(f.project), store => {
+    store.save({ ...store.card(release.id), revision: release.revision + 1, milestone });
+  });
+  const question = await cli(["expert-message", fix.id], {
+    actor: "agent", to: "manager", kind: "question",
+    text: `Назначена ли исправлению ${fix.id} версия ${milestone.title} и включена ли ${fix.id} в зависимости ${release.id} по правилу выпуска?`,
+  });
+  await cli(["expert-message", fix.id], {
+    actor: "manager", to: fix.id, kind: "update", replyTo: question.sequence,
+    text: `Нет инструмента task_show. Проверьте ${release.id} и версию ${milestone.title}.`,
+  });
+  const board = await cli(["list", "--compact"]);
+  assert.equal(board.managerInbox[0]?.releaseTarget, release.id);
+  const rule = `До приёмки ${release.id} добавляй каждое новое исправление ${milestone.title} в её зависимости.`;
+  const setRule = (text: string) => writeBoardProjectRules(f.project, {
+    revision: readBoardProjectRules(f.project).revision, text,
+  });
+  for (const invalid of [rule.replace(milestone.title, "4.2.1-alpha"), rule + "\n" + rule]) {
+    setRule(invalid);
+    assert.equal((await f.draftNotice(board)).error.code, "USER_DIRECTION_REQUIRED");
+  }
+  setRule(rule);
+  for (const id of [fix.id, release.id]) {
+    const tasks = board.tasks.map((task: Task) => task.id === id ? { ...task, revision: task.revision + 1 } : task);
+    assert.equal((await f.draftNotice({ ...board, tasks })).error.code, "REVISION_CONFLICT");
+  }
+  await writeFile(join(f.folder, process.platform === "win32" ? "gh.exe" : "gh"), "");
+  f.env.PATH = f.folder + delimiter + process.env.PATH;
+  const mock = `
+    import cp from "node:child_process";
+    import { syncBuiltinESMExports } from "node:module";
+    import { promisify } from "node:util";
+    cp.execFile = Object.assign(() => {}, { [promisify.custom]: async (_, args) => {
+      if (args.at(-1) !== "repos/owner/example/milestones/7") {
+        throw new Error("Unexpected GitHub request");
+      }
+      return { stdout: JSON.stringify({ number: 7, title: process.env.TEST_VERSION, state: "open" }) };
+    } });
+    syncBuiltinESMExports();
+  `;
+  f.env.NODE_OPTIONS = "--import=data:text/javascript," + encodeURIComponent(mock);
+  f.env.TEST_VERSION = "4.2.1-alpha";
+  assert.equal((await f.draftNotice(board)).error.code, "GITHUB_MILESTONES_FAILED");
+  const pending = await cli(["show", fix.id]);
+  assert.equal(pending.milestone, undefined);
+  assert.equal(pending.draftDiscussion?.managerReply, undefined);
+  assert.deepEqual((await cli(["show", release.id])).dependencies ?? [], []);
+  f.env.TEST_VERSION = milestone.title;
+  const result = await f.draftNotice(board);
+  assert.equal(result.ok, true, JSON.stringify(result));
+  const queued = await cli(["show", fix.id]);
+  assert.deepEqual(queued.milestone, milestone);
+  assert.equal(queued.status, "draft");
+  assert.equal(queued.draftDiscussion.phase, "queued");
+  assert.ok(queued.draftDiscussion.managerReply);
+  assert.equal((await f.draftNotice(board)).ok, true);
+  assert.deepEqual(await cli(["show", fix.id]), queued);
+  assert.deepEqual((await cli(["show", release.id])).dependencies, [fix.id]);
+  assert.deepEqual(await cli(["manager-inbox"]), []);
 });
 
 test("release dependency repair survives denied manager mail, restart, busy board and stale revisions", async t => {
