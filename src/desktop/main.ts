@@ -570,7 +570,12 @@ function frame(state: ProjectTab) {
       console.warn("Could not read opening board runtime.", error);
     }
   }
-  const sharedRuns = watch?.openingRuntime ?? (state.board ? agentSlots.entries(state.board.project) : []);
+  const snapshot = watch?.openingRuntime ?? (state.board ? agentSlots.entries(state.board.project) : []);
+  // A worker or opening snapshot can still contain a released local executor slot.
+  // launchingTasks covers acquisition through finalization, including provider startup.
+  const sharedRuns = snapshot.filter(entry =>
+    entry.kind !== "slot" || entry.role !== "executor" || entry.owner !== process.pid ||
+    launchingTasks.has(state.project + "\0" + entry.task));
   // Local runs are current even when the board watcher still has the previous writer.
   const managerContext = sharedRuns.find(entry => entry.task === "manager:dialogue" && entry.owner !== process.pid);
   const sharedManager = managerContext?.state && { ...managerContext.state, live: undefined };
@@ -581,7 +586,7 @@ function frame(state: ProjectTab) {
     tab.board ? [[tab.board.project, boardUnread(tab.board.project)] as const] : []));
   const activity = activeRunSummary([...subscriptions.values()].map(watch => ({
     path: watch.board.project, name: watch.board.settings.name, taskLimits: watch.board.settings.taskLimits,
-    entries: watch.runtime ?? [],
+    entries: watch.runtime ?? watch.openingRuntime ?? [],
   })));
   const reviewingTasks = Object.fromEntries(state.board?.tasks.flatMap(task => {
     if (task.status !== "review") return [];
@@ -10064,8 +10069,6 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       if (discussionActivityByTask.has(key)) publishDiscussionActivity(project, id);
       activeAgents.delete(key);
       for (const directory of directories) await removeAttachmentScratch(app.getPath("userData"), directory).catch(() => {});
-      runningTasks.delete(key);
-      launchingTasks.delete(key);
       try {
         if (stopRequested && !stopHandled && !returningDrafts.has(key)) {
           await blockStoppedTurn(turnSettled, t(turnSettled ? "ui.the_user_stopped_the_agent_b9949d62" :
@@ -10079,6 +10082,8 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         }
       } finally {
         try {
+          runningTasks.delete(key);
+          launchingTasks.delete(key);
           const reopening = !stopRequested && signal.aborted &&
             (signal.reason instanceof DesktopRestartInterruption || closingProjects.has(project));
           releaseSlot((!stopRequested && limitPause()) || (reopening ? "reopen" : requeueRecoveredTurn),
