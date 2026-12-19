@@ -151,6 +151,19 @@ test("Windows probes the selected Python and retries imports without running the
   writeFileSync(join(root, "razdel.py"), "");
   await assert.rejects(checkSkillEnvironment([command], execute), /No module named 'pymorphy3'/);
   writeFileSync(join(root, "pymorphy3.py"), "");
+  const folder = join(root, "scripts [old]");
+  mkdirSync(folder);
+  const script = join(folder, "scan.py");
+  const absolute = `python.exe -S "${script}" - --genre academic`;
+  const relative = "python.exe -S 'scripts [old]/scan.py' - --genre academic";
+  for (const check of [absolute, relative]) {
+    await assert.rejects(checkSkillEnvironment([check], execute), /Cannot read .*scan\.py/);
+  }
+  mkdirSync(script);
+  await assert.rejects(checkSkillEnvironment([relative], execute), /Cannot read .*scan\.py/);
+  rmSync(script, { recursive: true });
+  cpSync(join(root, "scan.py"), script);
+  await checkSkillEnvironment([absolute, relative], execute);
   await checkSkillEnvironment([command], execute);
   assert.equal(existsSync(marker), false);
   const summary = "Сводка с кавычками ' и $(exit 7)";

@@ -73,6 +73,19 @@ foreach ($line in (ConvertFrom-Json $env:AI_TASKBOARD_CHECKS)) {
     if (!$ok -or $result -notcontains '731091') {
       throw "Cannot run $python with razdel and pymorphy3. Check the Python alias and install both packages for this interpreter in the executor profile. $result"
     }
+    # Only inspect literal paths. Never evaluate expressions from the assignment.
+    foreach ($arg in ($call.CommandElements | Select-Object -Skip 1)) {
+      if ($arg -isnot [Management.Automation.Language.StringConstantExpressionAst] -or
+          $arg.Value -notmatch '(?:^|[\\/])scan\.py$') {
+        continue
+      }
+      try {
+        [IO.File]::OpenRead($arg.Value).Dispose()
+      } catch {
+        throw "Cannot read $($arg.Value). Restore scan.py or correct the assigned path and check read access. $($_.Exception.Message)"
+      }
+      break
+    }
   }
 }
 `;
