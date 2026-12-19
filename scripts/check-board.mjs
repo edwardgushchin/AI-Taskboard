@@ -11,6 +11,7 @@ const script = fileURLToPath(import.meta.url);
 const root = resolve(dirname(script), "..");
 const require = createRequire(import.meta.url);
 const cardSpacingOnly = process.argv.includes("--card-spacing");
+const columnOrderOnly = process.argv.includes("--column-order");
 const multiBoardCheck = process.argv.includes("--multi-board-responsiveness");
 const { scratch, artifacts, keepArtifacts } = await electronCheck(import.meta.url, "board",
   multiBoardCheck || process.argv.includes("--settings-only") ? 300_000 : 180_000);
@@ -41,7 +42,14 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
   window.webContents.on("console-message", event => { if (event.level === "error") console.error(event.message); });
   const html = read("index.html").replace(/<script\b[^>]*>[\s\S]*?<\/script>/g, "")
     .replace(/<link\b[^>]*>/g, "").replace(/<meta http-equiv="Content-Security-Policy"[^>]*>/, "");
-  await window.loadURL("data:text/html;charset=utf-8," + encodeURIComponent(html));
+  if (columnOrderOnly) {
+    // A data URL has no localStorage for previously saved column filters.
+    const page = join(scratch, "board.html");
+    writeFileSync(page, html);
+    await window.loadFile(page);
+  } else {
+    await window.loadURL("data:text/html;charset=utf-8," + encodeURIComponent(html));
+  }
   const iconFont = readFileSync(join(root, "src/desktop/vendor/codicons/codicon.ttf")).toString("base64");
   const iconStyles = read("vendor/codicons/codicon.css").replace("./codicon.ttf", "data:font/ttf;base64," + iconFont);
   await window.webContents.insertCSS(read("themes.css") + "\n" + iconStyles + "\n" + read("styles.css"));
@@ -135,6 +143,62 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
     window.pushBoard({ russian: true, restoring: true });
     void 0;
   `);
+  if (columnOrderOnly) {
+    window.setContentSize(1920, 900);
+    await evaluate(`
+      const order = () => [...document.querySelectorAll('#lanes .lane')].map(node => node.dataset.state);
+      const expected = 'draft ready in_progress review done blocked cancelled';
+      localStorage.setItem('ai-taskboard:columns:' + fixture.project, JSON.stringify({
+        blocked: { priority: 'high' },
+        done: { priority: 'normal' }
+      }));
+      fixture.board.tasks = [
+        task('T-0001', 'Проверить справку', { status: 'review' }),
+        task('T-0002', 'Обновить подписи', { status: 'done' }),
+        task('T-0003', 'Получить доступ', { status: 'blocked', priority: 'high' }),
+        task('T-0004', 'Уточнить сроки', { status: 'blocked' })
+      ];
+      push();
+      settle()
+    `);
+    await check(`innerWidth === 1920 && order().join(' ') === expected &&
+      order().every(state => lane(state).checkVisibility())`, "all agent columns open in order, including empty ones");
+    await check(`lane('review').contains(findCard('T-0001')) && lane('done').contains(findCard('T-0002')) &&
+      lane('blocked').contains(findCard('T-0003')) && !findCard('T-0004')`, "saved filters apply by status");
+    if (keepArtifacts) {
+      // Let the compositor replace the previous window size before requesting a frame.
+      await new Promise(resolve => setTimeout(resolve, 500));
+      const frame = await new Promise(resolve => {
+        window.webContents.once("paint", (_event, _dirty, image) => resolve(image));
+        window.webContents.invalidate();
+      });
+      writeFileSync(join(artifacts, "column-order.png"), frame.toPNG());
+    }
+    await evaluate(`
+      fixture.board.tasks[3].status = 'done';
+      fixture.board.tasks[3].revision++;
+      push();
+      settle()
+    `);
+    await check(`order().join(' ') === expected && lane('done').contains(findCard('T-0004')) &&
+      lane('done').querySelector('select').value === 'normal' &&
+      lane('blocked').querySelector('select').value === 'high'`, "refresh preserves column order and filters");
+    await evaluate(`
+      fixture.project = 'personal';
+      fixture.board.settings.boardType = 'manual';
+      fixture.board.settings.manualColumns = [
+        { id: 'later', name: 'Позже' },
+        { id: 'first', name: 'Сначала' }
+      ];
+      fixture.board.tasks = [task('T-0005', 'Записать идеи', { status: 'first' })];
+      push();
+      settle()
+    `);
+    await check(`order().join(' ') === 'later first' && lane('first').contains(findCard('T-0005'))`,
+      "personal columns follow the configured order");
+    console.log(`Hidden column order checks passed: ${checks}`);
+    return;
+  }
   if (process.argv.includes("--task-card-busy")) {
     const { checkTaskCardBusy } = await import("./check-task-card-busy.mjs");
     await checkTaskCardBusy({ window, evaluate, check, capture, scratch, artifacts, keepArtifacts, root });
