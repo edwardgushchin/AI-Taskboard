@@ -41,7 +41,7 @@ import type { CliReply } from "../src/desktop/cli.ts";
 import { directory as storageDirectory, locateBoard, onBoard, readBoardSettings, readJson, withProjectRulesLock, writeJson } from "../src/cli/storage.ts";
 import { matchesQueuedExecutor, queueMissingExecutorContinuations, registerRuntime, runtimeEntries, runtimeLocation, runtimeTransaction,
   taskWriterId } from "../src/desktop/board-runtime.ts";
-import { CodexResponseTimeout, type BoardGoal, type BoardGoalAction, type readBoardHistory,
+import { CodexResponseTimeout, type BoardActivity, type BoardGoal, type BoardGoalAction, type BoardSession, type readBoardHistory,
   type reviewWithCodex } from "../src/desktop/codex-chat.ts";
 import { commitFileHashes, inspectProjectPath, projectSha256 } from "../src/desktop/project-files.ts";
 import { readReviewReports, saveReviewReports } from "../src/desktop/review-history.ts";
@@ -209,7 +209,9 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
   type GoalControl = (action: BoardGoalAction) => Promise<BoardGoal | null>;
   type TerminalGoalTurn = { id: string; status: "completed" | "interrupted" | "failed" };
   type GoalRequest = { objective?: string; resume?: boolean; accepted: () => void; delivered: (id: string) => void; controls: (control: GoalControl) => void;
-    update: (goal: BoardGoal | null) => void; activity: (items: RunActivity[]) => void; settings?: ChatSettings | null;
+    update: (goal: BoardGoal | null) => void;
+    activity: BoardSession["onActivity"];
+    settings?: ChatSettings | null;
     enableNotifications: (steer?: (text: string, images: string[]) => Promise<void>, emitReceipt?: boolean) => void;
     endTurn: (turn?: TerminalGoalTurn) => void;
     resumeExpectedObjective?: string;
@@ -465,7 +467,8 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
         goal?: string; resumeGoal?: boolean; resumeExpectedObjective?: string; onGoalSet: () => void;
         finishGoalTurn?: () => boolean;
         onControl: (control: { steer: (text: string, images: string[], id?: string) => Promise<void>; interrupt: () => Promise<void> }) => void;
-        onMessage: (id: string) => void; onActivity: (items: RunActivity[]) => void;
+        onMessage: (id: string) => void;
+        onActivity: BoardSession["onActivity"];
         onGoalControl: (control: GoalControl) => void; onGoal: (goal: BoardGoal | null) => void; settings?: ChatSettings | null }) => {
       assert.equal(cwd, project);
       assert.ok(instructions.includes(russianWriting));
@@ -4686,10 +4689,19 @@ test("dialogue results filter coordination and do not add it to the goal log", a
   assert.equal((await f.cli(["init"])).ok, true);
   for (const outcome of ["complete", "interrupt", "failure"]) {
     const { data: messageId } = await f.queue("add", undefined, outcome, false, []);
-    const items = ["manager_inbox", "task_wait", "task_message"].map((tool, index) => ({
-      id: outcome + tool, type: "mcpToolCall", title: "ai_taskboard / " + tool, text: "PRIVATE RESULT", status: "completed",
+    const items = ["manager_inbox", "task_wait", "task_message"].map<BoardActivity>((tool, index) => ({
+      id: outcome + tool,
+      type: "mcpToolCall",
+      title: "ai_taskboard / " + tool,
+      text: "PRIVATE RESULT",
+      status: "completed",
       messagesOnly: tool !== "task_wait",
-      messages: [{ id: "T-0001", sequence: index + 1, actor: index === 0 ? "agent" : index === 1 ? "reviewer" : "manager", text: "PRIVATE MESSAGE" }],
+      messages: [{
+        id: "T-0001",
+        sequence: index + 1,
+        actor: index === 0 ? "agent" : index === 1 ? "reviewer" : "manager",
+        text: "PRIVATE MESSAGE",
+      }],
     }));
     const result = await f.run(outcome, async (_act, _prompt, _images, _id, _context, _waiting, _signal, session) => {
       session!.delivered(messageId);
