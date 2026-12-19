@@ -3,7 +3,9 @@ import { draftManagerQuestion, draftManagerReply, linkedDraftManagerReply } from
 
 export function incompleteDraftReply(state: Task["draftDiscussion"], reason?: unknown) {
   if (!state || state.readOnlyReplay || state.timeoutReplay || state.replayInput) return false;
-  return (state.phase === "failed" ? state.reason : reason) === "Codex did not complete the reply.";
+  const failure = state.phase === "failed" ? state.reason : reason;
+  return failure === "Codex did not complete the reply." ||
+    (state.managerReply !== undefined && failure === "Codex returned an invalid task discussion result.");
 }
 
 // Old automatic discussions did not save dispatch IDs. Accept a usage

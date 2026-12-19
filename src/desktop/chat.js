@@ -1481,7 +1481,8 @@ function stageWork(task) {
 }
 
 function draftDiscussionPhase(state) {
-  if (state?.phase === "failed" && state.reason === "Codex did not complete the reply.") {
+  if (state?.phase === "failed" && (state.reason === "Codex did not complete the reply." ||
+      (state.managerReply !== undefined && state.reason === "Codex returned an invalid task discussion result."))) {
     return state.readOnlyReplay || state.timeoutReplay || state.replayInput ? "interrupted" : "queued";
   }
   return state?.phase;

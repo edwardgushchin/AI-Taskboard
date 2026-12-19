@@ -449,14 +449,23 @@ test("a draft chat question survives comments and restart and queues only one cu
   const renderer = readFileSync(new URL("../src/desktop/renderer.js", import.meta.url), "utf8");
   const start = renderer.indexOf("    if (task.questionAudience ||");
   const end = renderer.indexOf('  if (["ready", "in_progress"', start);
-  const visible: string[] = [];
-  runInNewContext("{" + renderer.slice(start, end), {
-    task: { ...read(), ...state },
-    body: { append: (value: string) => visible.push(value) },
-    element: (_tag: string, value: string | (() => string)) => typeof value === "function" ? value() : value,
-    t: (key: string) => key,
-  });
-  assert.deepEqual(visible, ["task_question.approval_waiting_for_manager", text]);
+  const chat = readFileSync(new URL("../src/desktop/chat.js", import.meta.url), "utf8");
+  const phase = chat.slice(chat.indexOf("function draftDiscussionPhase("), chat.indexOf("function taskChat("));
+  const confirmation = renderer.match(/^const hasDraftConfirmation = .*$/m)![0];
+  const render = (task = read()) => {
+    const visible: string[] = [];
+    runInNewContext(phase + confirmation + "\n{" + renderer.slice(start, end), {
+      task: { ...task, ...taskQuestionState(task) },
+      manualBoard: () => false,
+      body: { append: (value: string) => visible.push(value) },
+      actions: { append: (button: { id: string }) => visible.push(button.id) },
+      button: (label: () => string) => ({ id: label() }),
+      element: (_tag: string, value: string | (() => string)) => typeof value === "function" ? value() : value,
+      t: (key: string) => key,
+    });
+    return visible;
+  };
+  assert.deepEqual(render(), ["task_question.approval_waiting_for_manager", text]);
   assert.throws(() => changeTask(read(), "approve", { actor: "user" }), { code: "TASK_AWAITING_ANSWER" });
   const inbox = () => managerInbox([read()]).filter(mail => mail.draftQuestion);
   assert.deepEqual(inbox().map(mail => mail.sequence), [replyTo]);
@@ -477,6 +486,13 @@ test("a draft chat question survives comments and restart and queues only one cu
   assert.deepEqual(send(), saved);
   assert.deepEqual(inbox(), []);
   assert.deepEqual(read().draftDiscussion, { phase: "queued", managerReply: saved.sequence });
+  const failure = {
+    phase: "failed" as const, reason: "Codex returned an invalid task discussion result.", managerReply: saved.sequence,
+  };
+  assert.deepEqual(render(), ["draft_discussion.queued", "task_question.open_dialogue_button"]);
+  assert.deepEqual(render({ ...read(), draftDiscussion: failure }), render());
+  assert.deepEqual(render({ ...read(), draftDiscussion: { ...failure, readOnlyReplay: true } }),
+    ["draft_discussion.interrupted", "task_question.open_dialogue_button"]);
   assert.equal(read().draftConfirmed, false);
   const startReview = () => store.save({
     ...read(),
@@ -493,6 +509,7 @@ test("a draft chat question survives comments and restart and queues only one cu
   assert.equal(finish(running.revision).draftDiscussion?.phase, "queued");
   assert.equal(read().draftConfirmed, false);
   assert.equal(finish(startReview().revision).draftConfirmed, true);
+  assert.deepEqual(render(), ["task-approve"]);
   assert.deepEqual(send(), saved);
   assert.equal(read().draftDiscussion, undefined);
   assert.deepEqual(read().criteria, card.criteria);
@@ -574,7 +591,8 @@ test("saved owner and manager questions resolve independently", t => {
   sendTeamMessage(store, id, "manager", { to: id, text: "Checking the format." });
   assert.equal(audience(), "manager");
   const answer = sendTeamMessage(store, id, "manager", { to: id, text: "Use CSV.", replyTo: question.sequence });
-  assert.equal(audience(), "manager");
+  // The legacy owner wait predates the manager question.
+  assert.equal(audience(), "owner");
 
   const input = {
     actor: "agent", model: "fixture", effort: "low", draftDiscussion: true, revision: read().revision,

@@ -289,7 +289,7 @@ function fixture(options: {
     publish: (items: RunActivity[]) => publish(items), started: started.promise, launches, subscriptions };
 }
 
-test("T-0218 sendChat resumes saved manager mail, recovers twice and steers only new events", async t => {
+test("T-0218 sendChat retries an invalid draft handoff with saved mail and steers only new events", async t => {
   const root = mkdtempSync(join(tmpdir(), "draft-handoff-"));
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
   const location = { root, directory: join(root, ".tasks"), repository: null };
@@ -319,7 +319,7 @@ test("T-0218 sendChat resumes saved manager mail, recovers twice and steers only
     id: turnId, status: "completed", completedAt: 1,
     items: [
       { type: "userMessage", clientId },
-      { type: "agentMessage", text: JSON.stringify({ text: "Ready.", awaitingAnswer: false }) },
+      { type: "agentMessage", text: JSON.stringify({ text: " ", awaitingAnswer: false }) },
     ],
   };
   const recover = runInNewContext(stripTypeScriptTypes(functions) + "\nreadDraftDiscussion", {
@@ -348,7 +348,8 @@ test("T-0218 sendChat resumes saved manager mail, recovers twice and steers only
       prompts.push(prompt);
       const checkpoint = args[20];
       if (checkpoint) {
-        await checkpoint.prepare(threadId, prompts.length === 1 ? clientId : randomUUID());
+        assert.equal(args[21], prompts.length === 2);
+        await checkpoint.prepare(threadId, prompts.length <= 2 ? completed.items[0].clientId! : randomUUID());
         args[18]!(threadId);
         throw new Error("Connection lost");
       }
@@ -380,7 +381,24 @@ test("T-0218 sendChat resumes saved manager mail, recovers twice and steers only
   assert.equal(JSON.parse(prompts[0]).managerReplies.length, 1);
   assert.doesNotMatch(prompts[0], /Already discussed/);
   await send("recovering");
-  assert.equal(read().draftThread?.turnId, turnId);
+  assert.equal(read().draftDiscussion?.phase, "queued");
+  assert.equal(read().draftDiscussion?.readOnlyReplay, true);
+  assert.equal(read().draftConfirmed, false);
+  assert.equal(f.runtime.activeAgents.size, 0);
+  assert.equal(f.claimedWriters.size, 0);
+
+  const queued = read();
+  new BoardStore(location).save(changeTask(queued, "update", {
+    revision: queued.revision, actor: "manager", title: "Updated publication",
+  }));
+  completed.id = randomUUID();
+  completed.items[0].clientId = randomUUID();
+  completed.items[1].text = JSON.stringify({ text: "Ready.", awaitingAnswer: false });
+  await send("queued");
+  assert.match(prompts[1], /Updated publication/);
+  assert.deepEqual(JSON.parse(prompts[1]).managerReplies, JSON.parse(prompts[0]).managerReplies);
+  await send("recovering");
+  assert.equal(read().draftThread?.turnId, completed.id);
   assert.equal(read().draftConfirmed, true);
   assert.equal(read().status, "draft");
 
@@ -400,7 +418,8 @@ test("T-0218 sendChat resumes saved manager mail, recovers twice and steers only
   assert.deepEqual(steered.map(text => JSON.parse(text).latestUserMessage.text), ["Also keep the header", "Use UTF-8"]);
   assert.deepEqual(JSON.parse(steered[0]).history.map((event: { text: string }) => event.text), ["New context"]);
   assert.deepEqual(JSON.parse(steered[1]).history, []);
-  assert.equal([...prompts, ...steered].join("").split("Use CSV.").length, 2);
+  assert.equal([...prompts, ...steered].join("").split("Use CSV.").length, 3);
+  assert.equal(read().history.filter(event => event.text === "Which format?").length, 1);
   assert.equal(f.runtime.activeAgents.size, 0);
   assert.equal(f.claimedWriters.size, 0);
 });
