@@ -193,7 +193,7 @@ async function waitFor(predicate: () => boolean, label: string) {
   assert.ok(predicate(), label);
 }
 
-function fixture(outcome: "busy" | "missing" | "missing-rollout" | "failed" | "started" | "recovered" | "disconnect" | "closing" | "closing-on-retry" | "board-busy",
+function fixture(outcome: "busy" | "missing-rollout" | "failed" | "started" | "recovered" | "disconnect" | "closing" | "closing-on-retry" | "board-busy",
   activity?: RunActivity, shared = false, restored?: { task: Task; registry: string }) {
   const primaryTask: Task & { mergeRepair?: true } = restored?.task ?? { ...createTask("T-0001", { actor: "user", title: "Reviewed task" }), status: "review",
     codexThreadId: outcome === "board-busy" ? undefined : previousThread,
@@ -528,7 +528,7 @@ function fixture(outcome: "busy" | "missing" | "missing-rollout" | "failed" | "s
       if (outcome === "missing-rollout" && requireSavedThread) {
         throw new CodexRpcRejection("no rollout found for thread id " + snapshot.codexThreadId);
       }
-      const threadId = outcome === "missing" || outcome === "missing-rollout" ? nextThread : snapshot.codexThreadId ?? nextThread;
+      const threadId = outcome === "missing-rollout" ? nextThread : snapshot.codexThreadId ?? nextThread;
       if ((snapshot.confirmLatestTurn || snapshot.confirmQueuedTurn) && recovery.resumedRequest) {
         await confirmResumedExecutorTurn(recovery.resumedRequest, threadId, "idle", snapshot.confirmQueuedTurn);
       }
@@ -3533,14 +3533,87 @@ test("the manager can replace a busy chat after its last turn ends", async () =>
   assert.equal(f.runtime.projectOperations.size, 0);
 });
 
+test("a restart without a pending turn replaces a missing rollout once in the edited worktree", async () => {
+  const first = fixture("missing-rollout", undefined, true);
+  const { task } = first;
+  const cwd = mkdtempSync(join(scratch, "edited worktree-"));
+  const edit = join(cwd, "local.txt");
+  writeFileSync(edit, "local edit");
+  task.git!.worktree = cwd;
+  task.status = "in_progress";
+  task.history.push({ at: new Date().toISOString(), actor: "agent", action: "progress", text: "Completed step one" });
+  first.slots.defer("project", task.id, {
+    revision: task.revision,
+    restart: { cwd, threadId: previousThread },
+  });
+  const f = fixture("missing-rollout", undefined, true, first);
+  f.openBoard();
+  f.quota.now = Date.now();
+  f.runtime.scheduleAgentWork();
+  await wait(50);
+  assert.equal(f.launched.length, 0);
+  assert.ok(!f.slots.entries("project").some(entry => entry.kind === "slot"));
+  task.revision++;
+  task.history.push({ at: new Date().toISOString(), actor: "user", action: "update", text: "Latest instructions" });
+  f.quota.snapshots.push({
+    provider: "Codex", state: "ready", windows: [{ name: "weekly", remaining: 40 }], observedAt: f.quota.now,
+  });
+  f.quota.afterLink = async () => {
+    const queued = f.slots.entries("project").find(entry => matchesQueuedExecutor(entry, task));
+    assert.equal(queued?.restart?.threadId, nextThread);
+    assert.equal(queued?.turnRequest?.threadId, nextThread);
+  };
+  f.runtime.scheduleAgentWork();
+  await waitFor(() => f.sentTurns.length > 0 || task.status === "blocked", "restart settled");
+  assert.deepEqual(f.sentTurns, [nextThread]);
+  assert.equal(f.launched[0].cwd, cwd);
+  assert.match(f.launched[0].fallbackHistory, /Completed step one/);
+  assert.match(f.launched[0].fallbackHistory, /Latest instructions/);
+  assert.equal(f.launched[0].revision, task.revision - 1);
+  assert.equal(readFileSync(edit, "utf8"), "local edit");
+  assert.equal(task.codexThreadId, nextThread);
+  task.status = "review";
+  f.completion.resolve(undefined);
+  await waitFor(() => f.runtime.projectOperations.size === 0, "restart released its slot");
+  assert.ok(f.slots.entries("project").every(entry => entry.kind !== "queue" && entry.kind !== "slot"));
+});
+
+test("stopping a restart before quota returns cancels missing rollout recovery", async () => {
+  const f = fixture("missing-rollout", undefined, true);
+  f.task.status = "in_progress";
+  f.slots.defer("project", f.task.id, {
+    revision: f.task.revision,
+    restart: { cwd: "worktree", threadId: previousThread },
+  });
+  f.openBoard();
+  f.quota.now = Date.now();
+  f.runtime.scheduleAgentWork();
+  await wait(50);
+  assert.ok((await f.runtime.stopChat("project", f.task.id)).ok);
+  f.quota.snapshots.push({
+    provider: "Codex", state: "ready", windows: [{ name: "weekly", remaining: 40 }], observedAt: f.quota.now,
+  });
+  f.runtime.scheduleAgentWork();
+  await wait(50);
+  assert.equal(f.task.status, "blocked");
+  assert.equal(f.task.codexThreadId, previousThread);
+  assert.equal(f.launched.length, 0);
+  assert.ok(f.slots.entries("project").every(entry => entry.kind !== "queue" && entry.kind !== "slot"));
+});
+
 test("retrying a missing executor chat records the previous chat ID and keeps the worktree", async () => {
-  const f = fixture("missing", undefined, true);
+  const f = fixture("missing-rollout", undefined, true);
   f.task.status = "blocked";
   f.task.blocked = { reason: "no rollout found for thread id " + previousThread, condition: "Resume the task.", retryExecutor: true };
   const revision = f.task.revision;
   const limits = { executor: 1, reviewer: 1 };
   f.openBoard({ taskLimits: limits });
   f.setSlotLimits(limits);
+  f.runtime.scheduleAgentWork();
+  await wait(20);
+  assert.equal(f.task.status, "blocked");
+  assert.equal(f.launched.length, 0);
+  assert.equal(f.slots.entries("project").some(entry => entry.kind === "queue"), false);
   const checkRejectedStart = async () => {
     const entries = structuredClone(f.slots.entries("project"));
     const stale = await f.runtime.launchManagerTask("project", f.task.id, revision - 1, true);
