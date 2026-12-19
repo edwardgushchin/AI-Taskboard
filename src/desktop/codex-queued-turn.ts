@@ -88,6 +88,7 @@ export async function findQueuedTurn(request: Request,
   let cursor: string | undefined;
   const seen = new Set<string>();
   let active = false;
+  let interruptedReview: SavedTurn | undefined;
   try {
     do {
       const page: TurnPage = firstPage ?? await request<TurnPage>("thread/turns/list", {
@@ -100,6 +101,17 @@ export async function findQueuedTurn(request: Request,
           throw new Error("Codex returned incomplete turn history.");
         }
         if (matchesQueuedRequest(turn, queued)) {
+          if (interruptedReview) {
+            throw new Error("Multiple turns match the reviewer request.");
+          }
+          // A lost turn/start response leaves only the original user message ID.
+          // Check older pages for a second match before starting another review.
+          if (queued.resumedReviewer && !queued.turnId && queued.clientId && turn.id &&
+              turn.status === "interrupted" && turn.itemsView === "full" &&
+              (turn.completedAt === null || Number.isFinite(turn.completedAt))) {
+            interruptedReview = turn;
+            continue;
+          }
           queued.onMatch?.(turn.id);
           if (queued.requireCompletion && turn.status !== "inProgress" && !Number.isFinite(turn.completedAt)) {
             if (turn.id === queued.turnId && turn.itemsView === "full" && turn.status === "interrupted" && turn.completedAt === null) {
@@ -113,7 +125,7 @@ export async function findQueuedTurn(request: Request,
           }
           return turn;
         }
-        if (queued.requireTerminal && !terminalTurn(turn)) {
+        if (!interruptedReview && queued.requireTerminal && !terminalTurn(turn)) {
           throw new Error("Codex has not confirmed the completion of a newer turn in the chat.");
         }
         active ||= turn.status === "inProgress";
@@ -122,6 +134,10 @@ export async function findQueuedTurn(request: Request,
       if (cursor && seen.has(cursor)) throw new Error("Codex repeated a turn history cursor.");
       if (cursor) seen.add(cursor);
     } while (cursor);
+    if (interruptedReview) {
+      queued.onMatch?.(interruptedReview.id);
+      return interruptedReview;
+    }
     if (queued.turnId || active) throw new Error("Codex has not confirmed the queued turn in history.");
   } catch (error) {
     if (allowMissingThread && error instanceof CodexRpcRejection && missingCodexThread(error.message, threadId)) throw error;
