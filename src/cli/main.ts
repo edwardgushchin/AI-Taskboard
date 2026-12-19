@@ -32,6 +32,7 @@ import { codexThreadPattern } from "./model.ts";
 import { draftReplayInputUnavailable, draftReplayUnavailable, exists, initializeBoard, locateBoard, onBoard, readBoardSettings, sha256, withMilestoneLinksLock, withTaskStartLock } from "./storage.ts";
 import { inheritedLimits, recordPendingLimits, recordSettings } from "./settings-notices.ts";
 import { autoQueuePaused, requireAutoQueue, requireReleaseTurn, updateAutoQueue } from "./auto-queue.ts";
+import { recordBoardChange } from "./timeline.ts";
 import type { BoardLocation, BoardStore } from "./storage.ts";
 import { discoverRepository, invokeGit, resolveCommit, scheduleGitMaintenance, useWatchGitInvoker, type GitResult } from "./git.ts";
 import { boardGitInfo, changeRepository, createGitHubMilestone, deleteGitHubMilestone, githubMilestones, githubRepository, inspectRepository, manageRepositoryBranches, publishRepository, pushRepositoryBranch, readGitHub, repositoryRefs, setGitHubMilestoneDueDate, updateGitHubMilestone } from "./repository.ts";
@@ -70,7 +71,7 @@ import { drainSharedQueue, runSharedCard } from "./shared-board-run.ts";
 const taskActions = new Set(["approve", "return-to-draft", "request-changes", "cancel", "comment", "progress", "checklist", "pause", "block", "resume", "unblock", "update"]);
 const help = [
   "Usage: ai-taskboard [--project PATH] [--json] COMMAND [TASK-ID] [--stdin]",
-  "Commands: init, list, show, create, update, comment, approve, return-to-draft, start, progress,",
+  "Commands: init, list, show, timeline [TASK-ID] [--stdin], create, update, comment, approve, return-to-draft, start, progress,",
   "          pause, block, resume, unblock, build, preview, submit, review, accept, restore-changes, request-changes, cancel, cleanup, cleanup-status, settings, watch, doctor",
   "          auto-queue (read controls), auto-queue --stdin (revision, paused, order, hold, release, replaceHold)",
   "          restart [--profile ABSOLUTE_PATH] (restart all open boards in the running desktop profile)",
@@ -1246,6 +1247,7 @@ function run(
     }
     store.index.managerSettings = recordSettings(store.index.settings, settingsJournal);
     store.saveIndex();
+    recordBoardChange(store.location.root, "settings");
     return store.index.settings;
   }
   const reviewerReport = command === "review-note" || command === "review-approve";
@@ -2072,6 +2074,11 @@ async function main() {
         data = await drainSharedQueue(project, id, input);
       }
       send({ ok: true, data });
+      return;
+    }
+    if (command === "timeline") {
+      const { readTimeline } = await import("./read-timeline.ts");
+      send({ ok: true, data: readTimeline(locateBoard(values.project ?? process.cwd()), id, input) });
       return;
     }
     const location = locateBoard(values.project ?? process.cwd(), command === "init", command === "init" && input.git === true && input.boardType !== "manual", command === "init" && input.boardType === "manual");

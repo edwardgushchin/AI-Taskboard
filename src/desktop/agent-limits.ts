@@ -206,13 +206,28 @@ export function createAgentSlots(shared = false, snapshot?: (path: string) => Ru
         return registerRuntime(path, { kind: "slot", role, task, operation }, entries => {
           const limit = role === "manager" ? 0 : readBoardSettings(runtimeLocation(path)).taskLimits?.[role] ?? cachedTaskLimits(entries)?.[role] ?? limits[role];
           const queued = entries.find(entry => entry.kind === "queue" && entry.task === task);
-          if (queued?.revision !== queuedRevision) return false;
-          if (queued) checkQueued?.(queued);
-          return (queued?.writeProbeRetry?.notBefore ?? 0) <= Date.now() &&
-            (queued?.routingRetryAt ?? 0) <= Date.now() &&
-            (!task || !entries.some(entry => entry.kind !== "queue" && (entry.task === task ||
-            entry.kind === "slot" && entry.role === role && taskId(entry.task) === taskId(task)))) &&
-            (limit === 0 || entries.filter(entry => entry.kind === "slot" && entry.role === role).length < limit);
+          if (queued?.revision !== queuedRevision) {
+            return "revision-mismatch";
+          }
+          if (queued) {
+            checkQueued?.(queued);
+          }
+          const now = Date.now();
+          if (!((queued?.writeProbeRetry?.notBefore ?? 0) <= now)) {
+            return "write-probe";
+          }
+          if (!((queued?.routingRetryAt ?? 0) <= now)) {
+            return "routing";
+          }
+          if (task && entries.some(entry => entry.kind !== "queue" && (entry.task === task ||
+              entry.kind === "slot" && entry.role === role && taskId(entry.task) === taskId(task)))) {
+            return "task-busy";
+          }
+          const hasCapacity = limit === 0 || entries.filter(entry => entry.kind === "slot" && entry.role === role).length < limit;
+          if (!hasCapacity) {
+            return "slot-limit";
+          }
+          return true;
         });
       }
       if (!available(project, role, overrides)) return;

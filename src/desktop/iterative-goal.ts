@@ -1,3 +1,4 @@
+import { recordBoardChange } from "../cli/timeline.ts";
 import { createRequire } from "node:module";
 import { basename, join } from "node:path";
 import { taskIdPattern, type BoardSettings } from "../cli/model.ts";
@@ -242,6 +243,7 @@ export function readIterativeGoal(project: string, goalId: string): IterativeGoa
 
 export function saveIterativeGoal(project: string, state: IterativeGoalState) {
   writeJson(join(project, ".tasks", "iterative-goal.json"), state);
+  recordBoardChange(project, "goal");
 }
 
 type ReserveTask = QueueTask & {
