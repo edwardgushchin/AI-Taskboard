@@ -1188,6 +1188,41 @@ test("an incomplete draft reply queues one read-only retry against the latest re
   assert.equal(stopped.draftDiscussion?.phase, "failed");
 });
 
+test("a saved incomplete draft reply resumes once or waits for the existing manager question", t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  for (const asked of [false, true]) {
+    const draft: Task = cli(root, ["create"], { title: "Export results" });
+    const { id } = draft;
+    cli(root, ["draft-discussion", id], { revision: draft.revision, phase: "running" });
+    if (asked) {
+      cli(root, ["expert-message", id], {
+        actor: "agent", to: "manager", kind: "question", text: "Which format?",
+      });
+    }
+    // Older versions persisted the terminal failure before scheduling a retry.
+    onBoard(locateBoard(root), store => {
+      store.save(record({
+        ...store.card(id),
+        draftDiscussion: { phase: "failed", reason: "Codex did not complete the reply." },
+      }, "draft-discussion-failed", "agent"));
+    });
+    const saved: Task = cli(root, ["show", id]);
+    const retry: Task = cli(root, ["draft-discussion", id], { revision: saved.revision, phase: "queued" });
+    assert.equal(retry.status, "draft");
+    assert.equal(retry.draftConfirmed, false);
+    assert.deepEqual(retry.history.filter(event => event.expertMessage),
+      saved.history.filter(event => event.expertMessage));
+    if (asked) {
+      assert.equal(retry.awaitingAnswer, true);
+      assert.equal(retry.draftDiscussion, undefined);
+    } else {
+      assert.deepEqual(retry.draftDiscussion, { phase: "queued", readOnlyReplay: true });
+    }
+    cli(root, ["draft-discussion", id], { revision: retry.revision, phase: "queued" }, "CHAT_CHANGED");
+  }
+});
+
 test("a timed-out draft can queue one retry while keeping saved plans", t => {
   const root = fixture(t);
   cli(root, ["init"]);

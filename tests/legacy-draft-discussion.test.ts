@@ -97,7 +97,7 @@ test("a foreign usage failure checks the previous turn and respects owner questi
   assert.deepEqual(recoveringLegacyDraftTurn(task), turn);
 });
 
-test("watch events defer only the affected draft and resume it after a minute", async () => {
+test("draft retries respect quotas and only usage recovery waits an extra minute", async () => {
   const source = readFileSync(new URL("../src/desktop/main.ts", import.meta.url), "utf8");
   const scheduler = source.slice(source.indexOf("function scheduleDraftDiscussions()"),
     source.indexOf("let checkingDraftDiscussions"));
@@ -106,10 +106,12 @@ test("watch events defer only the affected draft and resume it after a minute", 
     id: "T-0001", status: "draft", updatedAt: new Date(now).toISOString(),
     draftDiscussion: { phase: "queued", usageRecovery: true },
   };
-  const other = { ...draft, id: "T-0002", draftDiscussion: { phase: "queued" } };
+  const other = { ...draft, id: "T-0002", draftDiscussion: { phase: "queued", readOnlyReplay: true } };
   const tasks = [draft, other];
   const started: string[] = [];
   let elapsed = 0;
+  let paused = true;
+  let overBudget = false;
   const schedule = runInNewContext(scheduler + "\nscheduleDraftDiscussions", {
     subscriptions: new Map([["project", { board: { project: "project", tasks } }]]),
     restoredDraftDiscussions: 0,
@@ -118,13 +120,20 @@ test("watch events defer only the affected draft and resume it after a minute", 
     agentSlots: { entries: () => [] },
     isManual: () => false,
     projectClosing: () => false,
-    quotaPlanPaused: () => false,
-    boardBudgetFailure: () => false,
+    quotaPlanPaused: () => paused,
+    boardBudgetFailure: () => overBudget,
     Date: { now: () => now + elapsed, parse: Date.parse },
     runDraftDiscussion: async (_project: string, id: string) => {
       started.push(id);
     },
   });
+  schedule();
+  assert.deepEqual(started, []);
+  paused = false;
+  overBudget = true;
+  schedule();
+  assert.deepEqual(started, []);
+  overBudget = false;
   schedule();
   await new Promise(resolve => setImmediate(resolve));
   tasks.pop();
