@@ -1,4 +1,4 @@
-import { recordBusy, recordProvider, recordTransitions } from "../cli/timeline.ts";
+import { recordAdmissionFailure, recordProvider, recordRecovery, recordTransitions, type AdmissionFailure } from "../cli/timeline.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
@@ -664,7 +664,7 @@ function recoveryEntry(entries: RuntimeEntry[], slotId: string | undefined, task
 
 export function beginTurnRecovery(project: string, slotId: string | undefined, task: QueuedTask,
   reference: TurnReference | undefined, manual: boolean, now = Date.now()) {
-  return runtimeTransaction(project, entries => {
+  const started = runtimeTransaction(project, entries => {
     const entry = recoveryEntry(entries, slotId, task, reference);
     if (!entry || (!manual && !turnRecoveryDue(entry, now))) return false;
     const previous = entry.turnRecovery;
@@ -682,6 +682,10 @@ export function beginTurnRecovery(project: string, slotId: string | undefined, t
     }
     return true;
   });
+  if (started && slotId) {
+    recordRecovery(project, task.id, slotId);
+  }
+  return started;
 }
 
 export function bindRecoveredExecutorTurn(project: string, slotId: string | undefined, task: QueuedTask,
@@ -770,23 +774,43 @@ export function reviewOutcome(project: string, task: string, status: string) {
 }
 
 export function registerRuntime(project: string, value: Omit<RuntimeEntry, "id" | "owner">,
-  accept: (entries: RuntimeEntry[]) => boolean = () => true) {
+  accept: (entries: RuntimeEntry[]) => boolean | AdmissionFailure = () => true) {
   const id = randomUUID();
+  function refuse(reason: AdmissionFailure) {
+    if (value.kind === "slot") {
+      recordAdmissionFailure(project, value.task, id, reason);
+    }
+    return false;
+  }
   const accepted = runtimeTransaction(project, entries => {
     if (value.task && entries.some(entry => entry.kind !== "queue" && (
       (value.maintenanceTask && value.maintenanceTask === taskWriterId(entry.task)) ||
       (entry.maintenanceTask && entry.maintenanceTask === taskWriterId(value.task))
-    ))) return false;
+    ))) {
+      return refuse("maintenance");
+    }
     if (value.task && entries.some(entry => entry.kind !== "queue" &&
         (value.task?.startsWith("draft:") || entry.task?.startsWith("draft:")) &&
-        taskWriterId(entry.task) === taskWriterId(value.task))) return false;
-    if (!accept(entries)) return false;
+        taskWriterId(entry.task) === taskWriterId(value.task))) {
+      return refuse("draft-busy");
+    }
+    let decision;
+    try {
+      decision = accept(entries);
+    } catch (error) {
+      if (error instanceof TaskboardError && (error.code === "AUTO_QUEUE_PAUSED" || error.code === "AUTO_MODE_DISABLED")) {
+        refuse(error.code === "AUTO_QUEUE_PAUSED" ? "queue-paused" : "auto-disabled");
+      }
+      throw error;
+    }
+    if (decision !== true) {
+      return refuse(decision || "denied");
+    }
     entries.push({ parent: value.kind === "provider" || value.kind === "turn" ? context.getStore() : undefined,
       startedAt: Date.now(), ...value, id, owner: process.pid });
     return true;
   });
   if (!accepted) {
-    if (value.kind === "slot") recordBusy(project, value.task, id);
     return;
   }
   const release = (restart: ExecutorRequeueReason = false, budgetPaused = false, turnSettled = false,

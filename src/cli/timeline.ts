@@ -40,7 +40,7 @@ function append(project: string, changes: Change[]) {
         CREATE INDEX IF NOT EXISTS attempt_events ON events(attempt, event);
         CREATE INDEX IF NOT EXISTS task_events ON events(task, event);`);
       const insert = db.prepare("INSERT INTO events(task,attempt,event,result,reason,at) VALUES(?,?,?,?,?,?)");
-      const latest = db.prepare("SELECT result FROM events WHERE task IS ? AND event=? ORDER BY seq DESC LIMIT 1");
+      const latest = db.prepare("SELECT result, reason FROM events WHERE task IS ? AND event=? ORDER BY seq DESC LIMIT 1");
       const outcome = db.prepare("SELECT result FROM events WHERE attempt=? AND event='provider' ORDER BY seq DESC LIMIT 1");
       const at = new Date().toISOString();
       for (const change of changes) {
@@ -49,7 +49,8 @@ function append(project: string, changes: Change[]) {
         const attempt = change.attempt && codexThreadPattern.test(change.attempt) ? change.attempt : null;
         const { event, result } = change;
         if (event === "admission") {
-          if (result === "busy" && latest.get(key, event)?.result === result) {
+          const previous = result === "granted" ? undefined : latest.get(key, event);
+          if (previous?.result === result && previous.reason === change.reason) {
             continue;
           }
           insert.run(key, attempt, "request", "received", change.reason ?? null, at);
@@ -62,8 +63,8 @@ function append(project: string, changes: Change[]) {
           continue;
         }
         insert.run(key, attempt, event, result, change.reason ?? null, at);
-        if (event === "admission" && result === "busy") {
-          insert.run(key, attempt, "retry", "waiting", "slot-unavailable", at);
+        if (event === "admission" && result !== "granted") {
+          insert.run(key, attempt, "retry", result === "rejected" ? "none" : "waiting", change.reason ?? null, at);
         }
       }
       db.exec("DELETE FROM events WHERE seq <= (SELECT max(seq) FROM events) - 4096; COMMIT");
@@ -88,18 +89,43 @@ export function recordBoardChange(project: string, event: "goal" | "settings") {
   append(project, [{ event, result: "saved" }]);
 }
 
+export function recordRecovery(project: string, task: string, attempt: string) {
+  append(project, [{ task, attempt, event: "recovery", result: "requested" }]);
+}
+
 export function recordDelivery(project: string, task: string, sequence: number, result: "confirmed" | "retry") {
   append(project, [{ task, event: "delivery", result, reason: "message:" + sequence }]);
 }
 
-export function recordBusy(project: string, task: string | undefined, attempt: string) {
-  append(project, [{ task, attempt, event: "admission", result: "busy", reason: "slot-unavailable" }]);
+const admissionResults = {
+  "revision-mismatch": "rejected",
+  denied: "rejected",
+  "write-probe": "deferred",
+  routing: "deferred",
+  "queue-paused": "deferred",
+  "auto-disabled": "deferred",
+  maintenance: "busy",
+  "draft-busy": "busy",
+  "task-busy": "busy",
+  "slot-limit": "busy",
+};
+
+export type AdmissionFailure = keyof typeof admissionResults;
+
+export function recordAdmissionFailure(project: string, task: string | undefined, attempt: string, reason: AdmissionFailure) {
+  append(project, [{ task, attempt, event: "admission", result: admissionResults[reason], reason }]);
 }
 
-function retryReason(entry: RuntimeEntry, queue?: RuntimeEntry) {
-  if (!queue) {
-    return entry.stoppedTurn ? "stopped" : "no-pending-request";
+function stoppedReason(queue: RuntimeEntry) {
+  if (queue.stoppedTurn) {
+    return "stopped";
   }
+  if (queue.reviewRetry?.exhausted) {
+    return "review-exhausted";
+  }
+}
+
+function pendingReason(queue: RuntimeEntry) {
   if (queue.budgetPaused) {
     return "budget";
   }
@@ -135,29 +161,35 @@ export function recordTransitions(project: string, before: RuntimeEntry[], after
       const queue = after.find(item => (item.kind === "queue" && item.task === task) ||
         (item.kind === "review-retry" && item.task === task?.replace(/^review:/, "review-retry:")));
       changes.push({ task, attempt, event: "release", result: "released" });
-      const reason = retryReason(entry, queue);
-      changes.push({ task, attempt, event: "retry", result: queue ? "queued" : "none", reason });
+      const stopped = queue ? stoppedReason(queue) : undefined;
+      if (queue && !stopped) {
+        changes.push({ task, attempt, event: "retry", result: "queued", reason: pendingReason(queue) });
+      } else {
+        const reason = stopped ?? (entry.launchStopped || entry.stoppedTurn ? "stopped" : "no-pending-request");
+        changes.push({ task, attempt, event: "retry", result: "none", reason });
+      }
     } else if (entry.kind === "queue" || entry.kind === "review-retry") {
       changes.push({ task, event: entry.kind, result: "removed" });
     }
   }
   for (const entry of after) {
     const previous = before.find(item => item.id === entry.id && item.kind === entry.kind);
-    const { task, id: attempt } = entry;
+    const { task } = entry;
+    const attempt = entry.kind === "queue"
+      ? after.find(item => item.kind === "slot" && item.task === task && item.owner === process.pid)?.id
+      : entry.id;
     if (!previous && entry.kind === "slot") {
       const role = entry.role === "executor" || entry.role === "reviewer" ? entry.role : undefined;
       changes.push({ task, attempt, event: "admission", result: "granted", reason: role });
     }
     if (entry.kind === "queue" || entry.kind === "review-retry") {
-      if (!previous || previous.revision !== entry.revision) {
-        changes.push({ task, event: entry.kind, result: "queued" });
+      const reason = stoppedReason(entry);
+      if (!previous || previous.revision !== entry.revision || stoppedReason(previous) !== reason) {
+        changes.push({ task, event: entry.kind, result: reason ? "stopped" : "queued", reason });
       }
     }
     if (entry.resumeOnReopen && !previous?.resumeOnReopen) {
       changes.push({ task, event: "restart", result: "pending", reason: "reopen" });
-    }
-    if (entry.turnRecovery?.attempts !== previous?.turnRecovery?.attempts && entry.turnRecovery) {
-      changes.push({ task, attempt, event: "recovery", result: "requested" });
     }
     if (entry.stoppedTurn && !previous?.stoppedTurn) {
       changes.push({ task, attempt, event: "stop", result: "requested" });

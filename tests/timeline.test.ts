@@ -11,7 +11,9 @@ import { claimTeamMailNotification, finishTeamMailNotification, sendTeamMessage 
 import { initializeBoard, locateBoard, onBoard } from "../src/cli/storage.ts";
 import { recordProvider } from "../src/cli/timeline.ts";
 import { createAgentSlots } from "../src/desktop/agent-limits.ts";
-import { beginTurnRecovery, registerRuntime, reviewOutcome, runtimeEntries, runtimeTransaction } from "../src/desktop/board-runtime.ts";
+import {
+  beginTurnRecovery, forgetExecutor, registerRuntime, reviewOutcome, runtimeEntries, runtimeTransaction,
+} from "../src/desktop/board-runtime.ts";
 import { saveIterativeGoal } from "../src/desktop/iterative-goal.ts";
 import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
 
@@ -143,19 +145,25 @@ test("timeline joins two shared slot clients, recovery, board changes and archiv
     finish(status === "interrupted" ? "reopen" : false);
   }
   assert.ok(runtimeEntries(project).some(entry => entry.kind === "queue" && entry.resumeOnReopen));
-  const threadId = randomUUID();
-  const previous = { threadId, clientId: secret, turnId: secret };
-  const stale = { id: "T-0002", revision: 4, status: "in_progress" as const, codexThreadId: threadId };
-  runtimeTransaction(project, entries => {
-    entries.push({
-      id: "queue:" + stale.id, kind: "queue", owner: 0, task: stale.id, revision: stale.revision,
-      restart: { threadId, cwd: project }, turnRequest: previous, confirmPreviousTurn: true,
+  for (const [id, queueId] of [["T-0002", "queue:T-0002"], ["T-0003", randomUUID()]]) {
+    const threadId = randomUUID();
+    const previous = { threadId, clientId: secret, turnId: secret };
+    const stale = { id, revision: 4, status: "in_progress" as const, codexThreadId: threadId };
+    runtimeTransaction(project, entries => {
+      entries.push({
+        id: queueId, kind: "queue", owner: 0, task: id, revision: stale.revision,
+        restart: { threadId, cwd: project }, turnRequest: previous, confirmPreviousTurn: true,
+      });
     });
-  });
-  const recover = second.acquire(project, "executor", undefined, stale.id, stale.revision);
-  assert.ok(recover);
-  assert.ok(beginTurnRecovery(project, recover.id, stale, previous, false));
-  recover();
+    const recover = second.acquire(project, "executor", undefined, id, stale.revision);
+    assert.ok(recover?.id);
+    assert.ok(beginTurnRecovery(project, recover.id, stale, previous, false));
+    recover();
+    const byCard = query(id).events.filter(entry => entry.event === "recovery");
+    const byAttempt = query(undefined, { attempt: recover.id }).events.filter(entry => entry.event === "recovery");
+    assert.deepEqual(byCard.map(entry => entry.attempt), [recover.id]);
+    assert.deepEqual(byAttempt, byCard);
+  }
   run(["cancel", task], { reason: secret });
   const before = query(task);
   assert.deepEqual(run(["archive", "sweep"]).archived, [task]);
@@ -170,8 +178,8 @@ test("timeline joins two shared slot clients, recovery, board changes and archiv
   }
   assert.equal(events.filter(entry => entry.event === "coordination").length, 1);
   assert.deepEqual(events.filter(entry => entry.event === "delivery").map(entry => entry.result), ["confirmed"]);
-  assert.ok(events.some(entry => entry.event === "recovery" && entry.task === stale.id));
-  assert.ok(after.events.some(entry => entry.event === "admission" && entry.result === "busy"));
+  assert.equal(events.filter(entry => entry.event === "recovery").length, 2);
+  assert.ok(after.events.some(entry => entry.event === "admission" && entry.result === "busy" && entry.reason === "task-busy"));
   for (const status of ["completed", "failed", "unknown", "interrupted"]) {
     const outcome = after.events.find(entry => entry.event === "provider" && entry.result === status);
     assert.ok(outcome?.attempt, status);
@@ -186,6 +194,76 @@ test("timeline joins two shared slot clients, recovery, board changes and archiv
   assert.deepEqual(query(undefined, { attempt: release.id }).events, after.events.filter(e => e.attempt === release.id));
   assert.ok(!readFileSync(db).includes(secret));
   t.diagnostic(JSON.stringify(after.events.filter(entry => entry.attempt === release.id)));
+});
+
+test("admission distinguishes obsolete revisions, occupied slots and deferred requests", t => {
+  const { project, query } = fixture(t);
+  const slots = createAgentSlots(true);
+  const notBefore = Date.now() + 60_000;
+  runtimeTransaction(project, entries => {
+    entries.push({ id: "queue:" + task, kind: "queue", task, revision: 4, owner: 0 });
+  });
+  assert.equal(slots.available(project, "executor"), 1);
+  for (let i = 0; i < 3; i++) {
+    assert.equal(slots.acquire(project, "executor", undefined, task, 3), undefined);
+  }
+  const other = slots.acquire(project, "executor", undefined, "T-0002");
+  assert.ok(other);
+  assert.equal(slots.acquire(project, "executor", undefined, task, 4), undefined);
+  other();
+  runtimeTransaction(project, entries => {
+    const queue = entries.find(entry => entry.kind === "queue")!;
+    queue.writeProbeRetry = { cwd: project, fullAccess: false, notBefore };
+  });
+  assert.equal(slots.acquire(project, "executor", undefined, task, 4), undefined);
+  runtimeTransaction(project, entries => {
+    const queue = entries.find(entry => entry.kind === "queue")!;
+    delete queue.writeProbeRetry;
+    queue.routingRetryAt = notBefore;
+  });
+  assert.equal(slots.acquire(project, "executor", undefined, task, 4), undefined);
+  const { events } = query(task);
+  const admissions = events.filter(entry => entry.event === "admission");
+  assert.deepEqual(admissions.map(entry => [entry.result, entry.reason]), [
+    ["rejected", "revision-mismatch"], ["busy", "slot-limit"],
+    ["deferred", "write-probe"], ["deferred", "routing"],
+  ]);
+  for (const decision of admissions) {
+    assert.ok(decision.attempt);
+    const attempt = events.filter(entry => entry.attempt === decision.attempt);
+    assert.deepEqual(attempt.map(entry => entry.event), ["request", "admission", "retry"]);
+    assert.equal(attempt[2].result, decision.result === "rejected" ? "none" : "waiting");
+    assert.equal(attempt[2].reason, decision.reason);
+  }
+  t.diagnostic(JSON.stringify(events.filter(entry => entry.attempt).map(({ event, result, reason }) => [event, result, reason])));
+});
+
+test("retained stop and exhausted review records do not schedule retries", t => {
+  const { project, query } = fixture(t);
+  const slots = createAgentSlots(true);
+  const release = slots.acquire(project, "executor", undefined, task);
+  assert.ok(release?.id);
+  forgetExecutor(project, task, true, true);
+  assert.ok(runtimeEntries(project).some(entry => entry.stoppedTurn));
+  release();
+  for (const exhausted of [true, false]) {
+    const id = exhausted ? "T-0002" : "T-0003";
+    const review = slots.acquire(project, "reviewer", undefined, "review:" + id);
+    assert.ok(review?.id);
+    runtimeTransaction(project, entries => {
+      const key = "review-retry:" + id;
+      entries.push({
+        id: key, task: key, owner: 0, kind: "review-retry",
+        reviewRetry: { binding: secret, reason: secret, notBefore: Date.now(), exhausted: exhausted || undefined },
+      });
+    });
+    review();
+  }
+  const retries = query().events.filter(entry => entry.event === "retry");
+  assert.deepEqual(retries.map(entry => [entry.task, entry.result, entry.reason]), [
+    [task, "none", "stopped"], ["T-0002", "none", "review-exhausted"], ["T-0003", "queued", "pending-request"],
+  ]);
+  assert.equal(retries[0].attempt, release.id);
 });
 
 test("an unavailable journal leaves a gap without blocking dispatch", t => {
