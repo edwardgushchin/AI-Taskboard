@@ -13,7 +13,9 @@ import { readTask } from "./archive.ts";
 import { artifactSource, canReadReviewArtifact, reviewArtifactFiles } from "./artifacts.ts";
 import type { ReviewArtifactTask } from "./artifacts.ts";
 import { withDraftQuestionMail, acceptedOwnerAnswer, confirmedOwnerRelay, activeManagerQuestion, currentReviewApproval, draftDependencyDecision, draftDependencySubject, draftManagerQuestion, draftManagerReply, linkedDraftManagerReply, matchesOwnerAnswer, ownerRelayQuestion, pendingDraftDependency, taskQuestionAudience } from "./task-messages.ts";
-import { runtimeEntries } from "../desktop/board-runtime.ts";
+import { deferExecutor, runtimeEntries } from "../desktop/board-runtime.ts";
+import { autoQueuePaused } from "./auto-queue.ts";
+import { dependencyStatus, unfinishedDependencies } from "./dependencies.ts";
 import { changeTask } from "./tasks.ts";
 import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
@@ -378,6 +380,90 @@ function parseExpertPlan(store: BoardStore, task: Task, phase: Phase, input: Rec
   return plan;
 }
 
+// Compare literal arguments without executing or expanding shell expressions.
+export function skillCommandArgs(command: string) {
+  const args: string[] = [];
+  let word: string | undefined;
+  let quote = "";
+  const escape = process.platform === "win32" ? "`" : "\\";
+  for (let i = 0; i < command.length; i++) {
+    const char = command[i];
+    if (!quote && /\s/.test(char)) {
+      if (word !== undefined) {
+        args.push(word);
+        word = undefined;
+      }
+      continue;
+    }
+    word ??= "";
+    if (char === escape && quote !== "'") {
+      if (++i === command.length) {
+        return;
+      }
+      word += command[i];
+    } else if (char === quote) {
+      quote = "";
+    } else if (!quote && (char === '"' || char === "'")) {
+      quote = char;
+    } else {
+      word += char;
+    }
+  }
+  if (quote) {
+    return;
+  }
+  if (word !== undefined) {
+    args.push(word);
+  }
+  return args;
+}
+
+function resumeCorrectedCommand(store: BoardStore, task: Task, updated: Task) {
+  const failure = task.blocked?.skillCommand;
+  const settings = store.index.settings;
+  const cwd = task.git?.worktree ?? task.workingDirectory;
+  if (!failure || task.status !== "blocked" || !task.blocked || task.blocked.previousStatus ||
+      failure.reason !== task.blocked.reason || failure.condition !== task.blocked.condition ||
+      task.blocked.executorStopped || task.blocked.unconfirmedTurn || task.blocked.retryExecutor ||
+      !cwd || !settings.autoMode || isManual(settings) || autoQueuePaused(settings, task.id) ||
+      task.schedule?.paused || task.awaitingAnswer || task.awaitingOwnerAnswer || updated.expertPlanReview ||
+      unfinishedDependencies(task, id => dependencyStatus(store, id)).length) {
+    return updated;
+  }
+  const scope = (plan?: ExpertPhase) => failure.key
+    ? plan?.stages.find(stage => stage.key === failure.key) : plan;
+  const previous = scope(task.expertTeam?.work);
+  const next = scope(updated.expertTeam?.work);
+  const oldCheck = previous?.skillChecks?.[failure.skill];
+  const check = next?.skillChecks?.[failure.skill];
+  if (!previous || !next || !oldCheck || !("command" in oldCheck) ||
+      !check || !("command" in check) ||
+      ("expertId" in previous ? previous.expertId : previous.lead) !== ("expertId" in next ? next.expertId : next.lead)) {
+    return updated;
+  }
+  const failed = skillCommandArgs(failure.command);
+  const correctsFailure = (command: string) => {
+    const args = skillCommandArgs(command);
+    if (!args?.[0] || isDeepStrictEqual(args, failed)) {
+      return false;
+    }
+    return !failure.invalidOption || !args.includes(failure.invalidOption);
+  };
+  if (!failed || correctsFailure(oldCheck.command) || !correctsFailure(check.command)) {
+    return updated;
+  }
+  const resumed = changeTask(updated, "resume", {
+    actor: "manager", reason: "Менеджер исправил команду навыка " + failure.skill + ".",
+  });
+  const queued = deferExecutor(store.location.root, task.id, {
+    revision: resumed.revision,
+    automaticContinuation: true,
+    restart: task.codexThreadId ? { cwd, threadId: task.codexThreadId } : undefined,
+    earlyLaunch: task.codexThreadId ? undefined : { cwd },
+  }, undefined, true);
+  return queued ? resumed : updated;
+}
+
 export function createExpertPlan(store: BoardStore, parentId: string, input: Record<string, unknown>) {
   const parent = store.card(parentId);
   const phase = taskExpertPhase(input.phase ?? "work");
@@ -410,8 +496,8 @@ export function createExpertPlan(store: BoardStore, parentId: string, input: Rec
     throw new TaskboardError("INVALID_TRANSITION", "The submission already has a review decision or is being integrated.");
   const updated = record({ ...parent, expertTeam: { ...parent.expertTeam, [phase]: plan } }, "expert-plan", "manager", parent.status, plan.reason);
   Object.assign(updated.history.at(-1)!, expertPlanHistory(parent, phase));
-  store.save(updated);
-  return { parent: updated, phase, ...plan };
+  const saved = store.save(phase === "work" ? resumeCorrectedCommand(store, parent, updated) : updated);
+  return { parent: saved, phase, ...plan };
 }
 
 export function reassessExpertPlan(store: BoardStore, id: string, input: Record<string, unknown>) {
@@ -512,7 +598,7 @@ export function reassessExpertPlan(store: BoardStore, id: string, input: Record<
   } else if (deferWork && updated.discussionReturn === undefined && updated.reviewReturn === undefined) {
     updated.discussionReturn = updated.revision;
   }
-  return store.save(updated);
+  return store.save(workChanged ? resumeCorrectedCommand(store, task, updated) : updated);
 }
 
 export function stageEpoch(task: Task, phase: Phase) {

@@ -566,12 +566,18 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     }
   });
   const { send } = rpc;
-  function executeSkill(command: string[], variables: Record<string, string>) {
-    return withSkillCommandTemp(runTemp?.path, env =>
+  async function executeSkill(command: string[], variables: Record<string, string>) {
+    const timeoutMs = 120_000;
+    const started = performance.now();
+    const result = await withSkillCommandTemp(runTemp?.path, env =>
       request<{ exitCode: number; stdout: string; stderr: string }>("command/exec", {
-        cwd: runDirectory, permissionProfile: profile, timeoutMs: 120_000,
+        cwd: runDirectory, permissionProfile: profile, timeoutMs,
         env: { ...env, ...variables }, command,
       }));
+    if (result.exitCode === 124 && performance.now() - started >= timeoutMs) {
+      return { ...result, timedOut: true };
+    }
+    return result;
   }
 
   async function request<R>(method: string, params: object, timeoutMs?: number): Promise<R> {
