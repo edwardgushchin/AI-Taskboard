@@ -293,9 +293,8 @@ export async function verifyQueuedAttachments({
   for (let cycle = 0; cycle < 2; cycle++) {
     const contents = second.webContents;
     second.close();
-    await eventually(() => second.isDestroyed(), "уничтожение окна, цикл " + (cycle + 1), 25_000);
-    assert.ok(contents.isDestroyed());
-    assert.equal(fixture.observerCount(board), 1);
+    await eventually(() => second.isDestroyed() && contents.isDestroyed() && fixture.observerCount(board) === 1,
+      "освобождение окна, webContents и подписки, цикл " + (cycle + 1), 25_000);
     if (cycle === 0) {
       second = fixture.openWindow(board);
       await ready(second);

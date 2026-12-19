@@ -538,14 +538,16 @@ function installFixture() {
   const sourceUrl = new URL("../src/desktop/main.ts", import.meta.url);
   const original = readFileSync(sourceUrl, "utf8");
   const providerImport = "readManagerTurn, readTaskRunHistory, replyToBoard, replyToTask";
-  const providerLimits = 'readCodexLimits(app.getPath("userData"))';
+  const providerLimits = 'cachedProviderLimits("Codex", readCodexLimits)';
+  const kimiLimits = 'cachedProviderLimits("Kimi", readKimiLimits)';
   const pollBody = /setInterval\(\(\) => \{\r?\n      updateCommonBudget\(\);\r?\n      retryBudgetImport\(\);/;
-  const settingsRead = 'const settings = await callCli<BoardSettings>(board.project, ["settings"]);';
+  const settingsRead = /const settings = goal === "resume"\r?\n[^\n]+\n\s*: await callCli<BoardSettings>\(board.project, \["settings"\]\);/;
   const prepareAttachments = "const attachments = await prepareBoardAttachments(queued ? queuedFiles(queued) : files, scratch);";
   const requestEntry = "return runBoardRequest(event.sender, board, request, files, goal, immediate, messageId);";
-  assert.ok(original.includes(providerImport) && original.includes(providerLimits) && pollBody.test(original),
+  assert.ok(original.includes(providerImport) && original.includes(providerLimits) &&
+    original.includes(kimiLimits) && pollBody.test(original),
     "Найдены подменяемые границы стенда");
-  assert.ok(original.includes(settingsRead) && original.includes(prepareAttachments) && original.includes(requestEntry),
+  assert.ok(settingsRead.test(original) && original.includes(prepareAttachments) && original.includes(requestEntry),
     "Найдены границы подготовки запроса");
   const handle = ipcMain.handle;
   ipcMain.handle = (channel, handler) => {
@@ -562,12 +564,13 @@ function installFixture() {
   };
   const source = original
     .replace(providerImport, "readTaskRunHistory, replyToTask")
-    .replace(providerLimits, "globalThis.queueProviderLimits()")
+    .replace(providerLimits, 'cachedProviderLimits("Codex", globalThis.queueProviderLimits)')
+    .replace(kimiLimits, 'cachedProviderLimits("Kimi", async () => undefined)')
     .replace(pollBody, match => match.replace("updateCommonBudget();",
       "if (globalThis.suspendQueuePoll) return;\n      updateCommonBudget();"))
     .replace(settingsRead, [
       'globalThis.queuePreparation(queued?.id, "settings:start");',
-      settingsRead,
+      "$&",
       'globalThis.queuePreparation(queued?.id, "settings:end");',
     ].join("\n"))
     .replace(prepareAttachments, [
