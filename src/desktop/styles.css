@@ -159,7 +159,16 @@ body:has(> .project-tabs:not([hidden]))::before {
 #update-dialog::backdrop { background: #0006; }
 #update-dialog h2 { margin: 0; font-size: 16px; }
 #update-dialog p { margin: 0; overflow-wrap: anywhere; }
-.update-notes { min-height: 0; overflow: auto; overflow-wrap: anywhere; }
+.update-notes {
+  min-height: 0;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  padding: var(--surface-section-gap);
+  border-radius: 8px;
+  background: var(--bg);
+}
+.update-notes > :first-child { margin-top: 0; }
+.update-notes > :last-child { margin-bottom: 0; }
 .update-notes pre { white-space: pre-wrap; }
 #update-progress {
   /* The native value remains available to assistive technology. */
