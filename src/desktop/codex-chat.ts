@@ -411,6 +411,17 @@ export async function reviewWithCodex(profile: string, project: string, settings
       taskScoped: Boolean(taskId), stages: Boolean(stages && plan?.stages.length), skillChecks: Boolean(stages && plan?.skills?.length),
     }),
   };
+  const expertAction: RunAction = async (name, args) => {
+    if (name === "expert_stage" && stages) {
+      return stages.report(args);
+    }
+    if (name === "expert_verify_skills" && stages) {
+      return stages.verify(args);
+    }
+    const scoped = name.startsWith("team_") || name === "expert_skill";
+    return callCli(project, [expertCommands[name], ...(taskId && scoped ? [taskId] : [])],
+      { ...args as object, actor: "reviewer", ...(name === "expert_skill" ? { source: "tool" } : {}) });
+  };
   const { mcpTools, ...replyOptions } = options;
   // Native specialists can use the board MCP tools even when they do not inherit dynamic tools.
   const stageReads = plan?.stages.some(stage => stage.skills?.length)
@@ -419,20 +430,40 @@ export async function reviewWithCodex(profile: string, project: string, settings
     ? (async () => {
       if (!kimiClient) throw new TaskboardError("KIMI_UNAVAILABLE", "Choose the Kimi executable in AI Taskboard settings.");
       const session: BoardSession = {
-        id: reviewThread?.id, role: "reviewer", settings, mcpTools, universalHistory,
+        id: reviewThread?.id, role: "reviewer", settings, universalHistory,
+        mcpTools: [...mcpTools.filter(tool => tool.name !== worklogTool.name), ...tools],
         save: reviewThread?.save ?? (() => {}), title: "Reviewer",
         onActivity: onActivity ?? (() => {}), onControl: options.onControl ?? (() => {}), onWaiting: () => {},
         stageReporter: stages, bindProvider: stages?.bind, reviewSkill: options.reviewSkill,
       };
-      return replyToBoardWithKimi(project, context, [], runAction, tools, replyOptions.instructions, signal, session, kimiClient);
+      const dispatch: RunAction = async (name, args, toolSignal) => {
+        if (mcpTools.some(tool => tool.name === name)) {
+          return expertAction(name, args);
+        }
+        if (!attempt || !stages || !reviewSkillTools.some(tool => tool === name)) {
+          return runAction(name, args, toolSignal);
+        }
+        // ACP lacks Codex item events. Only the scoped board read can attest the result.
+        const threadId = attempt.agentId;
+        const item = { id: randomUUID(), type: "mcpToolCall", server: "ai_taskboard", tool: name, arguments: args };
+        stages.observe({ method: "item/started", params: { threadId, item } }, threadId);
+        const reply = await runAction(name, args, toolSignal);
+        signal.throwIfAborted();
+        toolSignal?.throwIfAborted();
+        const content = name === "task_review_diff" ? [{ type: "text", text: boardToolContent(name, reply).text }] : [];
+        stages.observe({
+          method: "item/completed",
+          params: { threadId, item: { ...item, status: "completed", result: { isError: !reply.ok, content } } },
+        }, threadId);
+        return reply;
+      };
+      return replyToBoardWithKimi(project, context, [], dispatch, tools, replyOptions.instructions, signal, session, kimiClient)
+        .finally(() => stages?.close());
     })()
     : withBoardMcp([...mcpTools, ...stageReads], async (name, args) => {
       if (stageReads.some(tool => tool.name === name)) return worklog.remind(await runAction(name, args));
       if (name === worklogTool.name) return worklog.submit(args);
-      if (name === "expert_stage" && stages) return worklog.remind(await stages.report(args));
-      if (name === "expert_verify_skills" && stages) return worklog.remind(await stages.verify(args));
-      return worklog.remind(await callCli(project, [expertCommands[name], ...(taskId && (name.startsWith("team_") || name === "expert_skill") ? [taskId] : [])],
-        { ...args as object, actor: "reviewer", ...(name === "expert_skill" ? { source: "tool" } : {}) }));
+      return worklog.remind(await expertAction(name, args));
     }, (config, env) =>
       reply(profile, project, context, [], runAction, { ...replyOptions, worklog, mcp: { config, env } }))).finally(async () => {
     stopMail?.();
