@@ -299,7 +299,13 @@ export type DraftDiscussion = (
   { phase: "running"; checkpoints?: true; request?: DraftDiscussionRequest } |
   { phase: "recovering"; reason: string; request?: DraftDiscussionRequest; legacyTurn?: true } |
   { phase: "failed"; reason: string }
-) & { managerReply?: number; readOnlyReplay?: true; timeoutReplay?: true; replayInput?: Pick<DraftDiscussionRequest, "clientId" | "model" | "effort"> };
+) & {
+  usageRecovery?: true;
+  managerReply?: number;
+  readOnlyReplay?: true;
+  timeoutReplay?: true;
+  replayInput?: Pick<DraftDiscussionRequest, "clientId" | "model" | "effort">;
+};
 
 export interface Task {
   awaitingAnswer?: boolean;

@@ -3717,6 +3717,10 @@ function scheduleDraftDiscussions() {
         const phase = task.draftDiscussion?.phase;
         if (task.status !== "draft" || task.closedAt || task.pendingLimitChat?.length || phase !== "queued" ||
             writers.has(task.id)) continue;
+        // A persistent storage failure must not cause a new attempt on every watch event.
+        if (task.draftDiscussion?.usageRecovery && Date.now() - Date.parse(task.updatedAt) < 60_000) {
+          continue;
+        }
         watch.draftDiscussionCursor = index + 1;
         lastDraftDiscussionProject = project;
         restoredDraftDiscussions++;

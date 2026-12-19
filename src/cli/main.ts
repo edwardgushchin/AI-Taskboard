@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { incompleteDraftReply, legacyDraftTurn, recoveringLegacyDraftTurn, resumeLegacyDraft } from "./legacy-draft-discussion.ts";
 import { draftOwnerAnswers, markOwnerDecision } from "./draft-owner-answer.ts";
+import { foreignUsageFailure } from "./legacy-draft-discussion.ts";
 import { beginBoardOperation } from "../desktop/board-worklog.ts";
 import { recoverStageJournal } from "../desktop/stage-run-recovery.ts";
 import { legacyWorklogPath, migrateWorklog, readProjectWorklog } from "./worklog-migration.ts";
@@ -358,7 +359,7 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
       managerInbox: cards.flatMap(card => card.inbox).sort((left, right) => left.at.localeCompare(right.at) ||
         left.id.localeCompare(right.id) || left.sequence - right.sequence) };
   }
-  const board = store.snapshot();
+  const board = store.snapshot("board");
   const statuses = new Map([...board.tasks, ...board.archived].map(task => [task.id, task.status]));
   return {
     ...board,
@@ -1596,6 +1597,16 @@ function run(
     }
     if (input.phase === "recovering" || input.phase === "failed") {
       const reason = text(input.reason, "reason", true).slice(0, 1500);
+      if (input.phase === "failed" && discussion?.phase === "running" && foreignUsageFailure(id, reason)) {
+        console.warn(reason);
+        const { request } = discussion;
+        const context = { usageRecovery: true as const, managerReply, readOnlyReplay, replayInput, timeoutReplay };
+        draftDiscussion = request
+          ? { ...context, phase: "recovering", reason: "unconfirmed", request }
+          : { ...context, phase: "queued" };
+        return store.save(record({ ...task, draftConfirmed: false, draftDiscussion },
+          "draft-discussion-" + draftDiscussion.phase, "agent"));
+      }
       const legacy = input.phase === "recovering" && phase === "failed" && reason === "unlinked" &&
         !readOnlyReplay && legacyDraftTurn(task);
       const lostInput = input.phase === "failed" && replayInput &&
@@ -2224,8 +2235,9 @@ async function main() {
           if (values.compact && input.launchDetails === true) {
             data = onBoard(location, store => taskLaunchState(readTask(store, id)));
           } else {
-            const task = readTaskDetails(location, id);
-            data = values.compact || input.compact === true ? compactTaskDetails(task, input) : task;
+            const compact = values.compact || input.compact === true;
+            const task = readTaskDetails(location, id, undefined, compact ? "board" : undefined);
+            data = compact ? compactTaskDetails(task, input) : task;
           }
         } else if (command === "review") {
           if (!id) throw new TaskboardError("INVALID_INPUT", "Supply a task ID.");
