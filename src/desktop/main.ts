@@ -728,8 +728,8 @@ function frame(state: ProjectTab) {
         }
       }
       const reviewRetry = reviewRetryFor(task, state.board!.settings, sharedRuns);
-      if (reviewRetry) return [[task.id, {
-        reason: reviewRetry.invalidReports ? t("ui.review_report_retry_exhausted") : reviewRetry.reason,
+      if (reviewRetry && !reviewRetry.invalidReports) return [[task.id, {
+        reason: reviewRetry.reason,
         exhausted: Boolean(reviewRetry.exhausted),
       }]];
       const planRefusal = sharedRuns.find(entry => entry.recoveryPlan?.refusal?.revision === task.revision &&
@@ -7550,6 +7550,10 @@ function reviewRetryFor(task: Board["tasks"][number], settings: Board["settings"
   if (retry?.binding === reviewRetryBinding(task, settings) &&
       (retry.pauseRevision === undefined || retry.pauseRevision === task.revision) &&
       (!retry.reportBinding || retry.reportBinding === JSON.stringify([task.revision, task.reviewTargetHead, task.reviewSubmitted]))) {
+    // Older versions permanently stopped after a failed correction.
+    if (retry.invalidReports && retry.exhausted && !retry.manual) {
+      return { ...retry, exhausted: undefined };
+    }
     return retry;
   }
 }
@@ -7883,8 +7887,11 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
             report = await runReviewPass(model, JSON.stringify({ ...JSON.parse(prompt), reportCorrection }), true);
             problem = reviewReportProblem(report, evidence.criteria.length);
           }
-          if (problem) {
+          // A corrected or retried report must still belong to this revision before it enters the cache.
+          if (problem || checkpoint.correctionUsed || retry?.invalidReports) {
             await verifyCurrentSubmission();
+          }
+          if (problem) {
             invalidReportBinding = {
               binding: JSON.stringify([submissionSequence, evidence.reviewDecision ?? 0, expectedMode, evidence.reviewModeVersion]),
               reportBinding: JSON.stringify([evidence.revision, evidence.targetHead, evidence.submitted]),
@@ -8094,7 +8101,17 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
           return;
         }
         if (!signal.aborted && result.error.code === "REVIEW_REPORT_INVALID" && invalidReportBinding) {
-          setRetry({ ...invalidReportBinding, reason: result.error.message, notBefore: 0, exhausted: true, invalidReports: true });
+          const attempts = retry?.reportAttempts ?? 0;
+          const delay = Math.min(60, 2 ** attempts) * 60_000;
+          setRetry({
+            ...invalidReportBinding,
+            reason: result.error.message,
+            notBefore: Date.now() + delay,
+            invalidReports: true,
+            reportAttempts: attempts + 1,
+            skillRetry: retry?.skillRetry && !retry.manual,
+            ...(resumeStagePause ? { pauseRevision: task.revision } : {}),
+          });
           if (checkpointToRemove) rmSync(checkpointToRemove, { force: true });
           return;
         }

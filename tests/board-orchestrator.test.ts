@@ -4104,8 +4104,8 @@ for (const scenario of ["Kimi", "Codex to Kimi", "invalid Codex ID", "invalid Ki
         assert.fail("Invalid ID accepted");
       }
       if (scenario === "invalid reports" && calls === 2) {
-        assert.ok(context.reportCorrection);
-        return {};
+        assert.match(String(context.reportCorrection), /summary must be a nonblank string/);
+        return "broken";
       }
       if (!invalid && !checkpoint.id) {
         checkpoint.save(provider === "codex" ? codex : kimi);
@@ -4142,12 +4142,23 @@ for (const scenario of ["Kimi", "Codex to Kimi", "invalid Codex ID", "invalid Ki
     assert.equal(paused.reviewDecision, before.reviewDecision);
     if (invalid) {
       const retry = runtimeEntries(f.project).find(entry => entry.task === "review-retry:" + id)?.reviewRetry;
-      assert.ok(retry?.exhausted, JSON.stringify(f.reviewNotices));
+      assert.ok(retry, JSON.stringify(f.reviewNotices));
       assert.equal(Boolean(retry.invalidReports), scenario === "invalid reports");
-      if (scenario !== "invalid reports") {
+      if (scenario === "invalid reports") {
+        assert.equal(retry.exhausted, undefined);
+        assert.equal(retry.reason, "Return a JSON object.");
+        assert.equal(runtimeEntries(f.project).some(entry => entry.kind === "slot"), false);
+        assert.deepEqual(f.reviewNotices.filter(notice => notice.error), []);
+        f.setClock(retry.notBefore - 1);
+        queue.tick();
+        await queue.done();
+        assert.equal(calls, 2);
+        f.setClock(retry.notBefore);
+      } else {
+        assert.ok(retry.exhausted);
         assert.match(retry.reason, provider === "kimi" ? /unexpected session ID/ : /invalid task thread ID/);
+        await queue.retryReview(id);
       }
-      await queue.retryReview(id);
     } else {
       assert.equal(JSON.parse(readFileSync(path, "utf8")).threadId, kimi);
       queue = await startQueue();
@@ -4166,6 +4177,44 @@ for (const scenario of ["Kimi", "Codex to Kimi", "invalid Codex ID", "invalid Ki
     assert.equal(existsSync(path), false);
   });
 }
+
+test("Kimi resumes legacy invalid reports and backs off across restarts", { timeout: 180_000 }, async t => {
+  const f = fixture(t);
+  const { id } = await submitForAutoReview(f, "reviewer", false);
+  f.selectReviewer(() => "kimi");
+  let calls = 0;
+  f.setReviewer(async () => {
+    calls++;
+    return "invalid";
+  });
+  const board = (await f.cli(["list", "--compact"])).data;
+  const start = Date.now();
+  const read = () => runtimeEntries(f.project).find(entry => entry.task === "review-retry:" + id)?.reviewRetry;
+  let now = start;
+  for (const minutes of [1, 1, 2]) {
+    f.restartReviewRuntime();
+    f.setClock(now);
+    const queue = f.schedule(board, async () => assert.fail("Unexpected manager review"));
+    const before = calls;
+    queue.tick();
+    await queue.done();
+    assert.equal(calls, before + 2);
+    const retry = read();
+    assert.ok(retry?.invalidReports);
+    assert.equal(retry.notBefore, now + minutes * 60_000);
+    assert.equal(runtimeEntries(f.project).some(entry => entry.kind === "slot"), false);
+    if (before === 0) {
+      runtimeTransaction(f.project, entries => {
+        entries.find(entry => entry.kind === "review-retry")!.reviewRetry = {
+          ...retry, exhausted: true, notBefore: 0, reportAttempts: undefined,
+        };
+      });
+    } else {
+      now = retry.notBefore;
+    }
+  }
+  assert.deepEqual(f.reviewNotices.filter(notice => notice.error), []);
+});
 
 async function submitForAutoReview(f: ReturnType<typeof fixture>, mode: "reviewer" | "manager", autoMode: boolean) {
   const git = (...args: string[]) => {

@@ -590,34 +590,28 @@ globalThis.reviewPendingInWatch = (project, id) =>
     releaseReport.resolve();
 
     if (scenario === "report-exhausted" || recoveryScenario) {
-      const retryLabel = "Повторить ревью";
-      const reason = "Ревьюер дважды прислал неполный или неверно оформленный отчёт.";
-      window.setContentSize(1280, 800);
-      window.webContents.setZoomFactor(1);
+      await waitFor(reviewFinished, "the failed correction to release its slot");
       await evaluate(`showTask(${taskId})`);
-      const visibleRetry = () => evaluate(`(() => {
-        const retry = [...document.querySelectorAll("button")].find(button => button.textContent === ${JSON.stringify(retryLabel)});
-        return retry?.checkVisibility() && !retry.disabled && retry.parentElement.innerText.includes(${JSON.stringify(reason)}) &&
-          innerWidth === 1280 && innerHeight === 800;
-      })()`);
-      await waitFor(visibleRetry, "the localized exhausted state and enabled retry button", 60_000);
+      assert.equal(await evaluate(`window.taskboard.bootstrap().then(frame => Boolean(frame.routingRetries?.[${taskId}]))`), false);
+      assert.equal(await evaluate(`document.body.innerText.includes("Повторить ревью")`), false);
+      const journal = await evaluate(`window.taskboard.reviewerChat(${taskId})`);
+      assert.equal(journal.data.attempts.some(attempt => attempt.error), false);
       assert.equal(reportInputs.length, 2);
       assert.equal(readFixtureCard().status, "review");
       assert.equal(actions(...decisions).length, 0);
       assert.equal(head(), initialHead);
       assert.ok(await journalContainsRawReport());
       assert.deepEqual(autoErrors, []);
-      if (!recoveryScenario) {
-        const screenshot = await window.webContents.capturePage();
-        writeFileSync(join(artifacts, "review-report-exhausted.png"), screenshot.toPNG());
-      }
-      await evaluate(`[...document.querySelectorAll("button")].find(button => button.textContent === ${JSON.stringify(retryLabel)}).click()`);
       const retryFinished = async () => {
-        if (!recoveryScenario) return readFixtureCard().status === "done";
-        if (actions("review-approve").length > 0) return true;
-        return invalidRecovery && recoveredReportTurns === 1 && await visibleRetry();
+        if (!recoveryScenario) {
+          return readFixtureCard().status === "done";
+        }
+        if (actions("review-approve").length > 0) {
+          return true;
+        }
+        return invalidRecovery && recoveredReportTurns === 1 && await reviewFinished();
       };
-      await waitFor(retryFinished, "the result after clicking Retry review", 90_000).catch(async error => {
+      await waitFor(retryFinished, "the automatic retry after a failed correction", 150_000).catch(async error => {
         const frame = await evaluate(`window.taskboard.bootstrap().then(frame => ({
           review: frame.reviewingTasks?.[${taskId}], retry: frame.routingRetries?.[${taskId}],
         }))`);

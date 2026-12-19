@@ -358,12 +358,14 @@ describe("isolated Kimi sessions", { concurrency: 3 }, () => {
       { provider: "kimi", model: "kimi-code/k3.1-pro", effort: "high" }, "{}", [], async () => ({ ok: true, data: {} }),
       new AbortController().signal, async () => {}, undefined, undefined, undefined, undefined, undefined,
       { id, save: (id: string) => saved.push(id) }, undefined,
-      kimiClient({ FAKE_KIMI_DUMP: dump }));
-    assert.match(String(await review("01a25eaa-f3e7-7c33-8dd7-b78f2dda1eaa")), /Готово/);
+      kimiClient({ FAKE_KIMI_DUMP: dump, FAKE_KIMI_SCENARIO: "review" }));
+    const expected = { summary: "Checked", findings: ["Fix"], evidence: [null], needsHuman: false };
+    assert.deepEqual(await review("01a25eaa-f3e7-7c33-8dd7-b78f2dda1eaa"), expected);
     assert.ok(sessionPattern.test(saved[0]));
     const received = JSON.parse(await readFile(dump, "utf8"));
     assert.deepEqual(received.sessionLoads, []);
-    assert.match(String(await review(saved[0])), /Готово/);
+    assert.match(received.prompt, /Return only JSON matching/);
+    assert.deepEqual(await review(saved[0]), expected);
     const resumed = JSON.parse(await readFile(dump, "utf8"));
     assert.deepEqual(resumed.sessionLoads, [{ sessionId: saved[0], cwd: root }]);
     assert.ok(resumed.toolNames.includes("worklog_record"));

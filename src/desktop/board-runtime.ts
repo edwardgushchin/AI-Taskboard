@@ -52,6 +52,7 @@ export interface RuntimeEntry {
     manual?: true;
     reportBinding?: string;
     invalidReports?: true;
+    reportAttempts?: number;
     pauseRevision?: number;
     skillRetry?: boolean;
     kimiRejectedAt?: number;
