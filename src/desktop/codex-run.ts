@@ -1,3 +1,4 @@
+import { checkSkillEnvironment, skillCommands, skillShell } from "./skill-command.ts";
 import { trackActiveRun, trackProvider } from "./active-runs.ts";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -284,8 +285,8 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   const settings = await callCli<BoardSettings>(project, ["settings"], undefined, { retryBusy: false });
   if (!settings.ok) throw new TaskboardError(settings.error.code, settings.error.message, settings.error.details);
   const plan = task.expertTeam?.work;
-  const hasSkillCommand = !!plan && [plan, ...plan.stages].some(scope =>
-    Object.values(scope.skillChecks ?? {}).some(check => "command" in check));
+  const commands = skillCommands(plan);
+  const hasSkillCommand = commands.length > 0;
   const stages = phaseStageReporter(project, "work", task.id);
   const lead = plan?.lead === undefined ? task.expertId : plan.lead;
   const assigned = new Set([lead, ...(plan?.stages.map(stage => stage.expertId) ?? [])].filter(Boolean));
@@ -325,15 +326,10 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     if (name === "expert_stage") return worklog.remind(await stages.report(args));
     if (name === "expert_verify_skills") return worklog.remind(await stages.verify(args));
     if (name === skillCommandTool.name && hasSkillCommand) {
-      return worklog.remind(await stages.runCommand(args as Record<string, unknown>, command =>
-        withSkillCommandTemp(runTemp?.path, env =>
-          request<{ exitCode: number; stdout: string; stderr: string }>("command/exec", {
-            cwd: runDirectory, permissionProfile: profile, timeoutMs: 120_000, env,
-            command: process.platform === "win32"
-              ? [join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
-                "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command]
-              : ["/bin/bash", "-c", command],
-          }))));
+      return worklog.remind(await stages.runCommand(args as Record<string, unknown>, (command, stdin) => {
+        const { argv, env } = skillShell(command, stdin);
+        return executeSkill(argv, env);
+      }));
     }
     if (Object.hasOwn(expertCommands, name)) {
       const input = args as Record<string, unknown>;
@@ -570,6 +566,14 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     }
   });
   const { send } = rpc;
+  function executeSkill(command: string[], variables: Record<string, string>) {
+    return withSkillCommandTemp(runTemp?.path, env =>
+      request<{ exitCode: number; stdout: string; stderr: string }>("command/exec", {
+        cwd: runDirectory, permissionProfile: profile, timeoutMs: 120_000,
+        env: { ...env, ...variables }, command,
+      }));
+  }
+
   async function request<R>(method: string, params: object, timeoutMs?: number): Promise<R> {
     if (recoverTurnWithoutProbe) return rpc.request<R>(method, params, undefined, timeoutMs);
     preflight = { method, since: performance.now() };
@@ -740,6 +744,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
         throw new Error("Codex write probe process exited with code 0 without confirming the write check." +
           writeProbeDetail(probe.stderr || probe.stdout || ""));
       }
+      await checkSkillEnvironment(commands, executeSkill);
     }
     let existing = threadAgentProvider(task.codexThreadId) === "kimi" ? undefined : task.codexThreadId;
     if (recoveringThreadId && existing !== recoveringThreadId) {

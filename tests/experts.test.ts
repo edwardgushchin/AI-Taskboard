@@ -1,3 +1,4 @@
+import { checkSkillEnvironment, skillShell } from "../src/desktop/skill-command.ts";
 import { editingTask } from "./fixtures/editing-skills.ts";
 import { confirmFixtureDraft } from "./fixtures/planned-draft.ts";
 import assert from "node:assert/strict";
@@ -116,6 +117,94 @@ test("assigned skill batches are complete before a lead or stage can start", { t
   const reviewed = await manager.report({ ...stage, id: submitted.id, revision: submitted.revision, targetHead: null });
   assert.ok(reviewed.ok, JSON.stringify(reviewed));
   assert.deepEqual(reviewed.data.assignedSkills, instructions);
+});
+
+test("Windows probes the selected Python and retries imports without running the assignment", {
+  skip: process.platform !== "win32",
+}, async t => {
+  const root = mkdtempSync(join(tmpdir(), "skill probe "));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const apps = join(root, "WindowsApps");
+  mkdirSync(apps);
+  const alias = join(apps, "python3.exe");
+  cpSync(join(process.env.SystemRoot!, "System32", "where.exe"), alias);
+  const execute = async ([exe, ...args]: string[], variables: Record<string, string>) => {
+    const result = spawnSync(exe, args, {
+      cwd: root, encoding: "utf8", windowsHide: true,
+      env: { ...process.env, Path: apps + ";" + process.env.Path, PYTHONPATH: root, ...variables },
+    });
+    assert.ifError(result.error);
+    return { exitCode: result.status ?? 1, stdout: result.stdout, stderr: result.stderr };
+  };
+  await assert.rejects(checkSkillEnvironment(["missing-executor-binary --test"], execute), /missing-executor-binary/);
+  await assert.rejects(checkSkillEnvironment(['python3 "scan.py" - --genre academic'], execute), /WindowsApps/);
+  const marker = join(root, "ran");
+  await checkSkillEnvironment(["node -e \"require('fs').writeFileSync('ran','')\""], execute);
+  assert.equal(existsSync(marker), false);
+  if (spawnSync("python.exe", ["-V"], { windowsHide: true }).status !== 0) {
+    t.diagnostic("Python unavailable, skipping live import and stdin checks");
+    return;
+  }
+  const command = 'python.exe -S "scan.py" - --genre academic';
+  writeFileSync(join(root, "scan.py"), "import sys\nopen('ran','w').close()\nprint(sys.stdin.read().strip())");
+  await assert.rejects(checkSkillEnvironment([command], execute), /No module named 'razdel'/);
+  writeFileSync(join(root, "razdel.py"), "");
+  await assert.rejects(checkSkillEnvironment([command], execute), /No module named 'pymorphy3'/);
+  writeFileSync(join(root, "pymorphy3.py"), "");
+  await checkSkillEnvironment([command], execute);
+  assert.equal(existsSync(marker), false);
+  const summary = "Сводка с кавычками ' и $(exit 7)";
+  const { argv, env } = skillShell(command, summary);
+  const result = await execute(argv, env);
+  assert.equal(result.exitCode, 0, result.stderr);
+  assert.equal(result.stdout.trim(), summary);
+});
+
+test("scan.py requires summary input and current routed evidence even on zero exit", async t => {
+  const f = fixture(t);
+  const command = 'python3 "folder with spaces/scan.py" - --genre academic';
+  const { id, revision } = f.run(store => store.create({
+    ...createTask(store.allocateId(), { actor: "user", title: "Scan the summary" }),
+    status: "in_progress",
+    expertTeam: { work: {
+      lead: "product-owner", reason: "Check the summary.", stages: [], skills: ["workflow"],
+      skillChecks: { workflow: { command } }, skillExpertRevision: readExpert(store, "product-owner").revision,
+    } },
+  }));
+  const evidence = skillEvidence(f.root, "work", "session", id);
+  evidence.bind(async <T>() => ({ data: [], nextCursor: null }) as T, "lead");
+  const args = { revision, command };
+  for (const stdin of [undefined, "", " \n ", 42]) {
+    const reply = await evidence.runCommand({ ...args, stdin }, async () => assert.fail("empty input"));
+    assert.ok(!reply.ok && reply.error.code === "INVALID_INPUT");
+  }
+  const stdin = "Проверили обе части отчёта.";
+  const input = { ...args, stdin };
+  for (const stdout of ["Текст пуст, сканировать нечего.", '{"empty": true}']) {
+    const empty = await evidence.runCommand(input, async () => ({ exitCode: 0, stdout, stderr: "" }));
+    assert.ok(!empty.ok && empty.error.code === "SKILL_COMMAND_FAILED");
+  }
+  const observe = (item: object) => {
+    for (const method of ["item/started", "item/completed"]) {
+      evidence.observe({ method, params: { threadId: "lead", item } }, "lead");
+    }
+  };
+  observe({ id: "direct", type: "commandExecution", command, status: "completed", exitCode: 0 });
+  const routed = {
+    type: "mcpToolCall", server: "ai_taskboard", tool: "expert_run_skill_command",
+    status: "completed", result: { isError: false },
+  };
+  observe({ ...routed, id: "empty", arguments: args });
+  observe({ ...routed, id: "old", arguments: { ...input, revision: revision - 1 } });
+  assert.equal((await evidence.verify({ revision })).ok, false);
+  const success = await evidence.runCommand(input, async (exact, text) => {
+    assert.equal(exact, command);
+    assert.equal(text, stdin);
+    return { exitCode: 0, stdout: "86/100", stderr: "" };
+  });
+  assert.ok(success.ok);
+  observe({ ...routed, id: "fresh", arguments: input });
+  assert.ok((await evidence.verify({ revision })).ok);
 });
 
 test("routed command evidence follows the bound stage attempt", async t => {

@@ -1,3 +1,4 @@
+import { scansStdin } from "./skill-command.ts";
 import { isDeepStrictEqual } from "node:util";
 import { locateBoard, onBoard } from "../cli/storage.ts";
 import { requireRevision, requireState, TaskboardError } from "../cli/model.ts";
@@ -19,10 +20,10 @@ type Observed = { startedAt?: number; completion?: Completion };
 
 export const skillCommandTool = {
   name: "expert_run_skill_command",
-  description: "Run an exact assigned work skill command in the current executor profile and directory. Supply the current card revision and, for a stage, its key after binding the responsible agent. Retry just this command and verification before submitting.",
+  description: "Run an exact assigned work skill command in the current executor profile and directory. Supply the current card revision and, for a stage, its key after binding the responsible agent. For scan.py - supply the actual nonempty summary as stdin. Retry just this command and verification before submitting.",
   inputSchema: {
     type: "object",
-    properties: { revision: { type: "integer" }, key: { type: "string" }, command: { type: "string" } },
+    properties: { revision: { type: "integer" }, key: { type: "string" }, command: { type: "string" }, stdin: { type: "string" } },
     required: ["revision", "command"],
     additionalProperties: false,
   },
@@ -86,7 +87,7 @@ export function skillEvidence(project: string, phase: "work" | "review", session
     provider = request;
     lead = threadId;
   };
-  const runCommand = async (input: Record<string, unknown>, execute: (command: string) => Promise<{
+  const runCommand = async (input: Record<string, unknown>, execute: (command: string, stdin?: string) => Promise<{
     exitCode: number; stdout: string; stderr: string;
   }>) => {
     const { key, command, revision } = input ?? {};
@@ -111,7 +112,15 @@ export function skillEvidence(project: string, phase: "work" | "review", session
           }
         }
       });
-      const result = await execute(command);
+      const scan = scansStdin(command);
+      if (scan && (typeof input.stdin !== "string" || !input.stdin.trim() || input.stdin.includes("\0"))) {
+        return cliFailure("INVALID_INPUT", "Supply the nonempty summary in stdin for scan.py -.");
+      }
+      const result = await execute(command, scan ? input.stdin as string : undefined);
+      if (scan && (/^\s*Текст пуст(?:,|\s*$)/im.test(result.stdout + "\n" + result.stderr) ||
+          /^\s*\{\s*"empty"\s*:\s*true\s*\}\s*$/.test(result.stdout))) {
+        return cliFailure("SKILL_COMMAND_FAILED", "scan.py received empty input. Retry with the summary in stdin.");
+      }
       if (result.exitCode !== 0) {
         return cliFailure("SKILL_COMMAND_FAILED", "The assigned command exited with code " + result.exitCode +
           ". Correct the command's execution conditions and retry only the check.\n" + result.stderr.slice(-4000));
@@ -264,6 +273,11 @@ export function skillEvidence(project: string, phase: "work" | "review", session
             }
             if (item.type === "mcpToolCall") return actionMatches(item, { ...check, server: "ai_taskboard" });
           }
+          if ("command" in check && scansStdin(check.command)) {
+            const stdin = item.arguments?.stdin;
+            return !!routed && item.type === "mcpToolCall" && item.arguments?.key === key &&
+              typeof stdin === "string" && !!stdin.trim() && actionMatches(item, routed);
+          }
           return actionMatches(item, check) || (item.type === "mcpToolCall" && !!routed &&
             item.arguments?.key === key && actionMatches(item, routed));
         });
@@ -291,7 +305,7 @@ export function skillEvidence(project: string, phase: "work" | "review", session
             reason = "command belongs to another agent";
           }
           failures.push(skill + ": " + reason + ". " + (routed
-            ? "Call " + skillCommandTool.name + " with " + JSON.stringify({ ...routed.arguments, key }) +
+            ? "Call " + skillCommandTool.name + " with " + JSON.stringify({ ...routed.arguments, key, stdin: scansStdin(check.command) ? "<summary text>" : undefined }) +
               " as the assigned agent, then retry verification."
             : "Repeat the exact command with the provider's direct command tool, then retry verification."));
         }

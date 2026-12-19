@@ -1642,9 +1642,9 @@ async function codexLaunchFixture(t: TestContext) {
     'const [capture, outcome, ...flags] = process.argv.slice(2);',
     'const thread = ' + JSON.stringify(thread) + ';',
     'const skillCommand = ' + JSON.stringify(skillCommand) + ';',
-    'const runSkill = ({ command, cwd }) => {',
+    'const runSkill = ({ command, cwd, env }) => {',
     '  const { status, stdout, stderr } = require("node:child_process").spawnSync(command[0], command.slice(1), {',
-    '    cwd, encoding: "utf8", windowsHide: true,',
+    '    cwd, env: { ...process.env, ...env }, encoding: "utf8", windowsHide: true,',
     '  });',
     '  return { exitCode: status, stdout, stderr };',
     '};',
@@ -1671,7 +1671,7 @@ async function codexLaunchFixture(t: TestContext) {
     '  let result = {};',
     '  if (method === "command/exec" && params.command.at(-1).includes("TaskboardWindowStation")) {',
     '    result = { exitCode: 0, stdout: params.permissionProfile === ":danger-full-access" ? "0" : "5" };',
-    '  } else if (method === "command/exec" && (params.command.at(-1) === skillCommand ||',
+    '  } else if (method === "command/exec" && (params.env?.AI_TASKBOARD_CHECKS || params.command.at(-1) === skillCommand ||',
     '      (outcome === "editing" && params.command.at(-1).startsWith("node -e ")))) {',
     '    result = runSkill(params);',
     '  } else if (method === "command/exec") {',
@@ -3429,6 +3429,13 @@ test("assigned rg command can recover verification and submit in the same turn",
   assert.equal(routed.params.cwd, directory);
   assert.equal(routed.params.permissionProfile, "ai-taskboard");
   if (process.platform === "win32") {
+    const probe = requests.find(({ params }: { params: { env?: Record<string, string> } }) =>
+      params?.env?.AI_TASKBOARD_CHECKS);
+    assert.deepEqual(JSON.parse(probe.params.env.AI_TASKBOARD_CHECKS), [skillCommand]);
+    assert.ok(requests.indexOf(probe) < requests.indexOf(starts[0]));
+    assert.equal(probe.params.cwd, directory);
+    assert.equal(probe.params.permissionProfile, routed.params.permissionProfile);
+    assert.equal(existsSync(probe.params.env.TEMP), false);
     const { TEMP, TMP, TMPDIR } = routed.params.env;
     assert.equal(parse(TEMP).dir, temp);
     assert.equal(TMP, TEMP);
