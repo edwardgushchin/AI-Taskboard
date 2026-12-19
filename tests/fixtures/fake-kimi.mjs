@@ -45,6 +45,16 @@ async function probeBoardTools(server) {
 }
 
 async function finishPrompt(id, params) {
+  if (scenario === "hung-command") {
+    const { spawn } = await import("node:child_process");
+    const { writeFileSync } = await import("node:fs");
+    const command = spawn(process.execPath, ["-e", "setTimeout(() => {}, 45000)"], {
+      windowsHide: true,
+      stdio: "inherit",
+    });
+    writeFileSync(dumpPath, JSON.stringify([process.pid, command.pid, received.mcpServers[0].url]));
+    return;
+  }
   if (scenario === "cancel") {
     promptReply = () => send({ id, result: { stopReason: "cancelled" } });
     return;
