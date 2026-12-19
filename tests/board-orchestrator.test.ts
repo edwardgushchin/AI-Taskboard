@@ -805,6 +805,7 @@ test("release dependency repair leaves ordinary dependency questions with the ma
     "Исправить направление зависимости T-0101 от выпуска T-0102?",
     "Исправь направление зависимости T-0101 от выпуска T-0102. Пока ничего не меняй.",
     "Исправь направление зависимости T-0101 от выпуска T-0102. Не менять зависимости.",
+    "Исправь направление зависимости T-0101 от выпуска T-0102. До согласования правку не выполнять.",
     "Можешь проверить, нужно ли исправить направление зависимости T-0101 от выпуска T-0102?",
     "Is the release dependency direction between T-0101 and T-0102 correct?",
     "Should we reverse the release dependency between T-0101 and T-0102?",
@@ -998,7 +999,7 @@ test("release dependency repair requires an unambiguous manager confirmation of 
   const confirmation = "Да, подтверждаю именно эту правку. Нет доступа к записи.";
   for (const approval of ["T-0102 должна ждать T-0101.", "Да, подтверждаю именно эту правку."]) {
     const denied = approval + " Нет доступа к записи.";
-    assert.equal(inbox(question, denied)[0]?.releaseTarget, "T-0102");
+    assert.equal(inbox(question.replace("Можно", "Можете"), denied)[0]?.releaseTarget, "T-0102");
     assert.equal(inbox(question, approval + " Нет прав на редактирование.")[0]?.releaseTarget, "T-0102");
     const rejected = [
       approval + " Нет доступа к логам.",
@@ -1012,7 +1013,16 @@ test("release dependency repair requires an unambiguous manager confirmation of 
       denied + " Дождитесь решения владельца.",
     ];
     assert.deepEqual(rejected.filter(answer => inbox(question, answer).length), []);
-    assert.deepEqual(inbox(question + " Только после согласования.", denied), []);
+    const restricted = [
+      question + " До согласования правку не выполнять.",
+      "До согласования правку не выполнять. " + question,
+      question + " Только после согласования.",
+      question + " Дождитесь решения владельца.",
+      "Пока отложите. " + question,
+      question.replace("Можно убрать", "Можно после проверки убрать"),
+    ];
+    assert.deepEqual(restricted.filter(request => inbox(request, denied).length), []);
+    assert.equal(inbox(question, denied)[0]?.releaseTarget, "T-0102");
   }
   assert.equal(inbox(question, confirmation)[0]?.releaseTarget, "T-0102");
   assert.equal(inbox(question, "Нет прав на запись. Подтверждаю эту правку.")[0]?.releaseTarget, "T-0102");

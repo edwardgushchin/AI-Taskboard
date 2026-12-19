@@ -350,6 +350,9 @@ export function draftDependencyRequest(task: Task, sequence: number) {
 }
 
 function releaseChangesForbidden(text: string) {
+  if (/до\s+(?:согласования|одобрения)|не\s+выполня(?:ть|й|йте)(?!\p{L})/iu.test(text)) {
+    return true;
+  }
   const change = /(?:изменить|менять|исправить|развернуть|добавить|убрать|снять|трогать|вносить)(?!\p{L})/iu;
   if (/нельзя/iu.test(text) && text.split(/[.!?;]/u).some(part => /нельзя/iu.test(part) && change.test(part))) {
     return true;
@@ -387,11 +390,7 @@ function releaseAccessDenied(reply: string) {
 }
 
 function confirmedReleaseReversal(task: Task, question: string, reply: string) {
-  const exchange = question + " " + reply;
-  const uncertain = /не\s+(?:нужно|надо|следует|разворачива|убира|снимай|подтвержда|уверен)|запре[тщ]|возможно|может быть|пока не/iu;
-  const conditional = /(?:^|\s)(?:если|при условии|только после|после согласования|после одобрения)(?:\s|[,.!])/iu;
-  if (!task.milestone || task.draftConfirmed || task.awaitingOwnerAnswer ||
-      /[?？]/u.test(reply) || uncertain.test(exchange) || conditional.test(question)) {
+  if (!task.milestone || task.draftConfirmed || task.awaitingOwnerAnswer) {
     return;
   }
   const ids = new Set(question.match(/\bT-\d{4,}\b/g));
@@ -400,20 +399,28 @@ function confirmedReleaseReversal(task: Task, question: string, reply: string) {
   }
   const [releaseTarget] = ids;
   const releaseVersion = task.milestone.title;
-  const versions = exchange.match(/\b\d+\.\d+(?:\.\d+)?(?:-[\w.-]+\w)?\b/g) ?? [];
-  if (versions.some(version => version !== releaseVersion)) {
-    return;
-  }
   const fix = task.id;
-  const request = question.replace(/#(?=T-\d)/g, "");
+  const request = question.trim().replace(/#(?=T-\d)/g, "").replace(/\s+/gu, " ");
   const answer = reply.replace(/#(?=T-\d)/g, "");
   const remove = `${releaseTarget} из зависимостей ${fix}`;
   const add = `${fix} в зависимости ${releaseTarget}`;
-  const requested = request.includes(`направление связи, убрав ${remove} и добавив ${add}?`) ||
-    request.includes(`убрать ${remove} и добавить ${add}?`) ||
-    (request.includes("передать исправление") &&
-      request.includes(`${fix} больше не ждёт ${releaseTarget}, а в зависимостях ${releaseTarget} есть ${fix}.`));
-  if (!requested || /[?？].*[?？]|(?:^|\s)или\s/isu.test(request)) {
+  // Only known context may surround the request. A matching fragment can be quoted or conditional.
+  const change = `Исправите направление связи, убрав ${remove} и добавив ${add}?`;
+  const explanation = `У ${fix} указана зависимость от ${releaseTarget}, хотя ${releaseTarget} требует приёмки ` +
+    `всех исправлений ${releaseVersion}, включая ${fix}.`;
+  const consequence = "Иначе проверка выпуска будет ждать исправления, которое сама блокирует.";
+  const followUp = "Можете передать исправление менеджеру с правом редактирования и подтвердить результат после сохранения? " +
+    `В ${fix} всё ещё указана ${releaseTarget}. Нужно подтвердить, что ${fix} больше не ждёт ${releaseTarget}, ` +
+    `а в зависимостях ${releaseTarget} есть ${fix}.`;
+  let proposal = request;
+  if (proposal.startsWith(explanation + " ")) {
+    proposal = proposal.slice(explanation.length + 1);
+  }
+  if (proposal.endsWith(" " + consequence)) {
+    proposal = proposal.slice(0, -consequence.length - 1);
+  }
+  const direct = proposal.replace(/^(?:Можно|Можете|Можешь) /u, "") === `убрать ${remove} и добавить ${add}?`;
+  if (!direct && proposal !== change && proposal !== followUp) {
     return;
   }
   // Consume the whole answer. An unexplained clause may qualify an otherwise valid handoff.
