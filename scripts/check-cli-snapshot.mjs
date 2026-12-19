@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { subscribe } from "node:diagnostics_channel";
-import { cpSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { once } from "node:events";
+import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -89,6 +91,170 @@ async function checkNotice(window, board) {
   }, "visible CLI error for " + board, 45_000);
 }
 
+async function checkParallelProfiles(source, boards, dependency, original) {
+  const scratch = dirname(source);
+  const rootDependencies = dirname(dirname(createRequire(import.meta.url).resolve("markdown-it/package.json")));
+  const sourceDependencies = join(source, "node_modules");
+  const sourceSkill = join(source, "src/experts/builtin/cross-desktop-developer/skills/workflow/SKILL.md");
+  const originalSkill = fileURLToPath(new URL("../src/experts/builtin/cross-desktop-developer/skills/workflow/SKILL.md", import.meta.url));
+  const savedSkill = readFileSync(originalSkill);
+  writeFileSync(join(source, dependency), original);
+  writeFileSync(join(source, "src/desktop/main.ts"), `
+import { app, BrowserWindow } from "electron";
+import { existsSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { snapshotEndpoint } from "./cli-snapshot.ts";
+app.disableHardwareAcceleration();
+const control = process.env.TASKBOARD_PROFILE_CONTROL;
+const id = process.env.TASKBOARD_PROFILE_ID;
+const timer = setInterval(() => {
+  if (existsSync(join(control, "stop-" + id))) {
+    app.quit();
+  }
+}, 50);
+app.once("quit", () => clearInterval(timer));
+void app.whenReady().then(() => writeFileSync(join(control, "ready-" + id + ".json"), JSON.stringify({
+  url: import.meta.url, snapshotEndpoint, windows: BrowserWindow.getAllWindows().length,
+})));
+`);
+  symlinkSync(rootDependencies, sourceDependencies, "junction");
+  const { executorPreload } = await import("../src/desktop/cli-preflight.ts");
+  const profiles = ["first", "second"].map(id => {
+    const env = {
+      ...process.env,
+      TASKBOARD_PROFILE_CONTROL: scratch, TASKBOARD_PROFILE_ID: id,
+    };
+    delete env.ELECTRON_RUN_AS_NODE;
+    const child = spawn(process.execPath, [source, "--user-data-dir=" + join(scratch, "parallel-profile-" + id)], {
+      cwd: scratch,
+      env,
+      windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
+    });
+    let output = "";
+    function collect(chunk) {
+      output += chunk;
+    }
+    child.stdout.on("data", collect);
+    child.stderr.on("data", collect);
+    const exited = once(child, "exit");
+    void exited.catch(() => {});
+    return {
+      id, child, exited,
+      output: () => output,
+      ready: join(scratch, "ready-" + id + ".json"),
+      stop: join(scratch, "stop-" + id),
+    };
+  });
+  async function stop(profile) {
+    if (profile.child.exitCode !== null || profile.child.signalCode !== null) {
+      return;
+    }
+    writeFileSync(profile.stop, "");
+    const controller = new AbortController();
+    try {
+      await Promise.race([profile.exited, delay(30_000, undefined, { signal: controller.signal }).then(() => {
+        throw new Error("Profile exit timeout " + profile.id + ": " + profile.output());
+      })]);
+    } catch (error) {
+      if (process.platform === "win32") {
+        execFileSync("taskkill", ["/PID", String(profile.child.pid), "/T", "/F"], { windowsHide: true });
+      } else {
+        profile.child.kill("SIGKILL");
+      }
+      await profile.exited;
+      throw error;
+    } finally {
+      controller.abort();
+    }
+    const [code] = await profile.exited;
+    assert.equal(code, 0, profile.output());
+  }
+  async function cli(profile, values, input) {
+    const args = ["--disable-warning=ExperimentalWarning", "--import", executorPreload(profile.endpoint),
+      profile.entry, "--project", boards[0], "--json", ...values, ...(input === undefined ? [] : ["--stdin"])];
+    const pending = promisify(execFile)(process.env.TASKBOARD_CHECK_NODE, args, { windowsHide: true, timeout: 60_000 });
+    pending.child.stdin.end(input === undefined ? undefined : JSON.stringify(input));
+    const result = JSON.parse((await pending).stdout);
+    assert.ok(result.ok, JSON.stringify(result));
+    return result.data;
+  }
+  try {
+    for (const profile of profiles) {
+      await until(() => {
+        if (profile.child.exitCode !== null) {
+          throw new Error(profile.output());
+        }
+        return existsSync(profile.ready);
+      }, "parallel profile " + profile.id, 90_000);
+      const ready = JSON.parse(readFileSync(profile.ready, "utf8"));
+      assert.equal(ready.windows, 0);
+      profile.root = dirname(dirname(dirname(fileURLToPath(ready.url))));
+      profile.endpoint = ready.snapshotEndpoint;
+      profile.entry = join(profile.root, "src/cli/main.ts");
+      profile.dependencyLink = join(profile.root, "node_modules");
+      profile.skill = join(profile.root, "src/experts/builtin/cross-desktop-developer/skills/workflow/SKILL.md");
+      assert.deepEqual(readFileSync(profile.skill), savedSkill);
+      assert.equal(lstatSync(profile.dependencyLink).isSymbolicLink(), true);
+      profile.dependencyTarget = readlinkSync(profile.dependencyLink);
+    }
+    const [first, second] = profiles;
+    assert.notEqual(first.root, second.root);
+    writeFileSync(sourceSkill, "wrong version");
+    unlinkSync(first.dependencyLink);
+    rmSync(dirname(dirname(first.skill)), { recursive: true });
+    const foreign = join(scratch, "foreign-skills");
+    mkdirSync(foreign);
+    symlinkSync(foreign, dirname(dirname(first.skill)), "junction");
+    try {
+      await assert.rejects(cli(first, ["show", "T-0001", "--compact"]), error => {
+        const reply = JSON.parse(error.stdout);
+        assert.equal(reply.error.code, "CLI_UNAVAILABLE");
+        assert.match(reply.error.message, /Invalid CLI source directory/);
+        return true;
+      });
+      assert.deepEqual(readdirSync(foreign), []);
+    } finally {
+      unlinkSync(dirname(dirname(first.skill)));
+    }
+    assert.equal(lstatSync(second.dependencyLink).isSymbolicLink(), true);
+    assert.deepEqual(readFileSync(second.skill), savedSkill);
+    assert.deepEqual(readFileSync(originalSkill), savedSkill);
+    assert.equal((await cli(first, ["show", "T-0001", "--compact"])).id, "T-0001");
+    const skill = await cli(first, ["expert-skill"], { expertId: "cross-desktop-developer", skillId: "workflow" });
+    assert.equal(skill.content.includes("реализуй desktop сценарий"), true);
+    assert.deepEqual(readFileSync(first.skill), savedSkill);
+    assert.equal(lstatSync(first.dependencyLink).isSymbolicLink(), true);
+    assert.equal(readlinkSync(first.dependencyLink), first.dependencyTarget);
+    assert.equal(lstatSync(second.dependencyLink).isSymbolicLink(), true);
+    assert.deepEqual(readFileSync(second.skill), savedSkill);
+    await stop(first);
+    assert.equal(existsSync(first.root), false);
+    assert.equal(existsSync(second.root), true);
+    unlinkSync(second.skill);
+    unlinkSync(second.dependencyLink);
+    assert.equal((await cli(second, ["show", "T-0001", "--compact"])).id, "T-0001");
+    assert.equal(readlinkSync(second.dependencyLink), second.dependencyTarget);
+    assert.deepEqual(readFileSync(second.skill), savedSkill);
+    const remainingSkill = await cli(second, ["expert-skill"], {
+      expertId: "cross-desktop-developer",
+      skillId: "workflow",
+    });
+    assert.equal(remainingSkill.directory, dirname(second.skill));
+    assert.ok(remainingSkill.content.endsWith(savedSkill.toString("utf8")));
+    console.log("remaining profile restored show T-0001 and loaded workflow from its own snapshot");
+    await stop(second);
+    assert.equal(existsSync(second.root), false);
+    assert.equal(existsSync(join(rootDependencies, "markdown-it/package.json")), true);
+    assert.deepEqual(readFileSync(originalSkill), savedSkill);
+    console.log("parallel profiles stayed isolated; both snapshots were removed on quit");
+  } finally {
+    await Promise.allSettled(profiles.map(stop));
+    if (existsSync(sourceDependencies)) {
+      unlinkSync(sourceDependencies);
+    }
+  }
+}
+
 async function run() {
   process.env.TMP = process.env.TEMP = process.env.TMPDIR = scratch;
   mkdirSync(join(scratch, "profile"));
@@ -170,6 +336,10 @@ Object.assign(globalThis.fixture, { callCli, subscriptions, boardWatchProcess, u
   assert.ok(command && prefix.includes(entry));
   assert.ok(prefix.includes("--import") && prefix.indexOf("--import") < prefix.indexOf(entry));
   const preflight = fileURLToPath(new URL("./cli-preflight.ts", url));
+  const skillFile = fileURLToPath(new URL("../../src/experts/builtin/cross-desktop-developer/skills/workflow/SKILL.md", url));
+  const savedSkill = readFileSync(skillFile);
+  const dependencyLink = fileURLToPath(new URL("../../node_modules", url));
+  const dependencyTarget = readlinkSync(dependencyLink);
   const savedPreflight = readFileSync(preflight);
   assert.ok(savedPreflight.length > 0);
   function damagePreflight(damage) {
@@ -240,6 +410,32 @@ Object.assign(globalThis.fixture, { callCli, subscriptions, boardWatchProcess, u
       assert.deepEqual(readFileSync(preflight), savedPreflight);
       console.log("executor restored both files", board, damage);
     }
+    unlinkSync(skillFile);
+    unlinkSync(dependencyLink);
+    const recovered = await executorShow(boards[0], cards[0]);
+    assert.ok(recovered.ok, JSON.stringify(recovered));
+    assert.deepEqual(readFileSync(skillFile), savedSkill);
+    assert.equal(lstatSync(dependencyLink).isSymbolicLink(), true);
+    assert.equal(readlinkSync(dependencyLink), dependencyTarget);
+    if (cycle === 1) {
+      const foreign = join(scratch, "foreign-dependencies");
+      mkdirSync(foreign);
+      unlinkSync(dependencyLink);
+      symlinkSync(foreign, dependencyLink, "junction");
+      const relinked = await executorShow(boards[0], cards[0]);
+      assert.ok(relinked.ok, JSON.stringify(relinked));
+      assert.equal(readlinkSync(dependencyLink), dependencyTarget);
+      console.log("executor replaced a foreign dependency junction");
+    }
+    const skillProcess = promisify(execFile)(command, [...prefix, "--project", boards[0], "--json", "expert-skill", "--stdin"], {
+      windowsHide: true, timeout: 60_000,
+    });
+    skillProcess.child.stdin.end(JSON.stringify({ expertId: "cross-desktop-developer", skillId: "workflow" }));
+    const skill = await skillProcess;
+    const skillReply = JSON.parse(skill.stdout);
+    assert.ok(skillReply.ok, JSON.stringify(skillReply));
+    assert.equal(skillReply.data.content.includes("реализуй desktop сценарий"), true);
+    console.log("executor restored the expert skill and dependency junction");
     await removeBeforeLaunch();
     boardWatchProcess.child.send({ action: "fixture-disconnect" });
     await until(() => boards.every(board => events(board).length >= 2 + cycle * 3), "reconnect", 90_000);
@@ -316,6 +512,7 @@ Object.assign(globalThis.fixture, { callCli, subscriptions, boardWatchProcess, u
   assert.equal(turns.length, 8);
   assert.equal(BrowserWindow.getAllWindows().length, 1);
   assert.equal(BrowserWindow.getAllWindows()[0].isVisible(), false);
+  await checkParallelProfiles(source, boards, dependency, original);
 }
 
 run().then(() => app.exit(0), error => {

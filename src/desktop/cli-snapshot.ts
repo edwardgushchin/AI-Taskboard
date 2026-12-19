@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { lstatSync, readFileSync, readdirSync } from "node:fs";
-import { lstat, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { lstatSync, readFileSync, readdirSync, readlinkSync } from "node:fs";
+import { lstat, mkdir, readFile, readlink, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { once } from "node:events";
 import { join, relative } from "node:path";
@@ -8,8 +8,11 @@ import { fileURLToPath } from "node:url";
 import { deflateRawSync, inflateRawSync } from "node:zlib";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
+const dependencyLink = join(root, "node_modules");
+const expertLevels: string[][] = [];
 const directories = ["", "src", "src/cli", "src/desktop", "src/desktop/locales"];
 const files = new Map<string, { bytes: Buffer; stamp: string }>();
+let dependencyTarget: string | undefined;
 let pending: Promise<void> | undefined;
 let previous = Promise.resolve();
 export let snapshotEndpoint: string | undefined;
@@ -19,7 +22,7 @@ function stamp(stat: import("node:fs").BigIntStats) {
 }
 
 // Only bootstrap calls this, inside the private copy and before importing main.
-// CLI imports desktop modules and locale catalogs as well as src/cli.
+// CLI imports desktop modules and locale catalogs and reads bundled expert assets.
 export async function captureCliSnapshot() {
   if (files.size) throw new Error("CLI snapshot already captured");
   const paths = [join(root, "package.json")];
@@ -28,6 +31,25 @@ export async function captureCliSnapshot() {
       if (/\.(ts|cjs|json)$/.test(name)) paths.push(join(root, dir, name));
     }
   }
+  const captureExperts = (folder: string, depth = 0) => {
+    (expertLevels[depth] ??= []).push(folder);
+    for (const entry of readdirSync(join(root, folder), { withFileTypes: true })) {
+      const path = join(folder, entry.name);
+      if (entry.isDirectory()) {
+        captureExperts(path, depth + 1);
+      } else if (entry.isFile()) {
+        paths.push(join(root, path));
+      } else {
+        throw new Error("Invalid expert source: " + path);
+      }
+    }
+  };
+  captureExperts("src/experts");
+  const dependencies = lstatSync(dependencyLink);
+  if (!dependencies.isSymbolicLink()) {
+    throw new Error("Invalid CLI dependency junction");
+  }
+  dependencyTarget = readlinkSync(dependencyLink);
   for (const path of paths) {
     const stat = lstatSync(path, { bigint: true });
     if (!stat.isFile()) throw new Error("Invalid CLI source: " + relative(root, path));
@@ -55,6 +77,8 @@ export async function captureCliSnapshot() {
   return () => {
     server.close();
     files.clear();
+    expertLevels.length = 0;
+    dependencyTarget = undefined;
   };
 }
 
@@ -63,10 +87,55 @@ export function snapshotFailure(error: unknown) {
   return "Cannot verify the running CLI version. " + reason;
 }
 
+async function verifyDependencies() {
+  if (!dependencyTarget) {
+    return;
+  }
+  const stat = await lstat(dependencyLink).catch(error => {
+    if (error.code !== "ENOENT") {
+      throw error;
+    }
+    return undefined;
+  });
+  if (stat) {
+    if (!stat.isSymbolicLink()) {
+      throw new Error("Invalid CLI dependency junction");
+    }
+    if (await readlink(dependencyLink) === dependencyTarget) {
+      return;
+    }
+    await unlink(dependencyLink);
+  }
+  await symlink(dependencyTarget, dependencyLink, "junction");
+  const restored = await lstat(dependencyLink);
+  if (!restored.isSymbolicLink() || await readlink(dependencyLink) !== dependencyTarget) {
+    throw new Error("CLI dependency junction mismatch");
+  }
+  console.warn("Restored missing or changed CLI dependency junction from the running version");
+}
+
 async function verify() {
   for (const dir of directories) {
     const stat = await lstat(join(root, dir));
     if (!stat.isDirectory()) throw new Error("Invalid CLI source directory: " + dir);
+  }
+  await verifyDependencies();
+  // Check each parent before touching its children. Never repair through a junction.
+  for (const level of expertLevels) {
+    await Promise.all(level.map(async dir => {
+      const path = join(root, dir);
+      const stat = await lstat(path).catch(error => {
+        if (error.code !== "ENOENT") {
+          throw error;
+        }
+        return undefined;
+      });
+      if (!stat) {
+        await mkdir(path);
+      } else if (!stat.isDirectory()) {
+        throw new Error("Invalid CLI source directory: " + dir);
+      }
+    }));
   }
   const changed: string[] = [];
   await Promise.all(Array.from(files, async ([path, saved]) => {
