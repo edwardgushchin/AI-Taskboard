@@ -1,10 +1,12 @@
 import localization from "../src/desktop/localization.cjs";
 import { waitingForKimi } from "../src/desktop/kimi-limits.ts";
+import { startKimiRun } from "../src/desktop/kimi-run.ts";
 import { confirmedQuota, type ProviderLimits } from "../src/desktop/provider-limits.ts";
 import { isManual } from "../src/cli/manual-board.ts";
 import { autoQueuePaused } from "../src/cli/auto-queue.ts";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { getEventListeners } from "node:events";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import { tmpdir } from "node:os";
@@ -169,11 +171,13 @@ function fixture(outcome: "busy" | "missing" | "missing-rollout" | "failed" | "s
   const sentTurns: string[] = [];
   const preparedTurns: { clientId: string; turnId?: string; recover: boolean }[] = [];
   const closeDialogs: { message: string; detail: string }[] = [];
+  const closeResponses: number[] = [];
   const automationErrors: string[] = [];
   const boardChatEvents: string[] = [];
   const planningRequests: string[] = [];
   const access = { full: false };
   const quota = {
+    client: undefined as Parameters<typeof startKimiRun>[0] | undefined,
     kimi: false,
     snapshots: [] as ProviderLimits[],
     now: undefined as number | undefined,
@@ -255,9 +259,13 @@ function fixture(outcome: "busy" | "missing" | "missing-rollout" | "failed" | "s
       return settings;
     },
     waitingForKimi,
-    configuredKimiProfile: async () => quota.kimi ? {} : undefined, isKimiQuotaError: () => false,
+    configuredKimiProfile: async () => quota.client ?? (quota.kimi ? {} : undefined), isKimiQuotaError: () => false,
     startKimiRun: async (_client: unknown, _project: string, cwd: string, snapshot: ExecutorTask,
       _activity: unknown, _signal: AbortSignal, link: (id: string, created: boolean) => Promise<void>) => {
+      if (quota.client) {
+        launched.push({ ...snapshot, signal: _signal });
+        return startKimiRun(quota.client, location(_project), cwd, snapshot, undefined, _signal, link);
+      }
       const threadId = "session_" + crypto.randomUUID();
       launched.push({ ...snapshot, cwd, threadId });
       await link(threadId, true);
@@ -338,9 +346,10 @@ function fixture(outcome: "busy" | "missing" | "missing-rollout" | "failed" | "s
     },
     send: () => {},
     t: (key: string, parameters = {}) => localization.text(key, parameters, "en"), localization, cliFailure: failure, missingCodexThread,
-    app: { getPath: () => "profile" }, dialog: { showMessageBox: async (_window: unknown, options: { message: string; detail: string }) => {
-      closeDialogs.push(options);
-      return { response: 1 };
+    visibleWindow: () => undefined,
+    app: { getPath: () => "profile" }, dialog: { showMessageBox: async (...args: { message: string; detail: string }[]) => {
+      closeDialogs.push(args.at(-1)!);
+      return { response: closeResponses.shift() ?? 1 };
     } },
     executorFullAccess: () => access.full, process: { platform: process.platform, pid: process.pid },
     configuredCodex: async () => ({}), runLog: (items: Map<string, unknown>) => [...items.values()], rm: async () => {},
@@ -522,7 +531,7 @@ function fixture(outcome: "busy" | "missing" | "missing-rollout" | "failed" | "s
     });
   };
   return { runtime, quota, task: primaryTask, registry, calls, launched, preparedTurns, previousTurn, recovery, location, completion, retryCompletion, finalCompletion,
-    subscriptions, slots, savedSettings, access, closeDialogs, openBoard, setSlotLimits, faults, startupFailures,
+    subscriptions, slots, savedSettings, access, closeDialogs, closeResponses, openBoard, setSlotLimits, faults, startupFailures,
     automationErrors, boardChatEvents, planningRequests, sentTurns };
 }
 
@@ -2714,6 +2723,94 @@ test("Codex interruptions stay resumable unless stopped on the board or access w
       assert.match(f.task.blocked!.reason, outcome === "stopped" ? /The user stopped/ : /Access denied by Auto-review/);
     }
     assert.equal(f.runtime.projectOperations.size, 0);
+  }
+});
+
+test("Windows tray exit stops only the hung Kimi tree and reserves continuation for reopen", {
+  skip: process.platform !== "win32",
+}, async t => {
+  const other = spawn(process.execPath, ["-e", "setTimeout(() => {}, 90000)"], {
+    windowsHide: true,
+    stdio: "ignore",
+  });
+  t.after(() => {
+    other.kill();
+  });
+  for (let cycle = 0; cycle < 8; cycle++) {
+    const f = fixture("started", undefined, true);
+    const root = f.location("project");
+    onBoard({ root, directory: join(root, ".tasks"), repository: null }, store => {
+      store.create(createTask(f.task.id, { actor: "user", title: f.task.title }));
+    });
+    const work = mkdtempSync(join(f.registry, "work tree "));
+    const dump = join(work, "command.json");
+    f.task.git!.worktree = work;
+    f.task.status = "in_progress";
+    f.task.execution = { provider: "kimi", model: "kimi-code/k3.1-pro", effort: "high" };
+    f.quota.snapshots.push({
+      provider: "Kimi", state: "ready", observedAt: Date.now(),
+      windows: [{ name: "limit5h", remaining: 1 }],
+    });
+    f.quota.client = {
+      path: process.execPath,
+      args: [fileURLToPath(new URL("./fixtures/fake-kimi.mjs", import.meta.url))],
+      version: "1.2.3",
+      env: { ...process.env, FAKE_KIMI_SCENARIO: "hung-command", FAKE_KIMI_DUMP: dump },
+    };
+    f.openBoard({ autoMode: true });
+    const result = await f.runtime.launchTask("project", f.task.id);
+    assert.ok(result.ok, JSON.stringify(result.error));
+    await waitFor(() => existsSync(dump) && statSync(dump).size > 0, "command started");
+    const contents = readFileSync(dump, "utf8");
+    const [parent, command, url] = JSON.parse(contents);
+    const thread = f.task.codexThreadId;
+    assert.ok(thread && kimiSessionPattern.test(thread));
+    const close = () => f.runtime.confirmProjectClose({ inTray: true }, [{ project: "project" }], 8000);
+    const remaining = new Set<number>([command, parent]);
+    try {
+      f.closeResponses.push(0, 1);
+      assert.equal(await close(), undefined);
+      assert.ok(f.slots.busy("project", f.task.id));
+      process.kill(parent, 0);
+      process.kill(command, 0);
+      const release = await close();
+      assert.ok(release, JSON.stringify(f.closeDialogs));
+      assert.equal(f.closeDialogs.length, 2);
+      for (const pid of remaining) {
+        assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+        remaining.delete(pid);
+      }
+      await assert.rejects(fetch(url), /fetch failed/);
+      process.kill(other.pid!, 0);
+      assert.equal(readFileSync(dump, "utf8"), contents);
+      assert.equal(f.task.git!.worktree, work);
+      assert.equal(f.task.status, "in_progress");
+      assert.equal(f.task.codexThreadId, thread);
+      const entries = f.slots.entries("project");
+      assert.ok(!entries.some(entry => entry.kind === "slot"));
+      const pending = entries.find(entry => matchesQueuedExecutor(entry, f.task));
+      assert.ok(pending?.resumeOnReopen);
+      assert.equal(pending.restart?.threadId, thread);
+      assert.equal(pending.restart?.cwd, work);
+      assert.equal(f.runtime.activeAgents.size, 0);
+      assert.equal(f.runtime.projectOperations.size, 0);
+      assert.equal(getEventListeners(f.launched[0].signal, "abort").length, 0);
+      f.runtime.scheduleAgentWork();
+      await wait(50);
+      assert.equal(f.launched.length, 1);
+      release();
+    } finally {
+      for (const pid of remaining) {
+        try {
+          process.kill(pid);
+        } catch (error) {
+          assert.equal((error as NodeJS.ErrnoException).code, "ESRCH");
+        }
+      }
+      if (remaining.size) {
+        await waitFor(() => !f.runtime.projectOperations.size, "test cleanup");
+      }
+    }
   }
 });
 

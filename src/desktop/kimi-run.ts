@@ -199,14 +199,8 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
   });
   child.stderr?.resume();
   const exited = new Promise<void>(resolve => child.once("close", resolve));
-  let stopped = false;
+  const stop = stopCodexProcess(child);
   let stopRequested = false;
-  const stop = async () => {
-    if (stopped) return;
-    stopped = true;
-    await stopCodexProcess(child)();
-    await Promise.race([exited, new Promise<void>(resolve => setTimeout(resolve, 5_000))]);
-  };
 
   const activity = new Map<string, RunActivity>();
   const emit = (item: RunActivity) => {
@@ -258,18 +252,50 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
     },
   });
 
-  const close = async (failure?: Error) => {
+  let cancelDeadline: NodeJS.Timeout | undefined;
+  const cancel = () => {
+    if (cancelDeadline) {
+      return;
+    }
+    // Acknowledging session/cancel does not guarantee session/prompt will settle.
+    cancelDeadline = setTimeout(() => {
+      rpc.fail(new Error("Kimi did not finish cancellation in time."));
+      void stop();
+    }, 1_000);
+    if (sessionId) {
+      void acpCancel(rpc, sessionId);
+    }
+  };
+  signal?.addEventListener("abort", cancel, { once: true });
+
+  const close = async () => {
     stopMail?.();
-    if (sessionId) await acpCloseSession(rpc, sessionId).catch(() => {});
+    for (const steer of pendingSteers.splice(0)) {
+      steer.reject(new Error("The Kimi session closed."));
+    }
+    if (sessionId) {
+      await acpCloseSession(rpc, sessionId);
+    }
     await mcp.close().catch(error => console.warn("Could not close the board MCP server for a Kimi run.", error));
+    signal?.removeEventListener("abort", cancel);
+    clearTimeout(cancelDeadline);
     rpc.close();
-    child.stdin.end();
+    // Keep the parent alive until Windows has resolved its descendants.
     await stop();
-    stages.close();
-    if (failure) throw failure;
+    child.stdin.end();
+    let timeout: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([exited, new Promise<void>(resolve => {
+        timeout = setTimeout(resolve, 5_000);
+      })]);
+    } finally {
+      clearTimeout(timeout);
+      stages.close();
+    }
   };
 
   try {
+    signal?.throwIfAborted();
     await acpInitialize(rpc, "ai_taskboard", "0.1.0");
     if (client.authMode !== "api") {
       try {
@@ -368,11 +394,18 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
           }
           emit({ id: "kimi:reply:" + replySequence, type: "agentMessage", title: "", text: replyText,
             status: turnFailure ? "failed" : "completed", phase: "final_answer" });
+          if (cancelDeadline) {
+            break;
+          }
           const steer = pendingSteers.shift();
           if (!steer) break;
           try {
+            promptRunning = true;
             await acpPrompt(rpc, sessionId, steer.text);
             steer.resolve();
+            if (cancelDeadline) {
+              break;
+            }
           } catch (error) {
             steer.reject(error as Error);
             break;
@@ -399,6 +432,9 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
     })();
     const control = {
       async steer(text: string) {
+        if (cancelDeadline) {
+          throw new Error("The Kimi session is closing.");
+        }
         // ACP rejects prompts while a turn is running; queue the message and
         // deliver it as the follow-up prompt once the current turn completes.
         if (!promptRunning) {
@@ -410,7 +446,7 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
       async interrupt() {
         if (promptRunning) {
           stopRequested = true;
-          await acpCancel(rpc, sessionId);
+          cancel();
         }
         await completion;
       },
