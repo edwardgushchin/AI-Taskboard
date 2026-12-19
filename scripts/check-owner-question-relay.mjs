@@ -136,8 +136,32 @@ function launch() {
   const source = readFileSync(main, "utf8").replaceAll("import.meta.url", JSON.stringify(main.href))
     .replace(/from "(\.\.?\/[^"\n]+)"/g, (_, path) => "from " + JSON.stringify(new URL(path, main).href));
   const entry = join(scratch, "main-under-test.mjs");
-  writeFileSync(entry, transformSync(source, { loader: "ts", format: "esm" }).code);
-  require(entry);
+  // Isolate scheduling from subscription quota polling in the disabled provider profile.
+  const exposed = source + `
+    export { nextDeferredExecutor, readyReviews, executorBusy };
+    export function useApiMode() {
+      codexApiMode = true;
+    }
+  `;
+  writeFileSync(entry, transformSync(exposed, { loader: "ts", format: "esm" }).code);
+  return require(entry);
+}
+
+function assertDispatch(runtime, ready) {
+  runtime.useApiMode();
+  const saved = show(legacy);
+  const settings = { autoMode: true, reviewMode: "reviewer" };
+  const work = { ...saved, discussionReturn: 78 };
+  const review = { ...saved, status: "review", expertReviewPlanned: true };
+  const board = { project, settings, tasks: [work] };
+  const watch = { board, reviewReports: new Map(), reviewAttempts: new Map(), reviewerRuns: new Set() };
+  const candidate = runtime.nextDeferredExecutor(board, watch, { executor: 1, reviewer: 1 }, new Set());
+  assert.equal(candidate?.task, ready ? work : undefined);
+  board.tasks = [review];
+  assert.deepEqual(runtime.readyReviews(watch), ready ? [review] : []);
+  log(ready
+    ? "PASS оба планировщика вернули сохранённую карточку после ответа. Провайдер не запускался."
+    : "PASS nextDeferredExecutor и readyReviews не выбрали карточку с открытым вопросом №79.");
 }
 
 async function run() {
@@ -145,6 +169,7 @@ async function run() {
     const base = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8", windowsHide: true }).trim();
     const files = [
       "scripts/check-owner-question-relay.mjs", "scripts/electron-check.mjs", "scripts/electron-check-windows.ps1",
+      "src/cli/archive.ts", "src/desktop/board-actions.ts",
       "src/cli/main.ts", "src/cli/task-messages.ts", "src/cli/expert-team.ts", "src/cli/model.ts", "src/cli/storage.ts",
       "src/desktop/expert-tools.ts", "src/desktop/main.ts", "src/desktop/chat.js", "src/desktop/renderer.js", "src/desktop/styles.css",
     ];
@@ -158,7 +183,7 @@ async function run() {
     seed();
   }
   log((restart ? "Перезапуск" : "Первый запуск") + `: ${process.platform} ${process.arch}; Electron ${process.versions.electron}, Chromium ${process.versions.chrome}, Node ${process.versions.node}.`);
-  launch();
+  const runtime = launch();
   const window = await until(() => BrowserWindow.getAllWindows()[0], "окно Electron");
   window.setContentSize(1280, 800);
   window.webContents.setZoomFactor(1);
@@ -195,6 +220,10 @@ async function run() {
     await inLane(multiple);
     assertQuestions(multiple, [Number(readFileSync(join(scratch, "second-question"), "utf8"))]);
     await waitBadge(multiple, true);
+    await evaluate(`${filter}.click()`);
+    await until(() => evaluate(`!${card(legacy)} && Boolean(${card(multiple)})`), "фильтр после перезапуска");
+    await evaluate(`${filter}.click()`);
+    await inLane(legacy);
     await open(multiple, secondQuote);
     await close();
     await waitBadge(multiple, true);
@@ -207,7 +236,6 @@ async function run() {
   await open(legacy, legacyQuote);
   await close();
   await waitBadge(legacy, true);
-  await capture("owner-question-before.png");
   log("PASS T-0001 в первой позиции колонки «В работе»: цитата, принятая правка и чтение диалога оставили вопрос 70 открытым до передачи.");
   await evaluate(`${filter}.click()`);
   await inLane(legacy);
@@ -232,13 +260,55 @@ async function run() {
   await evaluate(`${filter}.click()`);
   await inLane(legacy);
   await waitBadge(legacy, false);
-  await capture("owner-question-after.png");
   log("PASS событие 76 сняло плашку и исключило T-0001 из фильтра при открытом диалоге. После закрытия диалога карточка сохранилась в той же колонке без плашки.");
   await open(legacy, legacyQuote);
   assertQuestions(legacy, []);
   await close();
   await waitBadge(legacy, false);
   log("PASS при повторном открытии T-0001 цитата осталась в диалоге, а вопрос не открылся снова.");
+
+  const prompt = "Достаточно проверки по коду?";
+  appendLegacy(legacy, [
+    { action: "run-log", actor: "agent" },
+    { action: "run-log", actor: "agent" },
+    { action: "coordination", actor: "reviewer", messageKind: "question", text: prompt,
+      expertMessage: { from: "reviewer", to: "owner" } },
+  ]);
+  assertQuestions(legacy, [79]);
+  assertDispatch(runtime, false);
+  await waitBadge(legacy, true);
+  await evaluate(`${filter}.click()`);
+  const filtered = () => evaluate(`${filter}.getAttribute('aria-pressed') === 'true' && !${card(multiple)}`);
+  await until(filtered, "включён фильтр");
+  await inLane(legacy);
+  await capture("owner-question-before.png");
+  await open(legacy, prompt);
+  await until(() => evaluate("Boolean(document.querySelector('.owner-question-select option[value=\"79\"]'))"), "выбор №79");
+  await evaluate(`(() => {
+    const select = document.querySelector('.owner-question-select');
+    select.value = '79';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    const input = document.querySelector('#task-chat-input');
+    input.value = 'можно по коду';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.form.requestSubmit();
+  })()`);
+  await until(() => evaluate(`!${card(legacy)}`), "карточка ушла из выборки после ответа №79");
+  await close();
+  await until(() => !runtime.executorBusy(project, legacy), "диалог освободил слот");
+  await until(filtered, "фильтр остался активным");
+  await capture("owner-question-after.png");
+  assertQuestions(legacy, []);
+  const replies = onBoard(locateBoard(project), store =>
+    store.card(legacy).history.filter(event => event.expertMessage?.replyTo === 79));
+  assert.equal(replies.length, 1);
+  assert.equal(replies[0].text, "можно по коду");
+  assert.deepEqual(replies[0].expertMessage, { from: "owner", to: "reviewer", replyTo: 79 });
+  assertDispatch(runtime, true);
+  await evaluate(`${filter}.click()`);
+  await inLane(legacy);
+  await waitBadge(legacy, false);
+  log("PASS выбор №79 в диалоге доставил один ответ ревьюеру. Плашка и фильтр обновились без перезапуска.");
 
   const first = question(multiple, newQuote);
   const second = question(multiple, secondQuote);

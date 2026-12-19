@@ -6,7 +6,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { DatabaseSync } from "node:sqlite";
+import { createInterface } from "node:readline";
+import { DatabaseSync, StatementSync } from "node:sqlite";
+import { symlinkSync } from "node:fs";
+import { cleanTemporaryDiaries } from "../src/cli/worklog-cleanup.ts";
 import { setTimeout as wait } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 import { boardWorklog, worklogStorage } from "../src/desktop/board-worklog.ts";
@@ -14,36 +17,132 @@ import { migrateWorklog, readProjectWorklog, removeMigratedWorklog } from "../sr
 import { archiveWorklog, readWorklogBlocks, worklogHash, worklogMonth, writeWorklogBlocks } from "../src/cli/worklog-sqlite.ts";
 import { backgroundWorklog } from "../src/desktop/worklog-background.ts";
 
-function fixture(t: TestContext) {
+function temporaryProject(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), "taskboard-journal-"));
   // A background archive can still hold a file handle when the test returns.
   t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  return root;
+}
+
+function fixture(t: TestContext) {
+  const root = temporaryProject(t);
   mkdirSync(join(root, ".tasks"));
   writeFileSync(join(root, ".tasks", "board.json"), JSON.stringify({ settings: { boardType: "manual" } }));
   return root;
 }
+test("temporary cleanup retains unverified files and retries after a concurrent change", async t => {
+  const project = fixture(t);
+  const root = join(project, ".tasks", "worklog");
+  const folder = join(root, "2026", "11");
+  mkdirSync(folder, { recursive: true });
+  const day = "2026-11-12";
+  const id = "1".repeat(24);
+  const diary = legacy(id, "Verified");
+  const file = () => join(folder, "." + day + ".md." + crypto.randomUUID() + ".tmp");
+  const source = file();
+  const unknown = join(folder, ".2026-11-12.md.bad.tmp");
+  const linked = file();
+  const corrupt = file();
+  const mismatch = file();
+  const missing = file();
+  writeFileSync(source, diary);
+  writeFileSync(unknown, diary);
+  symlinkSync(folder, linked, "junction");
+  writeFileSync(corrupt, diary + "\n## Broken");
+  writeFileSync(mismatch, diary.replaceAll("\n", "\r\n"));
+  writeFileSync(missing, diary.replace(id, "2".repeat(24)));
+  const warnings = t.mock.method(console, "warn", (..._args: unknown[]) => {});
+  await cleanTemporaryDiaries(project);
+  assert.ok(existsSync(source));
+  writeWorklogBlocks(root, [{ id, day, text: diary.slice(diary.indexOf("## ")) }]);
+  await archiveWorklog(root);
+  const lock = join(folder, "." + day + ".lock");
+  writeFileSync(lock, "");
+  await cleanTemporaryDiaries(project);
+  assert.ok(existsSync(source));
+  unlinkSync(lock);
+  warnings.mock.resetCalls();
+
+  // Change the source after SQLite has seen the original bytes.
+  const get = StatementSync.prototype.get;
+  const change = t.mock.method(StatementSync.prototype, "get", function (this: StatementSync, ...args: any[]) {
+    const row = Reflect.apply(get, this, args);
+    if (row && args[0] === id && Buffer.isBuffer(args[2])) {
+      writeFileSync(source, diary + "\n");
+    }
+    return row;
+  });
+  await cleanTemporaryDiaries(project);
+  change.mock.restore();
+  assert.equal(readFileSync(source, "utf8"), diary + "\n");
+  await cleanTemporaryDiaries(project);
+  assert.ok(!existsSync(source));
+  for (const path of [unknown, linked, corrupt, mismatch, missing]) {
+    assert.ok(existsSync(path));
+    assert.ok(warnings.mock.calls.some(call => call.arguments.includes(path)));
+  }
+  assert.equal(read(project), diary.slice(diary.indexOf("## ")));
+});
+
 function read(root: string) {
   return readWorklogBlocks(join(root, ".tasks", "worklog")).map(block => block.text).join("");
 }
+
+test("migration preserves a writer lock beside a temporary diary", t => {
+  const project = fixture(t);
+  const folder = join(project, ".tasks", "worklog", "2026", "11");
+  mkdirSync(folder, { recursive: true });
+  const lock = join(folder, ".2026-11-12.lock");
+  writeFileSync(lock, "");
+  writeFileSync(join(folder, ".2026-11-12.md." + crypto.randomUUID() + ".tmp"), "partial");
+  migrateWorklog(project);
+  assert.ok(existsSync(lock));
+});
 const legacy = (id: string, text: string) => `# Codex Worklog — 2026-11-12\n\n## 2026-11-12 19:48 +03:00 — ${text}\n\n<!-- codex-worklog-session:old turn:old -->\n\nOriginal content\n\n<!-- codex-worklog-entry:${id} -->\n`;
 
 test("closing the same turn twice keeps a single final Worklog recovery pass", async t => {
   const root = fixture(t);
   const log = boardWorklog(root, "executor", "T-0042", true);
   log.start("thread", "turn-1");
-  assert.ok(log.drain(), "starting a turn must still retry saved entries");
-  log.observe({ method: "turn/completed", params: { threadId: "thread", turn: { id: "turn-1", status: "completed" } } }, "thread");
+  const initialWrite = log.drain();
+  assert.ok(initialWrite, "starting a turn must still retry saved entries");
+  log.observe({
+    method: "turn/completed",
+    params: { threadId: "thread", turn: { id: "turn-1", status: "completed" } },
+  }, "thread");
   const finalWrite = log.drain();
   assert.ok(finalWrite);
+  assert.notEqual(finalWrite, initialWrite);
   log.finish("completed");
   try {
     assert.equal(log.drain(), finalWrite);
   } finally {
     await log.drain();
   }
+  // Entries arriving after the final pass must wait for the next turn.
+  const storage = worklogStorage(root, false);
+  const currentMonth = worklogMonth();
+  const current = { ...delivery, turnId: "current", stamp: currentMonth + "-01 10:00 +00:00" };
+  mkdirSync(join(root, ".tasks", "pending"), { recursive: true });
+  for (const entry of [delivery, current]) {
+    writeFileSync(storage.pendingPath(entry), JSON.stringify(entry));
+  }
+  log.finish();
+  await log.drain();
+  assert.equal(log.drain(), finalWrite);
+  for (const entry of [delivery, current]) {
+    assert.ok(existsSync(storage.pendingPath(entry)));
+  }
+
   log.start("thread", "turn-2");
   assert.notEqual(log.drain(), finalWrite);
   await log.drain();
+  for (const entry of [delivery, current]) {
+    assert.equal(existsSync(storage.pendingPath(entry)), false);
+    const month = entry.stamp.slice(0, 7);
+    const blocks = readWorklogBlocks(join(root, ".tasks", "worklog"), { month, search: "Verified recovery result" });
+    assert.equal(blocks.length, 1, month);
+  }
 });
 
 const mixedDay = "2026-11-15";
@@ -72,23 +171,90 @@ function checksumBackup(project: string, text: string, validChecksum = true) {
   return path;
 }
 
-test("an original dated diary with leading markers migrates and cleans its verified copy", t => {
-  const project = fixture(t);
-  const journal = join(project, ".tasks", "worklog");
-  const month = join(journal, "2026", "11");
+function originalDiary(project: string, contents: string) {
+  const month = join(project, ".tasks", "worklog", "2026", "11");
   const source = join(month, mixedDay + ".md");
   mkdirSync(month, { recursive: true });
-  const entries = [historicalEntry("early-first", 0, true), historicalEntry("early-last", 0, true)];
-  const contents = mixedHeader + entries.map(row => row.text + "\n").join("");
   writeFileSync(source, contents);
+  return source;
+}
+
+test("original and checksum diaries bind seven leading markers identically across retries", t => {
+  const entries = Array.from({ length: 7 }, (_, i) => historicalEntry("early-" + i, 0, true));
+  const contents = mixedHeader + entries.map(row => row.text + "\n").join("");
+  for (const create of [originalDiary, checksumBackup]) {
+    const project = fixture(t);
+    const source = create(project, contents);
+    const result = migrateWorklog(project);
+    assert.deepEqual(result.issues, []);
+    assert.equal(result.complete, true);
+    assert.equal(result.sources[0]?.verified, entries.length);
+    assert.deepEqual(readProjectWorklog(project), entries);
+    assert.equal(existsSync(source), false);
+    const retry = migrateWorklog(project);
+    assert.equal(retry.complete, true);
+    assert.deepEqual(retry.sources, []);
+    assert.deepEqual(readProjectWorklog(project), entries);
+  }
+});
+
+test("leading marker source and checksum copy survive through the verified SQLite commit", t => {
+  const project = fixture(t);
+  const contents = mixedHeader + historicalEntry("commit", 0, true).text;
+  const source = originalDiary(project, contents);
+  const backup = join(project, ".tasks", "worklog", "markdown-backup", worklogHash(contents) + ".md");
+  const exec = DatabaseSync.prototype.exec;
+  const prepare = DatabaseSync.prototype.prepare;
+  let verified = false;
+  t.mock.method(DatabaseSync.prototype, "prepare", function (this: DatabaseSync, sql: string) {
+    const statement = prepare.call(this, sql);
+    if (sql === "PRAGMA journal.integrity_check") {
+      assert.equal(readFileSync(backup, "utf8"), contents);
+      const all = statement.all.bind(statement);
+      t.mock.method(statement, "all", () => {
+        const rows = all();
+        verified = rows.length === 1 && rows[0]?.integrity_check === "ok";
+        return rows;
+      });
+    }
+    return statement;
+  });
+  let committed = false;
+  t.mock.method(DatabaseSync.prototype, "exec", function (this: DatabaseSync, sql: string) {
+    exec.call(this, sql);
+    if (sql === "COMMIT") {
+      assert.equal(verified, true);
+      assert.equal(readFileSync(source, "utf8"), contents);
+      assert.equal(readFileSync(backup, "utf8"), contents);
+      committed = true;
+    }
+  });
   const result = migrateWorklog(project);
   assert.deepEqual(result.issues, []);
-  assert.equal(result.complete, true);
-  assert.equal(result.sources[0]?.verified, entries.length);
-  assert.deepEqual(readProjectWorklog(project), entries);
+  assert.equal(committed, true);
+  assert.equal(result.sources[0]?.verified, 1);
   assert.equal(existsSync(source), false);
-  assert.equal(existsSync(join(journal, "markdown-backup", worklogHash(contents) + ".md")), false);
-  assert.deepEqual(migrateWorklog(project).sources, []);
+  assert.equal(existsSync(backup), false);
+});
+
+test("leading marker originals survive ambiguous boundaries and conflicting SQLite rows", t => {
+  const confirmed = historicalEntry("confirmed", 0, true);
+  const candidate = historicalEntry("shared-turn", 0, true);
+  const contents = mixedHeader + confirmed.text + "\n" + candidate.text;
+  const ambiguous = contents + identityMarker(historicalEntry("shared-turn", 1, true).id);
+  const project = fixture(t);
+  const source = originalDiary(project, ambiguous);
+  assert.deepEqual(migrateWorklog(project).issues.map(issue => issue.reason), ["boundary"]);
+  assert.deepEqual(readProjectWorklog(project), [confirmed]);
+  assert.equal(readFileSync(source, "utf8"), ambiguous);
+
+  const other = fixture(t);
+  const conflict = originalDiary(other, contents);
+  const stored = { ...candidate, text: candidate.text.replace("Body for", "Different body for") };
+  writeWorklogBlocks(join(other, ".tasks", "worklog"), [stored]);
+  assert.deepEqual(migrateWorklog(other).issues.map(issue => issue.reason), ["conflict"]);
+  assert.deepEqual(readProjectWorklog(other), [stored]);
+  assert.equal(readFileSync(conflict, "utf8"), contents);
 });
 
 test("checksum backups bind each mixed diary heading to its historical ID", t => {
@@ -111,6 +277,73 @@ test("checksum backups bind each mixed diary heading to its historical ID", t =>
     assert.equal(result.months[0]?.added, added);
     assert.deepEqual(readProjectWorklog(project), entries);
     assert.equal(readFileSync(source, "utf8"), contents);
+  }
+});
+
+test("a mixed archive needs both the original range and identity before repairing legacy shifts", async t => {
+  const project = fixture(t);
+  const journal = join(project, ".tasks", "worklog");
+  const early = Array.from({ length: 46 }, (_, index) => historicalEntry("old-" + index, 0, true));
+  const late = Array.from({ length: 146 }, (_, index) => historicalEntry("new-" + index, 0));
+  const first = early[0]!;
+  const separator = worklogHash("legacy boundary").slice(0, 24);
+  const contents = mixedHeader + early.map(row => row.text + "\n").join("") +
+    identityMarker(separator) + "\n" + late.map(row => row.text + "\n").join("");
+  const copy = Buffer.from(contents);
+
+  // The old importer took each heading through the next marker, including its newline.
+  const shifted = early.map((row, index) => {
+    const id = early[index + 1]?.id ?? separator;
+    const start = contents.indexOf("## ", contents.indexOf(identityMarker(row.id)));
+    const end = contents.indexOf(identityMarker(id), start) + identityMarker(id).length;
+    return { id, day: row.day, text: contents.slice(start, end) };
+  });
+  const original = [...shifted, ...late];
+  mkdirSync(journal);
+  writeWorklogBlocks(journal, original);
+  await archiveWorklog(journal, "2026-12");
+  assert.ok(existsSync(join(journal, "2026-11.sqlite.gz")));
+
+  function assertDeferred() {
+    const rows = readProjectWorklog(project);
+    assert.equal(rows.some(row => row.id === first.id), false);
+    assert.deepEqual(rows, original);
+  }
+
+  assert.deepEqual(migrateWorklog(project).sources, []);
+  assertDeferred();
+  for (const [candidate, reason] of [
+    [contents.replace("turn:old-0 ", "turn:unknown "), "boundary"],
+    [contents.replace("Body for old-0", "## Another heading\nBody for old-0"), "boundary"],
+    [contents.replace("Body for old-0", "Different body"), "conflict"],
+  ] as const) {
+    const source = checksumBackup(project, candidate);
+    const result = migrateWorklog(project);
+    assert.equal(result.complete, false);
+    assert.ok(result.issues.some(issue => issue.reason === reason));
+    assertDeferred();
+    assert.deepEqual(readFileSync(source), Buffer.from(candidate));
+    unlinkSync(source);
+  }
+
+  const expected = [...early, ...late];
+  for (let pass = 0; pass < 2; pass++) {
+    const source = checksumBackup(project, contents);
+    const result = migrateWorklog(project);
+    assert.deepEqual(result.issues, []);
+    assert.equal(result.complete, true);
+    assert.equal(existsSync(source), false);
+    await archiveWorklog(journal, "2026-12");
+    assert.ok(existsSync(join(journal, "2026-11.sqlite.gz")));
+    const rows = readProjectWorklog(project);
+    assert.deepEqual(rows.map(row => row.id), expected.map(row => row.id));
+    for (const [index, row] of rows.entries()) {
+      const block = expected[index]!;
+      const start = copy.indexOf(block.text);
+      assert.ok(start >= 0);
+      assert.equal(row.day, block.day);
+      assert.deepEqual(Buffer.from(row.text), copy.subarray(start, start + Buffer.byteLength(block.text)));
+    }
   }
 });
 
@@ -611,6 +844,103 @@ const oldSessionHeader = "# Codex Worklog\n\n- Started: 2026-11-12T19:48:00+03:0
 function oldSessionTurn(id: string, title: string, stamp = "19:48") {
   return `### ${stamp} — ${title}\n\nFixture text\n\n<!-- codex-worklog-turn:${id} -->\n`;
 }
+
+test("board snapshots keep cards and verified history while a named session awaits correction", async t => {
+  const project = temporaryProject(t);
+  const args = ["src/cli/main.ts", "--project", project, "--json"];
+  const env = { ...process.env, GIT_CEILING_DIRECTORIES: project };
+  function cli(command: string, input: object) {
+    return JSON.parse(execFileSync(process.execPath, [...args, command, "--stdin"], {
+      env, input: JSON.stringify(input), encoding: "utf8", windowsHide: true,
+    })).data;
+  }
+  cli("init", { boardType: "manual" });
+  const card = cli("create", { actor: "user", title: "Existing card" });
+  const previous = { id: "1".repeat(16), day: "2026-09-01", text: "Verified history" };
+  const journal = join(project, ".tasks", "worklog");
+  mkdirSync(journal, { recursive: true });
+  writeWorklogBlocks(journal, [previous]);
+  const month = join(project, ".dev-diary", "2026", "09");
+  mkdirSync(month, { recursive: true });
+  const name = "2026-09-06--110100--sdl3cs-milestone-2.md";
+  const source = join(month, name);
+  const id = "2".repeat(16);
+  const text = "# Codex Worklog\n\n- Начат: 2026-09-06T11:01:00+03:00\n\n## Хронология\n\n" +
+    oldSessionTurn(id, "Пример", "11:01");
+
+  async function openBoard() {
+    const child = spawn(process.execPath, [...args, "watch", "--compact"], { env, windowsHide: true });
+    const closed = once(child, "close");
+    const lines = createInterface({ input: child.stdout });
+    try {
+      const [line] = await once(lines, "line", { signal: AbortSignal.timeout(30000) });
+      const board = JSON.parse(line).data;
+      assert.equal(board.tasks[0].id, card.id);
+      return board.worklogMigrationIssue;
+    } finally {
+      lines.close();
+      child.kill();
+      await closed;
+    }
+  }
+
+  writeFileSync(source, text.replace("11:01:00", "11:01:01"));
+  const issue = await openBoard();
+  assert.equal(issue.source, join(".dev-diary", "2026", "09", name));
+  assert.equal(issue.reason, "format");
+  assert.deepEqual(readProjectWorklog(project), [previous]);
+  writeFileSync(source, text);
+  assert.equal(await openBoard(), undefined);
+  assert.equal(existsSync(source), false);
+  const expected = [previous, { id, day: "2026-09-06", text }];
+  assert.deepEqual(readProjectWorklog(project), expected);
+
+  // Recreate the files left by a stop after SQLite commit but before cleanup.
+  mkdirSync(month, { recursive: true });
+  writeFileSync(source, text);
+  const backups = join(journal, "markdown-backup");
+  mkdirSync(backups, { recursive: true });
+  writeFileSync(join(backups, worklogHash(text) + ".md"), text);
+  writeFileSync(join(backups, name), text);
+  const retry = migrateWorklog(project);
+  assert.equal(retry.complete, true);
+  assert.equal(retry.months[0]?.month, "2026-09");
+  assert.equal(retry.months[0]?.added, 0);
+  assert.equal(existsSync(source), false);
+  assert.equal(existsSync(backups), false);
+  assert.deepEqual(readProjectWorklog(project), expected);
+
+  mkdirSync(month, { recursive: true });
+  writeFileSync(source, text.replace("Пример", "Конфликт"));
+  assert.equal((await openBoard()).reason, "conflict");
+  assert.equal(readFileSync(source, "utf8"), text.replace("Пример", "Конфликт"));
+  assert.deepEqual(readProjectWorklog(project), expected);
+});
+
+test("named sessions reject invalid filenames and headers before importing any turns", t => {
+  const project = fixture(t);
+  const month = join(project, ".dev-diary", "2026", "11");
+  mkdirSync(month, { recursive: true });
+  for (const [day, time, header, reason] of [
+    ["2026-11-31", "194800", oldSessionHeader, "filename"],
+    ["2026-11-12", "194860", oldSessionHeader, "filename"],
+    ["2026-11-12", "19480a", oldSessionHeader, "filename"],
+    ["2026-11-12", "194800", oldSessionHeader.replace("Codex", "Other"), "format"],
+    ["2026-11-13", "194800", oldSessionHeader, "format"],
+    ["2026-11-12", "194801", oldSessionHeader, "format"],
+  ] as const) {
+    const name = day + "--" + time + "--sample-session.md";
+    const source = join(month, name);
+    const contents = header + oldSessionTurn("a".repeat(16), "Rejected");
+    writeFileSync(source, contents);
+    const result = migrateWorklog(project);
+    assert.equal(result.issues[0]?.source, join(".dev-diary", "2026", "11", name));
+    assert.equal(result.issues[0]?.reason, reason, name);
+    assert.equal(readFileSync(source, "utf8"), contents);
+    assert.deepEqual(readProjectWorklog(project), []);
+    unlinkSync(source);
+  }
+});
 
 test("session-named backups import missing turns and verify existing turns without duplicates", t => {
   const project = fixture(t);

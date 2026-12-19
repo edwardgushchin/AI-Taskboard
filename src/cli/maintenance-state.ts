@@ -93,7 +93,7 @@ function transaction<T>(store: BoardStore, update: (jobs: MaintenanceJob[]) => T
   });
 }
 
-function alive(pid?: number): boolean {
+export function alive(pid?: number): boolean {
   if (!Number.isSafeInteger(pid) || !pid || pid < 1 || pid > 2147483647) return false;
   try { process.kill(pid, 0); return true; }
   catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
@@ -159,14 +159,14 @@ export function claimMaintenance(store: BoardStore, id: string, owner: number) {
   });
 }
 
-export function releaseMaintenance(store: BoardStore, id: string, owner: number) {
+export function releaseMaintenance(store: BoardStore, id: string, owner: number, started = true) {
   transaction(store, jobs => {
     const job = jobs.find(job => job.id === id && job.owner === owner);
     if (job) {
       delete job.owner;
       const claimed = job.claimedFingerprint;
       delete job.claimedFingerprint;
-      if (claimed !== undefined && claimed !== job.repairFingerprint) {
+      if (!started || (claimed !== undefined && claimed !== job.repairFingerprint)) {
         return;
       }
       const attempts = job.repairAttempts ?? 0;

@@ -2,7 +2,7 @@ import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { codexThreadPattern, TaskboardError } from "./model.ts";
 import { captureJson, directory, exists, readJson, withLock, writeJson } from "./storage.ts";
-import { parseUsageReport, summarizeTokenUsage, totalTokenUsage } from "./token-usage.ts";
+import { parseUsageReport, summarizeTokenUsage, TokenUsageTotals } from "./token-usage.ts";
 
 export function managerUsage(boardDirectory: string, input: Record<string, unknown>) {
   const path = join(boardDirectory, "manager-usage");
@@ -26,9 +26,14 @@ export function captureManagerUsage(boardDirectory: string) {
   const path = join(boardDirectory, "manager-usage");
   const files = exists(path) ? captureReports(path) : [];
   return () => {
-    const reports = files.map(read => parseUsageReport(read()));
-    const byModel = totalTokenUsage(reports.flatMap(report => report.records));
-    return { reports: reports.length, ...summarizeTokenUsage(byModel), byModel };
+    const totals = new TokenUsageTotals();
+    for (const read of files) {
+      for (const record of parseUsageReport(read()).records) {
+        totals.add(record);
+      }
+    }
+    const byModel = totals.byModel();
+    return { reports: files.length, ...summarizeTokenUsage(byModel), byModel };
   };
 }
 

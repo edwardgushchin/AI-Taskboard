@@ -9,6 +9,8 @@ import type { Task } from "../cli/model.ts";
 import { taskIdPattern } from "../cli/model.ts";
 import { directory, readJson, writeJson } from "../cli/storage.ts";
 import { callCli, cliFailure } from "./cli.ts";
+import { snapshotEndpoint } from "./cli-snapshot.ts";
+import { executorPreload } from "./cli-preflight.ts";
 import { codexRpc } from "./codex-rpc.ts";
 import { projectIdentity } from "./project-tabs.ts";
 
@@ -152,12 +154,25 @@ export function setCodexWindowsSandbox(dataDirectory: string, value: unknown): v
   configuredClients.delete(dataDirectory);
 }
 
+function desktopPackage(path: string) {
+  if (process.platform !== "win32") return;
+  return /^([a-z]):\\Program Files\\WindowsApps\\OpenAI\.Codex_(\d+\.\d+\.\d+\.\d+)_(x64|arm64)__2p2nqsd0c76g0\\app\\resources\\codex\.exe$/i.exec(path);
+}
+
+export function codexPackageUnavailable(dataDirectory: string) {
+  const { executable } = preferences(dataDirectory);
+  return Boolean(executable && desktopPackage(executable) && !isFile(executable));
+}
+
 async function windowsDesktopClients(): Promise<Launch[]> {
   try {
-    const { stdout } = await run("powershell.exe", [
+    const shell = join(process.env.SystemRoot!, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    const { stdout } = await run(shell, [
       "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
       "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); " +
-      "Get-AppxPackage -Name OpenAI.Codex | ForEach-Object { $_.InstallLocation }",
+      "Get-AppxPackage -Name OpenAI.Codex | Where-Object { " +
+      "$_.PackageFamilyName -eq 'OpenAI.Codex_2p2nqsd0c76g0' -and $_.SignatureKind -eq 'Store' " +
+      "-and $_.Status -eq 'Ok' } | ForEach-Object { $_.InstallLocation }",
     ], { encoding: "utf8", timeout: 5000, windowsHide: true });
     return stdout.split(/\r?\n/).map(line => line.trim()).filter(isAbsolute)
       .map(path => ({ path: join(path, "app", "resources", "codex.exe"), args: [] }));
@@ -238,16 +253,39 @@ async function findClient(dataDirectory: string, selectedPath?: string, windowsS
     }
     return undefined;
   };
-  if (selectedPath) return probe([{ path: selectedPath, args: [] }]);
+  if (selectedPath) {
+    const previous = desktopPackage(selectedPath);
+    if (!previous || isFile(selectedPath)) {
+      return probe([{ path: selectedPath, args: [] }]);
+    }
+    const replacements = (await windowsDesktopClients()).filter(choice => {
+      const current = desktopPackage(choice.path);
+      return current && current[1].toLowerCase() === previous[1].toLowerCase() &&
+        current[3].toLowerCase() === previous[3].toLowerCase() &&
+        current[2].localeCompare(previous[2], "en", { numeric: true }) > 0;
+    });
+    const client = await probe(replacements);
+    if (!client || preferences(dataDirectory).executable !== selectedPath) return;
+    setCodexExecutable(dataDirectory, client.path);
+    return client;
+  }
   return await probe(candidates()) ?? (process.platform === "win32" ? await probe(await windowsDesktopClients()) : undefined);
 }
 
 const configuredClients = new Map<string, { selected?: string; windowsSandbox?: WindowsSandbox; expires: number; client: Promise<Client | undefined> }>();
 
-function detectedCodex(dataDirectory: string) {
+function detectedCodex(dataDirectory: string): Promise<Client | undefined> {
   const { executable: selected, windowsSandbox } = preferences(dataDirectory);
   const cached = configuredClients.get(dataDirectory);
-  if (cached && cached.selected === selected && cached.windowsSandbox === windowsSandbox && cached.expires > Date.now()) return cached.client;
+  if (cached && cached.selected === selected && cached.windowsSandbox === windowsSandbox && cached.expires > Date.now()) {
+    return cached.client.then(client => {
+      if (!client || isFile(client.path)) return client;
+      if (configuredClients.get(dataDirectory) === cached) {
+        configuredClients.delete(dataDirectory);
+      }
+      return detectedCodex(dataDirectory);
+    });
+  }
   const client = findClient(dataDirectory, selected, windowsSandbox);
   const entry = { selected, windowsSandbox, expires: Date.now() + 60_000, client };
   configuredClients.set(dataDirectory, entry);
@@ -374,6 +412,7 @@ export async function codexStatus(dataDirectory: string): Promise<CodexStatus> {
     const { authMode } = settings;
     const client = await configuredCodex(dataDirectory);
     if (!client) return { state: "unavailable", selectedPath, windowsSandbox, authMode };
+    if (selectedPath) selectedPath = client.path;
     const account = await withAccountServer(client, readAccount).catch(() => "unknown" as const);
     return { state: "ready", selectedPath, clientPath: client.path, clientVersion: client.version, windowsSandbox, authMode, account };
   } catch (error) {
@@ -383,8 +422,14 @@ export async function codexStatus(dataDirectory: string): Promise<CodexStatus> {
 
 export function taskboardCliLaunch(native: string, entry: string): string[] {
   if (isFile(native)) return [native];
+  if (!isFile(entry)) return [];
   const node = process.platform === "win32" ? "node.exe" : "node";
   const developerNode = [process.env.npm_node_execpath, ...pathEntries().map(root => join(root, node))]
     .find((path): path is string => Boolean(path && isAbsolute(path) && isFile(path)));
-  return developerNode ? [developerNode, "--disable-warning=ExperimentalWarning", entry] : [];
+  if (!developerNode) return [];
+  const launch = [developerNode, "--disable-warning=ExperimentalWarning"];
+  if (snapshotEndpoint) {
+    launch.push("--import", executorPreload(snapshotEndpoint));
+  }
+  return [...launch, entry];
 }

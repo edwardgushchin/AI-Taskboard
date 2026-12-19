@@ -10,11 +10,12 @@ import { confirmExecutorTurn, findQueuedTurn, InterruptedCodexTurn, missingCodex
 import type { RolloutEvidence, TurnReference } from "./codex-queued-turn.ts";
 import { CodexRoutingRetry, isRoutingDiscoveryFailure } from "./codex-routing-retry.ts";
 import { setTimeout as delay } from "node:timers/promises";
-import { CodexQuotaExceeded, CodexRpcRejection, codexRpc, dailyBudgetInterruption, isCodexQuotaError, ProjectClosed, stopCodexProcess, turnControl } from "./codex-rpc.ts";
+import { CodexModelUnavailable, CodexQuotaExceeded, CodexRpcRejection, codexOverload, codexRpc, dailyBudgetInterruption, DesktopRestartInterruption, isCodexQuotaError, ProjectClosed, stopCodexProcess, turnControl } from "./codex-rpc.ts";
 import type { AgentControl, RpcMessage } from "./codex-rpc.ts";
 import { configuredCodex, executorFullAccess, setTaskExecutorAccess } from "./codex.ts";
 import type { ManagerAccess } from "./codex.ts";
-import { codexThreadPattern, TaskboardError, taskIdPattern } from "../cli/model.ts";
+import { codexThreadPattern, TaskboardError, taskIdPattern, threadAgentProvider } from "../cli/model.ts";
+import { universalSessionHistory, withUniversalHistory } from "./universal-session.ts";
 import { chatTools, reviewModeInstruction } from "./chat-actions.ts";
 import type { BoardChange } from "./board-actions.ts";
 import { boardToolContent, withBoardMcp } from "./board-mcp.ts";
@@ -30,13 +31,14 @@ import { providerActions } from "./provider-tools.ts";
 import { saveChatImages } from "./chat-images.ts";
 import type { ChatImage } from "./chat-images.ts";
 import type { CliReply } from "./cli.ts";
-import type { ChatSettings, ChatUsage, ExpertPhase, Task } from "../cli/model.ts";
+import type { BoardAgentSettings, ChatSettings, ChatUsage, ExpertPhase, Task } from "../cli/model.ts";
 import type { Expert } from "../cli/experts.ts";
 import { CodexTokenUsage, type UsageWriter } from "./codex-token-usage.ts";
 import { runActivity, runLog } from "./run-activity.ts";
 import type { ReviewSkillAttempt, RunActivity } from "../cli/model.ts";
 import type { TokenUsageReport } from "../cli/token-usage.ts";
 import { managerCliContext, probeManagerCli } from "./manager-cli.ts";
+import { replyToBoardWithKimi } from "./kimi-chat.ts";
 import { expertCommands, executorExpertTools, leadInstructions, leadSkillInstructions, phaseStageReporter, subagentInstructions, watchTeamMail } from "./expert-tools.ts";
 import { registerReviewSkillAttempt } from "./skill-evidence.ts";
 import { reviewSkillTools } from "../cli/expert-team.ts";
@@ -52,17 +54,37 @@ interface ModelEntry {
 }
 
 type Notification = (message: RpcMessage) => void | Promise<void>;
-type ServerRequest = (message: RpcMessage) => Promise<object | undefined>;
-type RunAction = (name: string, args: unknown, toolSignal?: AbortSignal) => Promise<CliReply>;
+type ServerRequest = (message: RpcMessage, signal: AbortSignal) => Promise<object | undefined>;
+export type RunAction = (name: string, args: unknown, toolSignal?: AbortSignal) => Promise<CliReply>;
 type BoardMcpConnection = { config: string; env: Record<string, string>; browserConfig?: string };
 type CodexClient = NonNullable<Awaited<ReturnType<typeof configuredCodex>>>;
 type RpcRequest = <R>(method: string, params: object) => Promise<R>;
 const idleTimeoutMs = 180_000;
+type TimeoutProgress = "spawn" | "rpc/reply" | "tool/request" | "tool/reply" |
+  "item/started" | "item/completed" | "item/update" | "turn/started" | "turn/completed" | "thread/update" |
+  "provider/retry";
+
+type TimeoutDiagnostic = {
+  stage: "initialize" | "rpc" | "tool" | "notification";
+  method?: string;
+  idleMs: number;
+  process: "starting" | "running" | "exited";
+  lastEvent: TimeoutProgress;
+};
+
 export class CodexResponseTimeout extends Error {
   static readonly reason = "Codex did not respond in time.";
+  readonly diagnostic?: TimeoutDiagnostic;
 
-  constructor() {
-    super(CodexResponseTimeout.reason);
+  constructor(diagnostic?: TimeoutDiagnostic) {
+    const details = diagnostic && [
+      diagnostic.stage + (diagnostic.method ? " " + diagnostic.method : ""),
+      "idle " + diagnostic.idleMs + " ms",
+      "process " + diagnostic.process,
+      "last event " + diagnostic.lastEvent,
+    ].join(", ");
+    super(details ? CodexResponseTimeout.reason + " (" + details + ")" : CodexResponseTimeout.reason);
+    this.diagnostic = diagnostic;
   }
 }
 const goalIdleTimeoutMs = 600_000;
@@ -73,8 +95,9 @@ async function withServer<T>(
   profile: string, cwd: string, callback: (server: {
     client: CodexClient;
     request: <R>(method: string, params: object, notify?: Notification) => Promise<R>;
-    receive: (notify?: Notification) => Promise<RpcMessage>;
+    receive: (notify?: Notification, reconcile?: () => Promise<RpcMessage | undefined>) => Promise<RpcMessage>;
     refreshTimeout: (ms?: number) => void;
+    reportProgress: (event: TimeoutProgress, tool?: { id: string; started: boolean }) => void;
     setBudgetInterrupt: (interrupt: () => Promise<void>) => void;
   }) => Promise<T>, onRequest?: ServerRequest, signal?: AbortSignal,
   { mcp, research, fullAccess, webSearch = research, providerTools = true, experimentalApi = Boolean(onRequest), confirmGoalInterruption, maintenance }: {
@@ -116,7 +139,62 @@ async function withServer<T>(
   catch (error) { await stop(); child.stdout.destroy(); await exited; throw error; }
   child.once("close", releaseProvider);
   let notify: Notification | undefined;
-  const rpc = codexRpc(child, message => notify?.(message), onRequest);
+  let timeoutMs = idleTimeoutMs;
+  let closing = false;
+  let lastActivity = performance.now();
+  let lastEvent: TimeoutProgress = "spawn";
+  const runningTools = new Set<string>();
+  const requestLifetime = new AbortController();
+  const rpc = codexRpc(child, message => notify?.(message),
+    onRequest && (message => onRequest(message, requestLifetime.signal)), event => reportProgress(event));
+  let reconcileTurn: (() => Promise<RpcMessage | undefined>) | undefined;
+  let reconciliationDeadline: NodeJS.Timeout | undefined;
+  const timeoutError = () => {
+    const method = rpc.pendingMethod;
+    const stage = method === "initialize" ? "initialize" : method ? "rpc" :
+      rpc.waitingForServerRequest || runningTools.size ? "tool" : "notification";
+    const process = child.exitCode !== null || child.signalCode !== null ? "exited" : child.pid ? "running" : "starting";
+    const error = new CodexResponseTimeout({ stage, method, idleMs: Math.round(performance.now() - lastActivity),
+      process, lastEvent });
+    const reconcile = reconcileTurn;
+    if (stage !== "notification" || !reconcile) {
+      rpc.fail(error);
+      return;
+    }
+    timeout.refresh();
+    const deadline = setTimeout(() => rpc.fail(error), 15_000);
+    reconciliationDeadline = deadline;
+    void reconcile().then(result => {
+      if (reconcileTurn !== reconcile) return;
+      if (result) rpc.publish(result);
+      else rpc.fail(error);
+    }, () => {
+      if (reconcileTurn === reconcile) rpc.fail(error);
+    }).finally(() => {
+      clearTimeout(deadline);
+      if (reconciliationDeadline === deadline) reconciliationDeadline = undefined;
+    });
+  };
+  let timeout = setTimeout(timeoutError, timeoutMs);
+  function refreshTimeout(ms = idleTimeoutMs) {
+    if (closing) return;
+    lastActivity = performance.now();
+    if (ms === timeoutMs) timeout.refresh();
+    else {
+      clearTimeout(timeout);
+      timeoutMs = ms;
+      timeout = setTimeout(timeoutError, ms);
+    }
+  }
+  function reportProgress(event: TimeoutProgress, tool?: { id: string; started: boolean }) {
+    lastEvent = event;
+    if (event === "turn/completed") runningTools.clear();
+    if (tool) {
+      if (tool.started) runningTools.add(tool.id);
+      else runningTools.delete(tool.id);
+    }
+    refreshTimeout(timeoutMs);
+  }
   let budgetInterrupt: (() => Promise<void>) | undefined;
   let interruptTimeout: NodeJS.Timeout | undefined;
   const forceAbort = () => {
@@ -124,7 +202,7 @@ async function withServer<T>(
     void stop();
   };
   const abort = () => {
-    if (budgetInterrupt && (signal?.reason === dailyBudgetInterruption ||
+    if (budgetInterrupt && (signal?.reason === dailyBudgetInterruption || signal?.reason instanceof DesktopRestartInterruption ||
         (confirmGoalInterruption && signal?.reason instanceof ProjectClosed))) {
       interruptTimeout = setTimeout(forceAbort, 5_000);
       void budgetInterrupt().catch(forceAbort);
@@ -134,25 +212,20 @@ async function withServer<T>(
   };
   signal?.addEventListener("abort", abort, { once: true });
   if (signal?.aborted) abort();
-  let timeoutMs = idleTimeoutMs;
-  const timeoutError = () => rpc.fail(new CodexResponseTimeout());
-  let timeout = setTimeout(timeoutError, idleTimeoutMs);
-  const refreshTimeout = (ms = idleTimeoutMs) => {
-    if (ms === timeoutMs) timeout.refresh();
-    else {
-      clearTimeout(timeout);
-      timeoutMs = ms;
-      timeout = setTimeout(timeoutError, ms);
-    }
-  };
   const { send } = rpc;
   async function request<R>(method: string, params: object, listener?: Notification): Promise<R> {
     if (listener) notify = listener;
     return rpc.request<R>(method, params);
   }
-  async function receive(listener?: Notification) {
+  async function receive(listener?: Notification, reconcile?: () => Promise<RpcMessage | undefined>) {
     if (listener) notify = listener;
-    return rpc.receive();
+    reconcileTurn = reconcile;
+    try {
+      return await rpc.receive();
+    } finally {
+      reconcileTurn = undefined;
+      clearTimeout(reconciliationDeadline);
+    }
   }
   try {
     await request("initialize", {
@@ -161,7 +234,7 @@ async function withServer<T>(
     });
     send({ method: "initialized" });
     return await releaseProvider.run(() => callback({
-      client, request, receive, refreshTimeout,
+      client, request, receive, refreshTimeout, reportProgress,
       setBudgetInterrupt: interrupt => { budgetInterrupt = interrupt; },
     }));
   } catch (error) {
@@ -171,9 +244,12 @@ async function withServer<T>(
     }
     throw error;
   } finally {
+    closing = true;
     clearTimeout(timeout);
+    clearTimeout(reconciliationDeadline);
     clearTimeout(interruptTimeout);
     signal?.removeEventListener("abort", abort);
+    requestLifetime.abort();
     await rpc.drain();
     const force = rpc.failed;
     rpc.close();
@@ -183,6 +259,16 @@ async function withServer<T>(
     await exited;
     clearTimeout(shutdown);
     await stop();
+  }
+}
+
+function requireChatModel(settings: ChatSettings, model?: ModelEntry) {
+  if (!model) {
+    throw new CodexModelUnavailable(`Codex model ${settings.model} is unavailable.`);
+  }
+  if (!model.supportedReasoningEfforts.some(option => option.reasoningEffort === settings.effort) &&
+      model.defaultReasoningEffort !== settings.effort) {
+    throw new CodexModelUnavailable(`Codex reasoning effort ${settings.effort} is unavailable for ${settings.model}.`);
   }
 }
 
@@ -215,6 +301,7 @@ type ReviewThread = {
   id?: string;
   save: (id: string) => void;
   turn?: ReviewTurn;
+  beforeResumeInterrupted?: () => Promise<void>;
   saveTurn?: (turn?: ReviewTurn) => void;
 };
 
@@ -267,14 +354,25 @@ export function reviewerContext(assignment = unassignedReviewInstructions, {
   };
 }
 
-export async function reviewWithCodex(profile: string, project: string, settings: ChatSettings | null | undefined,
+export async function reviewWithCodex(profile: string, project: string, settings: BoardAgentSettings | null | undefined,
   context: string, tools: BoardMcpTool[], runAction: RunAction, signal: AbortSignal,
   onTokenUsage: UsageWriter, taskId?: string,
   onActivity?: (items: RunActivity[]) => void, plan?: ExpertPhase, targetHead?: string | null, submissionSequence = 0,
-  reviewThread?: ReviewThread, onAttempt?: (attempt: ReviewSkillAttempt) => void) {
+  reviewThread?: ReviewThread, onAttempt?: (attempt: ReviewSkillAttempt) => void, kimiClient?: import("./kimi.ts").KimiClient) {
   let usage: TokenUsageReport | undefined;
   let stopMail: (() => void) | undefined;
   let attempt: ReviewSkillAttempt | undefined;
+  const providerChanged = reviewThread?.id !== undefined &&
+    threadAgentProvider(reviewThread.id) !== (settings?.provider ?? "codex");
+  let universalHistory: string | undefined;
+  if (providerChanged && reviewThread) {
+    reviewThread = { ...reviewThread, id: undefined, turn: undefined };
+    if (taskId) {
+      const full = await callCli<Task>(project, ["show", taskId]);
+      if (!full.ok) throw new TaskboardError(full.error.code, full.error.message, full.error.details);
+      universalHistory = universalSessionHistory(full.data);
+    }
+  }
   const worklog = boardWorklog(project, "reviewer", taskId);
   const stages = taskId && plan ? phaseStageReporter(project, "review", taskId, targetHead) : undefined;
   const lead = plan?.lead ? await callCli<Expert[]>(project, ["expert-context"], { ids: [plan.lead] }, { retryBusy: false }) : undefined;
@@ -286,7 +384,7 @@ export async function reviewWithCodex(profile: string, project: string, settings
     ...skills,
   ];
   const options = {
-    role: "reviewer" as const, settings, tools, signal, onActivity,
+    role: "reviewer" as const, settings, tools, signal, onActivity, universalHistory,
     specialistDelegation: Boolean(plan?.stages.length),
     onControl: taskId ? (control: AgentControl) => {
       stopMail?.();
@@ -313,19 +411,64 @@ export async function reviewWithCodex(profile: string, project: string, settings
       taskScoped: Boolean(taskId), stages: Boolean(stages && plan?.stages.length), skillChecks: Boolean(stages && plan?.skills?.length),
     }),
   };
+  const expertAction: RunAction = async (name, args) => {
+    if (name === "expert_stage" && stages) {
+      return stages.report(args);
+    }
+    if (name === "expert_verify_skills" && stages) {
+      return stages.verify(args);
+    }
+    const scoped = name.startsWith("team_") || name === "expert_skill";
+    return callCli(project, [expertCommands[name], ...(taskId && scoped ? [taskId] : [])],
+      { ...args as object, actor: "reviewer", ...(name === "expert_skill" ? { source: "tool" } : {}) });
+  };
   const { mcpTools, ...replyOptions } = options;
+  if (settings?.provider === "kimi") {
+    replyOptions.instructions += "\nReturn only JSON matching " + JSON.stringify(replyOptions.finalAnswerSchema);
+  }
   // Native specialists can use the board MCP tools even when they do not inherit dynamic tools.
   const stageReads = plan?.stages.some(stage => stage.skills?.length)
     ? tools.filter(tool => reviewSkillTools.some(name => name === tool.name)) : [];
-  const result = await withBoardMcp([...mcpTools, ...stageReads], async (name, args) => {
-    if (stageReads.some(tool => tool.name === name)) return worklog.remind(await runAction(name, args));
-    if (name === worklogTool.name) return worklog.submit(args);
-    if (name === "expert_stage" && stages) return worklog.remind(await stages.report(args));
-    if (name === "expert_verify_skills" && stages) return worklog.remind(await stages.verify(args));
-    return worklog.remind(await callCli(project, [expertCommands[name], ...(taskId && (name.startsWith("team_") || name === "expert_skill") ? [taskId] : [])],
-      { ...args as object, actor: "reviewer", ...(name === "expert_skill" ? { source: "tool" } : {}) }));
-  }, (config, env) =>
-    reply(profile, project, context, [], runAction, { ...replyOptions, worklog, mcp: { config, env } })).finally(async () => {
+  const result = await (settings?.provider === "kimi"
+    ? (async () => {
+      if (!kimiClient) throw new TaskboardError("KIMI_UNAVAILABLE", "Choose the Kimi executable in AI Taskboard settings.");
+      const session: BoardSession = {
+        id: reviewThread?.id, role: "reviewer", settings, universalHistory,
+        mcpTools: [...mcpTools.filter(tool => tool.name !== worklogTool.name), ...tools],
+        save: reviewThread?.save ?? (() => {}), title: "Reviewer",
+        onActivity: onActivity ?? (() => {}), onControl: options.onControl ?? (() => {}), onWaiting: () => {},
+        stageReporter: stages, bindProvider: stages?.bind, reviewSkill: options.reviewSkill,
+      };
+      const dispatch: RunAction = async (name, args, toolSignal) => {
+        if (mcpTools.some(tool => tool.name === name)) {
+          return expertAction(name, args);
+        }
+        if (!attempt || !stages || !reviewSkillTools.some(tool => tool === name)) {
+          return runAction(name, args, toolSignal);
+        }
+        // ACP lacks Codex item events. Only the scoped board read can attest the result.
+        const threadId = attempt.agentId;
+        const item = { id: randomUUID(), type: "mcpToolCall", server: "ai_taskboard", tool: name, arguments: args };
+        stages.observe({ method: "item/started", params: { threadId, item } }, threadId);
+        const reply = await runAction(name, args, toolSignal);
+        signal.throwIfAborted();
+        toolSignal?.throwIfAborted();
+        const content = name === "task_review_diff" ? [{ type: "text", text: boardToolContent(name, reply).text }] : [];
+        stages.observe({
+          method: "item/completed",
+          params: { threadId, item: { ...item, status: "completed", result: { isError: !reply.ok, content } } },
+        }, threadId);
+        return reply;
+      };
+      return replyToBoardWithKimi(project, context, [], dispatch, tools, replyOptions.instructions, signal, session, kimiClient)
+        .finally(() => stages?.close());
+    })()
+    : withBoardMcp([...mcpTools, ...stageReads], async (name, args) => {
+      if (stageReads.some(tool => tool.name === name)) return worklog.remind(await runAction(name, args));
+      if (name === worklogTool.name) return worklog.submit(args);
+      return worklog.remind(await expertAction(name, args));
+    }, (config, env) =>
+      reply(profile, project, context, [], runAction, { ...replyOptions, worklog, mcp: { config, env } }))).finally(async () => {
     stopMail?.();
     if (!usage) return;
     try {
@@ -354,6 +497,13 @@ type Request = <R>(method: string, params: object, listener?: Notification) => P
 
 async function readGoal(request: Request, threadId: string, notify?: Notification) {
   return (await request<{ goal: BoardGoal | null }>("thread/goal/get", { threadId }, notify)).goal;
+}
+
+export function readDialogueGoal(profile: string, project: string, threadId: string) {
+  return withServer(profile, project, async ({ request }) => {
+    const goal = await readGoal(request, threadId);
+    return goal && displayGoal(project, threadId, goal);
+  });
 }
 
 async function setGoal(request: Request, threadId: string, objective: string, status?: GoalStatus, notify?: Notification) {
@@ -433,6 +583,7 @@ interface TurnNotification {
 }
 
 type DraftDiscussionTurn = {
+  trackWrites(writes: Promise<unknown>): void;
   prepare(threadId: string, clientId: string): Promise<void>;
   accepted(clientId: string, turnId: string): Promise<void>;
   settled(): void;
@@ -492,7 +643,7 @@ export function boardTurnNeedsInterruptionNotice(turnStatus: string, goalStatus?
 }
 
 export function replyToTask(
-  profile: string, project: string, settings: ChatSettings, prompt: string, images: string[],
+  profile: string, project: string, settings: BoardAgentSettings, prompt: string, images: string[],
   onCommentary: (text: string) => void,
   runAction: RunAction,
   imageDirectory: string | (() => Promise<string>), imageLimit: number,
@@ -506,9 +657,14 @@ export function replyToTask(
   closedCard = false,
   draft = false,
   beforeStart?: (threadId: string) => void,
-  discussionThread?: { id?: string; accepted: (threadId: string) => void },
+  discussionThread?: {
+    id?: string;
+    accepted: (threadId: string, turnId: string) => void;
+    kimiClient?: () => Promise<import("./kimi.ts").KimiClient | undefined>;
+  },
   draftTurn?: DraftDiscussionTurn,
   readOnlyReplay = false,
+  draftThread?: { id: string; fullPrompt: () => string },
 ) {
   const worklog = boardWorklog(project, "executor", taskId);
   const draftDialogue = draft && mode === undefined;
@@ -599,6 +755,8 @@ export function replyToTask(
     beforeStart,
     taskDiscussion: true,
     draftTurn,
+    draftThread: draft && !manual && !closedCard && !reviewCard && draftThread && codexThreadPattern.test(draftThread.id)
+      ? draftThread : undefined,
     discussionThread,
     onTokenUsage, onControl, signal,
     imageDirectory: mode === "initial" ? undefined : imageDirectory, imageLimit,
@@ -631,7 +789,7 @@ export function replyToTask(
   const boardTools = readOnlyReplay
     ? [githubReadTool, ...specialistTools.filter(tool => tool.name === "team_inbox")]
     : [worklogTool, githubReadTool, ...specialistTools];
-  return withBoardMcp(boardTools, async (name, args) => {
+  const boardAction: RunAction = async (name, args) => {
     if (!boardTools.some(tool => tool.name === name)) throw new Error("This discussion tool is unavailable.");
     if (Object.hasOwn(expertCommands, name)) {
       const mail = args as { to?: string; kind?: string } | undefined;
@@ -643,7 +801,37 @@ export function replyToTask(
       return worklog.remind(saved);
     }
     return name === githubReadTool.name ? worklog.remind(await readBoardGitHub(project, args)) : worklog.submit(args);
-  }, async (config, env) => {
+  };
+  if (settings.provider === "kimi") {
+    return runKimiDiscussion();
+  }
+  async function runKimiDiscussion() {
+    const client = await discussionThread?.kimiClient?.();
+    if (!client) {
+      throw new TaskboardError("KIMI_UNAVAILABLE", "Choose the Kimi executable in AI Taskboard settings.");
+    }
+    const instructions = options.instructions + "\nReturn only JSON matching " + JSON.stringify(options.finalAnswerSchema);
+    const result = await replyToBoardWithKimi(project, prompt, images,
+      (name, args, toolSignal) => options.tools.some(tool => tool.name === name)
+        ? runAction(name, args, toolSignal)
+        : boardAction(name, args, toolSignal),
+      options.tools, instructions, signal ?? new AbortController().signal, {
+        taskDiscussion: { taskId }, settings, title: taskId ?? "", separateTurn: true,
+        save() {}, onWaiting() {},
+        onActivity: discussionActivity,
+        onControl: control => onControl?.(control),
+        mcpTools: [...boardTools, ...options.tools],
+      }, client);
+    if (result.interrupted) {
+      return { interrupted: true } as const;
+    }
+    try {
+      return parseTaskDiscussion(result.text, mode, tracksExpertPlan, draftDialogue, replyAt, sentManagerQuestion);
+    } catch (error) {
+      throw new Error("Kimi returned an invalid task discussion result.", { cause: error });
+    }
+  }
+  return withBoardMcp(boardTools, boardAction, async (config, env) => {
     const result = await reply(profile, project, prompt, images, runAction, { ...options, worklog, mcp: { config, env } });
     if ("interrupted" in result) {
       return result;
@@ -735,6 +923,15 @@ export async function replyToBoard(
   session: BoardSession,
 ) {
   const worklog = boardWorklog(project, "manager");
+  if (session.settings?.provider === "kimi") {
+    if (!session.kimiClient) throw new TaskboardError("KIMI_UNAVAILABLE", "Choose the Kimi executable in AI Taskboard settings.");
+    const dialogue = !session.goal && !session.resumeGoal && !session.iterativeGoal && !session.separateTurn;
+    const managerInstructions = managerReplyInstructions(instructions, {
+      dialogue, fullAccess: false, access: session.access, separateTurn: session.separateTurn, readOnly: session.readOnly,
+      manual: readBoardSettings(locateBoard(project)).boardType === "manual",
+    });
+    return replyToBoardWithKimi(project, prompt, images, runAction, tools, managerInstructions, signal, session, session.kimiClient);
+  }
   let providerAction: ReturnType<typeof providerActions> | undefined;
   const dispatch: RunAction = (name, args, toolSignal) => !session.recovery && (name === "provider_tools" || name === "task_tool_grant" || name === "task_tool_revoke")
     ? providerAction?.(name, args) ?? Promise.resolve(cliFailure("PROVIDER_TOOLS_UNAVAILABLE", "Wait for the provider session to initialize."))
@@ -823,14 +1020,17 @@ export function replyToSharedBoard(
   });
 }
 
-interface BoardSession {
+export interface BoardSession {
+  taskDiscussion?: { taskId?: string };
   id?: string;
+  universalHistory?: string;
   maintenance?: boolean;
   keepThread?: boolean;
   access?: ManagerAccess;
   role?: "manager" | "reviewer";
   confirmApproval?: (details: string) => Promise<boolean>;
-  settings?: ChatSettings | null;
+  settings?: BoardAgentSettings | null;
+  kimiClient?: import("./kimi.ts").KimiClient;
   save: (id: string) => void;
   title: string;
   onActivity: (items: BoardActivity[]) => void;
@@ -845,6 +1045,7 @@ interface BoardSession {
   resumeGoal?: boolean;
   resumeExpectedObjective?: string;
   iterativeGoal?: boolean;
+  disableGoalCreation?: boolean;
   finishGoalTurn?: () => boolean;
   separateTurn?: boolean;
   readOnly?: boolean;
@@ -855,19 +1056,21 @@ interface BoardSession {
   onMessage?: (id: string) => void;
   onGoal?: (goal: BoardGoal | null) => void;
   onGoalControl?: (control: (action: BoardGoalAction) => Promise<BoardGoal | null>) => void;
+  checkTurnQuota?: () => void;
   onTurnStarting?: () => void;
   onTurnInterrupted?: () => void;
   onTurnAccepted?: (threadId: string, turnId: string) => void;
   onProviderRetry?: (reason: string) => void;
   onTurnRejected?: () => void;
-  onCloseInterrupted?: (turnId: string) => void;
+  reviewSkill?: { sessionId: string; select: (attempt: ReviewSkillAttempt, recovered: boolean) => void };
+  onCloseInterrupted?: (turnId: string, status: "interrupted" | "completed") => void;
   onTurnEnded?: (turn: NonNullable<TurnNotification["turn"]>) => void;
   onTokenUsage?: UsageWriter;
   mcpTools: BoardMcpTool[];
 }
 
 type BoardMessage = { at?: string; id: string; sequence: number; actor: "manager" | "agent" | "reviewer"; text: string;
-  kind?: "request-changes" };
+  kind?: "request-changes" | "question"; replyTo?: number };
 export type BoardActivity = RunActivity & { taskChanges?: BoardChange[]; messages?: BoardMessage[]; messagesOnly?: boolean;
   completedAt?: string; statusTransition?: { task: string; status: string };
   reviewModeCardQuestion?: true;
@@ -1037,11 +1240,11 @@ export function readManagerTurn(profile: string, project: string, reference: { t
     undefined, signal ? AbortSignal.any([signal, timeout]) : timeout, { providerTools: false });
 }
 
-export async function readDraftDiscussion(profile: string, project: string, reference: TurnReference,
+export async function readDraftDiscussion(profile: string, project: string, reference: TurnReference & { previousTurnId?: string },
   mode: "initial" | "handoff", signal: AbortSignal, sentManagerQuestion: boolean) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
   const turn = await withServer(profile, project, async ({ request }) => {
-    const find = () => findQueuedTurn(request, reference.threadId, { ...reference, requireCompletion: true }).catch(async error => {
+    const find = () => findQueuedTurn(request, reference.threadId, { ...reference, requireCompletion: true }, true).catch(async error => {
       if (error.cause instanceof InterruptedCodexTurn &&
           await confirmExecutorTurn(request, reference, deadline, () => {}, true) === "crashed") return "crashed" as const;
       throw error;
@@ -1053,8 +1256,7 @@ export async function readDraftDiscussion(profile: string, project: string, refe
       return undefined;
     });
     if (saved) return saved;
-    // A read-only view can omit a writer's in-flight start. Prove the dedicated
-    // thread is empty after obtaining the provider's exclusive writer.
+    // A read-only view can omit an in-flight start. Check the previous tip under the writer lock.
     const { thread } = await request<{ thread: { id: string; status?: { type: string } } }>(
       "thread/resume", { threadId: reference.threadId, excludeTurns: true, permissions: ":read-only" });
     if (thread.id !== reference.threadId || thread.status?.type !== "idle") {
@@ -1064,15 +1266,18 @@ export async function readDraftDiscussion(profile: string, project: string, refe
       const loaded = await find();
       if (loaded) return loaded;
     }
-    const { data, nextCursor } = await request<{ data: unknown[]; nextCursor?: string | null }>("thread/turns/list", {
+    const { data, nextCursor } = await request<{ data: { id: string }[]; nextCursor?: string | null }>("thread/turns/list", {
       threadId: thread.id, sortDirection: "desc", limit: 1, itemsView: "full",
     });
+    if (reference.previousTurnId && data[0]?.id === reference.previousTurnId) {
+      return undefined;
+    }
     if (data.length || nextCursor) throw new Error("Codex has not confirmed the saved discussion request.");
     return undefined;
   }, undefined, deadline, { providerTools: false, experimentalApi: true });
   if (!turn) return { status: "not-started" as const };
   if (turn === "crashed") return { status: "crashed" as const };
-  return draftDiscussionOutcome(turn, mode, sentManagerQuestion);
+  return { ...draftDiscussionOutcome(turn, mode, sentManagerQuestion), turnId: turn.id };
 }
 
 export async function readLegacyDraftDiscussion(profile: string, project: string,
@@ -1105,7 +1310,8 @@ function draftDiscussionOutcome(turn: NonNullable<Awaited<ReturnType<typeof find
   mode: "initial" | "handoff", sentManagerQuestion: boolean) {
   if (turn.status === "inProgress") return { status: "pending" as const };
   if (turn.status === "failed" || turn.status === "interrupted") {
-    return { status: "failed" as const, reason: turn.error?.message ?? "Codex did not complete the reply." };
+    return { status: "failed" as const, reason: turn.error?.message ?? "Codex did not complete the reply.",
+      interrupted: turn.status === "interrupted" };
   }
   if (turn.status !== "completed") return { status: "pending" as const };
   try {
@@ -1119,10 +1325,11 @@ function draftDiscussionOutcome(turn: NonNullable<Awaited<ReturnType<typeof find
 }
 
 export function readExecutorRecovery(profile: string, project: string, reference: TurnReference | { threadId: string },
-  signal: AbortSignal, observeRollout: (evidence: RolloutEvidence) => void, allowCrashRecovery: boolean, allowActive = false) {
+  signal: AbortSignal, observeRollout: (evidence: RolloutEvidence) => void, allowCrashRecovery: boolean, allowActive = false,
+  bindTurn?: (turnId: string) => void) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
   return withServer(profile, project,
-    ({ request }) => confirmExecutorTurn(request, reference, deadline, observeRollout, allowCrashRecovery, allowActive),
+    ({ request }) => confirmExecutorTurn(request, reference, deadline, observeRollout, allowCrashRecovery, allowActive, bindTurn),
     undefined, deadline, { providerTools: false, experimentalApi: true });
 }
 
@@ -1188,8 +1395,8 @@ function boardActivity(entries: Map<string, BoardActivity>, method: string, para
   if (item.tool === "manager_ack") {
     activity.messagesOnly = true;
   } else if (item.tool === "task_message") {
-    const args = item.arguments as { id?: unknown; text?: unknown } | undefined;
-    const messages = args?.id === data?.id ? coordinationMessage(data, "manager", args?.text) : [];
+    const args = item.arguments as { id?: unknown; text?: unknown; replyTo?: unknown } | undefined;
+    const messages = args?.id === data?.id ? coordinationMessage(data, "manager", args?.text, undefined, args?.replyTo) : [];
     if (messages.length) {
       activity.messages = messages;
       activity.messagesOnly = true;
@@ -1201,7 +1408,10 @@ function boardActivity(entries: Map<string, BoardActivity>, method: string, para
         if (entry?.actor === "reviewer" && ["review-approve", "request-changes"].includes(entry.kind)) {
           return coordinationMessage(entry, "reviewer", entry.text, entry.kind === "request-changes" ? entry.kind : undefined);
         }
-        return ["question", "update", "decision"].includes(entry?.kind) ? coordinationMessage(entry, "agent", entry.text) : [];
+        if (!["question", "update", "decision"].includes(entry?.kind)) {
+          return [];
+        }
+        return coordinationMessage(entry, "agent", entry.text, entry.kind === "question" ? "question" : undefined);
       });
       if (messages.length) activity.messages = messages;
       activity.messagesOnly = item.tool === "manager_inbox" && messages.length === inbox.length;
@@ -1217,11 +1427,21 @@ function boardActivity(entries: Map<string, BoardActivity>, method: string, para
 }
 
 function coordinationMessage(entry: { id?: unknown; sequence?: unknown; at?: unknown } | undefined,
-  actor: BoardMessage["actor"], text: unknown, kind?: BoardMessage["kind"]): BoardMessage[] {
+  actor: BoardMessage["actor"], text: unknown, kind?: BoardMessage["kind"], replyTo?: unknown): BoardMessage[] {
   const { id, sequence } = entry ?? {};
   if (typeof id !== "string" || !taskIdPattern.test(id) || typeof sequence !== "number" ||
       !Number.isSafeInteger(sequence) || sequence < 1 || typeof text !== "string" || !text.trim()) return [];
-  return [{ id, sequence, actor, text: text.trim(), ...(typeof entry?.at === "string" ? { at: entry.at } : {}), ...(kind ? { kind } : {}) }];
+  const message: BoardMessage = { id, sequence, actor, text: text.trim() };
+  if (typeof entry?.at === "string") {
+    message.at = entry.at;
+  }
+  if (kind) {
+    message.kind = kind;
+  }
+  if (typeof replyTo === "number" && Number.isSafeInteger(replyTo) && replyTo > 0 && replyTo < sequence) {
+    message.replyTo = replyTo;
+  }
+  return [message];
 }
 
 function boardToolResult(item: Record<string, unknown>) {
@@ -1280,6 +1500,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
   onControl?: (control: AgentControl) => void; signal?: AbortSignal; imageDirectory?: string | (() => Promise<string>); imageLimit?: number;
   session?: BoardSession;
   reviewThread?: ReviewThread;
+  universalHistory?: string;
   reviewSkill?: { sessionId: string; select: (attempt: ReviewSkillAttempt, recovered: boolean) => void };
   finalAnswerSchema?: object;
   webSearch?: boolean;
@@ -1293,7 +1514,8 @@ function reply(profile: string, project: string, prompt: string, images: string[
   beforeStart?: (threadId: string) => void;
   sharedBoardTurn?: boolean;
   taskDiscussion?: boolean;
-  discussionThread?: { id?: string; accepted: (threadId: string) => void };
+  draftThread?: { id: string; fullPrompt: () => string };
+  discussionThread?: { id?: string; accepted: (threadId: string, turnId: string) => void };
   draftTurn?: DraftDiscussionTurn;
 }) {
   const { onCommentary, onTokenUsage, onControl, onActivity, signal, imageDirectory, imageLimit = 0, session } = options;
@@ -1309,8 +1531,10 @@ function reply(profile: string, project: string, prompt: string, images: string[
   const calls = new Map<string, Promise<CliReply>>();
   const tokens = new CodexTokenUsage(onTokenUsage?.observe, onTokenUsage?.recover);
   let completed = false;
+  // Maintenance runs with reviewer permissions but belongs to manager activity.
+  const activityRole = session?.maintenance ? "manager" : options.role ?? (session ? "manager" : "executor");
   let finishRun: (() => void) | undefined;
-  return withServer(profile, project, async ({ client, request, receive, refreshTimeout, setBudgetInterrupt }) => {
+  return withServer(profile, project, async ({ client, request, receive, refreshTimeout, reportProgress, setBudgetInterrupt }) => {
     const [models, defaults] = await Promise.all([
       settings !== undefined ? listModels(request) : [],
       settings === null ? request<{ config: { model?: string | null; model_reasoning_effort?: string | null } }>(
@@ -1318,18 +1542,16 @@ function reply(profile: string, project: string, prompt: string, images: string[
     ]);
     const model = settings === null && !defaults?.model ? models.find(entry => entry.isDefault) :
       models.find(entry => entry.model === (settings?.model ?? defaults?.model));
-    if (settings && (!model || !model.supportedReasoningEfforts.some(option => option.reasoningEffort === settings.effort) &&
-        model.defaultReasoningEffort !== settings.effort)) {
-      throw new Error("The model or reasoning effort is unavailable in Codex.");
-    }
+    if (settings) requireChatModel(settings, model);
     const modelId = model?.model ?? defaults?.model ?? undefined;
     if (settings === null && !modelId) throw new Error("Codex did not report a default model.");
     const effort = settings?.effort ?? defaults?.model_reasoning_effort ?? model?.defaultReasoningEffort;
     if (images.length && model?.inputModalities && !model.inputModalities.includes("image")) {
       throw new Error("Choose a model that supports images.");
     }
-    const existing = session?.separateTurn && !session.keepThread ? undefined :
-      session?.id ?? options.reviewThread?.id ?? options.discussionThread?.id;
+    const savedThread = session?.separateTurn && !session.keepThread ? undefined :
+      session?.id ?? options.reviewThread?.id ?? options.discussionThread?.id ?? options.draftThread?.id;
+    let existing = threadAgentProvider(savedThread) === "kimi" ? undefined : savedThread;
     const method = existing ? "thread/resume" : "thread/start";
     const researchInstructions = research ? await options.prepareResearch?.(request, client) : undefined;
     const params = {
@@ -1345,10 +1567,10 @@ function reply(profile: string, project: string, prompt: string, images: string[
       developerInstructions: [options.instructions, researchInstructions,
         options.specialistDelegation ? await subagentInstructions(request) : undefined].filter(Boolean).join("\n\n"),
       ...(research ? { permissions: permissionProfile } : { sandbox: "read-only" }),
-      ...(session && (effort || session.iterativeGoal) ? { config: {
+      ...(session && (effort || session.iterativeGoal || session.disableGoalCreation) ? { config: {
         ...(effort ? { model_reasoning_effort: effort } : {}),
         // Keep the saved goal and its history. The board supplies the only turn trigger.
-        ...(session.iterativeGoal ? { "features.goals": false } : {}),
+        ...(session.iterativeGoal || session.disableGoalCreation ? { "features.goals": false } : {}),
       } } : {}),
     };
     type StartedThread = { thread: { id: string; name?: string | null; model?: string; path?: string | null }; model?: string;
@@ -1362,6 +1584,20 @@ function reply(profile: string, project: string, prompt: string, images: string[
         started = await request<StartedThread>(method, params);
         break;
       } catch (error) {
+        if (existing && "threadId" in params && existing === options.draftThread?.id && error instanceof CodexRpcRejection &&
+            missingCodexThread(error.message, existing)) {
+          const { threadId, excludeTurns, ...fresh } = params;
+          started = await request<StartedThread>("thread/start", {
+            ...fresh, ephemeral: false, dynamicTools: options.tools,
+          });
+          existing = undefined;
+          break;
+        }
+        if (existing && options.draftThread && !waiting && /active writer|temporarily unavailable|timed out/i.test((error as Error).message)) {
+          waiting = true;
+          await delay(retryDelay, undefined, { signal });
+          continue;
+        }
         if (!existing || !session || !/already has an active writer/i.test((error as Error).message)) throw error;
         if (!waiting) {
           waiting = true;
@@ -1373,7 +1609,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
       }
     }
     const { thread } = started;
-    if (options.discussionThread && (!codexThreadPattern.test(thread.id) || (existing && existing !== thread.id))) {
+    if ((options.discussionThread || options.draftThread) && (!codexThreadPattern.test(thread.id) || (existing && existing !== thread.id))) {
       throw new Error("Codex returned an unexpected discussion thread ID.");
     }
     if (research && (started.activePermissionProfile?.id !== permissionProfile || started.approvalPolicy !== approvalPolicy ||
@@ -1436,11 +1672,18 @@ function reply(profile: string, project: string, prompt: string, images: string[
     const updateGoal = (goal: BoardGoal | null) => {
       currentGoal = goal;
       if (stagingGoal) return;
+      if (session?.disableGoalCreation) {
+        session.onGoal?.(goal && displayGoal(project, thread.id, goal));
+        currentGoal = null;
+        return;
+      }
       if (goal?.status === "active" && !session?.separateTurn) followingGoal = true;
       refreshTimeout(goal?.status === "active" ? goalIdleTimeoutMs : idleTimeoutMs);
       session?.onGoal?.(goal && displayGoal(project, thread.id, goal));
     };
     let stopping = false;
+    let startingTurn = false;
+    let turn: TurnNotification["turn"];
     let activeBudgetTurn: string | undefined;
     let closeInterrupt: string | undefined;
     let notifiedTurn: string | undefined;
@@ -1448,7 +1691,10 @@ function reply(profile: string, project: string, prompt: string, images: string[
       if (!activeBudgetTurn) return;
       const id = activeBudgetTurn;
       activeBudgetTurn = undefined;
-      if (session?.onCloseInterrupted && signal?.reason instanceof ProjectClosed) closeInterrupt = id;
+      if (session?.onCloseInterrupted &&
+          (signal?.reason instanceof ProjectClosed || signal?.reason === dailyBudgetInterruption)) {
+        closeInterrupt = id;
+      }
       await turnControl(request, thread.id, id).interrupt();
     };
     setBudgetInterrupt(async () => {
@@ -1460,8 +1706,17 @@ function reply(profile: string, project: string, prompt: string, images: string[
       options.observeProvider?.(message, thread.id);
       const data = message.params as TurnNotification | undefined;
       if (data?.threadId === thread.id && /^(?:item\/|turn\/|thread\/(?:goal\/|tokenUsage\/))/.test(message.method ?? "")) {
-        // Codex may compact an active goal's history without sending intermediate App Server notifications.
-        refreshTimeout(currentGoal?.status === "active" ? goalIdleTimeoutMs : idleTimeoutMs);
+        const method = message.method!;
+        if (method === "turn/started" || method === "turn/completed") {
+          reportProgress(method);
+        } else if (method === "item/started" || method === "item/completed") {
+          const item = data.item;
+          const tool = item?.id && ["mcpToolCall", "dynamicToolCall", "commandExecution", "webSearch"].includes(item.type)
+            ? { id: item.id, started: method === "item/started" } : undefined;
+          reportProgress(method, tool);
+        } else {
+          reportProgress(method.startsWith("item/") ? "item/update" : "thread/update");
+        }
       }
       if (data?.threadId === thread.id && data.turn) {
         if (message.method === "turn/started") {
@@ -1469,10 +1724,11 @@ function reply(profile: string, project: string, prompt: string, images: string[
           if (stopping) void interruptBudgetTurn().catch(() => {});
         } else if (message.method === "turn/completed") {
           if (activeBudgetTurn === data.turn.id) activeBudgetTurn = undefined;
-          if (closeInterrupt && closeInterrupt === data.turn.id && data.turn.status === "interrupted") {
+          if (closeInterrupt && closeInterrupt === data.turn.id &&
+              (data.turn.status === "interrupted" || data.turn.status === "completed")) {
             closeInterrupt = undefined;
             // The turn loop may still be flushing usage for the preceding turn when the board exits.
-            session?.onCloseInterrupted?.(data.turn.id);
+            session?.onCloseInterrupted?.(data.turn.id, data.turn.status);
           }
         }
       }
@@ -1482,9 +1738,12 @@ function reply(profile: string, project: string, prompt: string, images: string[
         const failure = message.params as { willRetry?: boolean; error?: unknown };
         if (!failure.willRetry && isCodexQuotaError(failure.error)) quotaFailedTurn = data.turnId;
       }
-      if (message.method === "error" && session?.onProviderRetry) {
+      if (message.method === "error") {
         const retry = message.params as { willRetry?: boolean; error?: { message?: string } };
-        if (retry.willRetry && retry.error?.message) session.onProviderRetry(retry.error.message);
+        if (retry.willRetry) {
+          if (codexOverload(retry.error)) reportProgress("provider/retry");
+          if (retry.error?.message) session?.onProviderRetry?.(retry.error.message);
+        }
       }
       const itemMethod = message.method;
       let activityItem: BoardActivity | undefined;
@@ -1576,30 +1835,44 @@ function reply(profile: string, project: string, prompt: string, images: string[
         if (session?.iterativeGoal && saved) displayGoal(project, thread.id, saved, true);
         if (saved !== undefined) updateGoal(saved);
       }
-      let turn: TurnNotification["turn"];
       if (!session?.resumeGoal) {
         signal?.throwIfAborted();
         const reviewThread = options.reviewThread;
         if (reviewThread?.turn) {
-          const saved = await findQueuedTurn(request, thread.id, { ...reviewThread.turn, requireCompletion: true });
-          if (!saved || saved.status === "inProgress") {
+          const saved = await findQueuedTurn(request, thread.id, {
+            ...reviewThread.turn, requireCompletion: true, requireTerminal: true, resumedReviewer: true,
+          });
+          if (!saved || !["completed", "failed", "interrupted"].includes(saved.status)) {
             throw Object.assign(new Error("Codex has not confirmed the reviewer turn's completion."),
               { code: "CODEX_START_UNCONFIRMED" });
           }
           const recovered = tokens.recover(thread.id, saved);
           tokens.save(await tokens.recoverRollout(thread.path, thread.id, saved) ?? recovered, onTokenUsage);
           if (isRoutingDiscoveryFailure(saved)) throw new CodexRoutingRetry(saved.error!.message!);
-          if (saved.status !== "completed") throw new Error(saved.error?.message ?? "Codex did not complete the review.");
-          if (options.reviewSkill) {
-            const attempt = reviewThread.turn.skillAttempt;
-            if (attempt?.agentId !== thread.id || !attempt.sessionId) {
-              throw new Error("The saved reviewer turn has no matching skill attempt.");
+          if (saved.status === "interrupted" && reviewThread.beforeResumeInterrupted) {
+            // Keep the old reference until saveTurn atomically replaces it before turn/start.
+            await reviewThread.beforeResumeInterrupted();
+          } else {
+            if (saved.status !== "completed") {
+              const overload = codexOverload(saved.error);
+              if (overload || saved.status === "interrupted") {
+                reviewThread.saveTurn?.();
+                throw overload ?? Object.assign(new Error(saved.error?.message ?? "Codex interrupted the review."), {
+                  code: "CODEX_REVIEW_INTERRUPTED",
+                });
+              }
+              throw new Error(saved.error?.message ?? "Codex did not complete the review.");
             }
-            options.reviewSkill.select(attempt, true);
-          }
-          turn = saved;
-          for (const item of saved.items) {
-            if (item.type === "agentMessage" && item.phase !== "commentary" && item.text) {
+            if (options.reviewSkill) {
+              const attempt = reviewThread.turn.skillAttempt;
+              if (attempt?.agentId !== thread.id || !attempt.sessionId) {
+                throw new Error("The saved reviewer turn has no matching skill attempt.");
+              }
+              options.reviewSkill.select(attempt, true);
+            }
+            turn = saved;
+            for (const item of saved.items) {
+              if (item.type !== "agentMessage" || item.phase === "commentary" || !item.text) continue;
               answers.push(item.text);
               const recoveredAnswer = runActivity(activity, "item/completed", { item, threadId: thread.id },
                 new Date().toISOString(), reviewer);
@@ -1610,7 +1883,10 @@ function reply(profile: string, project: string, prompt: string, images: string[
       }
       if (!session?.resumeGoal && !turn) {
         const reviewThread = options.reviewThread;
-        const projectRules = options.role === "reviewer" || session ? boardProjectRulesPrompt(project) : "";
+        const projectRules = options.taskDiscussion || options.role === "reviewer" || session
+          ? boardProjectRulesPrompt(project) : "";
+        signal?.throwIfAborted();
+        session?.checkTurnQuota?.();
         session?.onTurnStarting?.();
         const reviewClientId = reviewThread?.saveTurn ? randomUUID() : undefined;
         const skillAttempt = options.reviewSkill && { agentId: thread.id, sessionId: options.reviewSkill.sessionId };
@@ -1620,6 +1896,12 @@ function reply(profile: string, project: string, prompt: string, images: string[
         if (draftClientId) await options.draftTurn?.prepare(thread.id, draftClientId);
         options.beforeStart?.(thread.id);
         signal?.throwIfAborted();
+        startingTurn = true;
+        let turnPrompt = launchChange && launchChange.next !== session?.goal ? launchChange.next : prompt;
+        if (!existing && options.draftThread) {
+          turnPrompt = options.draftThread.fullPrompt();
+        }
+        const inheritedHistory = session?.universalHistory ?? options.universalHistory;
         const response = await request<{ turn: NonNullable<TurnNotification["turn"]> }>("turn/start", {
           threadId: thread.id, effort,
           ...(!research ? { sandboxPolicy: { type: "readOnly", networkAccess: false } } : {}),
@@ -1633,21 +1915,24 @@ function reply(profile: string, project: string, prompt: string, images: string[
               value: session.attachmentContext, kind: "untrusted", name: "ai_taskboard_attachments",
             } } : {}),
           } } : {}),
-          input: [{ type: "text", text: launchChange && launchChange.next !== session?.goal ? launchChange.next : prompt, text_elements: [] },
+          input: [{ type: "text", text: existing || !inheritedHistory ? turnPrompt : withUniversalHistory(turnPrompt, inheritedHistory), text_elements: [] },
             ...images.map(image => session ? { type: "image", url: image } : { type: "localImage", path: image })],
         }, notify).catch(error => {
           if (error instanceof CodexRpcRejection) options.draftTurn?.settled();
           if (session?.onTurnRejected && error instanceof CodexRpcRejection) {
             session.onTurnRejected();
           }
+          if (error instanceof CodexRpcRejection) startingTurn = false;
           if (reviewClientId && !(error instanceof CodexRpcRejection) && !signal?.aborted) {
             throw Object.assign(error as Error, { code: "CODEX_START_UNCONFIRMED" });
           }
+          if (reviewClientId && error instanceof CodexRpcRejection) reviewThread?.saveTurn?.();
           throw error;
         });
+        startingTurn = false;
         turn = response.turn;
         if (draftClientId) await options.draftTurn?.accepted(draftClientId, turn.id);
-        options.discussionThread?.accepted(thread.id);
+        options.discussionThread?.accepted(thread.id, turn.id);
         const needsBudgetTurn = !notifiedTurn && turn.status === "inProgress";
         if (needsBudgetTurn) {
           activeBudgetTurn = turn.id;
@@ -1706,7 +1991,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
       };
       const publishControl = () => {
         if (turn?.status === "inProgress" && !options.sharedBoardTurn) {
-          finishRun ??= trackActiveRun(project, options.role ?? (session ? "manager" : "executor"));
+          finishRun ??= trackActiveRun(project, activityRole);
         }
         session?.onGoalControl?.(runGoalChange);
         const control = {
@@ -1744,15 +2029,32 @@ function reply(profile: string, project: string, prompt: string, images: string[
       if (turn) publishControl();
       // Codex can finish a turn and schedule the next one while the goal is still active.
       while (!turn || turn.status === "inProgress" ||
-        (followingGoal && !session?.iterativeGoal && !session?.finishGoalTurn?.() &&
-          turn.status === "completed" && currentGoal?.status === "active" && !stopping)) {
-        const { method, params } = await receive(notify).catch(error => {
+        (followingGoal && turn.status === "completed" && currentGoal?.status === "active" && !stopping &&
+          !session?.iterativeGoal && !session?.finishGoalTurn?.())) {
+        const turnId = turn?.id;
+        const reconcile = turnId && !followingGoal && !stopping ? async () => {
+          type SavedTurn = NonNullable<TurnNotification["turn"]> & {
+            completedAt?: number | null;
+            itemsView?: string;
+            items: NonNullable<TurnNotification["item"]>[];
+          };
+          const { data } = await request<{ data: SavedTurn[] }>("thread/turns/list", {
+            threadId: thread.id, sortDirection: "desc", limit: 1, itemsView: "full",
+          });
+          const saved = data[0];
+          if (saved?.id !== turnId || !Number.isFinite(saved.completedAt) ||
+              !["completed", "interrupted", "failed"].includes(saved.status) ||
+              (options.draftTurn && saved.status !== "completed") ||
+              !Array.isArray(saved.items) || saved.itemsView === "summary" || saved.itemsView === "notLoaded") return;
+          return { method: "turn/completed", params: { threadId: thread.id, turn: saved, recoveredItems: saved.items } };
+        } : undefined;
+        const { method, params } = await receive(notify, reconcile).catch(error => {
           if (options.reviewThread?.saveTurn && !signal?.aborted) {
             throw Object.assign(error as Error, { code: "CODEX_START_UNCONFIRMED" });
           }
           throw error;
         });
-        const data = params as TurnNotification | undefined;
+        const data = params as (TurnNotification & { recoveredItems?: NonNullable<TurnNotification["item"]>[] }) | undefined;
         if (data?.threadId !== thread.id) continue;
         if (method === "turn/started" && data.turn) {
           if (!turn) {
@@ -1760,11 +2062,21 @@ function reply(profile: string, project: string, prompt: string, images: string[
             publishControl();
           } else if (followingGoal && turn.status === "completed") {
             turn = data.turn;
-            if (turn?.status === "inProgress") finishRun ??= trackActiveRun(project, options.role ?? (session ? "manager" : "executor"));
+            if (turn?.status === "inProgress") {
+              finishRun ??= trackActiveRun(project, activityRole);
+            }
           }
         }
         if (method === "turn/completed" && data.turn && data.turn.id === turn?.id) {
           turn = data.turn;
+          if (data.recoveredItems) {
+            activeBudgetTurn = undefined;
+            reportProgress("turn/completed");
+            answers.length = 0;
+            for (const item of data.recoveredItems) {
+              if (item.type === "agentMessage" && item.phase !== "commentary" && item.text?.trim()) answers.push(item.text);
+            }
+          }
           if (followingGoal) await tokens.save(undefined, onTokenUsage);
           if (activityTimer) {
             clearTimeout(activityTimer);
@@ -1786,9 +2098,17 @@ function reply(profile: string, project: string, prompt: string, images: string[
         await Promise.all(calls.values());
         throw new CodexQuotaExceeded(turn.error?.message ?? "Codex interrupted the reply because its quota was exhausted.");
       }
+      if (turn.status === "interrupted" && !stopping && !signal?.aborted && options.reviewThread?.saveTurn) {
+        options.reviewThread.saveTurn();
+        throw Object.assign(new Error(turn.error?.message ?? "Codex interrupted the review."), {
+          code: "CODEX_REVIEW_INTERRUPTED",
+        });
+      }
       if (stopping || (turn.status === "interrupted" && !goalStopped)) return { interrupted: true as const };
       if (options.role === "reviewer" && isRoutingDiscoveryFailure(turn)) throw new CodexRoutingRetry(turn.error!.message!);
-      if (turn.status !== "completed" && !goalStopped) throw new Error(turn.error?.message ?? "Codex did not complete the reply.");
+      if (turn.status !== "completed" && !goalStopped) {
+        throw codexOverload(turn.error) ?? new Error(turn.error?.message ?? "Codex did not complete the reply.");
+      }
       completed = !goalStopped;
       const text = answers.join("\n\n").trim();
       const hasManagerImages = [...activity.values()].some(item => item.generatedImage);
@@ -1802,6 +2122,10 @@ function reply(profile: string, project: string, prompt: string, images: string[
       return { text, usage, commentary, attachmentSources, model: started.model ?? thread.model, goalStatus,
         ...(run.length ? { run } : {}) } as const;
     } catch (error) {
+      if (signal?.reason instanceof DesktopRestartInterruption &&
+          (startingTurn || turn?.status === "inProgress" || activeBudgetTurn)) {
+        signal.reason.failures.push("Codex did not confirm that turn in " + thread.id + " had stopped.");
+      }
       if (launchChange) await recoverGoalChange(request, project, thread.id, notify, launchChange).catch(() => {});
       throw error;
     } finally {
@@ -1814,7 +2138,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
         await request("thread/unsubscribe", { threadId: thread.id }).catch(() => {});
       }
     }
-  }, async message => {
+  }, async (message, toolSignal) => {
     const params = message.params as {
       threadId?: string; callId?: string; namespace?: string | null; tool?: string; arguments?: unknown;
       itemId?: string; command?: string; cwd?: string; reason?: string; grantRoot?: string;
@@ -1845,7 +2169,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
         typeof params.callId !== "string" || typeof params.tool !== "string") return undefined;
     let pending = calls.get(params.callId);
     if (!pending) {
-      pending = runAction(params.tool, params.arguments)
+      pending = runAction(params.tool, params.arguments, toolSignal)
         .catch(error => cliFailure("ACTION_FAILED", String(error)));
       calls.set(params.callId, pending);
     }
@@ -1868,10 +2192,15 @@ function reply(profile: string, project: string, prompt: string, images: string[
     finishRun?.();
     try { options.worklog?.finish(); }
     finally {
-      await Promise.all([
+      const writes = Promise.all([
         options.worklog?.drainTurn(),
         tokens.save(tokens.finish(!completed), onTokenUsage),
       ]);
+      if (completed && options.draftTurn) {
+        options.draftTurn.trackWrites(writes);
+      } else {
+        await writes;
+      }
     }
   });
 }

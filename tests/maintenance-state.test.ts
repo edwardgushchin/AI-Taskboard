@@ -1,13 +1,15 @@
+import { cleanRuntimeSnapshots } from "../src/cli/runtime-snapshots.ts";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdtempSync, readdirSync, symlinkSync, utimesSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
 import { TaskboardError } from "../src/cli/model.ts";
-import type { BoardStore } from "../src/cli/storage.ts";
+import { maintainBoard } from "../src/cli/maintenance.ts";
+import { initializeBoard, locateBoard, withRuntimeLock, writeAtomic, type BoardStore } from "../src/cli/storage.ts";
 import { claimMaintenance, hasPendingMaintenance, maintenanceFailure, maintenanceQueue, maintenanceSuccess, releaseMaintenance } from "../src/cli/maintenance-state.ts";
 import type { MaintenanceJob } from "../src/cli/maintenance-state.ts";
 
@@ -121,6 +123,19 @@ test("a changed diagnostic during repair retains its own opportunity and key ord
   assert.deepEqual(maintenanceQueue(f.store), []);
 });
 
+test("releasing a claim before starting allows another repair immediately", t => {
+  const f = fixture(t);
+  maintenanceFailure(f.store, "cleanup", dirty(), "T-0001");
+  f.due();
+  const pending = f.read()[0];
+  assert.equal(claimMaintenance(f.store, id, process.pid), true);
+  releaseMaintenance(f.store, id, process.pid, false);
+  assert.deepEqual(f.read()[0], pending);
+  assert.equal(claimMaintenance(f.store, id, process.pid), true);
+  releaseMaintenance(f.store, id, process.pid);
+  assert.equal(claimMaintenance(f.store, id, process.pid), false);
+});
+
 test("temporary faults back off, allow three repairs and reset after a reason change", t => {
   const f = fixture(t);
   maintenanceFailure(f.store, "cleanup", new TaskboardError("WORKTREE_ACCESS_DENIED", "Busy"), "T-0001");
@@ -157,4 +172,78 @@ test("malformed persisted repair state is rejected before use and valid correcti
   }
   writeFileSync(f.path, JSON.stringify([{ ...valid[0], repairAttempts: 0, retryAt: 0 }]));
   assert.equal(maintenanceQueue(f.store).length, 1);
+});
+
+test("maintenance collects interrupted runtime duplicates only after the writer releases its lock", t => {
+  const project = mkdtempSync(join(tmpdir(), "taskboard-runtime-maintenance-"));
+  t.after(() => rmSync(project, { recursive: true, maxRetries: 5 }));
+  const location = locateBoard(project, true);
+  initializeBoard(location, () => {});
+  const board = location.directory;
+  const target = join(board, "runtime.json");
+  const scratch = () => readdirSync(board).filter(name => name.startsWith(".runtime.json."));
+  const snapshot = "[]\n";
+  writeFileSync(target, snapshot);
+  const interrupt = `
+    import { withRuntimeLock, writeAtomic } from "./src/cli/storage.ts";
+    withRuntimeLock(process.argv[1], () => {
+      writeAtomic(process.argv[2], "[]\\n", () => process.exit(73));
+    });
+  `;
+  for (let cycle = 0; cycle < 3; cycle++) {
+    const child = spawnSync(process.execPath, ["--input-type=module", "-e", interrupt, board, target],
+      { windowsHide: true, encoding: "utf8", timeout: 20_000 });
+    assert.equal(child.status, 73, child.stderr);
+    assert.equal(scratch().length, 1);
+    const path = join(board, scratch()[0]);
+    assert.equal(readFileSync(path, "utf8"), snapshot);
+    utimesSync(path, 1, 1);
+    maintainBoard(location);
+    assert.deepEqual(scratch(), []);
+    assert.equal(readFileSync(target, "utf8"), snapshot);
+  }
+
+  withRuntimeLock(board, () => {
+    writeAtomic(target, snapshot, () => {
+      const [name] = scratch();
+      const path = join(board, name);
+      utimesSync(path, 1, 1);
+      assert.equal(cleanRuntimeSnapshots(board), false);
+      assert.equal(readFileSync(path, "utf8"), snapshot);
+    });
+  });
+  assert.deepEqual(scratch(), []);
+});
+
+test("maintenance preserves runtime recovery files, unrelated names and links", t => {
+  const project = mkdtempSync(join(tmpdir(), "taskboard-runtime-recovery-"));
+  t.after(() => rmSync(project, { recursive: true, maxRetries: 5 }));
+  const location = locateBoard(project, true);
+  initializeBoard(location, () => {});
+  const board = location.directory;
+  const target = join(board, "runtime.json");
+  const temporary = () => join(board, ".runtime.json." + crypto.randomUUID() + ".tmp");
+  const sole = temporary();
+  writeFileSync(sole, "[]");
+  maintainBoard(location);
+  assert.equal(readFileSync(sole, "utf8"), "[]");
+  writeFileSync(target, "[");
+  maintainBoard(location);
+  assert.equal(readFileSync(sole, "utf8"), "[]");
+  writeFileSync(target, "[]");
+  const distinct = temporary();
+  const partial = temporary();
+  const unrelated = join(board, ".runtime.json.other.tmp");
+  const hardLink = temporary();
+  const junction = temporary();
+  writeFileSync(distinct, JSON.stringify([{ id: "queue:T-0001", kind: "queue", owner: 0 }]));
+  writeFileSync(partial, "[");
+  writeFileSync(unrelated, "[]");
+  linkSync(unrelated, hardLink);
+  symlinkSync(project, junction, "junction");
+  maintainBoard(location);
+  assert.equal(existsSync(sole), false);
+  for (const path of [distinct, partial, unrelated, hardLink, junction]) {
+    assert.ok(existsSync(path), path);
+  }
 });

@@ -1,9 +1,10 @@
+import { cleanRuntimeSnapshots, fingerprint, readSnapshot } from "../cli/runtime-snapshots.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream, createWriteStream, lstatSync, readdirSync, renameSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { parentPort, workerData } from "node:worker_threads";
-import { createGunzip, createGzip, gunzipSync } from "node:zlib";
+import { createGunzip, createGzip } from "node:zlib";
 import { codexThreadPattern, taskIdPattern, TaskboardError } from "../cli/model.ts";
 import { directory, exists, readBinary, readJson, removeFile, withLock, withRuntimeLock, writeJson } from "../cli/storage.ts";
 import { stageRunWriterPath } from "./stage-run-history.ts";
@@ -12,21 +13,7 @@ import { stageJournalMatches, stageScratch, writerFinished } from "./stage-run-r
 const { project, inspectScratch } = workerData as { project: string; inspectScratch: boolean };
 const board = join(project, ".tasks");
 const root = join(board, "stage-run-history");
-const inspectionLimit = 8 * 1024 * 1024;
 let inspectionDeferred = false;
-
-function fingerprint(path: string) {
-  const stat = lstatSync(path, { bigint: true });
-  if (!stat.isFile()) throw new Error("Expected a regular stage history file.");
-  return [stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
-}
-
-function readSnapshot(path: string, compressed: boolean) {
-  const stamp = fingerprint(path);
-  if (lstatSync(path).size > inspectionLimit) throw new Error("Journal exceeds the automatic comparison limit.");
-  const bytes = readBinary(path);
-  return { stamp, data: compressed ? gunzipSync(bytes, { maxOutputLength: inspectionLimit }) : bytes };
-}
 
 function reconcileScratch(path: string, session: string, compressed: boolean, id: string) {
   const source = join(dirname(path), session + ".json");
@@ -55,35 +42,6 @@ function reconcileScratch(path: string, session: string, compressed: boolean, id
     if (writerFinished(project, source, id) && fingerprint(path) === candidate.stamp && fingerprint(published) === saved.stamp) {
       removeFile(path);
     }
-  }, 0);
-}
-
-function reconcileRuntimeScratch(path: string) {
-  const target = join(board, "runtime.json");
-  // All runtime writers use this lock. A temporary name that disappears before
-  // the lock is acquired belongs to a completed or failed live transaction.
-  const pair = withRuntimeLock(board, () => {
-    if (!exists(path) || !lstatSync(path).isFile()) return;
-    return { candidate: fingerprint(path), published: exists(target) ? fingerprint(target) : undefined };
-  }, 0);
-  if (!pair) return;
-  const candidate = readSnapshot(path, false).data;
-  const entries: unknown = JSON.parse(candidate.toString("utf8"));
-  if (!Array.isArray(entries) || !entries.every(entry => entry && typeof entry.id === "string" &&
-    typeof entry.kind === "string" && Number.isSafeInteger(entry.owner) && entry.owner >= 0)) {
-    console.warn("Preserved an unrecognized runtime snapshot:", path);
-    return;
-  }
-  if (!pair.published) {
-    console.warn("Preserved an unpublished runtime snapshot:", path);
-    return;
-  }
-  if (!candidate.equals(readSnapshot(target, false).data)) {
-    console.warn("Preserved a distinct runtime snapshot:", path);
-    return;
-  }
-  withRuntimeLock(board, () => {
-    if (fingerprint(path) === pair.candidate && fingerprint(target) === pair.published) removeFile(path);
   }, 0);
 }
 
@@ -156,14 +114,8 @@ async function compact(path: string, id: string) {
 async function sweep() {
   if (!exists(board)) return;
   directory(board);
-  if (inspectScratch) {
-    for (const name of readdirSync(board)) {
-      const match = /^\.runtime\.json\.([0-9a-f-]{36})\.tmp$/i.exec(name);
-      if (!match || !codexThreadPattern.test(match[1])) continue;
-      const path = join(board, name);
-      try { reconcileRuntimeScratch(path); }
-      catch (error) { reportFailure(path, error, true); }
-    }
+  if (inspectScratch && !cleanRuntimeSnapshots(board)) {
+    inspectionDeferred = true;
   }
   if (!exists(root)) return;
   directory(root);

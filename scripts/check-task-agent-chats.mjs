@@ -83,6 +83,22 @@ const retry = transcript("ПОВТОР", uuid(1), 29, { stageSessionId: retrySes
 const specialistRetry = transcript("ПОВТОР СПЕЦИАЛИСТА", uuid(2), 22, { stageSessionId: session, stageChild: true });
 delete specialistRetry[0].at;
 const reviewer = transcript("РЕВЬЮЕР", uuid(4), 40);
+reviewer[0].text = JSON.stringify({
+  id: taskId,
+  revision: 3,
+  reviewMode: "reviewer",
+  title: "Задание РЕВЬЮЕР",
+  description: "Проверить вывод",
+  criteria: ["Порядок", "Ошибки"],
+  result: { summary: "Вывод обновлён", limitations: ["Только Windows"] },
+});
+const reviewAnswer = reviewer.find(item => item.phase === "final_answer");
+reviewAnswer.text = JSON.stringify({
+  summary: "Итог РЕВЬЮЕР",
+  findings: ["Проверьте порядок"],
+  evidence: [null, "Ошибка видна"],
+  needsHuman: false,
+});
 const reviewTurn = uuid(13);
 const nextReviewTurn = uuid(14);
 
@@ -105,6 +121,7 @@ function diffCall(id, providerTurnId, minute, failed = false, threadId = uuid(4)
 
 const firstDiffGroup = [
   diffCall("diff-1", reviewTurn, 41),
+  { ...reviewer.find(item => item.type === "reasoning"), id: "empty", text: " ", providerTurnId: reviewTurn },
   diffCall("diff-2", reviewTurn, 41, true),
 ];
 const secondDiffGroup = [
@@ -327,6 +344,13 @@ app.whenReady().then(async () => {
     report.chats[sample] = { source: summary(expected), dom: summary(rows) };
   }
   async function verifyReviewDiffGroups(activeReview, oldReviews, sample) {
+    const packets = await evaluate(`[...document.querySelectorAll("${work} .chat-review-packet")].map(node => ({
+      visible: node.innerText,
+      raw: node.querySelector("details:not([open]) pre").textContent,
+    }))`);
+    assert.deepEqual(packets.map(packet => packet.raw), [reviewer[0].text, reviewAnswer.text]);
+    assert.match(packets[0].visible, /Проверить вывод.*Порядок.*Ошибки.*Только Windows/s);
+    assert.match(packets[1].visible, /Итог РЕВЬЮЕР.*Проверьте порядок.*2\. Ошибка видна/s);
     const idFor = (item, attempt = activeReview) => recordForDom(item, attempt.id).id;
     const expected = [firstDiffGroup, secondDiffGroup, thirdDiffGroup].map(group => group.map(item => idFor(item)));
     const actual = await evaluate(`[...document.querySelectorAll("${work} > .chat-run[data-actor=reviewer] > .chat-run-group")].map(group => ({

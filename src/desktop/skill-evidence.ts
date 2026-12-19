@@ -1,25 +1,29 @@
+import { scansStdin } from "./skill-command.ts";
 import { isDeepStrictEqual } from "node:util";
 import { locateBoard, onBoard } from "../cli/storage.ts";
 import { requireRevision, requireState, TaskboardError } from "../cli/model.ts";
 import type { ReviewSkillAttempt, SkillCheck, Task, TaskEvent } from "../cli/model.ts";
 import { reviewSkillBinding, reviewSkillTools, requireReviewSkillActions, skillProofScope, stageEpoch } from "../cli/expert-team.ts";
 import { verifyReviewDecision } from "../cli/acceptance.ts";
+import { reviewArtifactFiles } from "../cli/artifacts.ts";
 import { cliFailure } from "./cli.ts";
 import type { RpcMessage } from "./codex-rpc.ts";
 
 type Request = <T>(method: string, params: object) => Promise<T>;
+type ToolContent = { type: string; text?: string };
 type EvidenceItem = { id: string; type: string; status?: string; command?: string; exitCode?: number;
   tool?: string; server?: string; arguments?: Record<string, unknown>; success?: boolean;
-  result?: { isError?: boolean } | null; error?: unknown; text?: string; phase?: string };
+  result?: { isError?: boolean; content?: ToolContent[] } | null; contentItems?: ToolContent[];
+  hasNonEmptyDiff?: boolean; error?: unknown; text?: string; phase?: string };
 type Completion = { item: EvidenceItem; at: number };
 type Observed = { startedAt?: number; completion?: Completion };
 
 export const skillCommandTool = {
   name: "expert_run_skill_command",
-  description: "Run an exact assigned work skill command in the current executor profile and directory. Supply the current card revision and, for a stage, its key after binding the responsible agent. Retry just this command and verification before submitting.",
+  description: "Run an exact assigned work skill command in the current executor profile and directory. Supply the current card revision and, for a stage, its key after binding the responsible agent. For scan.py - supply the actual nonempty summary as stdin. Retry just this command and verification before submitting.",
   inputSchema: {
     type: "object",
-    properties: { revision: { type: "integer" }, key: { type: "string" }, command: { type: "string" } },
+    properties: { revision: { type: "integer" }, key: { type: "string" }, command: { type: "string" }, stdin: { type: "string" } },
     required: ["revision", "command"],
     additionalProperties: false,
   },
@@ -31,7 +35,7 @@ export function registerReviewSkillAttempt(project: string, id: string, revision
     requireState(task, ["review"]);
     requireRevision(task, revision, true);
     verifyReviewDecision(store, task, targetHead);
-    requireReviewSkillActions(task, store.index.settings);
+    requireReviewSkillActions(store, task);
     const event: TaskEvent = {
       at: new Date().toISOString(),
       action: "expert-review-attempt",
@@ -50,11 +54,27 @@ function commandMatches(item: EvidenceItem, command: string) {
   return cmd === command || payload === command || payload === '"' + command + '"' || payload === "'" + command + "'";
 }
 
+function hasReviewDiff(item: EvidenceItem) {
+  if (item.hasNonEmptyDiff !== undefined) return item.hasNonEmptyDiff;
+  const mcp = item.type === "mcpToolCall";
+  const parts = mcp ? item.result?.content : item.contentItems;
+  if (!Array.isArray(parts)) return false;
+  const text = parts.find(part => part?.type === (mcp ? "text" : "inputText"))?.text;
+  if (typeof text !== "string") return false;
+  try {
+    const reply = JSON.parse(text);
+    return reply?.ok === true && typeof reply.data?.diff === "string" && reply.data.diff.trim().length > 0;
+  } catch {
+    return false;
+  }
+}
+
 function actionMatches(item: EvidenceItem, check: SkillCheck) {
   if ("command" in check) return commandMatches(item, check.command) && item.status === "completed" && item.exitCode === 0;
   const successful = item.type === "dynamicToolCall" ? item.success === true :
     item.type === "mcpToolCall" && item.status === "completed" && !!item.result && !item.error && item.result.isError !== true;
   return successful && item.tool === check.tool && item.server === check.server &&
+    (check.tool !== "task_review_diff" || hasReviewDiff(item)) &&
     Object.entries(check.arguments ?? {}).every(([name, value]) => isDeepStrictEqual(item.arguments?.[name], value));
 }
 
@@ -63,8 +83,11 @@ export function skillEvidence(project: string, phase: "work" | "review", session
   const latestAnswers = new Map<string, string>();
   let provider: Request | undefined;
   let lead: string | undefined;
-  const bind = (request: Request, threadId: string) => { provider = request; lead = threadId; };
-  const runCommand = async (input: Record<string, unknown>, execute: (command: string) => Promise<{
+  const bind = (request: Request | undefined, threadId: string) => {
+    provider = request;
+    lead = threadId;
+  };
+  const runCommand = async (input: Record<string, unknown>, execute: (command: string, stdin?: string) => Promise<{
     exitCode: number; stdout: string; stderr: string;
   }>) => {
     const { key, command, revision } = input ?? {};
@@ -89,7 +112,15 @@ export function skillEvidence(project: string, phase: "work" | "review", session
           }
         }
       });
-      const result = await execute(command);
+      const scan = scansStdin(command);
+      if (scan && (typeof input.stdin !== "string" || !input.stdin.trim() || input.stdin.includes("\0"))) {
+        return cliFailure("INVALID_INPUT", "Supply the nonempty summary in stdin for scan.py -.");
+      }
+      const result = await execute(command, scan ? input.stdin as string : undefined);
+      if (scan && (/^\s*Текст пуст(?:,|\s*$)/im.test(result.stdout + "\n" + result.stderr) ||
+          /^\s*\{\s*"empty"\s*:\s*true\s*\}\s*$/.test(result.stdout))) {
+        return cliFailure("SKILL_COMMAND_FAILED", "scan.py received empty input. Retry with the summary in stdin.");
+      }
       if (result.exitCode !== 0) {
         return cliFailure("SKILL_COMMAND_FAILED", "The assigned command exited with code " + result.exitCode +
           ". Correct the command's execution conditions and retry only the check.\n" + result.stderr.slice(-4000));
@@ -128,6 +159,7 @@ export function skillEvidence(project: string, phase: "work" | "review", session
       const completion = {
         item: { id, type, status, command, exitCode, tool, server, arguments: args, success,
           result: result ? { isError: result.isError } : result, error: !!error,
+          hasNonEmptyDiff: tool === "task_review_diff" ? hasReviewDiff(data.item) : undefined,
           text: type === "agentMessage" && latestAnswers.get(data.threadId) === id ? text : undefined, phase },
         at,
       };
@@ -204,10 +236,13 @@ export function skillEvidence(project: string, phase: "work" | "review", session
           run.threadId !== lead || run.agentId !== child)) {
         throw new TaskboardError("EXPERT_STAGE_NOT_RUNNING", "Bind the responsible agent to the current stage attempt before verifying its actions.");
       }
-      return { scope, current, revision: task.revision, since: Date.parse((current.stageAttempt ?? current.boundary)?.at ?? task.createdAt) };
+      const artifacts = assignedTask && phase === "review" &&
+        Object.values(scope?.skillChecks ?? {}).some(check => "tool" in check && check.tool === "task_review_artifact")
+        ? reviewArtifactFiles(store, task) : [];
+      return { scope, current, artifacts, revision: task.revision, since: Date.parse((current.stageAttempt ?? current.boundary)?.at ?? task.createdAt) };
     });
     try {
-      const { scope, current, revision, since } = snapshot();
+      const { scope, current, artifacts, revision, since } = snapshot();
       if (!scope) return { ok: true as const, data: { required: false } };
       if (!agentId) return cliFailure("SKILL_USE_REQUIRED", "The responsible Codex thread is unavailable.");
       const currentReview = !assignedTask && phase === "review" && lead ? [...observed.get(lead)?.values() ?? []]
@@ -232,7 +267,16 @@ export function skillEvidence(project: string, phase: "work" | "review", session
                 (check.tool === "task_review_diff" && (args.targetHead !== targetHead || args.comparison !== undefined))) {
               return false;
             }
+            if (check.tool === "task_review_artifact" &&
+                !artifacts.some(({ source, sha256 }) => args.source === source && args.sha256 === sha256)) {
+              return false;
+            }
             if (item.type === "mcpToolCall") return actionMatches(item, { ...check, server: "ai_taskboard" });
+          }
+          if ("command" in check && scansStdin(check.command)) {
+            const stdin = item.arguments?.stdin;
+            return !!routed && item.type === "mcpToolCall" && item.arguments?.key === key &&
+              typeof stdin === "string" && !!stdin.trim() && actionMatches(item, routed);
           }
           return actionMatches(item, check) || (item.type === "mcpToolCall" && !!routed &&
             item.arguments?.key === key && actionMatches(item, routed));
@@ -261,7 +305,7 @@ export function skillEvidence(project: string, phase: "work" | "review", session
             reason = "command belongs to another agent";
           }
           failures.push(skill + ": " + reason + ". " + (routed
-            ? "Call " + skillCommandTool.name + " with " + JSON.stringify({ ...routed.arguments, key }) +
+            ? "Call " + skillCommandTool.name + " with " + JSON.stringify({ ...routed.arguments, key, stdin: scansStdin(check.command) ? "<summary text>" : undefined }) +
               " as the assigned agent, then retry verification."
             : "Repeat the exact command with the provider's direct command tool, then retry verification."));
         }

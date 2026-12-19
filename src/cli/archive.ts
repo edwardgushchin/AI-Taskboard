@@ -1,4 +1,5 @@
 import { beginBoardOperation } from "../desktop/board-worklog.ts";
+import { draftOwnerAnswers } from "./draft-owner-answer.ts";
 import { recoveringLegacyDraftTurn, resumeLegacyDraft } from "./legacy-draft-discussion.ts";
 import { captureFileLink, isFileLink, snapshotFileLink, verifyFileLink } from "./attachment-links.ts";
 import { createHash, randomUUID } from "node:crypto";
@@ -6,11 +7,11 @@ import { readdirSync, realpathSync, rmdirSync, statSync, writeFileSync } from "n
 import { basename, join, resolve } from "node:path";
 import { gzipSync, gunzipSync } from "node:zlib";
 import { unzipSync, zipSync } from "fflate";
-import { hasDraftConfirmation, imageAttachmentPattern, invalidateDraftDiscussion, maxAttachmentBytes, number, object, record, registerTags, requireRevision, requireState, strings, TaskboardError, text } from "./model.ts";
+import { codexThreadPattern, isAgentProvider, hasDraftConfirmation, imageAttachmentPattern, invalidateDraftDiscussion, maxAttachmentBytes, number, object, record, registerTags, requireRevision, requireState, strings, TaskboardError, text } from "./model.ts";
 import type { ArchiveLink, Attachment, BoardTag, Task } from "./model.ts";
 import { directory, exists, readBinary, removeFile, validateCard, writeAtomic, writeJson } from "./storage.ts";
 import type { BoardStore } from "./storage.ts";
-import { linkedDraftManagerReply, managerInbox, taskNoticeHistory } from "./task-messages.ts";
+import { linkedDraftManagerReply, taskQuestionState, managerInbox, taskNoticeHistory } from "./task-messages.ts";
 import { actorFor, parseRunEntries, withoutVerification } from "./tasks.ts";
 
 const maxCard = 16 * 1024 * 1024;
@@ -160,8 +161,8 @@ export function saveArchivedUsage(store: BoardStore, task: Task): void {
   if (link.usageVersion !== undefined) removeFile(store.archivedUsagePath(task.id, link.usageVersion));
 }
 
-export function readTask(store: BoardStore, id: string): Task {
-  if (!isArchived(store, id)) return store.card(id);
+export function readTask(store: BoardStore, id: string, view?: "board"): Task {
+  if (!isArchived(store, id)) return store.card(id, view);
   const link = store.index.archive[id];
   const { task } = openArchive(store, id, link);
   if (link.codexServiceThreads) task.codexServiceThreads = link.codexServiceThreads;
@@ -206,7 +207,7 @@ export function setAttachmentCover(store: BoardStore, task: Task, input: Record<
 
 export function upgradeTagCatalog(store: BoardStore, persist = true): BoardTag[] {
   if (store.index.tags !== undefined) return store.index.tags;
-  const names = Object.keys(store.index.tasks).flatMap(id => store.card(id).tags);
+  const names = Object.keys(store.index.tasks).flatMap(id => store.card(id, "board").tags);
   for (const [id, link] of Object.entries(store.index.archive)) {
     if (link.tags === undefined) {
       try {
@@ -307,6 +308,7 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
   const managerReply = draftDiscussion && input.managerReply !== undefined
     ? number(input.managerReply, "managerReply") : undefined;
   let draftRevision: number | undefined;
+  let draftTurnId: string | undefined;
   if (draftDiscussion) {
     const state = task.draftDiscussion;
     const recovery = state?.phase === "recovering" ? state.request : undefined;
@@ -322,6 +324,14 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
       throw new TaskboardError("CHAT_CHANGED", "The saved draft discussion request changed.");
     }
     // Entering recovery records one transition after the original request.
+    draftTurnId = state?.phase === "running" ? state.request?.turnId : recovery?.turnId;
+    if (recovered && input.draftTurnId !== undefined) {
+      if (typeof input.draftTurnId !== "string" || !codexThreadPattern.test(input.draftTurnId) ||
+          (draftTurnId && draftTurnId !== input.draftTurnId)) {
+        throw new TaskboardError("CHAT_CHANGED", "The recovered draft turn does not match the request.");
+      }
+      draftTurnId = input.draftTurnId;
+    }
     draftRevision = recovered ? recovery.revision + 1 : number(input.revision, "revision");
     if (recoveredLegacy && (legacy.revised || draftRevision < task.revision)) {
       return store.save(resumeLegacyDraft(task, legacy.first));
@@ -329,10 +339,26 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
     const managerAnsweredDuringInitialReview = managerReply === undefined && pendingManagerReply !== undefined &&
       input.awaitingAnswer === false;
     if (draftRevision < task.revision || managerAnsweredDuringInitialReview) {
+      if (state?.timeoutReplay) {
+        return store.save(record({
+          ...task,
+          draftConfirmed: false,
+          draftDiscussion: {
+            phase: "failed", managerReply: pendingManagerReply, readOnlyReplay: state.readOnlyReplay,
+            timeoutReplay: true, reason: "The draft changed during the automatic retry after a Codex timeout.",
+          },
+        }, "draft-discussion-failed", "agent"));
+      }
       // Let the queued turn explain the new decision before publishing readiness.
+      const request = state?.phase === "running" || state?.phase === "recovering" ? state.request : undefined;
+      const running = task.history.findLastIndex(event => event.action === "draft-discussion-running");
       return store.save(record({
-        ...task, draftConfirmed: false, draftDiscussion: {
-          phase: "queued", managerReply: pendingManagerReply, readOnlyReplay: state?.readOnlyReplay,
+        ...task,
+        draftThread: request ? { id: request.threadId, through: running + 1, turnId: draftTurnId } : task.draftThread,
+        draftManagerReplyThrough: request?.managerReply ?? task.draftManagerReplyThrough,
+        draftConfirmed: false, draftDiscussion: {
+          phase: "queued", managerReply: pendingManagerReply === request?.managerReply ? undefined : pendingManagerReply,
+          readOnlyReplay: state?.readOnlyReplay, timeoutReplay: state?.timeoutReplay,
         },
       }, "draft-discussion-queued", "agent"));
     }
@@ -349,6 +375,16 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
     throw new TaskboardError("INVALID_INPUT", "Only an agent reply can supply an ISO timestamp from its first event.");
   }
   const message = text(input.text, "text");
+  const replyTo = input.ownerQuestionSequence === undefined
+    ? undefined : number(input.ownerQuestionSequence, "ownerQuestionSequence");
+  if (replyTo !== undefined) {
+    if (actor !== "user" || !message || !["in_progress", "review"].includes(task.status)) {
+      throw new TaskboardError("INVALID_INPUT", "Only the owner can answer a work or review question.");
+    }
+    if (!taskQuestionState(task).openOwnerQuestionSequences.includes(replyTo)) {
+      throw new TaskboardError("CHAT_CHANGED", "This question is no longer open.");
+    }
+  }
   const model = text(input.model, "model", true);
   const effort = text(input.effort, "effort", true);
   if (input.awaitingAnswer !== undefined && (actor !== "agent" || typeof input.awaitingAnswer !== "boolean")) {
@@ -414,15 +450,23 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
   const awaitingAnswer = requiresChoice ? true : input.awaitingAnswer;
   const waitsForOwner = requiresChoice ? true : awaitingOwnerAnswer;
   const savedAudience = waitsForOwner ? "owner" : dialogueAudience;
-  const preserveOwnerQuestion = draftDiscussion && task.awaitingOwnerAnswer === true;
+  const waiting = draftDiscussion && task.awaitingOwnerAnswer === true;
+  const resolution = waiting && awaitingAnswer === false && pendingManagerReply === managerReply
+    ? draftOwnerAnswers(store.location.root, task) : undefined;
+  const preserveOwnerQuestion = waiting && !resolution?.complete;
   const draftReply = actor === "agent" && task.status === "draft" && typeof awaitingAnswer === "boolean";
   const confirmsDraft = awaitingAnswer === false && (draftDiscussion || input.confirmsDraft === true);
   const usage = actor === "agent" && input.usage !== undefined ? object(input.usage) : undefined;
   const commentary = actor === "agent" && input.commentary !== undefined ? strings(input.commentary, "commentary") : [];
   const durationMs = actor === "agent" && input.durationMs !== undefined ? number(input.durationMs, "durationMs", 0) : undefined;
   const run = actor === "agent" && input.run !== undefined ? parseRunEntries(input.run) : undefined;
+  const provider = input.provider;
+  if (provider !== undefined && !isAgentProvider(provider)) {
+    throw new TaskboardError("INVALID_INPUT", "Unknown chat provider.");
+  }
   const chat = {
     model, effort,
+    ...(provider ? { provider } : {}),
     ...(typeof requestId === "string" ? { requestId } : {}),
     ...(commentary.length ? { commentary } : {}),
     ...(usage ? { usage: { used: number(usage.used, "used", 0), limit: number(usage.limit, "limit") } } : {}),
@@ -432,10 +476,25 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
     const current = attachments.length
       ? invalidateDraftDiscussion({ ...task, attachments: [...task.attachments, ...attachments] })
       : { ...task };
+    const state = task.draftDiscussion;
+    const dispatched = draftDiscussion && (state?.phase === "running" || state?.phase === "recovering")
+      ? state.request : undefined;
+    if (dispatched) {
+      current.draftThread = { id: dispatched.threadId, through: task.history.length + 1, turnId: draftTurnId };
+    } else if (ordinaryDraftReply && task.draftThread && !task.closedAt && provider === "codex" &&
+        typeof input.draftThreadId === "string" && codexThreadPattern.test(input.draftThreadId) &&
+        typeof input.draftTurnId === "string" && codexThreadPattern.test(input.draftTurnId)) {
+      current.draftThread = { id: input.draftThreadId, through: task.history.length + 1, turnId: input.draftTurnId };
+    }
     if (actor === "user" && (waitForLimit || pending?.length)) {
       current.pendingLimitChat = [...(pending ?? []), task.history.length];
     } else if (pendingAfterReply !== pending) {
       current.pendingLimitChat = pendingAfterReply;
+      if (repliesToPending) {
+        delete current.unavailableChat;
+        delete current.unavailableChatReason;
+        delete current.limitChatSettings;
+      }
       if (repliesToPending && current.limitChatContinuation?.index === pending?.[0]) delete current.limitChatContinuation;
     }
     if (actor === "user" && task.status === "draft") {
@@ -471,10 +530,21 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
       }
     }
     if (preserveOwnerQuestion && managerReply === undefined && awaitingAnswer === false) {
-      return store.save(record(current, "draft-discussion-settled", actor));
+      const settled = record(current, "draft-discussion-settled", actor);
+      if (resolution?.answers.length) settled.history.at(-1)!.draftOwnerAnswers = resolution.answers;
+      return store.save(settled);
     }
     const updated = record(current, "chat", actor, task.status, message);
     const event = updated.history.at(-1)!;
+    if (replyTo !== undefined) {
+      // The chat entry is also the delivery. Keep request deduplication and the inbox atomic.
+      event.messageKind = "decision";
+      event.expertMessage = { from: "owner", to: task.history[replyTo - 1].expertMessage!.from, replyTo };
+    }
+    if (draftReply && !staleDraftReply && task.awaitingOwnerAnswer && confirmsDraft && current.draftConfirmed) {
+      event.ownerQuestionsResolved = true;
+    }
+    if (resolution?.answers.length) event.draftOwnerAnswers = resolution.answers;
     if (waitsForOwner) {
       event.ownerQuestion = true;
     }

@@ -15,8 +15,8 @@ import { callCli } from "../src/desktop/cli.ts";
 import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
 
 test("tool requests reach the manager and grants are task-scoped, revisioned and restart-only", () => {
-  const first = { ...createTask("T-0001", { title: "First" }), status: "in_progress" as const };
-  const second = { ...createTask("T-0002", { title: "Second" }), status: "in_progress" as const };
+  const first = { ...createTask("T-0001", { actor: "user", title: "First" }), status: "in_progress" as const };
+  const second = { ...createTask("T-0002", { actor: "user", title: "Second" }), status: "in_progress" as const };
   const requested = requestTaskTool(first, { server: "docs", tool: "read", reason: "Read the API documentation" });
   assert.equal(managerInbox([requested])[0]?.kind, "question");
   assert.equal(managerInbox([requested])[0]?.id, first.id);
@@ -78,7 +78,7 @@ test("executor configuration limits external tools, preserves board and policy, 
     error instanceof Error && !error.message.includes("SECRET") && /configuration could not be read/.test(error.message));
   await assert.rejects(verifyExecutorTools(rejected, "thread", []), error =>
     error instanceof Error && !error.message.includes("SECRET") && /No tool access was confirmed/.test(error.message));
-  const revoked = grantTaskTool({ ...createTask("T-0003", { title: "Revocation" }), status: "ready", toolGrants: [{ server: "docs", tool: "read" }] },
+  const revoked = grantTaskTool({ ...createTask("T-0003", { actor: "user", title: "Revocation" }), status: "ready", toolGrants: [{ server: "docs", tool: "read" }] },
     { revision: 1, server: "docs", tool: "read" }, true);
   assert.deepEqual(revoked.toolGrants, []);
 });
@@ -121,17 +121,38 @@ test("a discovery retry discards partial pages and cancellation stops the retry"
   const grant = { server: "docs", tool: "read" };
   const board = { name: "ai_taskboard", tools: { worklog_record: {} } };
   const docs = { name: "docs", tools: { read: {} } };
-  for (const lost of ["board", "grant", "none"]) {
+  for (const lost of ["board", "required tool", "grant", "none"] as const) {
     const requests: object[] = [];
     const request: ProviderRequest = async <T>(_method: string, params: object) => {
       requests.push(params);
       if (requests.length === 1) return { data: [board, docs], nextCursor: "next" } as T;
       if (requests.length === 2) throw Object.assign(new Error("temporary"), { code: "ETIMEDOUT" });
-      return { data: lost === "board" ? [docs] : lost === "grant" ? [board] : [board, docs] } as T;
+      const data: { name: string; tools: Record<string, object> }[] = [board, docs];
+      if (lost === "board") data.shift();
+      if (lost === "required tool") data[0] = { name: "ai_taskboard", tools: { task_record_result: {} } };
+      if (lost === "grant") data.pop();
+      return { data } as T;
     };
     const check = verifyExecutorTools(request, "thread", [grant], ["worklog_record"]);
-    if (lost === "none") assert.deepEqual(await check, ["worklog_record"]);
-    else await assert.rejects(check, lost === "board" ? /Local board tools/ : /did not confirm docs\/read/);
+    if (lost === "none") {
+      assert.deepEqual(await check, ["worklog_record"]);
+    } else {
+      const errors = {
+        board: /Local board tools/,
+        "required tool": /Required ai_taskboard tools.*worklog_record/,
+        grant: /did not confirm docs\/read/,
+      };
+      await assert.rejects(check, error => {
+        assert.ok(error instanceof Error);
+        assert.match(error.message, errors[lost]);
+        assert.ok("details" in error);
+        assert.partialDeepStrictEqual(error.details, {
+          method: "mcpServerStatus/list", stage: "verification", attempt: 2,
+          code: lost === "board" ? "BOARD_UNAVAILABLE" : "MISSING_TOOL",
+        });
+        return true;
+      });
+    }
     assert.equal(requests.length, 3);
     assert.deepEqual(requests[0], requests[2]);
   }

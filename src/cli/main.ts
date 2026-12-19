@@ -1,58 +1,67 @@
 #!/usr/bin/env node
-import { legacyDraftTurn, recoveringLegacyDraftTurn, resumeLegacyDraft } from "./legacy-draft-discussion.ts";
+import { incompleteDraftReply, legacyDraftTurn, recoveringLegacyDraftTurn, resumeLegacyDraft } from "./legacy-draft-discussion.ts";
+import { draftOwnerAnswers, markOwnerDecision } from "./draft-owner-answer.ts";
+import { foreignUsageFailure } from "./legacy-draft-discussion.ts";
 import { beginBoardOperation } from "../desktop/board-worklog.ts";
 import { recoverStageJournal } from "../desktop/stage-run-recovery.ts";
 import { legacyWorklogPath, migrateWorklog, readProjectWorklog } from "./worklog-migration.ts";
 import type { WorklogMigrationIssue } from "./worklog-migration.ts";
+import { cleanTemporaryDiaries } from "./worklog-cleanup.ts";
 import { boardFindings } from "./findings.ts";
 import { maintainBoard, removeLegacyAttachments } from "./maintenance.ts";
+import { runSubmissionIndexWorker, submissionIndexCommand } from "./submission-index.ts";
+import { runSubmissionJobWatcher, submissionJobCommand } from "./submission-index-job.ts";
 import { reconcileTaskArtifacts } from "./artifact-lifecycle.ts";
 import { maintenanceQueue, claimMaintenance, releaseMaintenance, maintenanceFailure } from "./maintenance-state.ts";
 import { guardManual, manualAction, isManual } from "./manual-board.ts";
 import { existsSync, readFileSync, watch } from "node:fs";
 import type { FSWatcher, Stats } from "node:fs";
-import { join, relative, sep } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
 import { isDeepStrictEqual, parseArgs } from "node:util";
 import { isMainThread, MessageChannel, parentPort, receiveMessageOnPort, workerData } from "node:worker_threads";
-import { acceptanceWaitUnchanged, applyAcceptance, cleanAcceptedTask, inspectReview, inspectReviewDiff, inspectReviewQueue, reopenConflictingReview, reviewDetails, reviewSubmissionIsCurrent, verifyReviewDecision } from "./acceptance.ts";
+import { acceptanceWaitUnchanged, applyAcceptance, cleanAcceptedTask, inspectReview, inspectReviewDiff, inspectReviewQueue, reopenConflictingReview, reviewDetails, reviewSubmissionIsCurrent, verifyReviewDecision, verifyStaleReviewReturn } from "./acceptance.ts";
 import { restoreSavedChanges } from "./saved-changes.ts";
 import {
   addAttachment, addChatMessage, archiveCancelled, archiveDiagnostics, createWithAttachments, isArchived, reactivateArchivedTask, readAttachment, readTask, restoreReplyImages, sweepArchives,
   saveArchivedUsage, setAttachmentCover, upgradeTagCatalog,
 } from "./archive.ts";
-import { boardAgentRoles, boardReviewMode, taskReviewMode, taskReviewModeVersion, hexTagColor, hasDraftConfirmation, invalidateDraftDiscussion, member, number, object, reasoningEffortPattern, record, registerTags, registerTaskTags, requireRevision, requireState, reviewModes, scheduleTimePattern, strings, tagKey, taskIdPattern, TaskboardError, text, usesIndependentReviewer, validAgentLimitOverrides } from "./model.ts";
+import { agentProviders, boardAgentRoles, boardReviewMode, taskAgentSettings, taskReviewMode, taskReviewModeVersion, hexTagColor, hasDraftConfirmation, invalidateDraftDiscussion, member, number, object, reasoningEffortPattern, record, registerTags, registerTaskTags, requireRevision, requireState, reviewModes, scheduleTimePattern, strings, tagKey, taskIdPattern, TaskboardError, text, usesIndependentReviewer, validAgentLimitOverrides } from "./model.ts";
 import { activeManagerGoal } from "./manager-goal.ts";
-import type { GitHubMilestone, Task } from "./model.ts";
+import type { BoardSettings, GitHubMilestone, Task } from "./model.ts";
 import { codexThreadPattern } from "./model.ts";
-import { exists, initializeBoard, locateBoard, onBoard, readBoardSettings, sha256, withMilestoneLinksLock, withTaskStartLock } from "./storage.ts";
+import { draftReplayInputUnavailable, draftReplayUnavailable, exists, initializeBoard, locateBoard, onBoard, readBoardSettings, sha256, withMilestoneLinksLock, withTaskStartLock } from "./storage.ts";
 import { inheritedLimits, recordPendingLimits, recordSettings } from "./settings-notices.ts";
 import { requireAutoQueue, requireReleaseTurn, updateAutoQueue } from "./auto-queue.ts";
 import type { BoardLocation, BoardStore } from "./storage.ts";
 import { discoverRepository, invokeGit, resolveCommit, scheduleGitMaintenance, useWatchGitInvoker, type GitResult } from "./git.ts";
 import { boardGitInfo, changeRepository, createGitHubMilestone, deleteGitHubMilestone, githubMilestones, githubRepository, inspectRepository, manageRepositoryBranches, publishRepository, pushRepositoryBranch, readGitHub, repositoryRefs, setGitHubMilestoneDueDate, updateGitHubMilestone } from "./repository.ts";
 import { previewSubmission, previewTask, submitTask } from "./submission.ts";
-import { boardActor, changeTask, createTask, managerTagReviewId, recordRunLog } from "./tasks.ts";
+import { boardActor, changeTask, createTask, managerTagReviewId, recordRunLog, requireTaskApproval } from "./tasks.ts";
 import { recordTokenUsage, recordTokenUsageInput, taskMetrics } from "./token-usage.ts";
 import type { ReviewDecisionTiming } from "./token-usage.ts";
 import { projectUsage } from "./project-usage.ts";
 import { managerUsage } from "./manager-usage.ts";
 import { dependencyStatus, unfinishedDependencies, validateDependencies } from "./dependencies.ts";
-import { checkoutTaskWorktree, cleanTaskWorktree, finishTaskStart, hasPending, inspectCleanup, prepareTaskStart, taskWithCurrentWorktree } from "./worktree.ts";
-import { openReviewArtifact, readReviewArtifact, reviewArtifactFiles } from "./artifacts.ts";
+import { readBoardProjectRules } from "./board-agents.ts";
+import { buildWorktree, checkoutTaskWorktree, cleanTaskWorktree, finishTaskStart, hasPending, inspectCleanup, prepareTaskStart, taskWithCurrentWorktree } from "./worktree.ts";
+import { prepareBuild } from "./build-output.ts";
+import { hasMultipleReviewSubmissions, openReviewArtifact, readReviewArtifact, reviewArtifactFiles } from "./artifacts.ts";
 import { readTaskDetails } from "./task-details.ts";
-import { acknowledgeTaskMessages, currentReviewApproval, draftDependencyDecision, draftDependencyRequest, draftManagerQuestion, draftManagerReply, managerInbox, matchesDraftDependency, pendingDraftDependency, sendTaskMessage, taskMessages, taskNoticeHistory, taskQuestionAudience } from "./task-messages.ts";
+import { acknowledgeTaskMessages, currentReviewApproval, draftDependencyDecision, draftDependencyRequest, draftManagerQuestion, draftManagerReply, linkedDraftManagerReply, managerInbox, matchesDraftDependency, pendingDraftDependency, sendTaskMessage, taskMessages, taskNoticeHistory, taskQuestionAudience } from "./task-messages.ts";
 import { taskActivity } from "./task-activity.ts";
 import packageInfo from "../../package.json" with { type: "json" };
 import { grantTaskTool, requestTaskTool } from "./task-tools.ts";
 import { recoverTestData } from "./test-recovery.ts";
-import { expertContext, expertSkill, listExperts, migrateExperts, readExpert, saveExpert } from "./experts.ts";
-import { claimTeamMailNotification, createExpertPlan, expertStagesStatus, planNewTask, reassessExpertPlan, requireApprovalPlan, requireCurrentExpertPlan, requireExpertPlan, requireExpertResults, requireIndependentReviewResults, requireReviewSkillActions, reviewDecisionSequence, sendTeamMessage, taskExpertPhase, teamInbox, updateExpertStage } from "./expert-team.ts";
+import { assignedExpertSkills, expertContext, expertSkill, expertSkillReadEvent, listExperts, migrateExperts, readExpert, saveExpert } from "./experts.ts";
+import { finishTeamMailNotification, claimTeamMailNotification, createExpertPlan, expertStagesStatus, planNewTask, reassessExpertPlan, requireApprovalPlan, requireCurrentExpertPlan, requireExpertPlan, requireExpertResults, requireIndependentReviewResults, requireReviewSkillActions, reviewDecisionSequence, reviewSkillActionIssue, sendTeamMessage, submissionReviewSkillActionIssue, taskExpertPhase, teamInbox, updateExpertStage } from "./expert-team.ts";
 import { syncTaskStatusNotices } from "../desktop/manager-history.ts";
 import { reconcileSettingsDefaults, syncSettingsNotices } from "../desktop/settings-notices.ts";
-import { cachedTaskLimits, createAgentSlots, readProfileTaskLimits, savedDefaults } from "../desktop/agent-limits.ts";
+import { cachedTaskLimits, createAgentSlots, defaultDesktopProfile, readProfileTaskLimits, savedDefaults } from "../desktop/agent-limits.ts";
+import { requestDesktopRestart } from "../desktop/desktop-restart.ts";
 import { deferExecutor, forgetExecutor, isManualExecutorRequest, linkQueuedExecutor, markQueuedExecutorManual, matchesQueuedExecutor,
   preserveLegacyFirstLaunch, queueEarlyExecutor, registerRuntime, runtimeEntries } from "../desktop/board-runtime.ts";
 import { boardWatchHandoffMs } from "../desktop/board-watch-protocol.ts";
+import { runtimeProcessCheck } from "../desktop/runtime-processes.ts";
 import type { BoardWatchGitReply, BoardWatchGitResult, BoardWatchWorkerUpdate } from "../desktop/board-watch-protocol.ts";
 import type { WatchGitRunner } from "./watch-git.ts";
 import { migrateSharedBoard, migrateSharedBoardChat, sharedBoardRequest } from "./shared-board.ts";
@@ -62,8 +71,12 @@ const taskActions = new Set(["approve", "return-to-draft", "request-changes", "c
 const help = [
   "Usage: ai-taskboard [--project PATH] [--json] COMMAND [TASK-ID] [--stdin]",
   "Commands: init, list, show, create, update, comment, approve, return-to-draft, start, progress,",
-  "          pause, block, resume, unblock, preview, submit, review, accept, restore-changes, request-changes, cancel, cleanup, cleanup-status, settings, watch, doctor",
+  "          pause, block, resume, unblock, build, preview, submit, review, accept, restore-changes, request-changes, cancel, cleanup, cleanup-status, settings, watch, doctor",
   "          auto-queue (read controls), auto-queue --stdin (revision, paused, order, hold, release, replaceHold)",
+  "          restart [--profile ABSOLUTE_PATH] (restart all open boards in the running desktop profile)",
+  "            Success returns the ready desktop PID. Errors: DESKTOP_RESTART_UNAVAILABLE,",
+  "            DESKTOP_RESTART_REFUSED, DESKTOP_RESTART_RESTORE_FAILED, DESKTOP_RESTART_TIMEOUT.",
+  "            First upgrade: quit an older desktop normally, then install and start the new version.",
   "          list --archived, archive sweep, archive cancelled, chat TASK-ID, attachment add TASK-ID, attachment read TASK-ID",
   "          review-artifact TASK-ID --stdin (revision, source, sha256 and optional offset)",
   "          review-queue (Git status and submission time for tasks in review)",
@@ -77,7 +90,8 @@ const help = [
   "          server-run BOARD-ID --stdin (card id, revision, absolute executable, args; local --project)",
   "          server-drain BOARD-ID --stdin (local executable and args for pending queue items)",
   "          message TASK-ID --stdin (text, optional kind), messages TASK-ID (optional afterSequence with --stdin), manager-inbox",
-  "          spawn-child PARENT --stdin (key, basis, title, description, criteria, expertTeam; optional existingId and dependencies)",
+  "          create --stdin (tags required for agent (default) and manager, optional for user)",
+  "          spawn-child PARENT --stdin (key, basis, existingId or title, description, criteria, tags, expertTeam and optional dependencies)",
   "          tool-request TASK-ID --stdin (server, tool, reason), tool-grant TASK-ID --stdin (revision, server, tool; restart required)",
   "          tool-revoke TASK-ID --stdin (revision, server, tool; restart required)",
   "          manager-ack [TASK-ID] --stdin (through for one card, messages with id and through for a batch)",
@@ -123,11 +137,30 @@ function readInput(fromStdin: boolean | undefined, file: string | undefined): Re
 type CompactTask = ReturnType<typeof compactTask>;
 
 function isMergeRepair(task: Task) {
-  return Boolean(task.acceptanceRepair && task.status === "review" || task.git?.submission && ["ready", "in_progress", "blocked"].includes(task.status) &&
+  return Boolean(task.git?.submission && ["ready", "in_progress", "blocked"].includes(task.status) &&
     task.history.findLast(event => event.action === "resolve-conflicts" || event.to === "review" || event.to === "draft")?.action === "resolve-conflicts");
 }
 
-function compactTask(task: Task) {
+function requireDraftApprovalPlan(task: Task, settings: BoardSettings) {
+  if (taskMessages(task, "manager").some(message => message.draftDependencyPending || message.releaseTarget)) {
+    throw new TaskboardError("PENDING_OPERATION", "Finish saving the draft dependency before approval.");
+  }
+  requireApprovalPlan(task, settings);
+}
+
+function managerCanApproveDraft(task: Task, settings: BoardSettings) {
+  if (task.status !== "draft" || task.schedule || !hasDraftConfirmation(task)) return;
+  try {
+    requireDraftApprovalPlan(task, settings);
+    requireTaskApproval(task, "manager");
+    return true as const;
+  } catch (error) {
+    if (!(error instanceof TaskboardError)) throw error;
+    return undefined;
+  }
+}
+
+function compactTask(task: Task, settings: BoardSettings) {
   let draftDiscussion = task.status === "draft" ? task.draftDiscussion : undefined;
   if (draftDiscussion?.phase === "recovering" && !draftDiscussion.legacyTurn && recoveringLegacyDraftTurn(task)) {
     draftDiscussion = { ...draftDiscussion, legacyTurn: true, reason: "unconfirmed" };
@@ -144,12 +177,16 @@ function compactTask(task: Task) {
     codexArchiveRetry: task.codexArchiveRetry, codexArchiveReconciled: task.codexArchiveReconciled,
     dependencies, milestone, dueDate: task.dueDate, workingDirectory, schedule, origin, launchRequested, discussionReturn: task.discussionReturn,
     awaitingAnswer: task.awaitingAnswer, draftConfirmed: task.draftConfirmed, reviewReturn: task.reviewReturn,
+    draftBriefRevision: task.draftBriefRevision,
+    managerCanApproveDraft: managerCanApproveDraft(task, settings),
     questionAudience: taskQuestionAudience(task),
     ...(ownerNoticeHistory.length ? { ownerNoticeHistory } : {}),
     draftDiscussion, historyLength: task.history.length,
     pendingLimitChat: task.pendingLimitChat,
+    unavailableChat: task.unavailableChat,
+    unavailableChatReason: task.unavailableChatReason,
     activity: taskActivity(task),
-    expertWorkPlanned: Boolean(task.expertTeam?.work?.lead || task.expertStage),
+    expertWorkPlanned: Boolean(task.nextExpertWork?.lead || task.expertTeam?.work?.lead || task.expertStage),
     expertReviewPlanned: Boolean(task.expertTeam?.review?.lead),
     expertPlanPending: task.expertPlanReview ? true : undefined,
     expertPlanMissing: task.expertPlanReview?.missing,
@@ -170,7 +207,7 @@ function taskReceipt({ id, status, revision, git, result, acceptanceWait }: Task
 
 function taskLaunchState(task: Task) {
   const { id, title, status, revision, createdAt, codexThreadId, blocked, summary, nextStep } = task;
-  return { expertId: task.expertId, expertTeam: task.expertTeam, expertStage: task.expertStage, expertStages: task.expertStages, acceptanceRepair: task.acceptanceRepair, discussionReturn: task.discussionReturn, id, title, status, revision, createdAt, codexThreadId, codexServiceThreads: task.codexServiceThreads, blocked, summary, nextStep,
+  return { questionAudience: taskQuestionAudience(task), expertId: task.expertId, expertTeam: task.expertTeam, expertStage: task.expertStage, expertStages: task.expertStages, acceptanceRepair: task.acceptanceRepair, discussionReturn: task.discussionReturn, id, title, status, revision, createdAt, codexThreadId, codexServiceThreads: task.codexServiceThreads, blocked, summary, nextStep,
     reviewReturn: task.reviewReturn, expertPlanPending: task.expertPlanReview ? true as const : undefined,
     ...(isMergeRepair(task) ? { mergeRepair: true as const } : {}) };
 }
@@ -206,7 +243,7 @@ function reviewWithSettings(store: BoardStore, task: Task, review: ReturnType<ty
   const details = { ...review, ...(currentNote?.missingStages
     ? { reviewStagePause: { targetHead: currentNote.targetHead, missingStages: currentNote.missingStages } } : {}) };
   if (input.includeReviewerSettings !== true) return details;
-  return { ...details, ...(currentNote && !currentNote.missingStages ? { reviewNoted: true } : {}), reviewTeam: task.expertTeam?.review,
+  return { ...details, questionAudience: taskQuestionAudience(task), ...(currentNote && !currentNote.missingStages ? { reviewNoted: true } : {}), reviewTeam: task.expertTeam?.review,
     reviewDecision: reviewDecision || undefined, settings: {
     reviewMode: review.reviewMode,
     reviewModeVersion: review.reviewModeVersion,
@@ -217,8 +254,9 @@ function reviewWithSettings(store: BoardStore, task: Task, review: ReturnType<ty
 type CachedCard = {
   file: Pick<Stats, "mtimeMs" | "ctimeMs" | "ino" | "size">;
   task: CompactTask;
+  approvalMode: string;
   usageVersion?: string;
-  review?: Parameters<typeof reviewSubmissionIsCurrent>[1];
+  review?: Parameters<typeof reviewSubmissionIsCurrent>[1] & { legacyMultipleSubmissions: boolean };
   approval?: NonNullable<Task["history"][number]["reviewApproval"]>;
   note?: ReturnType<typeof currentReviewNote>;
   target?: string;
@@ -235,9 +273,11 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
   if (compact) {
     for (const id of cache.keys()) if (!Object.hasOwn(store.index.tasks, id)) cache.delete(id);
     const cards: CachedCard[] = [];
+    const approvalMode = String(isManual(header.settings)) + ":" + boardReviewMode(header.settings);
     for (const [id, { mtimeMs, ctimeMs, ino, size }, readCard] of store.indexedCards()) {
       const saved = cache.get(id);
-      if (saved && saved.file.mtimeMs === mtimeMs && saved.file.ctimeMs === ctimeMs &&
+      if (saved && (saved.task.status !== "draft" || saved.approvalMode === approvalMode) &&
+          saved.file.mtimeMs === mtimeMs && saved.file.ctimeMs === ctimeMs &&
           saved.file.ino === ino && saved.file.size === size) {
         cards.push(saved);
         continue;
@@ -246,10 +286,14 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
       const reports = task.tokenUsage?.reports;
       const usageVersion = reports?.length ? JSON.stringify(reports.map(({ id, sequence }) => [id, sequence])) : undefined;
       const { git, id: taskId, workingDirectory, result } = task;
-      const review = task.status === "review" ? { id: taskId, git, workingDirectory, result } : undefined;
+      const review = task.status === "review" ? {
+        id: taskId, git, workingDirectory, result,
+        legacyMultipleSubmissions: !result?.reviewArtifacts && hasMultipleReviewSubmissions(task),
+      } : undefined;
       const card: CachedCard = {
         file: { mtimeMs, ctimeMs, ino, size },
-        task: compactTask(task),
+        task: compactTask(task, header.settings),
+        approvalMode,
         usageVersion,
         review,
         approval: currentReviewApproval(task)?.reviewApproval,
@@ -276,17 +320,14 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
         }
         waitUnchanged = acceptanceWaits.get(key);
       }
-      const checkReviewTarget = mode === "reviewer-human" ||
-        (mode === "reviewer" && (note || (approval && (!header.settings.autoMode || !task.expertReviewPlanned))));
       if (task.status === "review" && usesIndependentReviewer(mode)) {
         if (target && !targetHeads.has(target)) {
           targetHeads.set(target, store.location.repository && resolveCommit(store.location.repository.root, target) || undefined);
         }
         reviewTargetHead = target ? targetHeads.get(target) : null;
-      }
-      if (task.status === "review" && checkReviewTarget) {
         task = { ...task, reviewApproved: Boolean(approval &&
-          approval.reviewModeVersion === taskReviewModeVersion(task, header.settings) && approval.targetHead === reviewTargetHead) };
+          approval.reviewModeVersion === taskReviewModeVersion(task, header.settings) && approval.targetHead === reviewTargetHead &&
+          review && reviewSubmissionIsCurrent(store, review)) };
       } else if (approval && approval.reviewModeVersion !== taskReviewModeVersion(task, header.settings)) {
         task = { ...task, reviewApproved: false };
       }
@@ -296,8 +337,20 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
         ? { targetHead: currentNote.targetHead, missingStages: currentNote.missingStages } : undefined;
       const reviewNoted = currentNote && !currentNote.missingStages && currentNote.targetHead === reviewTargetHead;
       const ownerAcceptanceReady = review && !reviewPending && !task.acceptanceRepair &&
-        (mode === "human" || mode === "reviewer-human" && task.reviewApproved) && reviewSubmissionIsCurrent(store, review);
+        (mode === "human" && reviewSubmissionIsCurrent(store, review) || mode === "reviewer-human" && task.reviewApproved);
+      const skillActionIssue = review && submissionReviewSkillActionIssue(store, { ...task, ...review });
+      const result = review?.result;
+      const plan = task.expertTeam?.review;
+      const diffOnly = skillActionIssue && result?.noChanges && plan?.lead &&
+        !reviewSkillActionIssue(task, header.settings) &&
+        [plan, ...plan.stages].every(scope => Object.values(scope.skillChecks ?? {}).every(check =>
+          "tool" in check && check.tool === "task_review_diff"));
+      const repairReviewDiff = diffOnly && review &&
+        !(result.reviewArtifacts ?? result.artifactEvidence)?.length && !result.qaArtifacts?.length &&
+        !reviewArtifactFiles(store, review).length;
       return { ...task, reviewTargetHead, reviewPending, reviewStagePause, reviewApprovalTargetHead: approval?.targetHead,
+        ...(repairReviewDiff ? { repairReviewDiff: true as const } : {}),
+        ...(skillActionIssue ? { reviewSkillActionIssue: skillActionIssue } : {}),
         acceptanceWaitUnchanged: waitUnchanged,
         ...(ownerAcceptanceReady ? { ownerAcceptanceReady: true as const } : {}),
         ...(reviewNoted ? { reviewNoted: true } : {}), ...(task.dependencies?.length
@@ -306,13 +359,66 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
       managerInbox: cards.flatMap(card => card.inbox).sort((left, right) => left.at.localeCompare(right.at) ||
         left.id.localeCompare(right.id) || left.sequence - right.sequence) };
   }
-  const board = store.snapshot();
+  const board = store.snapshot("board");
   const statuses = new Map([...board.tasks, ...board.archived].map(task => [task.id, task.status]));
   return {
     ...board,
     tasks: board.tasks.map(task => task.dependencies?.length
       ? { ...task, unfinishedDependencies: unfinishedDependencies(task, id => statuses.get(id)) } : task),
   };
+}
+
+function repairReleaseDependency(store: BoardStore, id: string, input: Record<string, unknown>, verified?: GitHubMilestone) {
+  const source = store.card(id);
+  const replyTo = number(input.replyTo, "replyTo");
+  const question = taskMessages(source, "manager").find(message => message.sequence === replyTo);
+  const target = question?.releaseTarget;
+  if (!target || question.expertMessage?.from !== id || isManual(store.index.settings)) {
+    throw new TaskboardError("INVALID_INPUT", "Expected a pending release dependency question from this draft.");
+  }
+  const release = store.card(target);
+  requireRevision(source, input.revision, true);
+  requireRevision(release, input.releaseRevision, true);
+
+  // Mail selects the pair. The managed rule and release milestone must independently agree.
+  const rules = readBoardProjectRules(store.location.root).text;
+  const directives = [...rules.matchAll(/(?:^|\.\s+)До приёмки (T-\d{4,}) добавляй каждое новое исправление (\S+) в её зависимости(?=[,.]|$)/gmu)];
+  const milestone = release.milestone;
+  const version = question.releaseVersion;
+  if (directives.length !== 1 || directives[0][1] !== target || !milestone ||
+      milestone.title !== directives[0][2] || (version && version !== milestone.title) ||
+      (source.milestone ? !isDeepStrictEqual(source.milestone, milestone) : !version) ||
+      source.closedAt || release.closedAt || (version && (source.draftConfirmed || source.awaitingOwnerAnswer)) ||
+      !["draft", "ready"].includes(release.status)) {
+    throw new TaskboardError("USER_DIRECTION_REQUIRED", `${id} → ${target}: нет действующего разрешения на запись зависимости выпуска. Запрос остаётся в очереди.`);
+  }
+
+  const remaining = (source.dependencies ?? []).filter(value => value !== target);
+  const required = [...new Set([...(release.dependencies ?? []), id])];
+  validateDependencies(store, { ...release, dependencies: required }, { ...source, dependencies: remaining });
+  if (!source.milestone) {
+    if (!verified) return { lookup: milestone };
+    if (!isDeepStrictEqual(verified, milestone) || githubRepository(store.location) !== milestone.repository ||
+        hasPending(store, source) || hasPending(store, release)) {
+      throw new TaskboardError("REVISION_CONFLICT", "Recheck the release milestone before linking.");
+    }
+    store.save(record({ ...source, milestone }, "milestone", "manager", source.status, milestone.title));
+  }
+  for (const [task, dependencies] of [[source, remaining], [release, required]] as const) {
+    if (!isDeepStrictEqual(task.dependencies ?? [], dependencies)) {
+      run(store, "update", task.id, undefined, { revision: store.card(task.id).revision, actor: "manager", dependencies }, {}, 0);
+    }
+  }
+  const saved = store.card(id);
+  const savedRelease = store.card(target);
+  if (!isDeepStrictEqual(saved.milestone, savedRelease.milestone) ||
+      !isDeepStrictEqual(saved.dependencies ?? [], remaining) || !isDeepStrictEqual(savedRelease.dependencies, required)) {
+    throw new TaskboardError("REVISION_CONFLICT", "Recheck the release dependencies before confirming.");
+  }
+  return sendTeamMessage(store, id, "manager", {
+    to: id, replyTo, kind: "decision",
+    text: `Проверены обе карточки. Веха ${milestone.title} назначена. ${target} ждёт ${id}, обратной зависимости нет.`,
+  });
 }
 
 function draftDependency(store: BoardStore, id: string, input: Record<string, unknown>) {
@@ -573,7 +679,7 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
   let nextGitRefresh = 0;
   let gitChanged = false;
   let gitWatched = false;
-  let gitInfo: Awaited<ReturnType<typeof boardGitInfo>> = {};
+  let gitInfo: Awaited<ReturnType<typeof boardGitInfo>> & { loading?: boolean } = {};
   const gitWork = new AbortController();
   let gitPending = false;
   let nextWorklogMigration = nextCleanup;
@@ -587,6 +693,9 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
         const recoveryPending = recoverWorklogQueue(location, migration);
         if (migration.complete && !recoveryPending) {
           nextWorklogMigration = Infinity;
+          void cleanTemporaryDiaries(location.root, gitWork.signal).catch(error => {
+            console.warn("Worklog temporary cleanup failed:", error);
+          });
         }
       } catch (error) {
         if (!(error instanceof TaskboardError && error.code === "BOARD_BUSY")) {
@@ -625,22 +734,33 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
   };
   let previous: string | undefined;
   let refreshTimer: NodeJS.Timeout | undefined;
+  let runtimeTimer: NodeJS.Timeout | undefined;
   let interval: NodeJS.Timeout | undefined;
   const watchers: FSWatcher[] = [];
   async function refreshGitInfo() {
     gitPending = true;
     gitChanged = false;
-    gitInfo = await boardGitInfo(location, gitWork.signal, runGit);
+    gitInfo = await boardGitInfo(location, gitWork.signal, runGit, ({ branch, head }) => {
+      if (!("branch" in gitInfo) || branch !== gitInfo.branch || head !== gitInfo.head) {
+        gitInfo = { branch, head, loading: true };
+        refresh(false);
+      }
+    });
     // Reconcile inputs outside the watched directories, such as included Git config files.
     nextGitRefresh = Date.now() + (gitWatched && !gitInfo.gitError ? 10_000 : 4000);
     gitPending = false;
   }
 
+  const flushRuntime = () => {
+    clearTimeout(runtimeTimer);
+    runtimeTimer = undefined;
+    refreshRuntime?.();
+  };
   const refresh = (refreshGit: boolean) => {
     if (refreshTimer) clearTimeout(refreshTimer);
     refreshTimer = undefined;
     if (gitWork.signal.aborted) return;
-    refreshRuntime?.();
+    flushRuntime();
     let current: string;
     try {
       current = JSON.stringify(read(refreshGit));
@@ -665,6 +785,13 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
   const observe = (path: string, relevant: (name: string) => boolean, gitEvent = false, recursive = false) => {
     try {
       const watcher = watch(path, { recursive }, (_event, filename) => {
+        if (refreshRuntime && path === location.directory && filename === "runtime.json") {
+          // Bound slot latency even during continuous writes. A full refresh also drains this timer.
+          if (!gitWork.signal.aborted) {
+            runtimeTimer ??= setTimeout(flushRuntime, 25);
+          }
+          return;
+        }
         if (!filename || relevant(filename)) schedule(gitEvent);
       });
       watcher.on("error", () => {
@@ -692,6 +819,7 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
   const stop = () => {
     gitWork.abort();
     clearInterval(interval);
+    clearTimeout(runtimeTimer);
     if (refreshTimer) clearTimeout(refreshTimer);
     for (const watcher of watchers) watcher.close();
   };
@@ -703,13 +831,11 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
         if (!refreshRuntime || !(error instanceof TaskboardError && error.code === "BOARD_BUSY")) throw error;
       }
     }
-    await refreshGitInfo();
-    observe(location.directory, name => name === "board.json" || Boolean(refreshRuntime && name === "runtime.json"));
+    observe(location.directory, name => name === "board.json");
     observe(join(location.directory, "tasks"), name => /^T-[0-9]{4,}\.json$/.test(name));
     interval = setInterval(refresh, 1500, true);
-    // The first snapshot is also the successor's readiness signal. Catch up on
-    // writes made while Git was starting after installing the file watchers.
-    refresh(false);
+    // Install subscriptions before the early revision can signal readiness.
+    void refreshGitInfo().then(() => refresh(false));
     if (preparing) {
       nextCleanup = Date.now() + boardWatchHandoffMs;
       nextWorklogMigration = nextCleanup;
@@ -772,18 +898,29 @@ function run(
   if (command === "expert-get") return readExpert(store, text(input.expertId, "expert ID", true), false);
   if (command === "expert-save") return saveExpert(store, input);
   if (command === "expert-context") return expertContext(store, strings(input.ids, "expert IDs"));
-  if (command === "expert-skill") {
+  if (command === "expert-skill" || command === "expert-skills") {
     const task = id ? store.card(id) : undefined;
+    const actor = input.actor === "reviewer" ? "reviewer" : "agent";
     if (task) {
       if (input.actor !== "agent" && input.actor !== "reviewer")
         throw new TaskboardError("INVALID_INPUT", "Only the current executor or reviewer may log a task skill.");
-      requireState(task, [input.actor === "reviewer" || task.acceptanceRepair?.phase === "running" ? "review" : "in_progress"]);
+      requireState(task, [actor === "reviewer" || task.acceptanceRepair?.phase === "running" ? "review" : "in_progress"]);
     }
-    const skill = expertSkill(store, text(input.expertId, "expert ID", true), text(input.skillId, "skill ID", true));
-    if (task) store.save({ ...task, history: [...task.history, {
-      at: new Date().toISOString(), action: "expert-skill", actor: input.actor === "reviewer" ? "reviewer" : "agent",
-      expertSkill: { expertId: skill.expertId, skillId: skill.skillId, name: skill.name, source: input.source === "plan" ? "plan" : "tool" },
-    }] });
+    const expertId = text(input.expertId, "expert ID", true);
+    if (command === "expert-skills") {
+      const skillIds = strings(input.skillIds, "skill IDs");
+      const skills = assignedExpertSkills(store, readExpert(store, expertId), skillIds);
+      if (task && skills.length) {
+        const events = skills.map(skill => expertSkillReadEvent(skill, actor, "plan"));
+        store.save({ ...task, history: [...task.history, ...events] });
+      }
+      return skills;
+    }
+    const skill = expertSkill(store, expertId, text(input.skillId, "skill ID", true));
+    if (task) {
+      const event = expertSkillReadEvent(skill, actor, input.source === "plan" ? "plan" : "tool");
+      store.save({ ...task, history: [...task.history, event] });
+    }
     return skill;
   }
   if (command === "expert-plan") return createExpertPlan(store, text(id, "parent task ID", true), input);
@@ -805,8 +942,11 @@ function run(
   if (command === "expert-inbox") return teamInbox(store, text(id, "task ID", true),
     input.actor === "manager" ? "manager" : input.actor === "user" ? "owner" : input.actor === "reviewer" ? "reviewer" : id!,
     input.afterSequence === undefined ? 0 : number(input.afterSequence, "afterSequence", 0));
+  if (command === "expert-notify-result") return finishTeamMailNotification(store, text(id, "task ID", true),
+    member(input.actor, ["agent", "reviewer"], "actor"), text(input.token, "token", true),
+    member(input.outcome, ["confirmed", "retry"], "outcome"));
   if (command === "expert-notify") return claimTeamMailNotification(store, text(id, "task ID", true),
-    member(input.actor, ["agent", "reviewer"], "actor"), number(input.afterSequence, "afterSequence", 0), input.includeMailbox === true);
+    member(input.actor, ["agent", "reviewer"], "actor"), number(input.afterSequence, "afterSequence", 0), input.includeMailbox === true, input.reserve === true);
   if (command === "expert-message") return sendTeamMessage(store, text(id, "task ID", true),
     typeof input.stage === "string" && (input.actor === "agent" && input.stage.startsWith("work:") ||
       ["reviewer", "manager"].includes(String(input.actor)) && input.stage.startsWith("review:")) ? input.stage :
@@ -816,7 +956,11 @@ function run(
     if (input.action === "claim" && typeof input.id === "string" && Number.isSafeInteger(input.owner))
       return { claimed: claimMaintenance(store, input.id, input.owner as number) };
     if (input.action === "release" && typeof input.id === "string" && Number.isSafeInteger(input.owner)) {
-      releaseMaintenance(store, input.id, input.owner as number); return null;
+      if (input.started !== undefined && typeof input.started !== "boolean") {
+        throw new TaskboardError("INVALID_INPUT", "Maintenance release started must be a boolean.");
+      }
+      releaseMaintenance(store, input.id, input.owner as number, input.started);
+      return null;
     }
     return maintenanceQueue(store);
   }
@@ -869,7 +1013,7 @@ function run(
     const criteria = strings(input.criteria, "criteria");
     if (!criteria.length) throw new TaskboardError("INVALID_INPUT", "Child work needs acceptance criteria.");
     let child = createTask(store.allocateId(), { title: input.title, description, criteria,
-      dependencies: input.dependencies, actor: "agent" });
+      tags: input.tags, dependencies: input.dependencies, actor: "agent" });
     const pending = [...(child.dependencies ?? [])];
     const visited = new Set<string>();
     while (pending.length) {
@@ -885,7 +1029,7 @@ function run(
     child = changeTask(child, "approve", { revision: child.revision, actor: "agent" });
     child.origin = { parent: id, key, basis };
     child.launchRequested = true;
-    return createWithAttachments(store, child, undefined);
+    return createWithAttachments(store, assignTags(store, child), undefined);
   }
   if (command === "create") {
     const task = createTask(store.allocateId(), input);
@@ -1076,7 +1220,7 @@ function run(
         const model = text(settings.model, role + " model", true);
         const effort = text(settings.effort, role + " reasoning effort", true);
         if (!reasoningEffortPattern.test(effort)) throw new TaskboardError("INVALID_INPUT", "Invalid " + role + " reasoning effort.");
-        const provider = settings.provider === undefined ? undefined : member(settings.provider, ["codex"] as const, role + " provider");
+        const provider = settings.provider === undefined ? undefined : member(settings.provider, agentProviders, role + " provider");
         store.index.settings[role] = provider ? { provider, model, effort } : { model, effort };
       }
     }
@@ -1085,6 +1229,7 @@ function run(
     return store.index.settings;
   }
   const reviewerReport = command === "review-note" || command === "review-approve";
+  const staleSubmissionReturn = command === "request-changes" && input.actor === "reviewer" && input.staleSubmission === true;
   if (command !== "cleanup" && command !== "cleanup-status" && command !== "submit" && command !== "review" && !reviewerReport && command !== "accept" && command !== "restore-changes" && command !== "chat" && command !== "draft-discussion" && command !== "run-log" && command !== "token-usage" && !taskActions.has(command)) {
     throw new TaskboardError("UNKNOWN_COMMAND", "Unknown command " + command + ".");
   }
@@ -1137,13 +1282,15 @@ function run(
     const actor = reviewerReport ? "reviewer" : input.actor;
     const decisionActor = command === "accept" || input.actor === "manager" ? "manager" :
       usesIndependentReviewer(mode) ? "reviewer" : mode;
-    if (actor !== decisionActor || (input.reviewMode !== undefined && input.reviewMode !== mode) ||
+    if (actor !== decisionActor || (staleSubmissionReturn && !usesIndependentReviewer(mode)) ||
+        (input.reviewMode !== undefined && input.reviewMode !== mode) ||
         (command !== "accept" && (input.reviewModeVersion !== undefined || (actor === "reviewer" && mode === "reviewer-human")) &&
           (input.reviewModeVersion === null ? undefined : input.reviewModeVersion) !==
             taskReviewModeVersion(task, store.index.settings))) {
       throw new TaskboardError("REVIEW_MODE_CHANGED", "The board's review mode changed. Review the submission again.");
     }
-    if (command === "accept" && mode === "reviewer" && task.status === "review") {
+    if (command === "accept" && mode === "reviewer" && task.status === "review" &&
+        (!task.acceptanceRepair || input.continueRepair === true)) {
       requireRevision(task, input.revision, true);
       const approval = currentReviewApproval(task, store.index.settings)?.reviewApproval;
       if (!approval || approval.targetHead !== input.targetHead) {
@@ -1157,7 +1304,9 @@ function run(
         throw new TaskboardError("REVISION_CONFLICT", "The owner provided a decision. Review the submission again.");
       }
       const verificationStarted = performance.now();
-      const targetHead = verifyReviewDecision(store, task, input.targetHead);
+      const targetHead = staleSubmissionReturn
+        ? verifyStaleReviewReturn(store, task, input.targetHead, input.submitted)
+        : verifyReviewDecision(store, task, input.targetHead);
       decisionTiming = { lockWaitMs, verificationMs: Math.round(performance.now() - verificationStarted) };
       if (input.reviewArtifacts !== undefined && actor === "reviewer") {
         const artifacts = reviewArtifactFiles(store, task).map(({ source, sha256 }) => ({ source, sha256 }));
@@ -1182,7 +1331,7 @@ function run(
         return missingStages ? { ...receipt, reviewStagePause: { targetHead, missingStages } } : receipt;
       };
       const independentResult = () => {
-        requireReviewSkillActions(task, store.index.settings);
+        requireReviewSkillActions(store, task);
         try {
           requireIndependentReviewResults(task, targetHead, input.reviewAttempt, store.index.settings);
         } catch (error) {
@@ -1194,7 +1343,8 @@ function run(
           return saveNote([error.message, summary, findings].filter(Boolean).join("\n\n"), missingStages);
         }
       };
-      if (command === "request-changes" && mode !== "human" && input.actor === (usesIndependentReviewer(mode) ? "reviewer" : mode)) {
+      if (!staleSubmissionReturn && command === "request-changes" && mode !== "human" &&
+          input.actor === (usesIndependentReviewer(mode) ? "reviewer" : mode)) {
         requireExpertPlan(task, "review");
         if (usesIndependentReviewer(mode)) {
           const paused = independentResult();
@@ -1261,6 +1411,21 @@ function run(
     throw new TaskboardError("PENDING_OPERATION", "Retry the interrupted Git operation before modifying the task.");
   }
   if (command === "chat") {
+    if (input.unavailableAt !== undefined) {
+      const index = number(input.unavailableAt, "unavailableAt", 0);
+      if (Object.keys(input).some(key => key !== "unavailableAt" && key !== "reason") ||
+          task.pendingLimitChat?.[0] !== index) {
+        throw new TaskboardError("CHAT_CHANGED", "The queued message changed.");
+      }
+      if (task.unavailableChat === index) return task;
+      return store.save({
+        ...task,
+        unavailableChat: index,
+        unavailableChatReason: input.reason === undefined ? undefined : text(input.reason, "reason", true).slice(0, 1500),
+        revision: task.revision + 1,
+        updatedAt: new Date().toISOString(),
+      });
+    }
     if (input.deferAt !== undefined) {
       const threadId = input.threadId;
       if (Object.keys(input).some(key => key !== "deferAt" && key !== "threadId") ||
@@ -1289,8 +1454,24 @@ function run(
       });
     }
     if (input.retryAt === undefined) return addChatMessage(store, task, input);
-    if (Object.keys(input).length !== 1) throw new TaskboardError("INVALID_INPUT", "Retry takes only the saved message index.");
-    number(input.retryAt, "retryAt", 0);
+    const index = number(input.retryAt, "retryAt", 0);
+    if (Object.keys(input).length !== 1) {
+      if (index !== task.unavailableChat || index !== task.pendingLimitChat?.[0] ||
+          Object.keys(input).some(key => !["retryAt", "provider", "model", "effort"].includes(key))) {
+        throw new TaskboardError("INVALID_INPUT", "Only a blocked reply can change settings.");
+      }
+      const model = text(input.model, "model", true);
+      const effort = text(input.effort, "effort", true);
+      const provider = input.provider === undefined ? undefined : member(input.provider, agentProviders, "provider");
+      return store.save({
+        ...task,
+        unavailableChat: undefined,
+        unavailableChatReason: undefined,
+        limitChatSettings: { index, model, effort, provider },
+        revision: task.revision + 1,
+        updatedAt: new Date().toISOString(),
+      });
+    }
     return task;
   }
   if (command === "draft-discussion") {
@@ -1330,8 +1511,13 @@ function run(
         managerReply,
         inputSnapshot: true as const,
       };
+      const prepared = {
+        ...task,
+        draftThread: task.draftThread?.id === request.threadId ? task.draftThread : { id: request.threadId, through: 0 },
+        draftDiscussion: { ...discussion, request },
+      };
       if (discussion.replayInput) {
-        return store.save({ ...task, draftDiscussion: { ...discussion, request } });
+        return store.save(prepared);
       }
       const snapshot = object(input.snapshot);
       if (typeof snapshot.prompt !== "string" || !snapshot.prompt.trim()) {
@@ -1344,16 +1530,20 @@ function run(
       }
       // This checkpoint identifies a provider request without changing the reviewed card revision.
       return store.saveDraftDiscussionInput(
-        { ...task, draftDiscussion: { ...discussion, request } }, request.clientId, snapshot.prompt, files, images,
+        prepared, request.clientId, snapshot.prompt, files, images,
       );
     }
     requireRevision(task, input.revision, true);
     const canStart = input.phase === "running" && (phase === "queued" || phase === "failed" ||
       (phase === undefined && task.awaitingAnswer !== true && !hasDraftConfirmation(task)));
+    const canRecheck = input.phase === "queued" && phase === undefined && task.status === "draft" &&
+      task.awaitingAnswer && task.awaitingOwnerAnswer && draftOwnerAnswers(store.location.root, task).complete;
     const canRecover = (phase === "running" || phase === "failed") && input.phase === "recovering";
+    const retrySaved = input.phase === "queued" && incompleteDraftReply(discussion);
     const canFinish = (phase === "running" || phase === "recovering") &&
       (input.phase === "failed" || input.phase === "completed" || input.phase === "queued");
-    if (isManual(store.index.settings) || task.status !== "draft" || task.closedAt || !(canStart || canRecover || canFinish)) {
+    if (isManual(store.index.settings) || task.status !== "draft" || task.closedAt ||
+        !(canStart || canRecheck || canRecover || canFinish || retrySaved)) {
       throw new TaskboardError("CHAT_CHANGED", "The draft discussion is no longer in this state.");
     }
     if (input.unsentClientId !== undefined && (input.phase !== "queued" || discussion?.phase !== "running" ||
@@ -1362,7 +1552,18 @@ function run(
     }
     let draftDiscussion: Task["draftDiscussion"];
     const readOnlyReplay = discussion?.readOnlyReplay;
+    const timeoutReplay = discussion?.timeoutReplay;
     const replayInput = discussion?.replayInput;
+    if (input.lostRequestId !== undefined) {
+      if (input.phase !== "queued" || discussion?.phase !== "recovering" ||
+          discussion.request?.clientId !== input.lostRequestId) {
+        throw new TaskboardError("CHAT_CHANGED", "The lost draft request changed.");
+      }
+      return store.save(record({
+        ...task, draftThread: undefined, draftConfirmed: false,
+        draftDiscussion: { phase: "queued", managerReply, readOnlyReplay: true },
+      }, "draft-discussion-queued", "agent"));
+    }
     if (input.crashedTurnId !== undefined) {
       const request = discussion?.phase === "recovering" ? discussion.request : undefined;
       if (input.phase !== "queued" || !request?.turnId || request.turnId !== input.crashedTurnId) {
@@ -1371,35 +1572,86 @@ function run(
       const start = task.history.findLastIndex(event => event.action === "draft-discussion-running");
       const sentMail = task.history.slice(start + 1).filter(event => event.expertMessage?.from === task.id);
       if (start >= 0 && sentMail.some(event => event.messageKind === "question" && event.expertMessage?.to === "manager")) {
-        // The durable question takes precedence over the missing assistant reply.
-        const nextReply = managerReply !== request.managerReply;
-        return store.save(record({ ...task, draftConfirmed: false, awaitingAnswer: true,
+        // Reassessment can answer a question in history while the original request is still in flight.
+        const answered = task.history.findLastIndex((event, index) => {
+          if (index <= start || event.expertMessage?.to !== task.id) return false;
+          const reply = linkedDraftManagerReply(task, event);
+          return reply && reply.replyTo > start + 1 && reply.replyTo <= index &&
+            reply.replyTo !== task.expertPlanReview?.question;
+        }) + 1;
+        const pending = Math.max(managerReply ?? 0, answered);
+        const nextReply = pending > (request.managerReply ?? task.draftManagerReplyThrough ?? 0);
+        return store.save(record({
+          ...task,
+          draftConfirmed: false,
+          awaitingAnswer: true,
           draftManagerReplyThrough: request.managerReply ?? task.draftManagerReplyThrough,
-          draftDiscussion: nextReply ? { phase: "queued", managerReply } : undefined,
+          draftDiscussion: nextReply ? { phase: "queued", managerReply: pending } : undefined,
         }, "draft-discussion-" + (nextReply ? "queued" : "completed"), "agent"));
+      }
+      const newManagerReply = managerReply !== undefined && managerReply !== request.managerReply;
+      const checkpoint = replayInput ?? (request.inputSnapshot ? {
+        clientId: request.clientId, model: request.model, effort: request.effort,
+      } : undefined);
+      const usable = checkpoint && !draftReplayInputUnavailable(store.location, task.id, checkpoint.clientId);
+      if (!usable && !newManagerReply) {
+        draftDiscussion = { phase: "failed", reason: draftReplayUnavailable,
+          managerReply, readOnlyReplay };
+        return store.save(record({ ...task, draftConfirmed: false, draftDiscussion }, "draft-discussion-failed", "agent"));
       }
       const sameBrief = task.revision === request.revision + 1 && managerReply === request.managerReply;
       draftDiscussion = { phase: "queued", managerReply,
         readOnlyReplay: readOnlyReplay || (sentMail.length > 0 || start < 0 ? true : undefined),
-        replayInput: sameBrief && request.inputSnapshot ? replayInput ?? {
-          clientId: request.clientId, model: request.model, effort: request.effort,
-        } : undefined,
+        replayInput: sameBrief && usable ? checkpoint : undefined,
       };
       return store.save(record({ ...task, draftConfirmed: false, draftDiscussion }, "draft-discussion-queued", "agent"));
     }
+    if (retrySaved || (input.phase === "failed" && incompleteDraftReply(discussion, input.reason))) {
+      // Rebuild from the current brief once. Never resend mail from the interrupted turn.
+      return store.save(resumeLegacyDraft(task, managerReply === undefined));
+    }
     if (input.phase === "recovering" || input.phase === "failed") {
       const reason = text(input.reason, "reason", true).slice(0, 1500);
+      if (input.phase === "failed" && discussion?.phase === "running" && foreignUsageFailure(id, reason)) {
+        console.warn(reason);
+        const { request } = discussion;
+        const context = { usageRecovery: true as const, managerReply, readOnlyReplay, replayInput, timeoutReplay };
+        draftDiscussion = request
+          ? { ...context, phase: "recovering", reason: "unconfirmed", request }
+          : { ...context, phase: "queued" };
+        return store.save(record({ ...task, draftConfirmed: false, draftDiscussion },
+          "draft-discussion-" + draftDiscussion.phase, "agent"));
+      }
       const legacy = input.phase === "recovering" && phase === "failed" && reason === "unlinked" &&
         !readOnlyReplay && legacyDraftTurn(task);
+      const lostInput = input.phase === "failed" && replayInput &&
+        draftReplayInputUnavailable(store.location, task.id, replayInput.clientId);
       draftDiscussion = input.phase === "recovering" ? {
-        phase: "recovering", reason: legacy ? "unconfirmed" : reason, managerReply, readOnlyReplay, replayInput,
+        phase: "recovering", reason: legacy ? "unconfirmed" : reason, managerReply, readOnlyReplay, replayInput, timeoutReplay,
         request: discussion?.phase === "running" ? discussion.request : undefined,
         ...(legacy ? { legacyTurn: true } : {}),
-      } : { phase: "failed", reason, managerReply, readOnlyReplay, replayInput };
+      } : { phase: "failed", reason: lostInput ? draftReplayUnavailable : reason, managerReply, readOnlyReplay,
+        replayInput: lostInput ? undefined : replayInput, timeoutReplay };
     } else if (input.phase === "running") {
-      draftDiscussion = { phase: "running", managerReply, readOnlyReplay, replayInput,
+      const lostInput = phase === "failed" && replayInput &&
+        draftReplayInputUnavailable(store.location, task.id, replayInput.clientId);
+      draftDiscussion = { phase: "running", managerReply, readOnlyReplay, replayInput: lostInput ? undefined : replayInput,
+        timeoutReplay: phase === "failed" ? undefined : timeoutReplay,
         ...(input.checkpoints === true ? { checkpoints: true } : {}) };
     } else if (input.phase === "queued") {
+      if (input.timeoutRequestId !== undefined) {
+        const request = discussion?.phase === "recovering" && discussion.request;
+        const revisionDelta = request ? task.revision - request.revision : 0;
+        const changes = revisionDelta > 0 ? task.history.slice(-revisionDelta) : [];
+        // The recovery transition and preserved plans may advance the revision.
+        // Any other edit requires a new review of the draft before replay.
+        if (!request || request.clientId !== input.timeoutRequestId || timeoutReplay ||
+            request.managerReply !== managerReply || changes.length !== revisionDelta ||
+            changes.pop()?.action !== "draft-discussion-recovering" ||
+            changes.some(event => event.action !== "expert-plan")) {
+          throw new TaskboardError("CHAT_CHANGED", "The draft changed or already used its automatic retry.");
+        }
+      }
       if (input.legacyTurnId !== undefined) {
         const legacy = recoveringLegacyDraftTurn(task);
         if (!legacy || legacy.turnId !== input.legacyTurnId ||
@@ -1410,7 +1662,8 @@ function run(
         }
         return store.save(resumeLegacyDraft(task, legacy.first));
       }
-      draftDiscussion = { phase: "queued", managerReply, replayInput, readOnlyReplay };
+      draftDiscussion = { phase: "queued", managerReply, replayInput, readOnlyReplay,
+        timeoutReplay: input.timeoutRequestId !== undefined ? true : timeoutReplay };
     }
     return store.save(record({ ...task, draftDiscussion, draftConfirmed: false }, "draft-discussion-" + input.phase, "agent"));
   }
@@ -1429,22 +1682,29 @@ function run(
     requireExpertResults(task, "work");
   }
   if (command === "approve" && task.status === "draft") {
-    if (taskMessages(task, "manager").some(message => message.draftDependencyPending)) {
-      throw new TaskboardError("PENDING_OPERATION", "Finish saving the draft dependency before approval.");
-    }
-    requireApprovalPlan(task, store.index.settings);
+    requireDraftApprovalPlan(task, store.index.settings);
   }
   let updated = changeTask(task, command, discussionReturn ? { ...input, actor: "agent" } : input);
   if (command === "block" && input.providerDiscovery !== undefined) {
-    const { method, reason, attempt } = object(input.providerDiscovery);
+    const { method, stage, code, reason, attempt } = object(input.providerDiscovery);
+    if (stage !== undefined && stage !== "request" && stage !== "pagination" && stage !== "verification") {
+      throw new TaskboardError("INVALID_INPUT", "Invalid provider discovery stage.");
+    }
+    if (code !== undefined && !(typeof code === "number" && Number.isSafeInteger(code)) &&
+        !(typeof code === "string" && /^[A-Z][A-Z_]{0,39}$/.test(code))) {
+      throw new TaskboardError("INVALID_INPUT", "Invalid provider discovery code.");
+    }
     if (method !== "mcpServerStatus/list" || typeof reason !== "string" || !reason.trim() || reason.length > 160 ||
         (attempt !== 1 && attempt !== 2)) throw new TaskboardError("INVALID_INPUT", "Invalid provider discovery diagnostic.");
-    updated.history.at(-1)!.providerDiscovery = { method, reason, attempt };
+    updated.history.at(-1)!.providerDiscovery = { method, stage, code, reason, attempt };
   }
   if (command === "approve" && !hasDraftConfirmation(task)) {
     throw new TaskboardError("DRAFT_DISCUSSION_REQUIRED", "The agent must confirm the current draft before approval.");
   }
   const briefFields = ["title", "description", "criteria", "questions", "subtasks", "dependencies"] as const;
+  if (command === "update" && updated !== task) {
+    markOwnerDecision(task, updated);
+  }
   if ((command === "update" || command === "unblock") &&
       briefFields.some(key => !isDeepStrictEqual(task[key], updated[key]))) {
     updated = invalidateDraftDiscussion(updated);
@@ -1477,7 +1737,7 @@ function run(
     return filters.compact && input.launchDetails === true ? taskLaunchState(task) : task;
   }
   if (command === "update" && task.acceptanceRepair &&
-      ["title", "description", "criteria", "questions", "subtasks", "dependencies", "execution"].some(key => input[key] !== undefined)) {
+      ["title", "description", "criteria", "questions", "subtasks", "dependencies", "execution", "agents"].some(key => input[key] !== undefined)) {
     updated = { ...updated, acceptanceRepair: undefined };
   }
   if (command === "block" && updated.acceptanceRepair?.phase === "failed") {
@@ -1494,7 +1754,7 @@ function run(
     forgetExecutor(store.location.root, id);
     return cancelled;
   }
-  if ((command === "update" || command === "unblock") && input.dependencies !== undefined) validateDependencies(store, updated);
+  if (["update", "unblock", "pause"].includes(command) && input.dependencies !== undefined) validateDependencies(store, updated);
   if (command === "update" && input.queuedExecutor !== true && updated.priority !== task.priority && task.status === "in_progress") {
     const project = store.location.root;
     if (task.codexThreadId) {
@@ -1582,9 +1842,10 @@ function startTask(location: BoardLocation, id: string, input: Record<string, un
   const reply = <T extends { task: Task }>(store: BoardStore, started: T) => {
     if (!compact) return started;
     if (input.launchDetails !== true) return { ...started, task: taskReceipt(started.task) };
-    const { description, criteria, dueDate, execution, git, history, workingDirectory, schedule, toolGrants } = started.task;
+    const { description, criteria, dueDate, git, history, workingDirectory, schedule, toolGrants } = started.task;
     return { ...started, task: { ...taskLaunchState(started.task), description, criteria,
-      execution: isMergeRepair(started.task) ? store.index.settings.reviewer : execution ?? store.index.settings.executor ?? undefined, git, dueDate, workingDirectory, schedule, toolGrants,
+      execution: taskAgentSettings(started.task, isMergeRepair(started.task) ? "reviewer" : "executor", store.index.settings) ?? undefined,
+      git, dueDate, workingDirectory, schedule, toolGrants,
       feedback: history.findLast(event => event.action === "request-changes")?.text } };
   };
   const checkAutomaticStart = (store: BoardStore, task: Task) => {
@@ -1684,11 +1945,22 @@ function fail(error: unknown) {
   process.exitCode = 1;
 }
 
+function desktopLockTimeout() {
+  const deadline = process.env.AI_TASKBOARD_LOCK_DEADLINE;
+  if (!deadline || !/^\d{13}$/.test(deadline)) return undefined;
+  const remaining = Number(deadline) - Date.now();
+  if (remaining <= 0) {
+    throw new TaskboardError("BOARD_BUSY", "Another command is working on this board. Retry shortly.");
+  }
+  return Math.min(remaining, 15_000);
+}
+
 async function main() {
   const { values, positionals } = parseArgs({
     allowPositionals: true,
     options: {
       project: { type: "string" },
+      profile: { type: "string" },
       json: { type: "boolean" },
       stdin: { type: "boolean" },
       "input-file": { type: "string" },
@@ -1714,7 +1986,25 @@ async function main() {
     }
     if (values.archived && command !== "list") throw new TaskboardError("INVALID_INPUT", "Use --archived with list.");
     if (values.tag !== undefined && command !== "list") throw new TaskboardError("INVALID_INPUT", "Use --tag with list.");
+    if (values.profile !== undefined && command !== "restart") throw new TaskboardError("INVALID_INPUT", "Use --profile with restart.");
+    if (command === "restart") {
+      const profile = values.profile ?? defaultDesktopProfile();
+      if (id !== undefined || values.stdin || values["input-file"] !== undefined ||
+          !isAbsolute(profile) || profile.includes("\0")) {
+        throw new TaskboardError("INVALID_INPUT", "Restart takes only an optional absolute --profile path.");
+      }
+      send({ ok: true, data: await requestDesktopRestart(profile) });
+      return;
+    }
     const input = readInput(values.stdin, values["input-file"]);
+    if (command === submissionJobCommand && values.project !== undefined && id === undefined) {
+      process.exitCode = runSubmissionJobWatcher(values.project);
+      return;
+    }
+    if (command === submissionIndexCommand && values.project !== undefined && id === undefined && values.stdin) {
+      send({ ok: true, data: await runSubmissionIndexWorker(values.project, input) });
+      return;
+    }
     if (["server", "server-import", "server-import-chat", "server-run", "server-drain"].includes(command)) {
       if (!id || (command === "server-import" && Object.keys(input).length)) {
         throw new TaskboardError("INVALID_INPUT", "Provide the server route or destination board ID.");
@@ -1804,6 +2094,19 @@ async function main() {
         } else if (command === "milestones") {
           if (id !== undefined || Object.keys(input).length) throw new TaskboardError("INVALID_INPUT", "Milestones takes no arguments.");
           data = await githubMilestones(location);
+        } else if (command === "draft-release-dependency") {
+          const taskId = text(id, "task ID", true);
+          const repair = (verified?: GitHubMilestone) =>
+            onBoard(location, store => repairReleaseDependency(store, taskId, input, verified));
+          const result = repair();
+          data = "lookup" in result ? await withMilestoneLinksLock(location, async () => {
+            const selected = result.lookup;
+            const { milestones } = await githubMilestones(location, selected);
+            if (milestones[0]?.number !== selected.number || milestones[0].title !== selected.title) {
+              throw new TaskboardError("GITHUB_MILESTONES_FAILED", "Release milestone changed.");
+            }
+            return repair(selected);
+          }) : result;
         } else if (command === "milestone" || command === "milestone-batch") {
           const batch = command === "milestone-batch";
           if (batch ? id !== undefined || !Array.isArray(input.tasks) || !input.tasks.length : !id) {
@@ -1855,10 +2158,38 @@ async function main() {
             });
           });
         } else if (command === "maintain") {
-          data = input.attachmentsOnly === true ? onBoard(location, store => { removeLegacyAttachments(store); return { attachmentsRemoved: true }; }) : { cleaned: maintainBoard(location) };
+          if (Object.hasOwn(input, "legacySubmissionIndex")) {
+            throw new TaskboardError("INVALID_INPUT", "Legacy index cleanup requires a trusted record of the index and its writers.");
+          }
+          if (input.attachmentsOnly === true) {
+            data = onBoard(location, store => {
+              removeLegacyAttachments(store);
+              return { attachmentsRemoved: true };
+            });
+          } else {
+            data = { cleaned: maintainBoard(location) };
+          }
         } else if (command === "start") {
           if (!id) throw new TaskboardError("INVALID_INPUT", "Supply a task ID.");
           data = startTask(location, id, input, values.compact === true);
+        } else if (command === "build") {
+          if (!id) throw new TaskboardError("INVALID_INPUT", "Supply a task ID.");
+          const build = withTaskStartLock(location, id, () => {
+            const { path, gitDir } = onBoard(location, store => buildWorktree(store, store.card(id)));
+            const release = registerRuntime(location.root, { kind: "task", task: id });
+            if (!release) throw new TaskboardError("CHAT_BUSY", "The task has an active draft operation.");
+            try {
+              return { run: prepareBuild(path, gitDir, input), release };
+            } catch (error) {
+              release();
+              throw error;
+            }
+          });
+          try {
+            data = await build.run();
+          } finally {
+            build.release();
+          }
         } else if (command === "cancel") {
           if (!id) throw new TaskboardError("INVALID_INPUT", "Supply a task ID.");
           const { store, task } = onBoard(location, (store, lockWaitMs) => ({
@@ -1929,8 +2260,9 @@ async function main() {
           if (values.compact && input.launchDetails === true) {
             data = onBoard(location, store => taskLaunchState(readTask(store, id)));
           } else {
-            const task = readTaskDetails(location, id);
-            data = values.compact || input.compact === true ? compactTaskDetails(task, input) : task;
+            const compact = values.compact || input.compact === true;
+            const task = readTaskDetails(location, id, desktopLockTimeout(), compact ? "board" : undefined);
+            data = compact ? compactTaskDetails(task, input) : task;
           }
         } else if (command === "review") {
           if (!id) throw new TaskboardError("INVALID_INPUT", "Supply a task ID.");
@@ -1960,9 +2292,11 @@ async function main() {
             data = await manageRepositoryBranches(location, action, input);
           } else data = onBoard(location, () => action === "refs" ? repositoryRefs(location) : changeRepository(location, action, input));
         } else {
-          data = command === "init" ? initializeBoard(location, store => snapshotBoard(store, values.compact === true), input.boardType) :
+          data = command === "init" ? initializeBoard(location, store => snapshotBoard(store, values.compact === true), input.boardType,
+            input.provider === undefined ? "codex" : member(input.provider, agentProviders, "provider")) :
             onBoard(location, (store, lockWaitMs) => run(store, command, id, extra, input, values, lockWaitMs),
-              command === "token-usage" && values.compact ? 0 : undefined);
+              command === "approve" ? desktopLockTimeout() :
+                command === "token-usage" && values.compact ? 0 : undefined);
         }
         if (id && ["accept", "cancel", "submit", "cleanup"].includes(command)) {
           reconcileTaskArtifacts(location, id);
@@ -2031,23 +2365,25 @@ async function watchInWorker(port: NonNullable<typeof parentPort>, project: stri
     const syncSettingsDefaults = reconcileSettingsDefaults(project, error => console.warn("Could not synchronize manager settings.", project, error));
     let initialized = false;
     let previous: ReturnType<typeof runtimeEntries> | undefined;
-    const refreshRuntime = () => {
+    const checkProcesses = process.platform === "win32" ? runtimeProcessCheck(project) : undefined;
+    const refreshRuntime = async () => {
       try {
-        if (!initialized) {
-          slots.remember(project);
-          initialized = true;
-        }
-        const entries = runtimeEntries(project);
+        const snapshot = runtimeEntries(project);
+        const entries = checkProcesses ? await checkProcesses(snapshot) : snapshot;
         if (!isDeepStrictEqual(previous, entries)) {
           previous = entries;
           publish({ runtime: entries });
+        }
+        if (!initialized) {
+          slots.remember(project);
+          initialized = true;
         }
         syncSettingsDefaults(cachedTaskLimits(entries) ?? slots.limits, entries);
       } catch (error) {
         console.warn("Could not read board runtime.", project, error);
       }
     };
-    refreshRuntime();
+    await refreshRuntime();
     await watchBoard(location, true, snapshot => publish({ snapshot }), runGit, refreshRuntime, preparing);
   } catch (error) {
     const snapshot = JSON.stringify({ ok: false, error: describe(error) });

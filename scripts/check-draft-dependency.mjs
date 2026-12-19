@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import { arch, release } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { plannedDraft } from "../tests/fixtures/planned-draft.ts";
+import { plannedDraft, plannedFields } from "../tests/fixtures/planned-draft.ts";
 import { locateBoard, onBoard } from "../src/cli/storage.ts";
 import { electronCheck } from "./electron-check.mjs";
 
@@ -178,7 +178,7 @@ globalThis.dependencyManager = async (_profile, cwd, prompt, _images, run, _tool
       const forged = await run("draft_dependency", { ...reference, operation: "search" });
       assert.equal(forged.error?.code, "USER_DIRECTION_REQUIRED", JSON.stringify(forged));
       const rejectedSave = await run("draft_dependency", {
-        ...reference, operation: "save", draft: plannedDraft({ title: dependencyTitle, tags: ["Memory"] }),
+        ...reference, operation: "save", draft: plannedFields({ title: dependencyTitle, tags: ["Memory"] }),
       });
       assert.equal(rejectedSave.ok, false, JSON.stringify(rejectedSave));
       const ordinary = await run("team_message", {
@@ -205,14 +205,14 @@ globalThis.dependencyManager = async (_profile, cwd, prompt, _images, run, _tool
     assert.equal(wrongLink.error?.code, "USER_DIRECTION_REQUIRED", JSON.stringify(wrongLink));
     const wrongDraft = await run("draft_dependency", {
       ...reference, operation: "save",
-      draft: plannedDraft({ title: "Не согласованная владельцем задача", tags: ["Memory"] }),
+      draft: plannedFields({ title: "Не согласованная владельцем задача", tags: ["Memory"] }),
     });
     assert.equal(wrongDraft.error?.code, "USER_DIRECTION_REQUIRED", JSON.stringify(wrongDraft));
     const expectedDescription = scenario?.description ?? "Измерять память управляемой кучи.";
     if (scenario?.noSuitableMatch && candidates.length) {
       const prematureDraft = await run("draft_dependency", {
         ...reference, operation: "save",
-        draft: plannedDraft({ title: expectedTitle, description: expectedDescription, tags: ["Memory"] }),
+        draft: plannedFields({ title: expectedTitle, description: expectedDescription, tags: ["Memory"] }),
       });
       assert.equal(prematureDraft.error?.code, "DEPENDENCY_MATCH_FOUND", JSON.stringify(prematureDraft));
     }
@@ -232,7 +232,7 @@ globalThis.dependencyManager = async (_profile, cwd, prompt, _images, run, _tool
       assert.ok(candidate, "A suitable candidate must be inspected before saving");
     }
     const target = candidate ? { existingId: candidate.id } : {
-      draft: plannedDraft({ title: expectedTitle, description: expectedDescription, tags: ["Memory"] }),
+      draft: plannedFields({ title: expectedTitle, description: expectedDescription, tags: ["Memory"] }),
     };
     const request = { ...reference, ...target, operation: "save" };
     const saved = await run("draft_dependency", request);

@@ -1,7 +1,9 @@
+import { checkSkillEnvironment, skillShell } from "../src/desktop/skill-command.ts";
+import { editingTask } from "./fixtures/editing-skills.ts";
 import { confirmFixtureDraft } from "./fixtures/planned-draft.ts";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import childProcess, { spawnSync } from "node:child_process";
@@ -10,21 +12,24 @@ import { syncBuiltinESMExports } from "node:module";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { BoardStore, initializeBoard, onBoard, readJson, writeJson } from "../src/cli/storage.ts";
+import { BoardStore, initializeBoard, locateBoard, onBoard, readJson, withLock, writeJson } from "../src/cli/storage.ts";
 import { expertAssets, expertContext, expertSkill, listExperts, readExpert, saveExpert } from "../src/cli/experts.ts";
 import { createTask } from "../src/cli/tasks.ts";
-import { createExpertPlan, expertStagesStatus, reviewDecisionSequence, reviewSkillActionIssue, sendTeamMessage, skillProofScope, teamInbox, updateExpertStage } from "../src/cli/expert-team.ts";
+import { claimTeamMailNotification, createExpertPlan, planNewTask, expertStagesStatus, reviewDecisionSequence, reviewSkillActionIssue, sendTeamMessage, skillProofScope, teamInbox, updateExpertStage } from "../src/cli/expert-team.ts";
 import { managerInbox } from "../src/cli/task-messages.ts";
 import { callCli, type CliReply } from "../src/desktop/cli.ts";
 import { boardActions } from "../src/desktop/board-actions.ts";
-import { turnControl } from "../src/desktop/codex-rpc.ts";
+import { CodexRpcRejection, turnControl } from "../src/desktop/codex-rpc.ts";
 import { leadSkillInstructions, notifyTeamMail, phaseStageReporter, watchTeamMail } from "../src/desktop/expert-tools.ts";
 import { registerReviewSkillAttempt, skillEvidence } from "../src/desktop/skill-evidence.ts";
 import { readStageRunHistory } from "../src/desktop/stage-run-history.ts";
 import type { RunActivity, Task } from "../src/cli/model.ts";
 
 function fixture(t: TestContext) {
-  const parent = realpathSync(tmpdir()); const root = mkdtempSync(join(parent, "taskboard-experts-"));
+  const parent = realpathSync(tmpdir());
+  // A board without a repository must not discover Git metadata above the fixture directory.
+  process.env.GIT_CEILING_DIRECTORIES ??= parent;
+  const root = mkdtempSync(join(parent, "taskboard-experts-"));
   t.after(() => { assert.equal(dirname(realpathSync(root)), parent); rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); assert.equal(existsSync(root), false); });
   const location = { root, directory: join(root, ".tasks"), repository: null };
   initializeBoard(location, () => undefined);
@@ -34,12 +39,193 @@ const brief = (key: string, expertId = "business-analyst", dependsOn: string[] =
   description: "A concrete stage", inputs: ["Project brief"], outputs: [key + ".md"], criteria: ["Verified result"], dependsOn });
 const builtinIds = readJson(join(expertAssets(), "catalog.json")) as string[];
 
+test("assigned skill batches are complete before a lead or stage can start", { timeout: 180_000 }, async t => {
+  const f = fixture(t);
+  const { expert, task, instructions } = f.run(store => {
+    const expert = saveExpert(store, {
+      id: "batch-fixture", name: "Batch fixture", group: "Test", prompt: "Test skill loading", enabled: true,
+      skills: [
+        { id: "workflow", name: "Workflow", content: "# Workflow\n\nReview the input." },
+        { id: "first", name: "First", content: "# First\n\nCheck the output." },
+        { id: "second", name: "Second", content: "# Second\n\nRecord the result." },
+      ],
+    });
+    const skills = ["second", "missing", "first"];
+    const plan = {
+      lead: expert.id,
+      reason: "Verify the complete skill set before work.",
+      skills,
+      stages: [{ ...brief("verify", expert.id), skills }],
+    };
+    const task = store.create({
+      ...createTask(store.allocateId(), { actor: "user", title: "Check batch loading" }),
+      status: "in_progress",
+      expertTeam: { work: plan },
+    });
+    const instructions = JSON.parse(JSON.stringify(["workflow", "second", "first"].map(id =>
+      expertSkill(store, expert.id, id)))) as ReturnType<typeof expertSkill>[];
+    return { expert, task, instructions };
+  });
+  const reporter = phaseStageReporter(f.root, "work", task.id);
+  t.after(() => reporter.close());
+  const stage = { key: "verify", revision: task.revision, state: "running" };
+  const missing = /batch-fixture\/missing: Skill is not part of this expert/;
+  const readCard = () => f.run(store => store.card(task.id));
+
+  await assert.rejects(leadSkillInstructions(f.root, task.id, expert, task.expertTeam?.work, "agent"), missing);
+  const denied = await reporter.report(stage);
+  assert.ok(!denied.ok);
+  assert.equal(denied.error.code, "SKILL_NOT_FOUND");
+  assert.match(denied.error.message, missing);
+  assert.deepEqual(readCard().history, task.history);
+
+  const skills = ["second", "workflow", "second", "first"];
+  const plan = { ...task.expertTeam!.work!, skills, stages: [{ ...brief("verify", expert.id), skills }] };
+  f.run(store => store.save({ ...store.card(task.id), expertTeam: { work: plan } }));
+  await withLock(f.location.directory, () =>
+    assert.rejects(leadSkillInstructions(f.root, task.id, expert, plan, "agent"), { code: "BOARD_BUSY" }));
+  assert.deepEqual(readCard().history, task.history);
+
+  const lead = await leadSkillInstructions(f.root, task.id, expert, plan, "agent");
+  assert.deepEqual(lead, instructions.map(skill =>
+    "Loaded board skill " + skill.skillId + " (" + skill.directory + ")\n" + skill.content));
+  const started = await reporter.report(stage);
+  assert.ok(started.ok);
+  assert.deepEqual(started.data.assignedSkills, instructions);
+  assert.equal(readCard().history.filter(event => event.expertStageStart).length, 1);
+
+  const single = await callCli(f.root, ["expert-skill", task.id], {
+    expertId: expert.id, skillId: "first", actor: "agent",
+  });
+  assert.deepEqual(single, { ok: true, data: instructions[2] });
+  const reads = readCard().history.filter(event => event.expertSkill);
+  assert.deepEqual(reads.map(event => event.expertSkill!.skillId), ["workflow", "second", "first", "workflow", "second", "first", "first"]);
+  assert.ok(reads.every(event => event.actor === "agent" && event.expertSkill!.expertId === expert.id));
+  assert.deepEqual(reads.map(event => event.expertSkill!.source), ["plan", "plan", "plan", "plan", "plan", "plan", "tool"]);
+  const emptyExpert = { ...expert, skills: [] };
+  assert.deepEqual(await leadSkillInstructions(f.root, task.id, emptyExpert, undefined, "agent"), []);
+
+  const submitted = f.run(store => store.create({
+    ...createTask(store.allocateId(), { actor: "user", title: "Check manager stage loading", workingDirectory: f.root }),
+    status: "review",
+    reviewModeOverride: { mode: "manager", version: 1 },
+    result: { summary: "Checked", checks: [], limitations: [], noChanges: { head: null } },
+    expertTeam: { review: plan },
+  }));
+  const manager = phaseStageReporter(f.root, "review");
+  t.after(() => manager.close());
+  const reviewed = await manager.report({ ...stage, id: submitted.id, revision: submitted.revision, targetHead: null });
+  assert.ok(reviewed.ok, JSON.stringify(reviewed));
+  assert.deepEqual(reviewed.data.assignedSkills, instructions);
+});
+
+test("Windows probes the selected Python and retries imports without running the assignment", {
+  skip: process.platform !== "win32",
+}, async t => {
+  const root = mkdtempSync(join(tmpdir(), "skill probe "));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const apps = join(root, "WindowsApps");
+  mkdirSync(apps);
+  const alias = join(apps, "python3.exe");
+  cpSync(join(process.env.SystemRoot!, "System32", "where.exe"), alias);
+  const execute = async ([exe, ...args]: string[], variables: Record<string, string>) => {
+    const result = spawnSync(exe, args, {
+      cwd: root, encoding: "utf8", windowsHide: true,
+      env: { ...process.env, Path: apps + ";" + process.env.Path, PYTHONPATH: root, ...variables },
+    });
+    assert.ifError(result.error);
+    return { exitCode: result.status ?? 1, stdout: result.stdout, stderr: result.stderr };
+  };
+  await assert.rejects(checkSkillEnvironment(["missing-executor-binary --test"], execute), /missing-executor-binary/);
+  await assert.rejects(checkSkillEnvironment(['python3 "scan.py" - --genre academic'], execute), /WindowsApps/);
+  const marker = join(root, "ran");
+  await checkSkillEnvironment(["node -e \"require('fs').writeFileSync('ran','')\""], execute);
+  assert.equal(existsSync(marker), false);
+  if (spawnSync("python.exe", ["-V"], { windowsHide: true }).status !== 0) {
+    t.diagnostic("Python unavailable, skipping live import and stdin checks");
+    return;
+  }
+  const command = 'python.exe -S "scan.py" - --genre academic';
+  writeFileSync(join(root, "scan.py"), "import sys\nopen('ran','w').close()\nprint(sys.stdin.read().strip())");
+  await assert.rejects(checkSkillEnvironment([command], execute), /No module named 'razdel'/);
+  writeFileSync(join(root, "razdel.py"), "");
+  await assert.rejects(checkSkillEnvironment([command], execute), /No module named 'pymorphy3'/);
+  writeFileSync(join(root, "pymorphy3.py"), "");
+  const folder = join(root, "scripts [old]");
+  mkdirSync(folder);
+  const script = join(folder, "scan.py");
+  const absolute = `python.exe -S "${script}" - --genre academic`;
+  const relative = "python.exe -S 'scripts [old]/scan.py' - --genre academic";
+  for (const check of [absolute, relative]) {
+    await assert.rejects(checkSkillEnvironment([check], execute), /Cannot read .*scan\.py/);
+  }
+  mkdirSync(script);
+  await assert.rejects(checkSkillEnvironment([relative], execute), /Cannot read .*scan\.py/);
+  rmSync(script, { recursive: true });
+  cpSync(join(root, "scan.py"), script);
+  await checkSkillEnvironment([absolute, relative], execute);
+  await checkSkillEnvironment([command], execute);
+  assert.equal(existsSync(marker), false);
+  const summary = "Сводка с кавычками ' и $(exit 7)";
+  const { argv, env } = skillShell(command, summary);
+  const result = await execute(argv, env);
+  assert.equal(result.exitCode, 0, result.stderr);
+  assert.equal(result.stdout.trim(), summary);
+});
+
+test("scan.py requires summary input and current routed evidence even on zero exit", async t => {
+  const f = fixture(t);
+  const command = 'python3 "folder with spaces/scan.py" - --genre academic';
+  const { id, revision } = f.run(store => store.create({
+    ...createTask(store.allocateId(), { actor: "user", title: "Scan the summary" }),
+    status: "in_progress",
+    expertTeam: { work: {
+      lead: "product-owner", reason: "Check the summary.", stages: [], skills: ["workflow"],
+      skillChecks: { workflow: { command } }, skillExpertRevision: readExpert(store, "product-owner").revision,
+    } },
+  }));
+  const evidence = skillEvidence(f.root, "work", "session", id);
+  evidence.bind(async <T>() => ({ data: [], nextCursor: null }) as T, "lead");
+  const args = { revision, command };
+  for (const stdin of [undefined, "", " \n ", 42]) {
+    const reply = await evidence.runCommand({ ...args, stdin }, async () => assert.fail("empty input"));
+    assert.ok(!reply.ok && reply.error.code === "INVALID_INPUT");
+  }
+  const stdin = "Проверили обе части отчёта.";
+  const input = { ...args, stdin };
+  for (const stdout of ["Текст пуст, сканировать нечего.", '{"empty": true}']) {
+    const empty = await evidence.runCommand(input, async () => ({ exitCode: 0, stdout, stderr: "" }));
+    assert.ok(!empty.ok && empty.error.code === "SKILL_COMMAND_FAILED");
+  }
+  const observe = (item: object) => {
+    for (const method of ["item/started", "item/completed"]) {
+      evidence.observe({ method, params: { threadId: "lead", item } }, "lead");
+    }
+  };
+  observe({ id: "direct", type: "commandExecution", command, status: "completed", exitCode: 0 });
+  const routed = {
+    type: "mcpToolCall", server: "ai_taskboard", tool: "expert_run_skill_command",
+    status: "completed", result: { isError: false },
+  };
+  observe({ ...routed, id: "empty", arguments: args });
+  observe({ ...routed, id: "old", arguments: { ...input, revision: revision - 1 } });
+  assert.equal((await evidence.verify({ revision })).ok, false);
+  const success = await evidence.runCommand(input, async (exact, text) => {
+    assert.equal(exact, command);
+    assert.equal(text, stdin);
+    return { exitCode: 0, stdout: "86/100", stderr: "" };
+  });
+  assert.ok(success.ok);
+  observe({ ...routed, id: "fresh", arguments: input });
+  assert.ok((await evidence.verify({ revision })).ok);
+});
+
 test("routed command evidence follows the bound stage attempt", async t => {
   const f = fixture(t);
   const skill = "anthropics--skills--skills--webapp-testing";
   const command = "node check.mjs";
   const task = f.run(store => store.create({
-    ...createTask(store.allocateId(), { title: "Verify the assigned command" }),
+    ...createTask(store.allocateId(), { actor: "user", title: "Verify the assigned command" }),
     status: "in_progress",
     expertTeam: { work: {
       lead: "product-owner",
@@ -125,7 +311,7 @@ test("routed command evidence follows the bound stage attempt", async t => {
 test("the active reviewer gets a signal for newly addressed mail and can read it", { timeout: 15_000 }, async t => {
   const f = fixture(t);
   const task = f.run(store => {
-    const task = store.create(createTask(store.allocateId(), { title: "Review the brief" }));
+    const task = store.create(createTask(store.allocateId(), { actor: "user", title: "Review the brief" }));
     return createExpertPlan(store, task.id, {
       revision: task.revision, phase: "review", lead: "business-analyst", reason: "Confirm the acceptance criteria independently.",
       stages: [brief("verify")],
@@ -140,13 +326,17 @@ test("the active reviewer gets a signal for newly addressed mail and can read it
     interrupt: async () => {},
     steer: async text => { notice.resolve(text); },
   }, "reviewer", boundary);
-  t.after(() => { clearTimeout(deadline); stop(); });
+  t.after(async () => {
+    clearTimeout(deadline);
+    await stop();
+  });
   const sent = f.run(store => {
     sendTeamMessage(store, task.id, "reviewer", { to: "manager", text: "Reviewer asks for evidence" });
     sendTeamMessage(store, task.id, "manager", { to: task.id, text: "Executor-only handoff" });
     return sendTeamMessage(store, task.id, "manager", { to: "review:verify", text: "Verify the missing loading state." });
   });
   const notification = await notice.promise;
+  await stop();
   assert.match(notification, new RegExp("sequence " + sent.sequence + "\\b"));
   assert.doesNotMatch(notification, /loading state/);
   const inbox = f.run(store => teamInbox(store, task.id, "reviewer", boundary));
@@ -156,8 +346,8 @@ test("the active reviewer gets a signal for newly addressed mail and can read it
 test("a legacy child receives team mail written during delivery and after a missed board event", { timeout: 45_000 }, async t => {
   const f = fixture(t);
   const { parent, child } = f.run(store => {
-    const parent = store.create(createTask(store.allocateId(), { title: "Parent mailbox" }));
-    const child = store.create({ ...createTask(store.allocateId(), { title: "Legacy stage" }),
+    const parent = store.create(createTask(store.allocateId(), { actor: "user", title: "Parent mailbox" }));
+    const child = store.create({ ...createTask(store.allocateId(), { actor: "user", title: "Legacy stage" }),
       expertStage: { parentId: parent.id, key: "check", inputs: [], outputs: [] } });
     return { parent, child };
   });
@@ -185,8 +375,13 @@ test("a legacy child receives team mail written during delivery and after a miss
     notifyTeamMail(f.root, [{ id: parent.id, historyLength: second }]);
     resume.resolve();
     assert.match(await received[1].promise, new RegExp("sequence " + second + "\\b"));
+    const started = performance.now();
     const third = await post("Only the external writer sees this change");
     assert.match(await received[2].promise, new RegExp("sequence " + third + "\\b"));
+    const elapsed = performance.now() - started;
+    t.diagnostic(`Missed mail delivered in ${elapsed} ms including CLI write`);
+    assert.ok(elapsed <= 30_000);
+    await stop();
     assert.equal(f.run(store => store.card(child.id).teamMailNotifiedThrough?.agent), third);
   } finally {
     resume.resolve();
@@ -194,14 +389,40 @@ test("a legacy child receives team mail written during delivery and after a miss
   }
 });
 
+test("team mail shares one recovery timer per board until the last turn ends", async t => {
+  const f = fixture(t);
+  const timers = t.mock.method(globalThis, "setInterval");
+  const cleared = t.mock.method(globalThis, "clearInterval");
+  const stops = Array.from({ length: 8 }, (_, index) => {
+    const task = f.run(store => store.create(createTask(store.allocateId(), {
+      actor: "user", title: "Mailbox " + index,
+    })));
+    return watchTeamMail(f.root, task.id, {
+      interrupt: async () => {},
+      steer: async () => assert.fail(),
+    }, "agent");
+  });
+  try {
+    assert.equal(timers.mock.callCount(), 1);
+    await Promise.all(stops.slice(1).map(stop => stop()));
+    const timer = timers.mock.calls[0].result;
+    const releases = () => cleared.mock.calls.filter(call => call.arguments[0] === timer).length;
+    assert.equal(releases(), 0);
+    await stops[0]();
+    assert.equal(releases(), 1);
+  } finally {
+    await Promise.all(stops.map(stop => stop()));
+  }
+});
+
 test("unchanged team mail does not spawn CLI processes after the initial claim", async t => {
   const f = fixture(t);
-  const task = f.run(store => store.create(createTask(store.allocateId(), { title: "Quiet mailbox" })));
+  const task = f.run(store => store.create(createTask(store.allocateId(), { actor: "user", title: "Quiet mailbox" })));
   const spawn = t.mock.method(childProcess, "spawn");
   syncBuiltinESMExports();
   const stop = watchTeamMail(f.root, task.id, { interrupt: async () => {}, steer: async () => assert.fail() }, "agent");
   try {
-    assert.equal(spawn.mock.callCount(), 1);
+    await t.waitFor(() => assert.equal(spawn.mock.callCount(), 1));
     await once(spawn.mock.calls[0].result!, "close");
     const snapshot = [{ id: task.id, historyLength: task.history.length }];
     for (let tick = 0; tick < 3; tick++) {
@@ -223,7 +444,7 @@ test("executor team mail signals survive a restart and new replies reach the sam
   const f = fixture(t);
   const threadId = "01234567-1234-5678-1234-123456789012";
   const task = f.run(store => store.create({
-    ...createTask(store.allocateId(), { title: "Use the approved fixture" }),
+    ...createTask(store.allocateId(), { actor: "user", title: "Use the approved fixture" }),
     status: "in_progress",
     codexThreadId: threadId,
   }));
@@ -251,7 +472,7 @@ test("executor team mail signals survive a restart and new replies reach the sam
   const question = ask("Which fixture should I use?");
   const answer = reply(question.sequence, "Use the CSV fixture.");
   await first.noticed;
-  first.stop();
+  await first.stop();
   assert.match(JSON.stringify(signals[0]), new RegExp("sequence " + answer.sequence + "\\b"));
 
   const restarted = start("restarted");
@@ -270,7 +491,7 @@ test("executor team mail signals survive a restart and new replies reach the sam
   assert.deepEqual(inbox.data.messages.map(mail => mail.replyTo), [nextQuestion.sequence]);
   const resumed = start("resumed");
   await resumed.noticed;
-  resumed.stop();
+  await resumed.stop();
   assert.equal(signals.length, 2);
   assert.deepEqual(signals.map(entry => {
     const { threadId, expectedTurnId } = entry as { threadId: string; expectedTurnId: string };
@@ -283,9 +504,258 @@ test("executor team mail signals survive a restart and new replies reach the sam
   assert.equal(saved.codexThreadId, threadId);
 });
 
+for (const actor of ["agent", "reviewer"] as const) {
+  for (const rejected of [true, false]) {
+    const cause = rejected ? "RPC rejected" : "delivery outcome unknown";
+    test(actor + " retries team mail after " + cause, { timeout: 45_000 }, async t => {
+      const f = fixture(t);
+      const task = f.run(store => store.create(createTask(store.allocateId(), { actor: "user", title: "Retry" })));
+      const post = () => f.run(store => sendTeamMessage(store, task.id, "manager", {
+        to: actor === "agent" ? task.id : "reviewer", text: "Private reply",
+      }).sequence);
+      const boundary = post();
+      const sequence = post();
+      const requests: object[] = [];
+      const errors = t.mock.method(console, "error", () => {});
+      const start = (turn: string) => {
+        const sent = Promise.withResolvers<void>();
+        const control = turnControl(async <R>(method: string, params: object) => {
+          requests.push({ method, ...params });
+          sent.resolve();
+          if (turn === "old") {
+            if (rejected) throw new CodexRpcRejection("Turn ended");
+            throw Object.assign(new Error("Connection lost"), { code: "CODEX_PROCESS_CLOSED" });
+          }
+          return {} as R;
+        }, "thread", turn);
+        const stop = watchTeamMail(f.root, task.id, control, actor, boundary);
+        t.after(stop);
+        return { stop, sent: sent.promise };
+      };
+      const read = () => f.run(store => store.card(task.id));
+      const old = start("old");
+      await old.sent;
+      await old.stop();
+      assert.deepEqual(errors.mock.calls.map(call => call.arguments), [
+        ["Team mail turn/steer " + cause, { taskId: task.id, actor, sequence }],
+      ]);
+      assert.equal(read().teamMailNotifiedThrough?.[actor], undefined);
+      assert.equal(read().teamMailPending, undefined);
+      const next = start("next");
+      await next.sent;
+      await next.stop();
+      assert.equal(read().teamMailNotifiedThrough?.[actor], sequence);
+      assert.equal(read().teamMailPending, undefined);
+      assert.deepEqual(f.run(store => teamInbox(store, task.id, actor === "agent" ? task.id : actor, boundary)).messages.map(m => m.sequence), [sequence]);
+      const restarted = await callCli(f.root, ["expert-notify", task.id], {
+        actor, afterSequence: boundary, reserve: true,
+      });
+      assert.deepEqual(restarted, { ok: true, data: { sequence: null } });
+      assert.deepEqual(requests.map(request => {
+        const { method, expectedTurnId, input } = request as {
+          method: string; expectedTurnId: string; input: { text: string }[];
+        };
+        return [method, expectedTurnId, input[0].text.match(/sequence (\d+)/)?.[1]];
+      }), [["turn/steer", "old", String(sequence)], ["turn/steer", "next", String(sequence)]]);
+    });
+  }
+}
+
+for (const outcome of ["confirmed", "rejected", "unknown"]) {
+  test("team mail replays " + outcome + " after BOARD_BUSY across turns", { timeout: 30_000 }, async t => {
+    const f = fixture(t);
+    const task = f.run(store => store.create(createTask(store.allocateId(), { actor: "user", title: "Busy" })));
+    const { sequence } = f.run(store => sendTeamMessage(store, task.id, "manager", {
+      to: task.id, text: "Persist the outcome",
+    }));
+    const original = childProcess.spawn;
+    const writes: string[] = [];
+    const replayed = Promise.withResolvers<void>();
+    const retried = Promise.withResolvers<void>();
+    const spawn = t.mock.method(childProcess, "spawn", (file: string, args: string[], options: childProcess.SpawnOptions) => {
+      if (!args.includes("expert-notify-result")) return original(file, args, options);
+      const busy = writes.length < 2;
+      const child = busy
+        ? original(process.execPath, ["-e", `
+            process.stdin.resume();
+            process.stdin.on("end", () => console.log(JSON.stringify({
+              ok: false, error: { code: "BOARD_BUSY", message: "Busy" },
+            })));
+          `], options)
+        : original(file, args, options);
+      const end = t.mock.method(child.stdin!, "end");
+      child.once("close", () => {
+        writes.push(String(end.mock.calls[0].arguments[0]));
+        if (!busy) replayed.resolve();
+      });
+      return child;
+    });
+    syncBuiltinESMExports();
+    const sent = Promise.withResolvers<void>();
+    const calls: string[] = [];
+    const errors = t.mock.method(console, "error", () => {});
+    const start = (turn: string) => watchTeamMail(f.root, task.id, {
+      interrupt: async () => {},
+      steer: async () => {
+        calls.push(turn);
+        if (turn === "next") {
+          retried.resolve();
+          return;
+        }
+        sent.resolve();
+        if (outcome === "rejected") throw new CodexRpcRejection("Turn ended");
+        if (outcome === "unknown") throw new Error("Disconnected");
+      },
+    }, "agent");
+    const old = start("old");
+    let next: ReturnType<typeof start> | undefined;
+    try {
+      await sent.promise;
+      await old();
+      assert.equal(writes.length, 2);
+      assert.equal(errors.mock.calls.at(-1)?.arguments[0], "Team mail notification state error");
+      const pending = f.run(store => store.card(task.id).teamMailPending?.agent?.[0]);
+      assert.ok(pending);
+      next = start("next");
+      await replayed.promise;
+      const expected = { actor: "agent", token: pending.token, outcome: outcome === "confirmed" ? "confirmed" : "retry" };
+      assert.deepEqual(writes.slice(0, 3).map(write => JSON.parse(write)), [expected, expected, expected]);
+      if (outcome !== "confirmed") await retried.promise;
+      await next();
+      assert.deepEqual(readdirSync(join(f.location.directory, "team-mail-results")), []);
+      assert.deepEqual(calls, outcome === "confirmed" ? ["old"] : ["old", "next"]);
+      const saved = f.run(store => store.card(task.id));
+      assert.equal(saved.teamMailNotifiedThrough?.agent, sequence);
+      assert.equal(saved.teamMailPending, undefined);
+    } finally {
+      await old();
+      await next?.();
+      spawn.mock.restore();
+      syncBuiltinESMExports();
+    }
+  });
+}
+
+test("team mail can be reclaimed after the sending process exits", t => {
+  const f = fixture(t);
+  const exited = spawnSync(process.execPath, ["-e", ""], { windowsHide: true });
+  assert.equal(exited.status, 0);
+  const task = f.run(store => store.create(createTask(store.allocateId(), { actor: "user", title: "Reconnect" })));
+  const { sequence } = f.run(store => sendTeamMessage(store, task.id, "manager", { to: task.id, text: "Reply" }));
+  f.run(store => {
+    store.save({
+      ...store.card(task.id),
+      teamMailPending: { agent: [{ token: "abandoned", sequence, owner: exited.pid }] },
+    });
+  });
+  const claim = f.run(store => claimTeamMailNotification(store, task.id, "agent", 0, false, true));
+  assert.equal(claim.sequence, sequence);
+  assert.ok(claim.token);
+  assert.deepEqual(f.run(store => store.card(task.id).teamMailPending?.agent), [
+    { token: claim.token, sequence, owner: process.ppid },
+  ]);
+});
+
+test("a delayed team mail acknowledgement survives a later refusal", { timeout: 30_000 }, async t => {
+  const f = fixture(t);
+  const task = f.run(store => store.create(createTask(store.allocateId(), { actor: "user", title: "Slow RPC" })));
+  const post = () => f.run(store => sendTeamMessage(store, task.id, "manager", {
+    to: task.id, text: "Reply",
+  }).sequence);
+  const first = post();
+  const sent = Promise.withResolvers<void>();
+  const confirm = Promise.withResolvers<void>();
+  const requests: string[] = [];
+  const stop = watchTeamMail(f.root, task.id, {
+    interrupt: async () => {},
+    steer: async text => {
+      requests.push(text);
+      sent.resolve();
+      await confirm.promise;
+    },
+  }, "agent");
+  try {
+    await sent.promise;
+    const later = Date.now() + 61_000;
+    const clock = t.mock.method(Date, "now", () => later);
+    const competing = f.run(store => claimTeamMailNotification(store, task.id, "agent", 0, false, true));
+    clock.mock.restore();
+    assert.deepEqual(competing, { sequence: null, busy: true });
+
+    const second = post();
+    const refused = Promise.withResolvers<void>();
+    t.mock.method(console, "error", () => {});
+    const stopSecond = watchTeamMail(f.root, task.id, {
+      interrupt: async () => {},
+      steer: async text => {
+        requests.push(text);
+        refused.resolve();
+        throw new CodexRpcRejection("New turn ended");
+      },
+    }, "agent");
+    t.after(stopSecond);
+    await refused.promise;
+    await stopSecond();
+    confirm.resolve();
+    await stop();
+    assert.deepEqual(requests.map(text => text.match(/sequence (\d+)/)?.[1]), [String(first), String(second)]);
+    const saved = f.run(store => store.card(task.id));
+    assert.deepEqual(saved.teamMailNotifiedThrough, { agent: first });
+    assert.equal(saved.teamMailPending, undefined);
+    assert.equal(f.run(store => claimTeamMailNotification(store, task.id, "agent", 0)).sequence, second);
+  } finally {
+    confirm.resolve();
+    await stop();
+  }
+});
+
+test("a late reviewer refusal cannot undo a competing delivery", { timeout: 30_000 }, async t => {
+  const f = fixture(t);
+  const task = f.run(store => store.create(createTask(store.allocateId(), { actor: "user", title: "Overlap" })));
+  const post = (to: string) => f.run(store => sendTeamMessage(store, task.id, "manager", { to, text: "Reply" }).sequence);
+  const boundary = post("reviewer");
+  const first = post("reviewer");
+  const pending = Promise.withResolvers<string>();
+  const release = Promise.withResolvers<void>();
+  const old = watchTeamMail(f.root, task.id, {
+    interrupt: async () => {},
+    steer: async text => {
+      pending.resolve(text);
+      await release.promise;
+      throw new CodexRpcRejection("Old turn ended");
+    },
+  }, "reviewer", boundary);
+  t.mock.method(console, "error", () => {});
+  try {
+    assert.ok((await pending.promise).includes("sequence " + first + "."));
+    const competing = await callCli(f.root, ["expert-notify", task.id], {
+      actor: "reviewer", afterSequence: boundary, reserve: true,
+    });
+    assert.deepEqual(competing, { ok: true, data: { sequence: null, busy: true } });
+    const next = post("reviewer");
+    post(task.id);
+    const received = Promise.withResolvers<string>();
+    const stop = watchTeamMail(f.root, task.id, {
+      interrupt: async () => {},
+      steer: async text => received.resolve(text),
+    }, "reviewer", boundary);
+    t.after(stop);
+    assert.ok((await received.promise).includes("sequence " + next + "."));
+    await stop();
+    release.resolve();
+    await old();
+    const saved = f.run(store => store.card(task.id));
+    assert.deepEqual(saved.teamMailNotifiedThrough, { reviewer: next });
+    assert.equal(saved.teamMailPending, undefined);
+  } finally {
+    release.resolve();
+    await old();
+  }
+});
+
 test("expert-notify rejects malformed cursors without claiming a pending reply", async t => {
   const f = fixture(t);
-  const task = f.run(store => store.create(createTask(store.allocateId(), { title: "Validate the notification cursor" })));
+  const task = f.run(store => store.create(createTask(store.allocateId(), { actor: "user", title: "Validate the notification cursor" })));
   const mail = f.run(store => sendTeamMessage(store, task.id, "manager", { to: task.id, text: "Pending reply" }));
   const claim = (afterSequence: unknown) => callCli(f.root, ["expert-notify", task.id], { actor: "agent", afterSequence });
   for (const invalid of ["1x", "0x1", "1", -1]) {
@@ -319,6 +789,77 @@ test("board-local expert packages can be edited, disabled and extended without c
   assert.equal(existsSync(join(f.root, ".codex")), false); assert.equal(existsSync(join(f.root, ".claude")), false);
 });
 
+test("desktop skill updates replace stock copies and preserve custom profiles and active assignments", t => {
+  const ids = ["cross-desktop-developer", "desktop-qa"];
+  const electron = "vercel-labs--agent-browser--skill-data--electron";
+  const diagnostic = "obra--superpowers--skills--systematic-debugging";
+  const verification = "obra--superpowers--skills--verification-before-completion";
+  const fresh = fixture(t);
+  const factory = fresh.run(store => expertContext(store, ids));
+
+  for (const migrated of [false, true]) {
+    for (const newline of ["\n", "\r\n"]) {
+      const f = fixture(t);
+      const storage = f.location.directory;
+      const shelf = migrated ? "expert-overrides" : "experts";
+      if (migrated) {
+        writeFileSync(join(storage, "expert-storage-v1"), "1\n");
+        writeFileSync(join(storage, "expert-storage-v2"), "2\n");
+      }
+      for (const profile of factory) {
+        const workflow = profile.skills.find(skill => skill.id === "workflow")!;
+        const old = {
+          ...profile,
+          prompt: profile.prompt.replace(/\r?\n/g, newline),
+          skills: [
+            { ...workflow, content: workflow.content!.replace(/\r?\n/g, newline) },
+            profile.skills.find(skill => skill.id === electron)!,
+          ],
+        };
+        const directory = join(storage, shelf, profile.id);
+        mkdirSync(directory, { recursive: true });
+        writeJson(join(directory, "expert.json"), old);
+      }
+      const plan = {
+        lead: ids[0],
+        reason: "Keep the existing assignment",
+        skills: [electron],
+        skillChecks: { [electron]: { command: "agent-browser snapshot -i" } },
+        skillExpertRevision: 1,
+        stages: [brief("qa", ids[1])],
+      };
+      const card = f.run(store => store.create({
+        ...createTask(store.allocateId(), { actor: "user", title: "Existing desktop assignment" }),
+        status: "in_progress",
+        expertTeam: { work: plan },
+      }));
+      f.run(store => {
+        assert.deepEqual(expertContext(store, ids), factory);
+        for (const id of ids) {
+          assert.ok(!existsSync(join(storage, shelf, id, "expert.json")));
+        }
+        const saved = store.card(card.id);
+        assert.deepEqual(saved.expertTeam?.work, plan);
+        assert.deepEqual(skillProofScope(store, saved, "work")?.skillChecks, plan.skillChecks);
+      });
+    }
+  }
+  const customized = fixture(t);
+  const custom = customized.run(store => saveExpert(store, {
+    ...readExpert(store, ids[1]),
+    prompt: "Board-specific desktop QA",
+    skills: factory[1].skills.filter(skill => skill.id === "workflow" || skill.id === electron),
+  }));
+  customized.run(store => assert.deepEqual(readExpert(store, custom.id), custom));
+  fresh.run(store => {
+    for (const profile of factory) {
+      assert.deepEqual(profile.skills.map(skill => skill.id), ["workflow", electron, diagnostic, verification]);
+      assert.match(expertSkill(store, profile.id, diagnostic).content, /# Systematic Debugging/);
+      assert.match(expertSkill(store, profile.id, verification).content, /# Verification Before Completion/);
+    }
+  });
+});
+
 test("existing board profiles keep their assigned IDs when matching builtins ship", t => {
   for (const migrated of [false, true]) {
     const f = fixture(t);
@@ -345,7 +886,7 @@ test("existing board profiles keep their assigned IDs when matching builtins shi
       });
     }
     const task = f.run(store => {
-      const task = store.create(createTask(store.allocateId(), { title: "Keep the old role" }));
+      const task = store.create(createTask(store.allocateId(), { actor: "user", title: "Keep the old role" }));
       createExpertPlan(store, task.id, {
         revision: task.revision,
         phase: "work",
@@ -396,7 +937,7 @@ test("legacy expert copies are pruned while profiles and unknown bytes survive a
   const legacy = join(f.location.directory, "experts");
   const [qa, owner, reviewer] = f.run(store => expertContext(store, ["qa-engineer", "product-owner", "desktop-qa"]));
   f.run(store => {
-    const draft = store.create(createTask(store.allocateId(), { title: "Keep the original lead" }));
+    const draft = store.create(createTask(store.allocateId(), { actor: "user", title: "Keep the original lead" }));
     createExpertPlan(store, draft.id, {
       revision: draft.revision,
       phase: "work",
@@ -480,7 +1021,7 @@ test("a new bundled ID preserves the local profile and saved skill assignment on
   writeFileSync(join(f.location.directory, "expert-storage-v1"), "1\n");
 
   const card = f.run(store => store.create({
-    ...createTask(store.allocateId(), { title: "Check the saved puzzle rules" }),
+    ...createTask(store.allocateId(), { actor: "user", title: "Check the saved puzzle rules" }),
     expertTeam: {
       work: {
         lead: local.id,
@@ -549,7 +1090,7 @@ test("every upstream skill is pinned and a loaded package carries scripts, refer
 test("work and review stages stay on one card with independent dependency graphs", t => {
   const f = fixture(t);
   f.run(store => {
-    const parent = store.create(createTask(store.allocateId(), { title: "Sprint" }));
+    const parent = store.create(createTask(store.allocateId(), { actor: "user", title: "Sprint" }));
     const reason = "The backend lead needs an independent interface design.";
     assert.throws(() => createExpertPlan(store, parent.id, { revision: 1, stages: [] }), /team rationale/);
     assert.throws(() => createExpertPlan(store, parent.id, { revision: 1, reason, stages: [brief("a", "product-owner", ["b"]), brief("b", "qa-engineer", ["a"])] }), /cycle/);
@@ -572,7 +1113,7 @@ test("responsible executor and reviewer have distinct mailboxes on the same card
   const f = fixture(t);
   let id = "", question = 0;
   f.run(store => {
-    const task = store.create(createTask(store.allocateId(), { title: "Team" }));
+    const task = store.create(createTask(store.allocateId(), { actor: "user", title: "Team" }));
     id = task.id;
     sendTeamMessage(store, id, id, { to: "reviewer", text: "Check the API", kind: "update" });
     assert.equal(teamInbox(store, id, "reviewer").messages.length, 1);
@@ -603,7 +1144,7 @@ test("public CLI exposes specialization in launch state and rejects unknown assi
   };
   assert.deepEqual(call(["experts"]).data.map(({ id }: { id: string }) => id), [...builtinIds].sort());
   const lead = { lead: "research-scientist", reason: "Research the topic.", stages: [] };
-  const created = call(["create"], { title: "Research", description: "Research the topic.", criteria: ["Findings recorded"],
+  const created = call(["create"], { actor: "user", title: "Research", description: "Research the topic.", criteria: ["Findings recorded"],
     expertId: "research-scientist", expertTeam: { work: lead, review: lead } }).data;
   assert.equal(call(["show", created.id, "--compact"], { launchDetails: true }).data.expertId, "research-scientist");
   assert.equal(call(["update", created.id], { revision: 1, expertId: "unknown-role" }).error.code, "EXPERT_NOT_FOUND");
@@ -729,7 +1270,7 @@ test("replacing a stage keeps its previous output schema under the same key", t 
   };
   const newStage = { ...brief("verify"), outputs: ["New report"] };
   const id = f.run(store => {
-    const task = store.create(createTask(store.allocateId(), { title: "Verify plan replacement" }));
+    const task = store.create(createTask(store.allocateId(), { actor: "user", title: "Verify plan replacement" }));
     const first = createExpertPlan(store, task.id, {
       revision: task.revision,
       lead: oldStage.expertId,
@@ -755,7 +1296,7 @@ test("replacing a stage keeps its previous output schema under the same key", t 
 test("one native specialist can finish multiple stages but cannot impersonate a different specialization", t => {
   const f = fixture(t);
   const task = f.run(store => {
-    const task = store.create(createTask(store.allocateId(), { title: "Expert handoffs" }));
+    const task = store.create(createTask(store.allocateId(), { actor: "user", title: "Expert handoffs" }));
     const plan = createExpertPlan(store, task.id, {
       revision: task.revision, lead: "product-owner", reason: "The owner coordinates the audit and checks its results.",
       stages: [brief("first"), brief("second"), brief("audit", "qa-engineer")],
@@ -784,7 +1325,7 @@ test("legacy unchecked workflow is persisted as implicit context before manual a
   const f = fixture(t);
   const work = { lead: "product-owner", reason: "Coordinate", skills: [], stages: [brief("verify", "product-owner")] };
   const review = { lead: "desktop-qa", reason: "Verify", skills: [], stages: [brief("review", "desktop-qa")] };
-  const input = { title: "Legacy plan", description: "Check migration", criteria: ["Starts"], workingDirectory: f.root, expertTeam: { work, review } };
+  const input = { actor: "user", title: "Legacy plan", description: "Check migration", criteria: ["Starts"], workingDirectory: f.root, expertTeam: { work, review } };
   const cli = async <T>(command: string, id?: string, args?: object) => {
     const result = await callCli<T>(f.root, [command, ...(id ? [id] : [])], args);
     if (!result.ok) assert.fail(JSON.stringify(result.error));
@@ -819,7 +1360,7 @@ test("legacy unchecked workflow is persisted as implicit context before manual a
     const instructions = await leadSkillInstructions(f.root, task.id, f.run(store => readExpert(store, work.lead)), task.expertTeam?.work, "agent");
     assert.match(instructions[0], /Loaded board skill workflow/);
     const stage = await phaseStageReporter(f.root, "work", task.id).report({ revision: task.revision, state: "running", key: "verify" });
-    assert.ok(stage.ok && "assignedSkills" in stage.data && stage.data.assignedSkills.length === 1);
+    assert.ok(stage.ok && stage.data.assignedSkills?.length === 1);
   }
 });
 
@@ -829,7 +1370,7 @@ test("missing explicit skill checks identify the phase before saving a plan or a
   const work = { lead: "cross-desktop-developer", reason: "Build", stages: [] };
   const stage = { ...brief("verify", work.lead), skills: [skill] };
   const review = { lead: "desktop-qa", reason: "Verify", stages: [] };
-  const input = { title: "Incomplete plan", description: "Check errors", criteria: ["Explained"], expertTeam: { work, review } };
+  const input = { actor: "user", title: "Incomplete plan", description: "Check errors", criteria: ["Explained"], expertTeam: { work, review } };
   const checkError = async (result: ReturnType<typeof callCli>, scope: string) => {
     const reply = await result;
     assert.ok(!reply.ok);
@@ -858,7 +1399,7 @@ test("missing explicit skill checks identify the phase before saving a plan or a
 test("a resumed native specialist must complete in the current lead run", async t => {
   const f = fixture(t);
   const draft = await callCli<Task>(f.root, ["create"], {
-    title: "Retest the updated page", description: "Verify the page after a revision.", workingDirectory: f.root, criteria: ["Run QA"],
+    actor: "user", title: "Retest the updated page", description: "Verify the page after a revision.", workingDirectory: f.root, criteria: ["Run QA"],
     expertTeam: {
       work: { lead: "product-owner", reason: "QA is delegated.", stages: [brief("verify", "qa-engineer")] },
       review: { lead: "desktop-qa", reason: "Check the result independently.", stages: [] },
@@ -1067,7 +1608,7 @@ test("independent review rejects executor commands on the lead and on specialist
     skillChecks: { [skill]: { command: "node --test tests/experts.test.ts" } },
   };
   const task = f.run(store => store.create({
-    ...createTask(store.allocateId(), { title: "Review saved test results" }),
+    ...createTask(store.allocateId(), { actor: "user", title: "Review saved test results" }),
     reviewModeOverride: { mode: "reviewer-human", version: 1 },
   }));
   const plan = { revision: task.revision, phase: "review", reason: "Verify the recorded checks." };
@@ -1091,13 +1632,17 @@ test("independent review rejects executor commands on the lead and on specialist
     skillChecks: { [skill]: { tool: "task_review_diff", arguments: { line: 2 } } },
   }));
   assert.deepEqual(accepted.skillChecks, { [skill]: { tool: "task_review_diff", arguments: { line: 2 } } });
+  assert.throws(() => f.run(store => createExpertPlan(store, task.id, {
+    ...plan, revision: accepted.parent.revision, lead: "qa-engineer", stages: [], skills: [skill],
+    skillChecks: { [skill]: { tool: "task_review_diff", arguments: { lineRadius: 3 } } },
+  })), { code: "SKILL_ACTION_UNAVAILABLE" });
 });
 
 test("scoped review reads accept their own card ID in both new and saved plans", t => {
   const f = fixture(t);
   f.run(store => {
     const card = store.create({
-      ...createTask(store.allocateId(), { title: "Review the saved material" }),
+      ...createTask(store.allocateId(), { actor: "user", title: "Review the saved material" }),
       reviewModeOverride: { mode: "reviewer-human", version: 1 },
     });
     const skill = "anthropics--skills--skills--webapp-testing";
@@ -1141,8 +1686,34 @@ test("scoped review reads accept their own card ID in both new and saved plans",
   });
 });
 
-test("a review specialist must read the submitted Git diff at the current target", { timeout: 120_000 }, async t => {
+test("a review specialist must read the submitted Git diff at the current target", { timeout: 240_000 }, async t => {
+  // A timeout does not cancel the test promise. Drain it before fixture teardown,
+  // including compact list children that can reply before their pipes close.
+  const closed: Promise<void>[] = [];
+  const original = childProcess.spawn;
+  const spawn = t.mock.method(childProcess, "spawn", (...args: Parameters<typeof original>) => {
+    t.signal.throwIfAborted();
+    const child = original(...args);
+    closed.push(new Promise(resolve => child.once("close", () => resolve())));
+    return child;
+  });
+  syncBuiltinESMExports();
+  let scenario: Promise<void>;
+  t.after(async () => {
+    try {
+      await Promise.allSettled([scenario]);
+      await Promise.all(closed);
+    } finally {
+      spawn.mock.restore();
+      syncBuiltinESMExports();
+    }
+  });
   const f = fixture(t);
+  scenario = checkGitReview(t, f);
+  await scenario;
+});
+
+async function checkGitReview(t: TestContext, f: ReturnType<typeof fixture>) {
   const git = (...args: string[]) => {
     const result = spawnSync("git", args, { cwd: f.root, encoding: "utf8", windowsHide: true });
     assert.equal(result.status, 0, result.stderr);
@@ -1151,33 +1722,50 @@ test("a review specialist must read the submitted Git diff at the current target
   git("init", "--initial-branch=main");
   git("config", "user.name", "Taskboard");
   git("config", "user.email", "fixture@example.invalid");
-  git("commit", "--allow-empty", "-m", "Initial");
+  writeFileSync(join(f.root, "config"), "Old config\n");
+  git("add", "config");
+  git("commit", "-m", "Initial");
   const base = git("rev-parse", "HEAD");
   const ready = async <T>(args: string[], input?: object) => {
+    t.signal.throwIfAborted();
     const response = await callCli<T>(f.root, args, input);
+    t.signal.throwIfAborted();
     assert.ok(response.ok, JSON.stringify(response));
     return response.data;
   };
-  await ready(["settings"], { reviewMode: "reviewer" });
+  const location = locateBoard(f.root);
   const skill = "anthropics--skills--skills--webapp-testing";
   const stage = {
     ...brief("verify", "qa-engineer"), skills: [skill],
     skillChecks: { [skill]: { tool: "task_review_diff", arguments: { contextLines: 0 } } },
   };
-  const draft = await ready<Task>(["create"], {
-    title: "Check the stored patch", description: "Use the submitted Git diff.", criteria: ["Result added"],
-    expertTeam: {
+  const draft = onBoard(location, store => {
+    store.index.settings.reviewMode = "reviewer";
+    const task = createTask(store.allocateId(), {
+      actor: "user",
+      title: "Check the stored patch",
+      description: "Use the submitted Git diff.",
+      criteria: ["Result added"],
+    });
+    planNewTask(store, task, {
       work: { lead: "business-analyst", reason: "Prepare the result.", stages: [] },
       review: { lead: "business-analyst", reason: "Review with an independent specialist.", stages: [stage] },
-    },
+    });
+    return store.create({ ...task, status: "ready", draftConfirmed: true, awaitingAnswer: false });
   });
-  confirmFixtureDraft(f.root, draft.id);
-  const approved = await ready<Task>(["approve", draft.id], { revision: draft.revision });
-  const started = await ready<{ worktree: string }>(["start", draft.id], { revision: approved.revision });
+  const started = await ready<{ worktree: string }>(["start", draft.id], { revision: draft.revision });
+  rmSync(join(started.worktree, "config"));
+  mkdirSync(join(started.worktree, "config"));
+  writeFileSync(join(started.worktree, "config", "app.json"), "{ \"enabled\": true }\n");
   writeFileSync(join(started.worktree, "result.txt"), "Result added\n");
-  const preview = await ready<{ token: string }>(["preview", draft.id]);
+  writeFileSync(join(started.worktree, "binary.dat"), Buffer.from([0, 1, 2, 3]));
+  // The submission index worker relaunches process.argv[1], so keep the CLI entry point.
+  const preview = await ready<{ token: string }>(["preview", draft.id, "--compact"]);
   const initial = await ready<Task>(["submit", draft.id], {
-    token: preview.token, message: "feat: add review result", summary: "Result added", checks: ["Checked result"],
+    token: preview.token,
+    message: "feat: add review result",
+    summary: "Result added",
+    checks: ["Checked result"],
   });
   f.run(store => {
     const card = store.card(draft.id);
@@ -1188,23 +1776,56 @@ test("a review specialist must read the submitted Git diff at the current target
   const replacement = {
     revision: initial.revision, phase: "review", reason: "Use an independent read of the submitted change.", replace: true,
   };
-  const dropsOutput = await callCli(f.root, ["expert-plan", draft.id], {
-    ...replacement, stages: [{ ...stage, outputs: ["shorter"] }],
-  });
-  assert.ok(!dropsOutput.ok);
-  assert.equal(dropsOutput.error.code, "EXPERT_PLAN_REQUIRED");
-  const scopedStage = {
+  const replaceStage = (replacementStage: typeof stage) => onBoard(location, store =>
+    createExpertPlan(store, draft.id, { ...replacement, stages: [replacementStage] }));
+  assert.throws(() => replaceStage({ ...stage, outputs: ["shorter"] }), { code: "EXPERT_PLAN_REQUIRED" });
+  const fixedLineStage = (line: number, lineRadius = 0) => ({
     ...stage,
-    skillChecks: { [skill]: { tool: "task_review_diff", arguments: { id: draft.id, contextLines: 0 } } },
-  };
-  const { parent: submitted } = await ready<{ parent: Task }>(["expert-plan", draft.id], {
-    ...replacement, stages: [scopedStage],
+    skillChecks: { [skill]: { tool: "task_review_diff", arguments: { id: draft.id, contextLines: 0, line, lineRadius } } },
   });
+  const missingLine = fixedLineStage(999999, 8);
+  assert.throws(() => replaceStage(missingLine), {
+    code: "SKILL_ACTION_UNAVAILABLE",
+    message: /review:verify.*no changed path has a diff hunk at line 999999/,
+  });
+  f.run(store => {
+    const card = store.card(draft.id);
+    const plan = card.expertTeam!.review!;
+    const stages = [{ ...plan.stages[0], skillChecks: missingLine.skillChecks }];
+    store.save({ ...card, expertTeam: { ...card.expertTeam, review: { ...plan, stages } } });
+  });
+  let launches = 0;
+  const blockedSignal = t.signal;
+  const blockedReview = boardActions(f.root, [], [], blockedSignal, async () => assert.fail("Unexpected executor launch"),
+    () => undefined, () => false, () => () => {}, async () => false, undefined, () => blockedSignal, async () => {
+      launches++;
+      assert.fail("The reviewer must wait for a compatible line filter");
+    });
+  const blocked = await blockedReview("task_review", { id: draft.id });
+  assert.ok(blocked.ok);
+  const { reviewSkillActionIssue } = blocked.data as { reviewSkillActionIssue: string };
+  assert.match(reviewSkillActionIssue, /line 999999/);
+  assert.equal(launches, 0);
+  const blockedBoard = await ready<{ tasks: { id: string; reviewSkillActionIssue?: string }[] }>(["list", "--compact"]);
+  assert.equal(blockedBoard.tasks.find(task => task.id === draft.id)?.reviewSkillActionIssue, reviewSkillActionIssue);
+  const { parent: submitted } = replaceStage(fixedLineStage(1));
   assert.equal(submitted.git?.submission?.sha, initial.git?.submission?.sha);
   assert.deepEqual(submitted.history.slice(0, -1), initial.history);
   git("commit", "--allow-empty", "-m", "Advanced target");
   const targetHead = git("rev-parse", "HEAD");
   const { id, revision } = submitted;
+  const submittedHead = submitted.git?.submission?.sha;
+  assert.ok(submittedHead);
+  git("update-ref", "refs/heads/main", submittedHead, targetHead);
+  try {
+    const empty = await ready<{ paths: string[]; reviewSkillActionIssue: string }>(["review", id, "--compact"]);
+    assert.deepEqual(empty.paths, []);
+    assert.match(empty.reviewSkillActionIssue, /review:verify.*no submitted Git diff/);
+    const board = await ready<{ tasks: { id: string; reviewSkillActionIssue?: string }[] }>(["list", "--compact"]);
+    assert.equal(board.tasks.find(task => task.id === id)?.reviewSkillActionIssue, empty.reviewSkillActionIssue);
+  } finally {
+    git("update-ref", "refs/heads/main", targetHead, submittedHead);
+  }
   const reporter = phaseStageReporter(f.root, "review", id, targetHead);
   t.after(() => reporter.close());
   const child = "review-specialist";
@@ -1217,14 +1838,20 @@ test("a review specialist must read the submitted Git diff at the current target
   });
   const stageInput = { revision, key: stage.key, agentId: child };
   assert.ok((await reporter.report({ ...stageInput, state: "running" })).ok);
-  const signal = new AbortController().signal;
+  const signal = t.signal;
   const review = boardActions(f.root, [], [], signal, async () => assert.fail("Unexpected executor launch"),
     () => undefined, () => false, () => () => {}, async () => false, undefined, () => signal,
     async (_settings, _context, call) => {
-      const args = { id, revision, targetHead, paths: ["result.txt"], contextLines: 0 };
+      const args = { id, revision, targetHead, paths: ["result.txt"], contextLines: 0, line: 1, lineRadius: 0 };
+      const staleRevision = await call("task_review_diff", { ...args, revision: revision - 1 });
+      assert.equal(staleRevision.ok, false);
       const stale = await call("task_review_diff", { ...args, targetHead: base });
       assert.equal(stale.ok, false);
-      const diff = await call("task_review_diff", args);
+      git("commit", "--allow-empty", "-m", "Moved target during review");
+      const advanced = git("rev-parse", "HEAD");
+      const diff = await call("task_review_diff", args).finally(() => {
+        git("update-ref", "refs/heads/main", targetHead, advanced);
+      });
       assert.ok(diff.ok, JSON.stringify(diff));
       assert.match((diff.data as { diff: string }).diff, /\+Result added/);
       const item = { id: "diff", type: "mcpToolCall", server: "ai_taskboard", tool: "task_review_diff", status: "completed" };
@@ -1235,13 +1862,34 @@ test("a review specialist must read the submitted Git diff at the current target
       emit("completed", child, oldAnswer);
       emit("completed", lead, { type: "collabAgentToolCall", tool: "wait", agentsStates: { [child]: { status: "completed" } } });
       const done = { ...stageInput, state: "done", result: "Checked Git diff", outputs };
-      const old = { ...item, id: "stale", arguments: { ...args, targetHead: base }, result: { isError: false } };
+      const content = [{ type: "text", text: JSON.stringify(diff) }];
+      const old = { ...item, id: "stale", arguments: { ...args, targetHead: base }, result: { isError: false, content } };
       emit("started", child, old);
       emit("completed", child, old);
       const rejected = await reporter.report(done);
       assert.ok(!rejected.ok);
       assert.equal(rejected.error.code, "SKILL_USE_REQUIRED");
-      const current = { ...item, arguments: args, result: { isError: false } };
+      const emptyArgs = { ...args, paths: ["binary.dat"] };
+      const emptyRead = await call("task_review_diff", emptyArgs);
+      assert.ok(emptyRead.ok);
+      assert.equal((emptyRead.data as { diff: string }).diff, "");
+      for (const empty of [
+        {
+          ...item, id: "empty-mcp", arguments: emptyArgs,
+          result: { isError: false, content: [{ type: "text", text: JSON.stringify(emptyRead) }] },
+        },
+        {
+          id: "empty-dynamic", type: "dynamicToolCall", tool: item.tool, arguments: emptyArgs, success: true,
+          contentItems: [{ type: "inputText", text: JSON.stringify(emptyRead) }],
+        },
+      ]) {
+        emit("started", child, empty);
+        emit("completed", child, empty);
+      }
+      const emptyProof = await reporter.report(done);
+      assert.ok(!emptyProof.ok);
+      assert.equal(emptyProof.error.code, "SKILL_USE_REQUIRED");
+      const current = { ...item, arguments: args, result: { isError: false, content } };
       emit("started", child, current);
       emit("completed", child, current);
       assert.ok((await reporter.report(done)).ok);
@@ -1250,10 +1898,181 @@ test("a review specialist must read the submitted Git diff at the current target
   const result = await review("task_review", { id });
   assert.ok(result.ok, JSON.stringify(result));
   await ready(["review-approve", id], { revision, targetHead, summary: "Verified", evidence: ["Result added"] });
+}
+
+test("artifact review admits readable formats and binds evidence to the latest submission", { timeout: 120_000 }, async t => {
+  const f = fixture(t);
+  const ready = async <T>(args: string[], input?: object) => {
+    const response = await callCli<T>(f.root, args, input);
+    assert.ok(response.ok, JSON.stringify(response));
+    return response.data;
+  };
+  const expectError = async (result: Promise<CliReply>, code: string) => {
+    const response = await result;
+    assert.ok(!response.ok, JSON.stringify(response));
+    assert.equal(response.error.code, code);
+  };
+  const skill = "anthropics--skills--skills--webapp-testing";
+  const assignment = (source: string, format: "text" | "png") => ({
+    [skill]: { tool: "task_review_artifact", arguments: { source, format } },
+  });
+  const plan = {
+    lead: "qa-engineer",
+    reason: "Verify the current report.",
+    stages: [],
+    skills: [skill],
+    skillChecks: assignment("report.txt", "text"),
+  };
+  await ready(["settings"], { autoMode: false, reviewMode: "reviewer" });
+  const draft = await ready<Task>(["create"], {
+    actor: "user", title: "Review the saved result",
+    description: "Verify the latest saved report.",
+    criteria: ["The current report is readable."],
+    workingDirectory: f.root,
+    expertTeam: { work: { lead: "qa-engineer", reason: "Prepare the report.", stages: [] }, review: plan },
+  });
+  const { id } = draft;
+  confirmFixtureDraft(f.root, id);
+  const approved = await ready<Task>(["approve", id], { revision: draft.revision });
+  await ready(["start", id], { revision: approved.revision });
+  const submit = async (artifacts: string[]) => {
+    const { token } = await ready<{ token: string }>(["preview", id]);
+    return ready<Task>(["submit", id], {
+      token, noChanges: true, summary: "Saved the result", checks: ["Read output"], artifacts,
+    });
+  };
+  type Review = {
+    revision: number;
+    reviewSkillActionIssue?: string;
+    artifacts: { source: string; sha256: string; file: string }[];
+  };
+  const inspect = () => ready<Review>(["review", id, "--compact"]);
+  writeFileSync(join(f.root, "report.txt"), "Prior submission");
+  writeFileSync(join(f.root, "old-only.txt"), "Prior material");
+  const first = await submit(["report.txt", "old-only.txt"]);
+  const original = await inspect();
+  const oldReport = original.artifacts.find(artifact => artifact.source === "report.txt");
+  assert.ok(oldReport);
+  assert.equal(original.reviewSkillActionIssue, undefined);
+  const returned = await ready<Task>(["request-changes", id], {
+    revision: first.revision, targetHead: null, reason: "Replace the report.",
+  });
+  await ready(["start", id], { revision: returned.revision });
+
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64");
+  const tooManyPixels = Buffer.from(png);
+  tooManyPixels.writeUInt32BE(16_000_001, 16);
+  writeFileSync(join(f.root, "report.txt"), "Current submission");
+  writeFileSync(join(f.root, "oversized.txt"), Buffer.alloc(2 * 1024 * 1024, 0x41));
+  writeFileSync(join(f.root, "invalid.txt"), Buffer.from([0xff, 0x00]));
+  writeFileSync(join(f.root, "invalid.png"), tooManyPixels);
+  writeFileSync(join(f.root, "image.local"), png);
+  const second = await submit(["oversized.txt", "invalid.txt", "invalid.png", "report.txt", "image.local"]);
+  const current = await inspect();
+  const report = current.artifacts.find(artifact => artifact.source === "report.txt");
+  assert.ok(report);
+  assert.notEqual(report.sha256, oldReport.sha256);
+  assert.ok(existsSync(oldReport.file));
+  assert.deepEqual(second.result?.reviewArtifacts, current.artifacts.map(({ source, sha256 }) => ({ source, sha256 })));
+  assert.equal(current.reviewSkillActionIssue, undefined);
+  assert.ok(!current.artifacts.some(artifact => artifact.source === "old-only.txt"));
+
+  const modern = f.run(store => {
+    const card = store.card(id);
+    const { reviewArtifacts, ...legacyResult } = card.result!;
+    assert.ok(reviewArtifacts);
+    store.save({ ...card, result: legacyResult });
+    return card;
+  });
+  try {
+    const legacy = await inspect();
+    assert.deepEqual(legacy.artifacts, []);
+    assert.match(legacy.reviewSkillActionIssue ?? "", /No review material is available/);
+  } finally {
+    f.run(store => store.save(modern));
+  }
+
+  const read = (source: string, sha256: string, format: "text" | "png") => callCli(f.root, ["review-artifact", id], {
+    revision: second.revision, source, sha256, format,
+  });
+  await expectError(read(oldReport.source, oldReport.sha256, "text"), "ARTIFACT_NOT_FOUND");
+  const oldOnly = original.artifacts.find(artifact => artifact.source === "old-only.txt")!;
+  await expectError(read(oldOnly.source, oldOnly.sha256, "text"), "ARTIFACT_NOT_FOUND");
+  const image = current.artifacts.find(artifact => artifact.source === "image.local");
+  assert.ok(image);
+  const imageRead = await read(image.source, image.sha256, "png");
+  assert.ok(imageRead.ok);
+  assert.equal((imageRead.data as { pngBase64: string }).pngBase64, png.toString("base64"));
+  for (const [source, format, code] of [
+    ["oversized.txt", "text", "ARTIFACT_LIMIT"],
+    ["invalid.txt", "text", "ARTIFACT_NOT_TEXT"],
+    ["invalid.png", "png", "ARTIFACT_NOT_PNG"],
+    ["image.local", "text", "ARTIFACT_NOT_TEXT"],
+  ] as const) {
+    const artifact = current.artifacts.find(entry => entry.source === source);
+    assert.ok(artifact);
+    await expectError(read(source, artifact.sha256, format), code);
+    const incompatible = await callCli(f.root, ["expert-plan", id], {
+      ...plan, phase: "review", revision: second.revision, skillChecks: assignment(source, format),
+    });
+    assert.ok(!incompatible.ok);
+    assert.equal(incompatible.error.code, "SKILL_ACTION_UNAVAILABLE");
+    assert.match(incompatible.error.message, /task_review_artifact with source "report.txt" and format text/);
+  }
+
+  const scope = { revision: second.revision, targetHead: null };
+  const signal = new AbortController().signal;
+  let launches = 0;
+  const gateway = boardActions(f.root, [], [], signal, async () => assert.fail("Unexpected executor launch"),
+    () => undefined, () => false, () => () => {}, async () => false, undefined, () => signal,
+    async (_settings, _context, call) => {
+      launches++;
+      const args = { id, revision: second.revision, source: report.source, format: "text" };
+      await expectError(call("task_review_artifact", { ...args, sha256: oldReport.sha256 }), "REVIEW_REQUIRED");
+      const actual = await call("task_review_artifact", { ...args, sha256: report.sha256 });
+      assert.ok(actual.ok);
+      assert.equal((actual.data as { text: string }).text, "Current submission");
+      return { summary: "Checked", evidence: ["Read the current report"], findings: [], needsHuman: false };
+    });
+  writeFileSync(report.file, "Changed submission");
+  try {
+    const corrupt = await gateway("task_review", { id });
+    assert.ok(corrupt.ok);
+    assert.match((corrupt.data as Review).reviewSkillActionIssue ?? "", /with source "image.local" and format png/);
+    assert.equal(launches, 0);
+    await expectError(read(report.source, report.sha256, "text"), "ARTIFACT_CHANGED");
+  } finally {
+    writeFileSync(report.file, "Current submission");
+  }
+  const fresh = await gateway("task_review", { id, knownRevision: second.revision });
+  assert.ok(fresh.ok, JSON.stringify(fresh));
+  assert.equal(launches, 1);
+
+  const reporter = phaseStageReporter(f.root, "review", id, null);
+  t.after(() => reporter.close());
+  const agentId = "current-reviewer";
+  const attempt = { agentId, sessionId: reporter.sessionId };
+  registerReviewSkillAttempt(f.root, id, second.revision, null, attempt);
+  const completedRead = (sha256: string) => {
+    const item = {
+      id: sha256, type: "dynamicToolCall", tool: "task_review_artifact", success: true,
+      arguments: { id, revision: second.revision, source: report.source, sha256, format: "text" },
+    };
+    for (const state of ["started", "completed"]) {
+      reporter.observe({ method: "item/" + state, params: { threadId: agentId, item } }, agentId);
+    }
+  };
+  completedRead(oldReport.sha256);
+  await expectError(reporter.verify(scope), "SKILL_USE_REQUIRED");
+  completedRead(report.sha256);
+  assert.ok((await reporter.verify(scope)).ok);
+  await ready(["review-approve", id], {
+    ...scope, reviewAttempt: attempt, summary: "Checked", evidence: ["Read the current report"],
+  });
 });
 
 for (const mode of ["reviewer", "manager"] as const) {
-  test(`assigned library skills are loaded and verified in ${mode} review mode`, { timeout: 120_000 }, async t => {
+  test(`assigned library skills are loaded and verified in ${mode} review mode`, { timeout: 240_000 }, async t => {
     const f = fixture(t);
     const action = (tool: string, args: object, id: string, isError = false) => ({
       id, type: "mcpToolCall", tool, server: "fixture", status: "completed", arguments: args, result: { isError },
@@ -1272,15 +2091,30 @@ for (const mode of ["reviewer", "manager"] as const) {
       reporter.observe({ method: "item/completed", params: { threadId, item } }, lead);
     const begin = (reporter: ReturnType<typeof phaseStageReporter>, threadId: string, item: object, lead = "lead") =>
       reporter.observe({ method: "item/started", params: { threadId, item } }, lead);
-    const workSkill = "anthropics--knowledge-work-plugins--product-management--skills--write-spec";
-    const stageSkill = "anthropics--skills--skills--webapp-testing";
+    const workSkill = "obra--superpowers--skills--systematic-debugging";
+    const stageSkill = "obra--superpowers--skills--verification-before-completion";
     const reviewSkill = "anthropics--knowledge-work-plugins--design--skills--accessibility-review";
     await ready("settings", { reviewMode: mode });
-    const base = { title: "Verify assigned skills", description: "Use observable actions.", criteria: ["Checked"], workingDirectory: f.root };
-    const work = { lead: "product-owner", reason: "Coordinate and verify the test.", skills: [workSkill],
-      skillChecks: { [workSkill]: { tool: "trace", server: "fixture", arguments: { case: "lead" } } },
-      stages: [{ ...brief("verify", "qa-engineer"), skills: [stageSkill],
-        skillChecks: { [stageSkill]: { command: "node check.mjs" } } }] };
+    const base = {
+      actor: "user",
+      title: "Verify assigned skills",
+      description: "Use observable actions.",
+      criteria: ["Checked"],
+      workingDirectory: f.root,
+    };
+    const work = {
+      lead: "cross-desktop-developer",
+      reason: "Coordinate and verify the test.",
+      skills: [workSkill],
+      skillChecks: {
+        [workSkill]: { tool: "trace", server: "fixture", arguments: { case: "lead" } },
+      },
+      stages: [{
+        ...brief("verify", "desktop-qa"),
+        skills: [stageSkill],
+        skillChecks: { [stageSkill]: { command: "node check.mjs" } },
+      }],
+    };
     const review = { lead: "accessibility-tester", reason: "Inspect the submitted evidence.", skills: [reviewSkill],
       skillChecks: {
         [reviewSkill]: mode === "reviewer"
@@ -1298,7 +2132,7 @@ for (const mode of ["reviewer", "manager"] as const) {
     const workExpert = f.run(store => readExpert(store, work.lead));
     const workInstructions = await leadSkillInstructions(f.root, task.id, workExpert, task.expertTeam?.work, "agent");
     assert.equal(workInstructions.length, 2);
-    assert.match(workInstructions[1], /# Write Spec\b/);
+    assert.match(workInstructions[1], /# Systematic Debugging/);
 
     const report = phaseStageReporter(f.root, "work", task.id);
     const command = { id: "command", type: "commandExecution", status: "completed", exitCode: 0,
@@ -1313,7 +2147,7 @@ for (const mode of ["reviewer", "manager"] as const) {
     assert.ok(start.ok && "assignedSkills" in start.data);
     const assigned = start.data.assignedSkills as ReturnType<typeof expertSkill>[];
     assert.deepEqual(assigned.map(skill => skill.skillId), ["workflow", stageSkill]);
-    assert.match(assigned[1].content, /Reconnaissance-Then-Action Pattern/);
+    assert.match(assigned[1].content, /# Verification Before Completion/);
     assert.ok(assigned[1].sourceUrl);
     const complete = { revision, key: "verify", state: "done", agentId: "child", result: "Checked", outputs };
     observe(report, "lead", { type: "collabAgentToolCall", tool: "spawnAgent", status: "completed", receiverThreadIds: ["child"] });
@@ -1355,7 +2189,7 @@ for (const mode of ["reviewer", "manager"] as const) {
     assert.ok((await report.verify({ revision })).ok);
     let submitted = await ready<Task>("submit", submission, task.id);
     if (mode === "reviewer") {
-      const legacy = f.run(store => {
+      f.run(store => {
         const current = store.card(task.id);
         const previous = current.expertTeam!.review!;
         return store.save({
@@ -1366,36 +2200,101 @@ for (const mode of ["reviewer", "manager"] as const) {
           },
         });
       });
+      const previousRead = await ready<{ reviewSkillActionIssue: string }>("review", { compact: true }, task.id);
+      assert.match(previousRead.reviewSkillActionIssue, /node --test/);
+      const mismatched = f.run(store => {
+        const current = store.card(task.id);
+        const previous = current.expertTeam!.review!;
+        return store.save({
+          ...current,
+          expertTeam: {
+            ...current.expertTeam,
+            review: {
+              ...previous,
+              skillChecks: { [reviewSkill]: { tool: "task_review_diff", arguments: { contextLines: 3 } } },
+            },
+          },
+        });
+      });
+      type Snapshot = {
+        revision: number;
+        targetHead: null;
+        paths: string[];
+        artifacts: { source: string; sha256: string; file: string }[];
+        reviewSkillActionIssue?: string;
+      };
+      const snapshot = await ready<Snapshot>("review", { compact: true }, task.id);
+      assert.equal(snapshot.revision, mismatched.revision);
+      assert.equal(snapshot.targetHead, null);
+      assert.deepEqual(snapshot.paths, []);
+      await errorCode(callCli(f.root, ["review", task.id], {
+        revision: mismatched.revision, targetHead: null, paths: [], contextLines: 3,
+      }), "INVALID_INPUT");
+      assert.match(snapshot.reviewSkillActionIssue ?? "", /task_review_diff.*has no submitted Git diff.*task_review_artifact/);
+      const board = await callCli<{ tasks: { id: string; reviewSkillActionIssue?: string }[] }>(f.root, ["list", "--compact"]);
+      assert.ok(board.ok, JSON.stringify(board));
+      assert.equal(board.data.tasks.find(entry => entry.id === task.id)?.reviewSkillActionIssue, snapshot.reviewSkillActionIssue);
+      const [{ source, sha256, file }] = snapshot.artifacts;
+      assert.equal(source, "results.txt");
+      renameSync(file, file + ".hidden");
+      try {
+        const unavailable = await ready<Snapshot>("review", { compact: true }, task.id);
+        assert.match(unavailable.reviewSkillActionIssue ?? "", /No review material is available/);
+        await errorCode(callCli(f.root, ["expert-plan", task.id], {
+          ...review, phase: "review", revision: mismatched.revision,
+        }), "SKILL_ACTION_UNAVAILABLE");
+        assert.deepEqual(f.run(store => store.card(task.id).result), mismatched.result);
+      } finally {
+        renameSync(file + ".hidden", file);
+      }
       let reviewCalls = 0;
       const signal = new AbortController().signal;
       const gateway = boardActions(f.root, [], [], signal, async () => assert.fail("Unexpected executor launch"),
         () => undefined, () => false, () => () => {}, async () => false, undefined, () => signal,
-        async () => {
+        async (_settings, context, call) => {
           reviewCalls++;
+          const fresh = JSON.parse(context) as Snapshot;
+          assert.equal(fresh.revision, submitted.revision);
+          assert.equal(fresh.reviewSkillActionIssue, undefined);
+          const args = { id: task.id, revision: fresh.revision, source, sha256, format: "text" };
+          await errorCode(call("task_review_artifact", { ...args, revision: mismatched.revision }), "REVIEW_REQUIRED");
+          await errorCode(call("task_review_artifact", { ...args, sha256: "0".repeat(64) }), "REVIEW_REQUIRED");
+          writeFileSync(file, "Different content");
+          try {
+            await errorCode(call("task_review_artifact", args), "ARTIFACT_CHANGED");
+          } finally {
+            writeFileSync(file, "Verified");
+          }
+          const artifact = await call("task_review_artifact", args);
+          assert.ok(artifact.ok, JSON.stringify(artifact));
+          assert.equal((artifact.data as { text: string }).text, "Verified");
           return { summary: "Checked", evidence: ["Observed"], findings: [], needsHuman: false };
         });
       for (let read = 0; read < 2; read++) {
-        const response = await gateway("task_review", { id: task.id });
+        const response = await gateway("task_review", {
+          id: task.id, ...(read ? { knownRevision: snapshot.revision } : {}),
+        });
         assert.ok(response.ok);
-        assert.match((response.data as { reviewSkillActionIssue: string }).reviewSkillActionIssue, /node --test/);
+        assert.equal((response.data as { reviewSkillActionIssue: string }).reviewSkillActionIssue, snapshot.reviewSkillActionIssue);
+        if (read) assert.equal((response.data as { evidenceUnchanged?: true }).evidenceUnchanged, true);
       }
       assert.equal(reviewCalls, 0);
       await errorCode(callCli(f.root, ["review-approve", task.id], {
-        revision: legacy.revision, targetHead: null, summary: "Verified", evidence: ["Observed"],
+        revision: mismatched.revision, targetHead: null, summary: "Verified", evidence: ["Observed"],
       }), "SKILL_ACTION_UNAVAILABLE");
       const repaired = await ready<{ parent: Task }>("expert-plan", {
-        ...review, phase: "review", revision: legacy.revision,
+        ...review, phase: "review", revision: mismatched.revision,
         skillChecks: {
           [reviewSkill]: { tool: "task_review_artifact", arguments: { id: task.id, source: "results.txt" } },
         },
       }, task.id);
       submitted = repaired.parent;
       assert.equal(submitted.status, "review");
-      assert.equal(submitted.revision, legacy.revision + 1);
-      assert.deepEqual(submitted.result, legacy.result);
-      assert.deepEqual(submitted.history.slice(0, -1), legacy.history);
+      assert.equal(submitted.revision, mismatched.revision + 1);
+      assert.deepEqual(submitted.result, mismatched.result);
+      assert.deepEqual(submitted.history.slice(0, -1), mismatched.history);
       assert.equal(submitted.history.at(-1)?.action, "expert-plan");
-      const response = await gateway("task_review", { id: task.id });
+      const response = await gateway("task_review", { id: task.id, knownRevision: snapshot.revision });
       assert.ok(response.ok, JSON.stringify(response));
       assert.equal(reviewCalls, 1);
       const reviewExpert = f.run(store => readExpert(store, review.lead));
@@ -1435,6 +2334,7 @@ for (const mode of ["reviewer", "manager"] as const) {
       for (const rejected of [
         { ...reviewAction, id: "failed-read", success: false },
         { ...reviewAction, id: "old-read", arguments: { ...reviewAction.arguments, revision: submitted.revision - 1 } },
+        { ...reviewAction, id: "wrong-digest", arguments: { ...reviewAction.arguments, sha256: "0".repeat(64) } },
       ]) {
         begin(reviewing, reviewerId, rejected, reviewerId);
         observe(reviewing, reviewerId, rejected, reviewerId);
@@ -1484,17 +2384,41 @@ for (const mode of ["reviewer", "manager"] as const) {
       return skill && skill.skillId !== "workflow" ? [[event.actor, skill.expertId, skill.skillId, skill.source]] : [];
     }), [
       ["agent", work.lead, workSkill, "plan"],
-      ...Array.from({ length: 3 }, () => ["agent", "qa-engineer", stageSkill, "plan"]),
+      ...Array.from({ length: 3 }, () => ["agent", work.stages[0].expertId, stageSkill, "plan"]),
       ...(mode === "reviewer" ? [["reviewer", review.lead, reviewSkill, "plan"]] : []),
     ]);
     assert.deepEqual(historyAfterReview.flatMap(event => {
       const proof = event.expertSkillProof;
       return proof ? [[proof.phase, proof.key, proof.expertId, proof.agentId, proof.items]] : [];
     }), [
-      ["work", "verify", "qa-engineer", "child", { [stageSkill]: "command" }],
+      ["work", "verify", work.stages[0].expertId, "child", { [stageSkill]: "command" }],
       ["work", undefined, work.lead, "lead", { [workSkill]: "correct" }],
       ["review", undefined, review.lead, reviewerId, { [reviewSkill]: "reviewed" }],
       ...(mode === "reviewer" ? [["review", undefined, review.lead, reviewerId, { [reviewSkill]: "reviewed-again" }]] : []),
     ]);
   });
 }
+
+test("project editing skills require both sources and checks before launch", t => {
+  const f = fixture(t);
+  const task = editingTask(t, f.root, f.root);
+  f.run(store => {
+    const work = task.expertTeam!.work!;
+    assert.deepEqual(work.skills, ["humanizer", "humanizer-ru"]);
+    assert.deepEqual(skillProofScope(store, task, "work")?.skillChecks, work.skillChecks);
+    assert.ok(listExperts(store).find(item => item.id === work.lead)?.skills.some(skill => skill.id === "humanizer-ru"));
+    const plan = (patch: object) => planNewTask(store, { ...task }, { ...task.expertTeam, work: { ...work, ...patch } });
+    assert.throws(() => plan({ skills: [], skillChecks: {} }), /humanizer: read/);
+    assert.throws(() => plan({ skillChecks: { humanizer: work.skillChecks!.humanizer } }), /humanizer-ru/);
+    assert.throws(() => plan({ skillChecks: { ...work.skillChecks, humanizer: { command: "" } } }), /humanizer/);
+    const ru = expertSkill(store, work.lead!, "humanizer-ru");
+    renameSync(join(ru.directory, "SKILL.md"), join(ru.directory, "removed.md"));
+    assert.throws(() => skillProofScope(store, task, "work"), /humanizer-ru: no SKILL.md/);
+    assert.throws(() => plan({}), /humanizer-ru: no SKILL.md/);
+    renameSync(join(ru.directory, "removed.md"), join(ru.directory, "SKILL.md"));
+    assert.deepEqual(skillProofScope(store, task, "work")?.skillChecks, work.skillChecks);
+    planNewTask(store, { ...task, title: "Исправить окно" }, {
+      ...task.expertTeam, work: { ...work, skills: [], skillChecks: undefined },
+    });
+  });
+});

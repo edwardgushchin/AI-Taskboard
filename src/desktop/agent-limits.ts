@@ -39,7 +39,7 @@ export function parseAgentLimits(value: unknown): AgentLimits | undefined {
   return { executor, manager, reviewer };
 }
 
-function defaultProfile() {
+export function defaultDesktopProfile() {
   const home = homedir();
   const xdg = process.env.XDG_CONFIG_HOME;
   const appData = process.platform === "win32" ? process.env.APPDATA || join(home, "AppData", "Roaming")
@@ -48,7 +48,7 @@ function defaultProfile() {
   return join(appData, desktopAppName);
 }
 
-export function readProfileTaskLimits(profile = defaultProfile()): TaskLimitsPreference | undefined {
+export function readProfileTaskLimits(profile = defaultDesktopProfile()): TaskLimitsPreference | undefined {
   const path = join(profile, "task-limits.json");
   try {
     if (!lstatSync(path).isFile()) return;
@@ -140,9 +140,11 @@ export function createAgentSlots(shared = false, snapshot?: (path: string) => Ru
         projects.set(projectIdentity(project), project);
       }
     },
-    claim(project: string, task: string, queuedMessageId?: string) {
-      if (sharedProject) return registerRuntime(sharedProject(project), { kind: "task", task, queuedMessageId },
-        entries => !entries.some(entry => entry.kind !== "queue" && entry.task === task));
+    claim(project: string, task: string, queuedMessageId?: string, maintenanceTask?: string) {
+      if (sharedProject) {
+        return registerRuntime(sharedProject(project), { kind: "task", task, queuedMessageId, maintenanceTask }, entries =>
+          !entries.some(entry => entry.kind !== "queue" && entry.task === task));
+      }
       return Object.assign(() => {}, { id: undefined, run: <T>(callback: () => T) => callback() });
     },
     inherited(project: string) { return sharedProject ? inherited(sharedProject(project)) : limits; },

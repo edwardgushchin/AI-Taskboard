@@ -1,6 +1,11 @@
 import { codexThreadPattern, record, type Task } from "./model.ts";
 import { draftManagerQuestion, draftManagerReply, linkedDraftManagerReply } from "./task-messages.ts";
 
+export function incompleteDraftReply(state: Task["draftDiscussion"], reason?: unknown) {
+  if (!state || state.readOnlyReplay || state.timeoutReplay || state.replayInput) return false;
+  return (state.phase === "failed" ? state.reason : reason) === "Codex did not complete the reply.";
+}
+
 // Old automatic discussions did not save dispatch IDs. Accept a usage
 // candidate only from the interrupted attempt. Later edits invalidate its answer.
 export function legacyDraftTurn(task: Task) {
@@ -59,4 +64,36 @@ export function resumeLegacyDraft(task: Task, first: boolean) {
   return record({ ...task, draftConfirmed: false, awaitingAnswer: waiting || task.awaitingAnswer,
     draftDiscussion: waiting ? undefined : { phase: "queued", managerReply, readOnlyReplay: handoff ? undefined : true },
   }, waiting ? "draft-discussion-completed" : "draft-discussion-queued", "agent");
+}
+
+export function foreignUsageFailure(id: string, reason: string) {
+  const match = /^Invalid token usage for (T-\d{4,})\.$/.exec(reason);
+  return match !== null && match[1] !== id;
+}
+
+// Old builds stored pre-dispatch storage errors as failed discussions.
+// The normal queue still claims the current revision under the board lock.
+export function restoreUsageFailure(task: Task) {
+  const state = task.draftDiscussion;
+  if (task.status !== "draft" || task.closedAt || state?.phase !== "failed" ||
+      !foreignUsageFailure(task.id, state.reason) || task.awaitingOwnerAnswer ||
+      task.limitChatContinuation || task.pendingLimitChat?.length) return;
+  const last = task.history.at(-1);
+  if (last?.action !== "draft-discussion-failed" || last.actor !== "agent") return;
+  const start = task.history.findLastIndex(event => event.action === "draft-discussion-running");
+  if (start < 0 || task.history[start].actor !== "agent") return;
+  const { managerReply, readOnlyReplay, replayInput, timeoutReplay } = state;
+  const context = { usageRecovery: true as const, managerReply, readOnlyReplay, replayInput, timeoutReplay };
+  if (legacyDraftTurn(task)) {
+    task.draftDiscussion = { ...context, phase: "recovering", legacyTurn: true, reason: "unconfirmed" };
+    return;
+  }
+  const since = Date.parse(task.history[start].at);
+  const uncertain = task.tokenUsage?.reports.some(report => report.role === "discussion" &&
+    report.records.some(row => row.completedAt === undefined || row.completedAt >= since));
+  if (uncertain || start !== task.history.length - 2 || !Number.isFinite(since)) {
+    task.draftDiscussion = { ...context, phase: "recovering", reason: "unlinked" };
+    return;
+  }
+  task.draftDiscussion = { ...context, phase: "queued" };
 }

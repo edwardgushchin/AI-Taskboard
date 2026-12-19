@@ -11,7 +11,7 @@
   "scripts": {
     "postinstall": "node scripts/prepare-nsis.mjs",
     "taskboard": "node src/cli/main.ts",
-    "test": "node --test \"tests/**/*.test.ts\"",
+    "test": "node scripts/run-tests.mjs",
     "check": "tsc --noEmit",
     "start": "electron .",
     "build:cli": "node scripts/build-cli.mjs",
@@ -34,6 +34,6 @@
     "prismjs": "1.30.0",
     "semver": "7.8.6"
   },
-  "main": "src/desktop/main.ts",
+  "main": "src/desktop/bootstrap.ts",
   "license": "MIT"
 }

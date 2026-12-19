@@ -1,13 +1,15 @@
 import { randomUUID } from "node:crypto";
-import { watchFile, unwatchFile } from "node:fs";
+import { readdirSync, writeFileSync } from "node:fs";
+import { stat } from "node:fs/promises";
 import { join } from "node:path";
+import { directory, exists, removeFile } from "../cli/storage.ts";
 import { callCli, cliFailure } from "./cli.ts";
 import { skillEvidence } from "./skill-evidence.ts";
 import { runActivity } from "./run-activity.ts";
 import { stageRunJournal } from "./stage-run-history.ts";
-import type { AgentControl, RpcMessage } from "./codex-rpc.ts";
-import type { claimTeamMailNotification } from "../cli/expert-team.ts";
-import type { Expert } from "../cli/experts.ts";
+import { CodexRpcRejection, type AgentControl, type RpcMessage } from "./codex-rpc.ts";
+import type { claimTeamMailNotification, updateExpertStage } from "../cli/expert-team.ts";
+import type { Expert, expertSkill } from "../cli/experts.ts";
 import { codexThreadPattern, taskIdPattern, TaskboardError } from "../cli/model.ts";
 import type { ExpertPhase, RunActivity } from "../cli/model.ts";
 
@@ -65,11 +67,43 @@ export const executorExpertTools = Object.entries(expertActions).filter(([name])
     required: action.required.filter(name => name !== "id"), additionalProperties: false } };
 });
 
-type MailReader = { parentId: string; historyLength?: number; wake: () => void };
-const mailReaders = new Map<string, Set<MailReader>>();
+type MailReader = { parentId: string; historyLength?: number; stamp?: string; wake: () => void };
+const mailBoards = new Map<string, { readers: Set<MailReader>; timer: NodeJS.Timeout }>();
+
+async function mailStamp(project: string, id: string) {
+  const path = join(project, ".tasks", "tasks", id + ".json");
+  const file = await stat(path, { bigint: true }).catch(() => undefined);
+  return file && [file.ino, file.mtimeNs, file.size].join(":");
+}
+
+function watchMailBoard(project: string) {
+  const readers = new Set<MailReader>();
+  let checking = false;
+  const timer = setInterval(async () => {
+    if (checking) return;
+    checking = true;
+    try {
+      const parents = Map.groupBy(readers, reader => reader.parentId);
+      await Promise.all(Array.from(parents, async ([id, group]) => {
+        const stamp = await mailStamp(project, id);
+        if (!stamp) return;
+        for (const reader of group) {
+          if (reader.parentId === id && reader.stamp !== stamp) {
+            reader.wake();
+          }
+        }
+      }));
+    } finally {
+      checking = false;
+    }
+  }, 2000).unref();
+  const board = { readers, timer };
+  mailBoards.set(project, board);
+  return board;
+}
 
 export function notifyTeamMail(project: string, tasks: readonly { id: string; historyLength?: number }[]) {
-  const readers = mailReaders.get(project);
+  const readers = mailBoards.get(project)?.readers;
   if (!readers) return;
   for (const reader of readers) {
     const length = tasks.find(task => task.id === reader.parentId)?.historyLength;
@@ -82,84 +116,126 @@ export function notifyTeamMail(project: string, tasks: readonly { id: string; hi
 
 export function watchTeamMail(project: string, taskId: string, control: AgentControl, actor: "agent" | "reviewer", afterSequence = 0) {
   if (!taskIdPattern.test(taskId)) throw new TaskboardError("INVALID_INPUT", "Invalid team mail task ID.");
-  const readers = mailReaders.get(project) ?? new Set<MailReader>();
+  const board = mailBoards.get(project) ?? watchMailBoard(project);
+  const results = join(project, ".tasks", "team-mail-results");
+  const prefix = taskId + "." + actor + ".";
   const reader: MailReader = { parentId: taskId, wake };
-  let path = join(project, ".tasks", "tasks", taskId + ".json");
-  let reading = false;
+  let reading: Promise<void> | undefined;
   let dirty = false;
   let stopped = false;
   let retry: NodeJS.Timeout | undefined;
-  // Poll only file metadata as a fallback for missed board updates and detached agents.
-  const options = { persistent: false, interval: 2000 };
 
   function wake() {
     if (stopped) return;
     dirty = true;
-    if (!reading && !retry) void check();
+    if (!reading && !retry) reading = check();
+  }
+
+  async function saveResult(token: string, outcome: "confirmed" | "retry", path?: string) {
+    const result = await callCli(project, ["expert-notify-result", taskId], { actor, token, outcome });
+    if (!result.ok) throw new Error(result.error.message);
+    if (path) removeFile(path);
   }
 
   async function check() {
-    reading = true;
     dirty = false;
     try {
-      const claim = await callCli<ReturnType<typeof claimTeamMailNotification>>(project, ["expert-notify", taskId],
-        { actor, afterSequence, includeMailbox: true });
+      // Replay settled RPCs before reserving more mail, even after a turn or process restart.
+      if (exists(results)) {
+        directory(results);
+        for (const name of readdirSync(results)) {
+          if (!name.startsWith(prefix)) continue;
+          const match = /^([a-f0-9-]{36})[.](confirmed|retry)$/.exec(name.slice(prefix.length));
+          if (match) {
+            await saveResult(match[1], match[2] === "confirmed" ? "confirmed" : "retry", join(results, name));
+          }
+        }
+      }
       if (stopped) return;
+      // Sample before claiming so a concurrent write remains visible to recovery.
+      reader.stamp = await mailStamp(project, reader.parentId);
+      if (stopped) return;
+      const claim = await callCli<ReturnType<typeof claimTeamMailNotification>>(project, ["expert-notify", taskId],
+        { actor, afterSequence, includeMailbox: true, reserve: true });
       if (!claim.ok) throw new Error(claim.error.message);
-      const { parentId, historyLength, sequence } = claim.data;
+      const { parentId, historyLength, sequence, token, busy } = claim.data;
+      if (busy) {
+        scheduleRetry();
+        return;
+      }
       reader.historyLength = historyLength;
-      if (parentId && parentId !== reader.parentId && taskIdPattern.test(parentId)) {
-        unwatchFile(path, wake);
+      if (!stopped && parentId && parentId !== reader.parentId && taskIdPattern.test(parentId)) {
         reader.parentId = parentId;
-        path = join(project, ".tasks", "tasks", parentId + ".json");
-        watchFile(path, options, wake);
         dirty = true; // Cover mail written before we learned the legacy child's parent.
       }
-      if (sequence !== null) {
-        await control.steer("AI Taskboard: new addressed team mail through sequence " + sequence +
-          ". Read team_inbox and coordinate with the sender. Owner questions need a human answer.", []);
+      if (sequence !== null && token) {
+        let confirmed = false;
+        if (!stopped) {
+          try {
+            await control.steer("AI Taskboard: new addressed team mail through sequence " + sequence +
+              ". Read team_inbox and coordinate with the sender. Owner questions need a human answer.", []);
+            confirmed = true;
+          } catch (error) {
+            const cause = error instanceof CodexRpcRejection ? "RPC rejected" : "delivery outcome unknown";
+            console.error("Team mail turn/steer " + cause, { taskId, actor, sequence });
+          }
+        }
+        const outcome = confirmed ? "confirmed" : "retry";
+        // Exclusive creation publishes the entire result in the filename, without mail content.
+        let marker: string | undefined;
+        try {
+          directory(results, true);
+          const file = join(results, prefix + token + "." + outcome);
+          writeFileSync(file, "", { flag: "wx" });
+          marker = file;
+        } catch (error) {
+          console.error("Could not stage team mail result", { taskId, actor, sequence }, error);
+        }
+        await saveResult(token, outcome, marker);
+        if (!confirmed) scheduleRetry();
       }
-    } catch {
-      if (!stopped) retry = setTimeout(() => { retry = undefined; wake(); }, 5000).unref();
+    } catch (error) {
+      console.error("Team mail notification state error", { taskId, actor }, error);
+      scheduleRetry();
     } finally {
-      reading = false;
-      if (!stopped && dirty && !retry) void check();
+      reading = undefined;
+      if (dirty) wake();
     }
   }
 
-  readers.add(reader);
-  mailReaders.set(project, readers);
-  watchFile(path, options, wake);
+  function scheduleRetry() {
+    if (stopped) return;
+    retry = setTimeout(() => {
+      retry = undefined;
+      wake();
+    }, 5000).unref();
+  }
+
+  board.readers.add(reader);
   wake();
   return () => {
     stopped = true;
-    unwatchFile(path, wake);
     clearTimeout(retry);
-    readers.delete(reader);
-    if (!readers.size && mailReaders.get(project) === readers) mailReaders.delete(project);
+    if (board.readers.delete(reader) && !board.readers.size) {
+      clearInterval(board.timer);
+      mailBoards.delete(project);
+    }
+    return reading;
   };
 }
 
 export async function leadSkillInstructions(project: string, taskId: string, expert: Expert, plan: ExpertPhase | undefined,
   actor: "agent" | "reviewer") {
-  const loaded = [];
-  for (const skillId of assignedSkillIds(expert, plan?.skills)) {
-    const skill = await callCli<{ content: string; directory: string }>(project, ["expert-skill", taskId],
-      { expertId: expert.id, skillId, actor, source: "plan" }, { retryBusy: false });
-    if (!skill.ok) {
-      throw new TaskboardError(skill.error.code, "Could not load " + expert.id + "/" + skillId + ": " + skill.error.message, skill.error.details);
-    }
-    loaded.push("Loaded board skill " + skillId + " (" + skill.data.directory + ")\n" + skill.data.content);
+  const skillIds = plan?.skills ?? [];
+  if (!skillIds.length && !expert.skills.some(skill => skill.id === "workflow")) return [];
+  const reply = await callCli<ReturnType<typeof expertSkill>[]>(project, ["expert-skills", taskId],
+    { expertId: expert.id, skillIds, actor }, { retryBusy: false });
+  if (!reply.ok) {
+    throw new TaskboardError(reply.error.code, reply.error.message, reply.error.details);
   }
-  return loaded;
+  return reply.data.map(skill => "Loaded board skill " + skill.skillId + " (" + skill.directory + ")\n" + skill.content);
 }
 
-function assignedSkillIds(expert: Expert, skills: string[] = []) {
-  const selected = new Set<string>();
-  if (expert.skills.some(skill => skill.id === "workflow")) selected.add("workflow");
-  for (const skill of skills) selected.add(skill);
-  return selected;
-}
 export const expertInstructions = "Board experts are internal instruction packages, never Codex/Claude plugins. Apply these instructions when the corresponding expert/team tools are provided. " +
   "Before working or reviewing as an assigned expert, match the main action in the brief to the skills in the supplied expert package. Choose the most specific match for the requested result, such as writing new copy or editing a supplied draft. Load another skill only when it is needed for a distinct part of the brief. For each selected skill whose instructions you have not received, call expert_skill with that expert's ID and the exact skill ID before doing the work. Follow the returned procedure. " +
   "The plan defines the actions that count toward phase completion. Consult additional relevant procedures when needed, including on older plans, and tell the manager if an assigned action no longer fits. If no specialized procedure applies, use the general workflow. " +
@@ -179,7 +255,7 @@ export const managerExpertPlanning = "Before launching or queuing work, save the
   "Read the updated card revision after each plan change. Give each stage explicit inputs, outputs, criteria and dependencies. " +
   "When a brief depends on external facts, make collection of primary excerpts an output of the research stage and an input to the stage that interprets them. Require a compact set of claims that can be checked against the saved evidence from the first submission. " +
   "Assign a skill explicitly in skills only with a concrete action in skillChecks for its ID. Choose the exact command or tool with any required arguments from the skill's actual procedure. The general workflow is already delivered by default. " +
-  "For independent review (reviewer or reviewer-human), this applies to both the lead and every review stage: use task_review_diff or task_review_artifact on the current submission, with no server and no fixed snapshot fields. Omit arguments.id or use the exact ID of this card. The agent copies the live snapshot fields from the review context. Commands that run code belong in work. If the skill has no applicable read-only action, record why in the phase reason or stage description and set skills: []. " +
+  "For independent review (reviewer or reviewer-human), this applies to both the lead and every review stage. Use task_review_diff when the submission has a Git diff or task_review_artifact when it has the applicable saved material. A noChanges submission has no diff. Follow reviewSkillActionIssue from task_review when repairing an assignment. Use no server or fixed snapshot fields. Omit arguments.id or use the exact ID of this card. The agent copies the live snapshot fields from the review context. Commands that run code belong in work. If the skill has no applicable read-only action, record why in the phase reason or stage description and set skills: []. " +
   "For a visible UI change, plan a verification work stage with PNG outputs for relevant viewports or window sizes and a text report of the key interaction. Specify the screens, sizes, states, and visible outcomes to verify. Let the review phase inspect these materials against those criteria. " +
   "When an owner decision unblocks the card, resume its responsible lead through the normal board lifecycle.";
 
@@ -441,7 +517,7 @@ export function phaseStageReporter(project: string, phase: "work" | "review", id
         const proof = await evidence.verify(input, input.key, agentId);
         if (!proof.ok) return proof;
       }
-      const updated = await callCli<{ skills?: string[]; expertId: string; package: Expert; run?: { agentId?: string } }>(project, ["expert-stage", taskId], { ...input, agentId, sessionId, threadId,
+      const updated = await callCli<ReturnType<typeof updateExpertStage>>(project, ["expert-stage", taskId], { ...input, agentId, sessionId, threadId,
         actor: phase === "work" ? "agent" : id ? "reviewer" : "manager", phase,
         targetHead: id ? targetHead : input.targetHead });
       if (!updated.ok || closed) return updated;
@@ -466,17 +542,7 @@ export function phaseStageReporter(project: string, phase: "work" | "review", id
         open.delete(key);
         journals.get(taskId)?.flush();
       }
-      if (input.state !== "running") return updated;
-      const skills = assignedSkillIds(updated.data.package, updated.data.skills);
-      if (!skills.size) return updated;
-      const assignedSkills = [];
-      for (const skillId of skills) {
-        const skill = await callCli(project, ["expert-skill", ...(id ? [id] : [])],
-          { expertId: updated.data.expertId, skillId, actor: phase === "work" ? "agent" : id ? "reviewer" : "manager", source: "plan" });
-        if (!skill.ok) return skill;
-        assignedSkills.push(skill.data);
-      }
-      return { ...updated, data: { ...updated.data, assignedSkills } };
+      return updated;
     },
   };
 }
