@@ -34,7 +34,7 @@ import { beginTurnRecovery, bindRecoveredExecutorTurn, exhaustExecutorRoutingRet
   waitForRecoveryPlan } from "./board-runtime.ts";
 import type { ExecutorFollowUp, ExecutorRequeueReason, RuntimeEntry } from "./board-runtime.ts";
 import { queuedRequestMissing, type RolloutEvidence, type TurnReference } from "./codex-queued-turn.ts";
-import { app, BrowserWindow, dialog, ipcMain as electronIpc, Menu, nativeTheme, Notification, protocol, session, shell, Tray } from "electron";
+import { app, BrowserWindow, dialog, ipcMain as electronIpc, Menu, nativeImage, nativeTheme, Notification, protocol, session, shell, Tray } from "electron";
 import { recordDesktopExits } from "./exit-diagnostics.ts";
 import type { IpcMainInvokeEvent, MessageBoxOptions } from "electron";
 import { showServerBoards } from "./server-boards.ts";
@@ -4354,6 +4354,11 @@ function objectiveForGoalDirection(objective: string, direction: string) {
   if ((separator + objective + separator).includes(separator + addition + separator)) return objective;
   return objective + separator + addition;
 }
+function boardImageExtension(file: { name: string; type: string }) {
+  const suffix = extname(file.name.trim()).toLowerCase();
+  return imageExtensions.get(file.type) ?? (imageTypes.has(suffix) ? suffix : undefined);
+}
+
 async function prepareBoardAttachments(files: PastedFile[], scratch: Set<string>) {
   const attachments: { path: string; name: string; image?: string; link?: FileLink; error?: string }[] = [];
   let directory: string | undefined;
@@ -4364,14 +4369,16 @@ async function prepareBoardAttachments(files: PastedFile[], scratch: Set<string>
       attachments.push({ path: file.link.path, name: file.name, link: file.link, ...(error ? { error } : {}) });
       continue;
     }
+    const bytes = Buffer.from(file.bytes);
+    if (!bytes.length) {
+      throw new TaskboardError("BOARD_ATTACHMENT_UNAVAILABLE", file.name + " — " + t("ui.manager_attachment_empty"));
+    }
     if (!directory) {
       directory = await createAttachmentScratch(app.getPath("userData"), "orchestrator");
       scratch.add(directory);
     }
-    const suffix = extname(file.name.trim()).toLowerCase();
-    const extension = imageExtensions.get(file.type) ?? (imageTypes.has(suffix) ? suffix : undefined);
+    const extension = boardImageExtension(file);
     const path = join(directory, String(index) + (extension ?? ""));
-    const bytes = Buffer.from(file.bytes);
     await writeFile(path, bytes);
     const mime = extension && imageTypes.get(extension);
     attachments.push({ path, name: file.name.trim(),
@@ -4435,8 +4442,11 @@ type QueuedBoardMessage = {
   acceptedHistory?: { startedAt: number; id: string; run: Parameters<typeof saveManagerHistory>[3] };
   quotedReferences?: string;
   displayedReviewModeQuestionId?: string;
-  files: { name: string; type: string; bytes: string; link?: FileLink }[];
+  attachmentVersion?: string;
+  files: QueuedBoardFile[];
 };
+
+type QueuedBoardFile = { name: string; type: string; bytes: string; link?: FileLink };
 
 const managerRecoveryDelays = [2000, 4000, 8000];
 const managerRecoveryRecheckMs = 60_000;
@@ -4453,7 +4463,44 @@ function readQueuedMessage(path: string) {
 }
 
 function queuedFiles(job: QueuedBoardMessage): PastedFile[] {
-  return job.files.map(file => ({ ...file, bytes: Uint8Array.from(Buffer.from(file.bytes, "base64")).buffer }));
+  return job.files.map(file => ({
+    name: file.name,
+    type: file.type,
+    link: file.link,
+    bytes: Uint8Array.from(Buffer.from(typeof file.bytes === "string" ? file.bytes : "", "base64")).buffer,
+  }));
+}
+
+function queuedAttachmentError(file: QueuedBoardFile): string | undefined {
+  if (file.link) {
+    try { verifyFileLink(file.link); }
+    catch (error) { return (error as Error).message; }
+    return;
+  }
+  if (file.bytes === "" || file.bytes === undefined) return t("ui.manager_attachment_empty");
+  if (typeof file.bytes !== "string" || file.bytes.length % 4 || !/^[A-Za-z0-9+/]+={0,2}$/.test(file.bytes)) {
+    return t("ui.manager_attachment_invalid");
+  }
+  if (boardImageExtension(file) === ".png") {
+    const bytes = Buffer.from(file.bytes, "base64");
+    const signature = "89504e470d0a1a0a";
+    if (bytes.subarray(0, 8).toString("hex") !== signature || nativeImage.createFromBuffer(bytes).isEmpty()) {
+      return t("ui.manager_attachment_invalid");
+    }
+  }
+}
+
+function queuedAttachmentFailure(job: QueuedBoardMessage) {
+  if (job.acceptedHistory) return;
+  for (const file of job.files) {
+    const error = queuedAttachmentError(file);
+    if (error) return cliFailure("BOARD_ATTACHMENT_UNAVAILABLE", file.name + " — " + error);
+  }
+}
+
+function storeQueuedFile(file: PastedFile): QueuedBoardFile {
+  const { name, type, link, bytes } = file;
+  return { name, type, link, bytes: Buffer.from(bytes).toString("base64") };
 }
 
 function listQueuedMessages(directory: string) {
@@ -4471,7 +4518,7 @@ function listQueuedMessages(directory: string) {
 
 function nextQueuedDialogue(jobs: QueuedBoardMessage[], now: number) {
   if (jobs.some(job => job.steerPending)) return;
-  const next = jobs.find(job => !job.goal && !job.failed);
+  const next = jobs.find(job => !job.goal && (!job.failed || queuedAttachmentFailure(job)));
   if ((next?.recoveryWait?.retryAt ?? next?.providerWait?.retryAt ?? 0) > now) return;
   return next;
 }
@@ -4513,12 +4560,18 @@ ipcMain.handle("board:queue", async (event, project: string, action: unknown, id
       const dispatchingId = next?.direct && !next.recovery && !next.acceptedHistory && !next.steerNext &&
         (!context || context.queuedMessageId === next.id) && !quotaWait && !commonCodexBalance()?.reason
         ? next.id : undefined;
-      return { ok: true, data: jobs.map(({ acceptedHistory, recoveryWait, providerWait, direct: _direct, ...job }) => ({
-        ...job, historyPending: Boolean(acceptedHistory),
-        retryAt: recoveryWait?.retryAt ?? providerWait?.retryAt, files: queuedFiles(job),
-        inFlight: context?.queuedMessageId === job.id || context?.steeringMessageId === job.id,
-        dispatching: dispatchingId === job.id,
-      })) };
+      return { ok: true, data: jobs.map(({ acceptedHistory, recoveryWait, providerWait, direct: _direct, ...job }) => {
+        const attachmentErrors = acceptedHistory ? [] : job.files.map(queuedAttachmentError);
+        return {
+          ...job,
+          historyPending: Boolean(acceptedHistory),
+          retryAt: recoveryWait?.retryAt ?? providerWait?.retryAt,
+          files: queuedFiles(job),
+          attachmentErrors,
+          inFlight: context?.queuedMessageId === job.id || context?.steeringMessageId === job.id,
+          dispatching: dispatchingId === job.id && !attachmentErrors.some(Boolean),
+        };
+      }) };
     }
     if (action === "recover" && typeof draft === "string") {
       storageDirectory(directory, true);
@@ -4538,7 +4591,7 @@ ipcMain.handle("board:queue", async (event, project: string, action: unknown, id
         const existing = jobs.find(job => job.recovery === draft);
         const jobId = existing?.id ?? randomUUID();
         const files = original.message.files.flatMap(file => {
-          const image = file.url?.match(/^data:(image\/[a-z0-9.+-]+);base64,([a-z0-9+/=]+)$/i);
+          const image = file.url?.match(/^data:(image\/[a-z0-9.+-]+);base64,(.*)$/i);
           if (file.link) return [{ name: file.name, type: "", bytes: "", link: file.link }];
           return image ? [{ name: file.name, type: image[1], bytes: image[2] }] : [];
         });
@@ -4572,6 +4625,41 @@ ipcMain.handle("board:queue", async (event, project: string, action: unknown, id
         writeJson(join(directory, "order"), jobs.map(job => (canMove(job) ? pending[next++] : job).id));
         if (action === "promote" && job.failed) writeJson(path, { ...job, failed: undefined });
       });
+    } else if (action === "repair-attachment" && typeof draft === "number" && Number.isSafeInteger(draft) && draft >= 0 &&
+        (goal === null || typeof goal === "string") && Array.isArray(files) && files.length <= 1 && files.every(isPastedFile)) {
+      const failure = runtimeTransaction(board.project, entries => {
+        const job = readQueuedMessage(path);
+        const context = entries.find(entry => entry.task === (job?.goal ? "manager:context" : "manager:dialogue"));
+        if (!job || (job.attachmentVersion ?? null) !== goal || !job.files[draft] ||
+            job.acceptedHistory || job.acceptedUnblock || job.steerPending ||
+            context?.queuedMessageId === id || context?.steeringMessageId === id) {
+          return cliFailure("BOARD_QUEUE_CHANGED", t("ui.manager_attachment_queue_changed"));
+        }
+        const updated = [...job.files];
+        const replacement = files[0] && storeQueuedFile(files[0]);
+        if (replacement) {
+          const error = queuedAttachmentError(replacement);
+          if (error) return cliFailure("BOARD_ATTACHMENT_UNAVAILABLE", error);
+          updated[draft] = replacement;
+          const size = updated.reduce((total, file) =>
+            total + (typeof file.bytes === "string" ? Buffer.byteLength(file.bytes, "base64") : 0), 0);
+          if (size > maxAttachmentBytes) {
+            return cliFailure("ATTACHMENT_LIMIT", t("ui.attachments_are_limited_to_64_mib_per_task_ae680c16"));
+          }
+        } else {
+          updated.splice(draft, 1);
+        }
+        if (!updated.length && !job.draft.trim() && !job.quotedReferences) {
+          if (job.recoveryWait && job.recovery) {
+            stopManagerRecovery(project, job.recovery, t("ui.reply_stopped_c7fee9e0"));
+            broadcastBoardChat(project, "orchestrator-history");
+          }
+          rmSync(path, { force: true });
+        } else {
+          writeJson(path, { ...job, files: updated, attachmentVersion: randomUUID(), failed: undefined });
+        }
+      });
+      if (failure) return failure;
     } else if (action === "remove" || action === "retry" || (action === "edit" && typeof draft === "string")) {
       const error = runtimeTransaction(board.project, entries => {
         const context = entries.find(entry => entry.task === "manager:dialogue");
@@ -4620,7 +4708,7 @@ ipcMain.handle("board:queue", async (event, project: string, action: unknown, id
         turn?.messages.length === 1 && reviewRequest && reviewModeReply(draft, reviewRequest) ? question.id : undefined;
       writeJson(path, { id, draft, quotedReferences, goal, created: Date.now(), displayedReviewModeQuestionId,
         direct: action === "add-direct" ? true : undefined,
-        files: files.map(file => ({ name: file.name, type: file.type, ...(file.link ? { link: file.link } : {}), bytes: Buffer.from(file.bytes).toString("base64") })) });
+        files: files.map(storeQueuedFile) });
     } else return cliFailure("INVALID_INPUT", t("errors.ef091a00af0e1a46"));
     broadcastBoardChat(project, "orchestrator-queue", {}, event.sender);
     return { ok: true, data: adding ? id : null };
@@ -5173,7 +5261,8 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   if (!board || typeof request !== "string" || typeof immediate !== "boolean" || (immediate && goal !== false) || !Array.isArray(files) ||
       (messageId !== undefined && (typeof messageId !== "string" || !codexThreadPattern.test(messageId))) ||
       !files.every(isPastedFile) || (goal === "resume" ? Boolean(request.trim() || files.length) :
-        (typeof goal !== "boolean" && !(goal === "iterate" && iteration)) || (!request.trim() && (goal || !files.length)))) {
+        (typeof goal !== "boolean" && !(goal === "iterate" && iteration)) ||
+        (messageId === undefined && !request.trim() && (goal || !files.length)))) {
     return cliFailure("INVALID_INPUT", t("ui.enter_a_request_on_an_open_board_3f8d0084"));
   }
   const planned = quotaPlanSettings("Codex").enabled || quotaPlanSettings("Kimi").enabled;
@@ -5232,6 +5321,8 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
             jobs.some(job => job.steerPending || job.recoveryWait)) return "waiting";
         if (jobs.some(job => job.steerNext && !job.failed)) return "scheduled";
         if (pending.recovery || pending.acceptedHistory) throw new Error(t("ui.manager_recovery_action"));
+        const attachmentFailure = queuedAttachmentFailure(pending);
+        if (attachmentFailure) return attachmentFailure;
         if (!current?.sendNow) {
           writeJson(queuedPath, { ...pending, steerNext: true, failed: undefined });
           return "scheduled";
@@ -5249,6 +5340,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         broadcastBoardChat(board.project, "orchestrator-queue");
         return turnEnded();
       }
+      if (queued && "ok" in queued) return queued;
       if (!queuedPath || queued) {
         if (claimed) broadcastBoardChat(board.project, "orchestrator-queue", {}, sender);
         await current!.sendNow!(queued ? queued.draft : request, queued ? queuedFiles(queued) : files,
@@ -5256,6 +5348,9 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       }
       return { ok: true as const, data: null };
     } catch (error) {
+      if (error instanceof TaskboardError && error.code === "BOARD_ATTACHMENT_UNAVAILABLE") {
+        return cliFailure(error.code, error.message);
+      }
       if (queuedPath && (error === quotaInterruption || error instanceof CodexQuotaExceeded)) return queuedQuotaFailure();
       if (claimed && queuedPath) {
         const pending = readQueuedMessage(queuedPath);
@@ -5407,18 +5502,24 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
           rmSync(queuedPath, { force: true });
           return;
         }
-        if (pending.failed) return "failed";
         const now = Date.now();
         if (!pending.goal && nextQueuedDialogue(jobs ?? listQueuedMessages(directory), now)?.id !== pending.id) {
           return "changed";
         }
         if ((pending.recoveryWait?.retryAt ?? pending.providerWait?.retryAt ?? 0) > now) return "changed";
+        const attachmentFailure = queuedAttachmentFailure(pending);
+        if (attachmentFailure) return attachmentFailure;
+        if (pending.failed) return "failed";
         const claim = entries.find(entry => entry.task === context && entry.owner === process.pid);
         if (claim) claim.queuedMessageId = pending.id;
         return pending;
       });
       if (selection === "failed" || selection === "changed") {
         return cliFailure("BOARD_QUEUE_CHANGED", t("ui.not_sent_28bb3764"));
+      }
+      if (selection && "ok" in selection) {
+        writer();
+        return selection;
       }
       queued = selection;
       if (queued) broadcastBoardChat(board.project, "orchestrator-queue", {}, sender);
@@ -6184,6 +6285,11 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     });
     const stages = hasMode("manager") ? phaseStageReporter(project, "review") : undefined;
     const attachments = await prepareBoardAttachments(queued ? queuedFiles(queued) : files, scratch);
+    const unavailable = queued && attachments.find(file => file.error);
+    if (unavailable) {
+      deferredRecovery = true;
+      return cliFailure("BOARD_ATTACHMENT_UNAVAILABLE", unavailable.name + " — " + unavailable.error);
+    }
     const allowGoalEdit = lane === "chat" && !background && !goal && !recovery && !reviewIds &&
       !draftNotice && !autoNotice && !approvalNotices && !repairTask && !cleanupJob;
     if (allowGoalEdit) {
@@ -7138,6 +7244,10 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
             sendingNow = (async () => {
               const text = ownerText(draft);
               const prepared = await prepareBoardAttachments(files, staged);
+              const unavailable = messageId && prepared.find(file => file.error);
+              if (unavailable) {
+                throw new TaskboardError("BOARD_ATTACHMENT_UNAVAILABLE", unavailable.name + " — " + unavailable.error);
+              }
               if (messageId && quotaWait) throw quotaInterruption;
               if (!running.sendNow) throw new CodexRpcRejection("No active turn.");
               signal.throwIfAborted();

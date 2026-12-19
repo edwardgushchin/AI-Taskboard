@@ -13,6 +13,7 @@ import { CodexRpcRejection, turnControl } from "../src/desktop/codex-rpc.ts";
 import { readManagerHistory, saveManagerHistory } from "../src/desktop/manager-history.ts";
 import { codexLimitSnapshot } from "../src/desktop/provider-limits.ts";
 import { electronCheck } from "./electron-check.mjs";
+import { verifyQueuedAttachments } from "./check-manager-queued-attachments.mjs";
 
 const { scratch, artifacts } = await electronCheck(import.meta.url, "manager-dialogue-queue", 240_000);
 const require = createRequire(import.meta.url);
@@ -44,6 +45,8 @@ const fixtureThread = "10000000-0000-4000-8000-000000000041";
 const goalThread = "10000000-0000-4000-8000-000000000042";
 const goalPrompt = "Активная цель для проверки очереди";
 const sendNowCheck = process.argv.includes("--send-now-turn-ended");
+const attachmentsCheck = process.argv.includes("--queued-attachments");
+const heldRequests = new Map();
 const sendNowCaptures = new Map();
 const screenshotHashes = new Map();
 const evaluate = (window, source) => window.webContents.executeJavaScript(source);
@@ -535,14 +538,16 @@ function installFixture() {
   const sourceUrl = new URL("../src/desktop/main.ts", import.meta.url);
   const original = readFileSync(sourceUrl, "utf8");
   const providerImport = "readManagerTurn, readTaskRunHistory, replyToBoard, replyToTask";
-  const providerLimits = 'readCodexLimits(app.getPath("userData"))';
+  const providerLimits = 'cachedProviderLimits("Codex", readCodexLimits)';
+  const kimiLimits = 'cachedProviderLimits("Kimi", readKimiLimits)';
   const pollBody = /setInterval\(\(\) => \{\r?\n      updateCommonBudget\(\);\r?\n      retryBudgetImport\(\);/;
-  const settingsRead = 'const settings = await callCli<BoardSettings>(board.project, ["settings"]);';
+  const settingsRead = /const settings = goal === "resume"\r?\n[^\n]+\n\s*: await callCli<BoardSettings>\(board.project, \["settings"\]\);/;
   const prepareAttachments = "const attachments = await prepareBoardAttachments(queued ? queuedFiles(queued) : files, scratch);";
   const requestEntry = "return runBoardRequest(event.sender, board, request, files, goal, immediate, messageId);";
-  assert.ok(original.includes(providerImport) && original.includes(providerLimits) && pollBody.test(original),
+  assert.ok(original.includes(providerImport) && original.includes(providerLimits) &&
+    original.includes(kimiLimits) && pollBody.test(original),
     "Найдены подменяемые границы стенда");
-  assert.ok(original.includes(settingsRead) && original.includes(prepareAttachments) && original.includes(requestEntry),
+  assert.ok(settingsRead.test(original) && original.includes(prepareAttachments) && original.includes(requestEntry),
     "Найдены границы подготовки запроса");
   const handle = ipcMain.handle;
   ipcMain.handle = (channel, handler) => {
@@ -559,12 +564,13 @@ function installFixture() {
   };
   const source = original
     .replace(providerImport, "readTaskRunHistory, replyToTask")
-    .replace(providerLimits, "globalThis.queueProviderLimits()")
+    .replace(providerLimits, 'cachedProviderLimits("Codex", globalThis.queueProviderLimits)')
+    .replace(kimiLimits, 'cachedProviderLimits("Kimi", async () => undefined)')
     .replace(pollBody, match => match.replace("updateCommonBudget();",
       "if (globalThis.suspendQueuePoll) return;\n      updateCommonBudget();"))
     .replace(settingsRead, [
       'globalThis.queuePreparation(queued?.id, "settings:start");',
-      settingsRead,
+      "$&",
       'globalThis.queuePreparation(queued?.id, "settings:end");',
     ].join("\n"))
     .replace(prepareAttachments, [
@@ -776,6 +782,8 @@ async function run() {
     }
     session.onMessage(session.messageId);
     const answer = "Ответ: " + prompt;
+    const queueHold = heldRequests.get(prompt);
+    if (queueHold) await queueHold.promise;
     if (prompt === initial) {
       await firstAnswer.promise;
       session.onActivity([{
@@ -813,6 +821,14 @@ async function run() {
   globalThis.suspendQueuePoll = true;
   const baselineObservers = globalThis.queueFixture.observerCount(board);
   assert.equal(baselineObservers, 2);
+
+  if (attachmentsCheck) {
+    await verifyQueuedAttachments({
+      wide, second, board, scratch, artifacts, root, picture, report, requests, heldRequests,
+      evaluate, eventually, ready, queue, submit, pass, dialogueWriter, fixture: globalThis.queueFixture,
+    });
+    return;
+  }
 
   if (sendNowCheck) {
     for (const window of [wide, second]) {
@@ -1022,16 +1038,21 @@ function saveReport() {
     files.push("src/desktop/codex-chat.ts", "src/desktop/codex-rpc.ts", "src/desktop/manager-history.ts",
       "src/desktop/preload.cjs", "src/desktop/locales/en.json", "src/desktop/locales/ru.json");
   }
+  if (attachmentsCheck) {
+    files.push("src/desktop/preload.cjs", "src/desktop/styles.css", "src/desktop/locales/en.json",
+      "src/desktop/locales/ru.json", "src/desktop/attachment-scratch.ts", "src/cli/attachment-links.ts",
+      "scripts/check-manager-queued-attachments.mjs", "docs/reference/agents.md", "docs/explanation/architecture.md");
+  }
   const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
   const commit = git(root, "rev-parse", "HEAD");
   const changed = git(root, "status", "--porcelain", "--untracked-files=no");
   const hashes = files.map(file => {
     const checkout = readFileSync(join(root, file));
-    const blob = execFileSync("git", ["cat-file", "blob", commit + ":" + file], { cwd: root, windowsHide: true });
     const normal = Buffer.from(checkout.toString("utf8").replaceAll("\r\n", "\n"), "utf8");
     if (changed) {
       return `${file}: SHA-256 UTF-8 с LF ${sha256(normal)}; SHA-256 рабочей копии ${sha256(checkout)}`;
     }
+    const blob = execFileSync("git", ["cat-file", "blob", commit + ":" + file], { cwd: root, windowsHide: true });
     assert.ok(checkout.equals(blob) || normal.equals(blob), "Расходятся байты вне CRLF: " + file);
     return `${file}: Git SHA-256 ${sha256(blob)}; рабочая копия SHA-256 ${sha256(checkout)}; ` +
       (checkout.equals(blob) ? "байты совпадают" : "рабочая копия CRLF → Git LF");
@@ -1046,7 +1067,8 @@ function saveReport() {
     ...[...screenshotHashes].map(([name, hash]) => `SHA-256 снимка 1440×900 ${name}: ${hash}`),
     ...[...sendNowCaptures].map(([name, hash]) => `SHA-256 снимка 1440×900 ${name}: ${hash}`),
     "Команда: node scripts/check-manager-dialogue-queue.mjs" +
-      (sendNowCheck ? " --send-now-turn-ended --artifacts .tasks/qa/T-0476" : " --artifacts .tasks/qa/T-0520"),
+      (sendNowCheck ? " --send-now-turn-ended --artifacts .tasks/qa/T-0476" :
+        attachmentsCheck ? " --queued-attachments --artifacts .tasks/qa/T-0474" : " --artifacts .tasks/qa/T-0520"),
     "",
   ];
   writeFileSync(join(artifacts, reportName), [...head, ...report, ""].join("\n"));

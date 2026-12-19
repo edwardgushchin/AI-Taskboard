@@ -1,11 +1,17 @@
 const { contextBridge, ipcRenderer, webUtils } = require("electron");
 
+function fileReference(file) {
+  if (file.link) return file.link;
+  const path = webUtils.getPathForFile(file);
+  return path ? ipcRenderer.invoke("board:fileLink", path) : undefined;
+}
+
 contextBridge.exposeInMainWorld("taskboard", {
   openFileLink: link => ipcRenderer.invoke("board:openFileLink", link),
+  fileReference,
   filePayload: async file => {
-    if (file.link) return { name: file.name, type: file.type, link: file.link, bytes: new ArrayBuffer(0) };
-    const path = webUtils.getPathForFile(file);
-    if (path) return { name: file.name, type: file.type, link: await ipcRenderer.invoke("board:fileLink", path), bytes: new ArrayBuffer(0) };
+    const link = await fileReference(file);
+    if (link) return { name: file.name, type: file.type, link, bytes: new ArrayBuffer(0) };
     if (file.size > 64 * 1024 * 1024) throw new Error("This file has no local path. Save it locally and attach it again.");
     return { name: file.name, type: file.type, bytes: await file.arrayBuffer() };
   },

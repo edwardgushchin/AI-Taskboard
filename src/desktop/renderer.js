@@ -3693,16 +3693,12 @@ function draftComposer() {
   let historyUnmounted = false;
   const previewUrls = [];
   const pendingPreviews = new Map();
-  const previewSource = file => !file.link && file.size <= 64 * 1024 * 1024 && (/^(?:image\/(?:png|jpeg|webp|gif))$/.test(file.type) || isImageAttachment(file));
+  const previewSource = file => !file.link && file.size > 0 && file.size <= 64 * 1024 * 1024 &&
+    (/^(?:image\/(?:png|jpeg|webp|gif))$/.test(file.type) || isImageAttachment(file));
   const releasePreview = file => {
     const url = pendingPreviews.get(file);
     if (url) URL.revokeObjectURL(url);
     pendingPreviews.delete(file);
-  };
-  const releaseSubmittedPreviews = submitted => {
-    for (const file of submitted) {
-      if (!files.includes(file) && !queued.some(job => job.submitted.includes(file))) releasePreview(file);
-    }
   };
   const releaseMessagePreviews = messageFiles => {
     for (const { url } of messageFiles) {
@@ -3980,7 +3976,6 @@ function draftComposer() {
           queued.splice(queued.indexOf(job), 1);
           job.row.remove();
           releaseMessagePreviews(job.messageFiles);
-          releaseSubmittedPreviews(job.submitted);
         }
         releaseMessagePreviews(oldImages.filter(image => !log.contains(image)).map(image => ({ url: image.src })));
         if (!disposed) {
@@ -4253,7 +4248,18 @@ function draftComposer() {
       if (!disposed && result.ok && active === turn && !turn.items.length) editor.updateActivity(result.data.dialogue ?? []);
     }).catch(() => {});
   }
-  const pasteFiles = submitted => Promise.all(submitted.map(file => api.filePayload(file)));
+  const pasteFiles = submitted => Promise.all(submitted.map(async file => {
+    const { name, type, size } = file;
+    const link = await api.fileReference(file);
+    if (link) return { name, type, link, bytes: new ArrayBuffer(0) };
+    if (size > 64 * 1024 * 1024) {
+      throw new Error(t("ui.attachments_are_limited_to_64_mib_per_task_ae680c16"));
+    }
+    // Read the original renderer File. Preload only resolves native file paths.
+    const bytes = await file.arrayBuffer();
+    if (bytes.byteLength !== size) throw new Error(t("ui.manager_attachment_invalid"));
+    return { name, type, bytes };
+  }));
   const queueStorage = async (action, id, draft, goal, attachments, reviewModeQuestionId, quotedReferences) => {
     const result = await api.boardQueue(project, action, id, draft, goal, attachments, reviewModeQuestionId, quotedReferences);
     if (!result.ok) throw new Error(boardError(result.error));
@@ -4333,35 +4339,40 @@ function draftComposer() {
         if (job.id && !ids.has(job.id) && !job.sending && !job.editing) removeWork(job);
       }
       for (const { id, draft, quotedReferences, goal, files, failed = false, inFlight, dispatching, recovery, historyPending, retryAt,
-        steerPending, steerNext } of jobs) {
+        steerPending, steerNext, attachmentVersion, attachmentErrors = [] } of jobs) {
         if (active?.id === id) continue;
         const job = queued.find(job => job.id === id);
         if (!job) {
-          const submitted = files.map(file => file.link
-            ? { ...file, size: file.link.size }
-            : new File([file.bytes], file.name, { type: file.type }));
-          enqueue(id, draft, goal, submitted, quotedReferences, {
-            failed, inFlight, dispatching, recovery, historyPending, retryAt, steerPending, steerNext,
-          });
+          enqueue({ id, draft, goal, files, failed, inFlight, quotedReferences, recovery, historyPending, retryAt,
+            steerPending, steerNext, dispatching, attachmentVersion, attachmentErrors });
           continue;
         }
         const changedFlight = job.inFlight !== inFlight || job.steerPending !== steerPending || job.steerNext !== steerNext;
         const changedDispatch = job.dispatching !== dispatching;
         const changedHistory = Boolean(job.historyPending) !== Boolean(historyPending);
         const changedRetry = job.retryAt !== retryAt;
+        const changedAttachments = attachmentVersion !== job.attachmentVersion ||
+          attachmentErrors.length !== job.attachmentErrors.length ||
+          attachmentErrors.some((error, index) => error !== job.attachmentErrors[index]);
         job.inFlight = inFlight;
         job.dispatching = dispatching;
         job.steerPending = steerPending;
         job.steerNext = steerNext;
         job.historyPending = historyPending;
         job.retryAt = retryAt;
+        if (changedAttachments && !job.sending) {
+          job.attachmentVersion = attachmentVersion;
+          job.attachmentErrors = attachmentErrors;
+          updateQueuedAttachments(job, files);
+          updateQueuedPreview(job);
+        }
         if (!job.editing && !job.sending) {
           if (draft !== job.draft || quotedReferences !== job.quotedReferences) {
             job.draft = draft;
             job.quotedReferences = quotedReferences;
             updateQueuedPreview(job);
           }
-          if (failed !== job.failed || changedFlight || changedDispatch || changedHistory || changedRetry) {
+          if (failed !== job.failed || changedFlight || changedDispatch || changedHistory || changedRetry || changedAttachments) {
             job.failed = failed;
             renderQueuedActions(job);
           }
@@ -4391,9 +4402,52 @@ function draftComposer() {
     });
     return restoredQueue;
   }
+  async function repairQueuedAttachment(job, index, version, replacement) {
+    if (disposed || job.sending || job.editing || !queued.includes(job)) return;
+    job.sending = true;
+    renderQueuedActions(job);
+    try {
+      const payload = replacement ? await pasteFiles([replacement]) : [];
+      if (disposed) return;
+      await queueStorage("repair-attachment", job.id, index, version ?? null, payload);
+      message("");
+    } catch (error) {
+      if (!disposed) message(error.message);
+    } finally {
+      job.sending = false;
+      renderQueuedActions(job);
+      editor.refreshQueue();
+    }
+  }
+  function renderQueuedAttachmentErrors(job) {
+    const { attachmentIssues } = job;
+    attachmentIssues.replaceChildren();
+    for (const [index, error] of job.attachmentErrors.entries()) {
+      if (!error) continue;
+      const name = job.messageFiles[index]?.name;
+      const version = job.attachmentVersion;
+      const row = element("div", undefined, "board-queued-attachment-error");
+      const description = element("span", [name, error].filter(Boolean).join(" — "));
+      description.title = description.textContent;
+      const picker = element("input");
+      picker.type = "file";
+      picker.hidden = true;
+      picker.addEventListener("change", () => {
+        const file = picker.files[0];
+        if (file) void repairQueuedAttachment(job, index, version, file);
+      });
+      const replace = button(() => t("ui.manager_attachment_replace"), () => picker.click(), "quiet");
+      const remove = button(() => t("ui.manager_attachment_remove"), () => repairQueuedAttachment(job, index, version), "quiet");
+      replace.disabled = remove.disabled = job.sending || job.inFlight || job.steerPending;
+      row.append(description, replace, picker, remove);
+      attachmentIssues.append(row);
+    }
+    attachmentIssues.hidden = !attachmentIssues.childElementCount;
+  }
   function renderQueuedActions(job) {
     const { status } = job;
     status.replaceChildren();
+    renderQueuedAttachmentErrors(job);
     if (job.handle) {
       job.handle.draggable = canMove(job);
       job.handle.setAttribute("aria-disabled", String(!job.handle.draggable));
@@ -4413,7 +4467,8 @@ function draftComposer() {
     if (job.failed) {
       status.append(element("span", () => t(job.historyPending ? "ui.manager_history_pending" : "ui.not_sent_28bb3764"), "board-queued-failed"));
     }
-    if (job.failed) status.append(button(() => t("ui.retry_553b2066"), async () => {
+    const attachmentUnavailable = job.attachmentErrors.some(Boolean);
+    if (job.failed && !attachmentUnavailable) status.append(button(() => t("ui.retry_553b2066"), async () => {
       await loadHistory()?.catch(() => {});
       if (!queued.includes(job)) return;
       try { await queueStorage("retry", job.id); }
@@ -4424,7 +4479,9 @@ function draftComposer() {
     }, "quiet"));
     if (!job.recovery && !job.historyPending) {
       status.append(button(() => t("ui.edit_086d59cf"), () => editQueuedMessage(job), "quiet"));
-      if (!job.goal && !job.steerNext) status.append(button(() => t("ui.send_now_84358b1c"), () => sendQueuedNow(job), "quiet"));
+      if (!job.goal && !job.steerNext && !attachmentUnavailable) {
+        status.append(button(() => t("ui.send_now_84358b1c"), () => sendQueuedNow(job), "quiet"));
+      }
     }
     const remove = button("", async () => {
       if (!queued.includes(job) || job.sending || job.editing) return;
@@ -4441,7 +4498,6 @@ function draftComposer() {
       queued.splice(queued.indexOf(job), 1);
       job.row.remove();
       releaseMessagePreviews(job.messageFiles);
-      releaseSubmittedPreviews(job.submitted);
       message("");
       sendNext();
     }, "quiet danger board-queued-remove");
@@ -4452,6 +4508,7 @@ function draftComposer() {
   function editQueuedMessage(job) {
     if (!queued.includes(job) || job.editing || job.sending) return;
     job.editing = true;
+    job.attachmentIssues.hidden = true;
     job.preview.hidden = true;
     const edit = element("textarea", undefined, "board-queued-edit");
     edit.value = job.draft;
@@ -4485,7 +4542,7 @@ function draftComposer() {
     const saveButton = button(() => t("ui.save_7eea8139"), () => finish(true), "quiet");
     const cancel = button(() => t("ui.cancel_4c6dcc32"), () => finish(false), "quiet");
     const validate = () => {
-      saveButton.disabled = !edit.value.trim() && !job.quotedReferences && (job.goal || !job.submitted.length);
+      saveButton.disabled = !edit.value.trim() && !job.quotedReferences && (job.goal || !job.messageFiles.length);
     };
     edit.addEventListener("input", validate);
     edit.addEventListener("keydown", event => {
@@ -4503,7 +4560,8 @@ function draftComposer() {
   }
   async function sendQueuedNow(job) {
     if (disposed || managerQuotaWaiting || sendingQueuedMessage || job.sending || job.inFlight || job.steerNext ||
-        job.editing || !queued.includes(job) || queued.some(candidate => candidate.steerPending || candidate.retryAt)) return;
+        job.editing || job.attachmentErrors.some(Boolean) || !queued.includes(job) ||
+        queued.some(candidate => candidate.steerPending || candidate.retryAt)) return;
     const turn = active;
     if (!turn) {
       await loadHistory()?.catch(() => {});
@@ -4519,9 +4577,7 @@ function draftComposer() {
     job.status.replaceChildren(element("span", () => t("ui.sending_15dba7c5")));
     message("");
     try {
-      const pasted = await pasteFiles(job.submitted);
-      if (disposed) return;
-      const result = await api.boardRequest(job.request, pasted, project, false, true, job.id);
+      const result = await api.boardRequest(job.request, [], project, false, true, job.id);
       if (disposed) return;
       if (!result.ok && result.error.code === "BOARD_QUEUE_QUOTA") {
         turn.deliveries.delete(job.id);
@@ -4529,6 +4585,11 @@ function draftComposer() {
         return;
       }
       if (!result.ok && (result.error.code === "CHAT_TURN_ENDED" || result.error.code === "CHAT_DELIVERY_PENDING")) {
+        turn.deliveries.delete(job.id);
+        editor.refreshQueue();
+        return;
+      }
+      if (!result.ok && result.error.code === "BOARD_ATTACHMENT_UNAVAILABLE") {
         turn.deliveries.delete(job.id);
         editor.refreshQueue();
         return;
@@ -4544,7 +4605,6 @@ function draftComposer() {
           userMessage: { text: job.request, files: job.messageFiles } };
         dialogueViewport.update(() => renderTurn(turn, turn.items, false));
       }
-      releaseSubmittedPreviews(job.submitted);
     } catch (error) {
       if (turn && !turn.items.some(item => item.userMessage && item.id === job.id)) turn.deliveries.delete(job.id);
       if (!disposed) {
@@ -4646,17 +4706,15 @@ function draftComposer() {
     const next = queued.find(job => job.goal);
     if (disposed || refreshingQueue || movingQueue || workQueueRetry || managerQuotaWaiting ||
         managerBusy || active || startingDialogue || startingWork ||
-        !next || next.failed || next.editing || next.sending || next.inFlight) return;
+        !next || next.failed || next.editing || next.sending || next.inFlight || next.attachmentErrors.some(Boolean)) return;
     startingWork = true;
     syncViews();
     next.sending = true;
     bindLocalized(next.status, "textContent", () => t("ui.starting_39fd3c7e"));
     syncGoal();
     void (async () => {
-      const submitted = await pasteFiles(next.submitted);
-      if (disposed) return;
-      const result = await api.boardRequest(next.request, submitted, project, next.goal, false, next.id);
-      if (!result.ok && result.error.code === "BOARD_QUEUE_CHANGED") {
+      const result = await api.boardRequest(next.request, [], project, next.goal, false, next.id);
+      if (!result.ok && ["BOARD_QUEUE_CHANGED", "BOARD_ATTACHMENT_UNAVAILABLE"].includes(result.error.code)) {
         editor.refreshQueue();
         return;
       }
@@ -4694,7 +4752,6 @@ function draftComposer() {
     queued.splice(index, 1);
     job.row?.remove();
     releaseMessagePreviews(job.messageFiles ?? []);
-    releaseSubmittedPreviews(job.submitted);
   }
   editor.acceptWork = id => {
     const job = queued.find(job => job.goal && job.id === id);
@@ -4715,17 +4772,17 @@ function draftComposer() {
     sendWorkNext();
     if (queued.some(job => job.steerPending)) return;
     const now = Date.now();
-    const next = queued.find(job => !job.goal && !job.failed);
+    const next = queued.find(job => !job.goal && (!job.failed || job.attachmentErrors.some(Boolean)));
     if (next?.retryAt > now) {
       recoveryTimer = setTimeout(sendNext, next.retryAt - now);
       return;
     }
     if (disposed || managerQuotaWaiting || queueRetry || managerBusy || active || startingDialogue ||
-        sendingQueuedMessage || !next || next.editing || next.sending || next.inFlight) return;
+        sendingQueuedMessage || !next || next.editing || next.sending || next.inFlight || next.attachmentErrors.some(Boolean)) return;
     startDialogue(next);
   }
-  function startDialogue(next, pastedFiles) {
-    const { request, goal, submitted } = next;
+  function startDialogue(next) {
+    const { request, goal } = next;
     next.sending = true;
     let turn;
     let index;
@@ -4751,11 +4808,9 @@ function draftComposer() {
     let recoveryDeferred = false;
     void (async () => {
       void loadHistory()?.catch(() => {});
-      const pasted = pastedFiles ?? await pasteFiles(submitted);
+      const result = await api.boardRequest(request, [], project, goal, false, next.id);
       if (disposed) return;
-      const result = await api.boardRequest(request, pasted, project, goal, false, next.id);
-      if (disposed) return;
-      if (!result.ok && result.error.code === "BOARD_QUEUE_CHANGED") {
+      if (!result.ok && ["BOARD_QUEUE_CHANGED", "BOARD_ATTACHMENT_UNAVAILABLE"].includes(result.error.code)) {
         orderChanged = deferred = true;
         return;
       }
@@ -4808,8 +4863,7 @@ function draftComposer() {
       if (disposed) return;
       editor.updateManagerRun(managerRun);
       if (accepted) {
-        if (turn) releaseSubmittedPreviews(submitted);
-        else removeWork(next);
+        if (!turn) removeWork(next);
         if (recoveryDeferred || next.recovery || next.historyPending || persistedError || loadingHistory || !turn?.container.childElementCount || (historyInvalidated && atEndOfHistory()) ||
             log.childElementCount - olderNodes.length - 2 > 120) {
           editor.invalidateHistory();
@@ -4844,12 +4898,14 @@ function draftComposer() {
     let id;
     let pasted;
     let direct;
+    let attachmentErrors;
     savingQueuedMessage = true;
     quoteDraft.sync();
     try {
       pasted = await pasteFiles(submitted);
+      attachmentErrors = pasted.map(file => !file.link && !file.bytes.byteLength ? t("ui.manager_attachment_empty") : undefined);
       direct = !goal && !managerQuotaWaiting && !active && !startingDialogue &&
-        !sendingQueuedMessage && !movingQueue && !queued.some(job => !job.goal);
+        !sendingQueuedMessage && !movingQueue && !queued.some(job => !job.goal) && !attachmentErrors.some(Boolean);
       id = await queueStorage(direct ? "add-direct" : "add", undefined, text, goal, pasted, reviewModeQuestionId, quotedReferences);
     } catch (error) {
       if (!disposed) message(error.message);
@@ -4866,6 +4922,7 @@ function draftComposer() {
       const index = files.indexOf(file);
       if (index === -1) continue;
       files.splice(index, 1);
+      if (!files.includes(file)) releasePreview(file);
       attachments.children[index]?.remove();
     }
     closeMentions();
@@ -4876,11 +4933,11 @@ function draftComposer() {
     showWork(goal);
     if (active?.id !== id) {
       const job = queued.find(job => job.id === id) ??
-        enqueue(id, text, goal, submitted, quotedReferences, { dispatching: direct });
+        enqueue({ id, draft: text, goal, files: pasted, quotedReferences, dispatching: direct, attachmentErrors });
       // The main process checks the saved order and owns the dialogue lock.
       if (direct && !active && !startingDialogue && !sendingQueuedMessage && !movingQueue &&
-          !job.inFlight && !job.editing && !job.sending) {
-        startDialogue(job, pasted);
+          !job.inFlight && !job.editing && !job.sending && !job.attachmentErrors.some(Boolean)) {
+        startDialogue(job);
       } else if (direct) {
         editor.refreshQueue();
       }
@@ -4896,21 +4953,20 @@ function draftComposer() {
     job.preview.title = job.preview.textContent.slice(0, 180);
     if (job.handle) controlLabelForIcon(job.handle, () => t("ui.reorder_queued_message", { message: job.preview.title }));
   }
-  function enqueue(id, draft, goal, submitted, quotedReferences, {
-    failed = false, inFlight = false, recovery, historyPending, retryAt, steerPending, steerNext, dispatching = false,
-  }) {
-    const messageFiles = (retryAt ? [] : submitted).map(file => {
-      if (!previewSource(file)) return { name: file.name, size: file.size, link: file.link };
-      const url = URL.createObjectURL(file);
+  function updateQueuedAttachments(job, files) {
+    releaseMessagePreviews(job.messageFiles ?? []);
+    job.messageFiles = files.map(({ name, type, link, bytes }, index) => {
+      const size = link?.size ?? bytes.byteLength;
+      if (job.retryAt || job.attachmentErrors[index] || !previewSource({ name, type, link, size })) {
+        return { name, size, link };
+      }
+      const url = URL.createObjectURL(new Blob([bytes], { type }));
       previewUrls.push(url);
-      return { name: file.name, url };
+      return { name, url };
     });
-    const row = element("div", undefined, "board-queued-row");
-    row.setAttribute("role", "listitem");
-    const handle = goal || retryAt ? undefined : reorderHandle();
-    const preview = element("span", undefined, "board-queued-preview");
-    if (handle || goal) row.append(handle ?? icon("target"));
-    row.append(preview);
+    const { row, messageFiles } = job;
+    job.attachmentPreview?.remove();
+    job.attachmentPreview = undefined;
     const images = messageFiles.filter(file => file.url);
     if (images.length) {
       const thumbnail = button("", () => previewImages(images, images[0]), "quiet board-queued-thumbnail");
@@ -4919,16 +4975,27 @@ function draftComposer() {
       image.src = images[0].url;
       image.alt = "";
       thumbnail.append(image);
-      row.append(thumbnail);
+      job.attachmentPreview = thumbnail;
     } else if (messageFiles.length) {
-      row.append(icon("file"));
+      job.attachmentPreview = icon("file");
     }
-    if (messageFiles.length) row.title = messageFiles.map(file => file.name).join("\n");
+    if (job.attachmentPreview) job.preview.after(job.attachmentPreview);
+    row.title = messageFiles.map(file => file.name).join("\n");
+  }
+  function enqueue({ files, ...data }) {
+    const { id, goal, retryAt } = data;
+    const row = element("div", undefined, "board-queued-row");
+    row.setAttribute("role", "listitem");
+    const handle = goal || retryAt ? undefined : reorderHandle();
+    const preview = element("span", undefined, "board-queued-preview");
+    if (handle || goal) row.append(handle ?? icon("target"));
+    row.append(preview);
     const status = element("div", undefined, "board-queued-status");
-    row.append(status);
-    if (!dispatching) queue.append(row);
-    const job = { id, row, preview, status, handle, draft, quotedReferences, goal, submitted, messageFiles,
-      failed, inFlight, recovery, historyPending, retryAt, steerPending, steerNext, dispatching };
+    const attachmentIssues = element("div", undefined, "board-queued-attachment-issues");
+    row.append(status, attachmentIssues);
+    if (!data.dispatching) queue.append(row);
+    const job = { ...data, row, preview, status, handle, attachmentIssues };
+    updateQueuedAttachments(job, files);
     queued.push(job);
     if (handle) {
       handle.addEventListener("dragstart", event => {

@@ -570,6 +570,10 @@ body:has(> .project-tabs:not([hidden]))::before {
 }
 .board-queued-status { display: flex; align-items: center; gap: 2px; margin-inline-start: auto; color: var(--muted); }
 .board-queued-status .button { min-height: 26px; padding: 2px 5px; border-color: transparent; font-weight: 400; color: var(--muted); }
+.board-queued-row:has(.board-queued-attachment-issues:not([hidden])) { flex-wrap: wrap; }
+.board-queued-attachment-issues { flex-basis: 100%; min-width: 0; }
+.board-queued-attachment-error { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; padding: 4px 8px; }
+.board-queued-attachment-error span { overflow-wrap: anywhere; }
 .board-queued-remove.button { width: 26px; }
 .board-queued-remove .icon { font-size: 14px; }
 .board-queued-failed { color: var(--warn); font-size: 11px; }
