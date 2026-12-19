@@ -58,6 +58,7 @@ export interface RuntimeEntry {
     skillRetry?: boolean;
     kimiRejectedAt?: number;
     providerAttempts?: number;
+    missingRollout?: string;
     reconcile?: true;
   };
   earlyLaunch?: { cwd: string };

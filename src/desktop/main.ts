@@ -7727,6 +7727,18 @@ function reviewRetryFor(task: Board["tasks"][number], settings: Board["settings"
   if (retry?.binding === reviewRetryBinding(task, settings) &&
       (retry.pauseRevision === undefined || retry.pauseRevision === task.revision) &&
       (!retry.reportBinding || retry.reportBinding === JSON.stringify([task.revision, task.reviewTargetHead, task.reviewSubmitted]))) {
+    // Older versions removed the checkpoint and stored only the resume failure.
+    const prefix = "no rollout found for thread id ";
+    if (retry.reason.startsWith(prefix) && !retry.reconcile) {
+      const recover = retry.exhausted && !retry.manual && retry.reportBinding &&
+        usesIndependentReviewer(taskReviewMode(task, settings)) && codexThreadPattern.test(retry.reason.slice(prefix.length));
+      return {
+        ...retry,
+        missingRollout: retry.reason,
+        exhausted: recover ? undefined : retry.exhausted,
+        reason: t(recover || retry.manual ? "ui.manager_recovery_wait" : "work.review_failed"),
+      };
+    }
     // Older versions exhausted the provider retry budget while checking an existing turn.
     if (retry.reconcile) {
       return { ...retry, exhausted: undefined, reason: t("draft_discussion.recovering_unconfirmed") };
@@ -7903,7 +7915,14 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
   const deferred = reports.get(id)?.pendingDecision;
   if (task.reviewStagePause && !resumeStagePause &&
       !(deferred?.resumeStagePause && deferred.revision === task.revision)) return;
-  const setRetry = (next?: NonNullable<RuntimeEntry["reviewRetry"]>) => writeReviewRetry(project, id, next);
+  const setRetry = (next?: NonNullable<RuntimeEntry["reviewRetry"]>) => {
+    // A different retry reason must not grant another recovery for this submission.
+    if (next && !next.manual && retry?.missingRollout && next.binding === retry.binding) {
+      next.missingRollout ??= retry.missingRollout;
+      next.reportBinding ??= retry.reportBinding;
+    }
+    writeReviewRetry(project, id, next);
+  };
   const key = project + "\0" + id;
   if (returningDrafts.has(key)) return;
   const operation = beginOperation(project, t("ui.reviewer_50c42665") + " · " + id, true);
@@ -7933,6 +7952,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
   let usage: TokenUsageReport | undefined;
   let skillAttempt: ReviewSkillAttempt | undefined;
   let checkpointToRemove: string | undefined;
+  let recoverMissingThread = false;
   let providerOverload: CodexProviderOverload | undefined;
   let invalidReportBinding: { binding: string; reportBinding: string } | undefined;
   const review = boardActions(project, [], [], signal, async () => cliFailure("INVALID_INPUT", t("errors.6c4fab5f39631a35")),
@@ -7977,6 +7997,12 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
           turn?: ReviewTurn; restart?: true } = { binding };
         try {
           const saved = readJson(path) as typeof checkpoint;
+          if (!retry?.manual && retry?.missingRollout && missingCodexThread(retry.missingRollout, saved.threadId)) {
+            if (saved.turn || saved.binding !== binding) {
+              throw new Error(retry.missingRollout);
+            }
+            delete saved.threadId;
+          }
           const attempt = saved.turn?.skillAttempt;
           const canRecover = !saved.turn || !evidence.reviewTeam?.skills?.length ||
             (attempt && typeof saved.threadId === "string" && attempt.agentId === saved.threadId &&
@@ -8020,6 +8046,8 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
           if (quotaPlanPaused(Date.now(), provider)) {
             throw new TaskboardError("BOARD_CODEX_BUDGET", quotaPlanFailure(provider).error.message);
           }
+          let resumeId = provider === "Codex" && !retry?.reconcile && (correct || !checkpoint.turn)
+            ? checkpoint.threadId : undefined;
           return reviewWithCodex(app.getPath("userData"), project, selected, prompt, reviewerTools, call, reviewSignal,
             trackUsage, id, onActivity, evidence.reviewTeam, evidence.targetHead, submissionSequence, {
               id: checkpoint.threadId,
@@ -8039,6 +8067,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
               turn: correct ? undefined : checkpoint.turn,
               beforeResumeInterrupted: verifyCurrentSubmission,
               saveTurn: (turn?: typeof checkpoint.turn) => {
+                resumeId = undefined;
                 if (turn && !turn.turnId && quotaPlanPaused(Date.now(), provider)) {
                   throw new TaskboardError("BOARD_CODEX_BUDGET", quotaPlanFailure(provider).error.message);
                 }
@@ -8053,7 +8082,12 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
                 }
               },
             }, attempt => { skillAttempt = attempt; },
-            selected?.provider === "kimi" ? await configuredKimiProfile(app.getPath("userData")) : undefined);
+            selected?.provider === "kimi" ? await configuredKimiProfile(app.getPath("userData")) : undefined)
+            .catch(error => {
+              recoverMissingThread = !reviewSignal.aborted && !retry?.missingRollout && error instanceof CodexRpcRejection &&
+                missingCodexThread(error.message, resumeId);
+              throw error;
+            });
         };
 
         const reviewPass = async (model: Parameters<typeof reviewWithCodex>[2], prompt: string) => {
@@ -8115,8 +8149,11 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
           }
           keepCheckpoint = error instanceof KimiQuotaRejection || error instanceof TaskboardError &&
             (error.code === "BOARD_CODEX_BUDGET" || (error.code === "BOARD_BUSY" && Boolean(checkpoint.candidate)));
+          if (!recoverMissingThread && checkpoint.turn && missingCodexThread(failure.message, checkpoint.threadId)) {
+            keepCheckpoint = true;
+          }
           if (checkpoint.candidate && !reviewSignal.aborted && !unsettled &&
-              (error instanceof CodexRoutingRetry || failure.code === "REVIEW_REPORT_INVALID" ||
+              (recoverMissingThread || error instanceof CodexRoutingRetry || failure.code === "REVIEW_REPORT_INVALID" ||
                failure.code === "CODEX_REVIEW_INTERRUPTED" || failure.code === "CODEX_REVIEW_OVERLOAD")) {
             // Retry only verification. The failed turn and its skill attempt cannot be reused.
             writeJson(path, { binding: JSON.stringify(identity), candidate: checkpoint.candidate });
@@ -8352,13 +8389,27 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
           return;
         }
         if (!signal.aborted && result.error.code === "REVIEW_FAILED") {
+          const missing = result.error.message.startsWith("no rollout found for thread id ");
+          const reason = missing
+            ? t(recoverMissingThread ? "ui.manager_recovery_wait" : "work.review_failed")
+            : result.error.message;
           setRetry({
-            binding, reason: result.error.message, exhausted: true, notBefore: 0,
+            binding, reason, notBefore: 0,
+            ...(missing ? {
+              missingRollout: result.error.message,
+              providerAttempts: retry?.manual ? 0 : retry?.providerAttempts ?? 0,
+            } : {}),
+            ...(recoverMissingThread ? {} : { exhausted: true }),
+            skillRetry: retry?.skillRetry && !retry.manual,
             reportBinding: JSON.stringify([task.revision, task.reviewTargetHead, task.reviewSubmitted]),
             ...(resumeStagePause ? { pauseRevision: task.revision } : {}),
           });
-          if (checkpointToRemove) rmSync(checkpointToRemove, { force: true });
-          notify(result.error.message);
+          if (checkpointToRemove && (!missing || recoverMissingThread)) {
+            rmSync(checkpointToRemove, { force: true });
+          }
+          if (!recoverMissingThread) {
+            notify(reason);
+          }
           return;
         }
         if (!signal.aborted && retry && !transientChange.includes(result.error.code)) {
@@ -8472,7 +8523,8 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
           runtimeTransaction(project, entries => {
             const index = entries.findIndex(entry => entry.kind === "review-retry" && entry.task === "review-retry:" + id &&
               entry.reviewRetry?.binding === binding && entry.reviewRetry.pauseRevision === task.revision &&
-              entry.reviewRetry.notBefore === 0 && !entry.reviewRetry.exhausted && !entry.reviewRetry.skillRetry);
+              entry.reviewRetry.notBefore === 0 && !entry.reviewRetry.exhausted && !entry.reviewRetry.skillRetry &&
+              !entry.reviewRetry.missingRollout);
             if (index >= 0) entries.splice(index, 1);
           });
         }
