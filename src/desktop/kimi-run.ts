@@ -1,3 +1,4 @@
+import { checkSkillEnvironment, skillCommands, skillShell } from "./skill-command.ts";
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
@@ -103,8 +104,24 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
   const settings = await callCli<BoardSettings>(project, ["settings"], undefined, { retryBusy: false });
   if (!settings.ok) throw new TaskboardError(settings.error.code, settings.error.message, settings.error.details);
   const plan = task.expertTeam?.work;
-  const hasSkillCommand = !!plan && [plan, ...plan.stages].some(scope =>
-    Object.values(scope.skillChecks ?? {}).some(check => "command" in check));
+  const commands = skillCommands(plan);
+  const hasSkillCommand = commands.length > 0;
+  async function executeSkill(argv: string[], variables: Record<string, string>) {
+    try {
+      const result = await runExec(argv[0], argv.slice(1), {
+        cwd: runDirectory, env: { ...process.env, ...variables },
+        timeout: 120_000, windowsHide: true, maxBuffer: 10 * 1024 * 1024,
+      });
+      return { exitCode: 0, stdout: result.stdout, stderr: result.stderr };
+    } catch (error) {
+      const failure = error as Error & { code?: number; stdout?: string; stderr?: string };
+      return {
+        exitCode: typeof failure.code === "number" ? failure.code : 1,
+        stdout: failure.stdout ?? "", stderr: failure.stderr ?? failure.message,
+      };
+    }
+  }
+  await checkSkillEnvironment(commands, executeSkill);
   const stages = phaseStageReporter(project, "work", task.id);
   const lead = plan?.lead === undefined ? task.expertId : plan.lead;
   const assigned = new Set([lead, ...(plan?.stages.map(stage => stage.expertId) ?? [])].filter(Boolean));
@@ -134,18 +151,10 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
       // ACP does not provide Codex item events. Observe the board's own MCP execution.
       const item = { id: randomUUID(), type: "mcpToolCall", server: "ai_taskboard", tool: name, arguments: args };
       stages.observe({ method: "item/started", params: { threadId: sessionId, item } }, sessionId);
-      const reply = await stages.runCommand(args as Record<string, unknown>, command =>
-        runExec(process.platform === "win32" ? "powershell.exe" : "/bin/bash",
-          process.platform === "win32"
-            ? ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command]
-            : ["-c", command],
-          { cwd: runDirectory, timeout: 120_000, windowsHide: true, maxBuffer: 10 * 1024 * 1024 })
-          .then(result => ({ exitCode: 0, stdout: result.stdout, stderr: result.stderr }))
-          .catch(error => {
-            const failure = error as Error & { code?: number; stdout?: string; stderr?: string };
-            return { exitCode: typeof failure.code === "number" ? failure.code : 1,
-              stdout: failure.stdout ?? "", stderr: failure.stderr ?? failure.message };
-          }));
+      const reply = await stages.runCommand(args as Record<string, unknown>, (command, stdin) => {
+        const { argv, env } = skillShell(command, stdin);
+        return executeSkill(argv, env);
+      });
       stages.observe({
         method: "item/completed",
         params: {
