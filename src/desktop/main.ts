@@ -581,7 +581,7 @@ function frame(state: ProjectTab) {
     tab.board ? [[tab.board.project, boardUnread(tab.board.project)] as const] : []));
   const activity = activeRunSummary([...subscriptions.values()].map(watch => ({
     path: watch.board.project, name: watch.board.settings.name, taskLimits: watch.board.settings.taskLimits,
-    entries: watch.runtime ?? [],
+    entries: watch.runtime ?? watch.openingRuntime ?? [],
   })));
   const reviewingTasks = Object.fromEntries(state.board?.tasks.flatMap(task => {
     if (task.status !== "review") return [];
