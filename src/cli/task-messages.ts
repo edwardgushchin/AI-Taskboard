@@ -349,6 +349,11 @@ export function draftDependencyRequest(task: Task, sequence: number) {
   }
 }
 
+function releaseChangesForbidden(text: string) {
+  return /не\s+(?:(?:(?:из)?меня|исправля|трога|назнача|добавля)(?:й(?:те)?|ть)|вноси(?:те|ть)?)(?!\p{L})/iu.test(text) ||
+    /только\s+проверь|без\s+изменений|\b(?:do not|don't)\b/iu.test(text);
+}
+
 function draftReleaseTarget(id: string, message = "") {
   if (!/выпуск|релиз|\brelease\b/iu.test(message) || draftDependencySubject(message)) {
     return;
@@ -362,7 +367,7 @@ function draftReleaseTarget(id: string, message = "") {
   if (!direct && !confirmation.test(request)) {
     return;
   }
-  if (/не\s+(?:меняй|изменяй|исправляй|трогай|вноси)|\b(?:do not|don't)\b/iu.test(request)) {
+  if (releaseChangesForbidden(request)) {
     return;
   }
   const ids = new Set(message.match(/\bT-\d{4,}\b/g));
@@ -373,7 +378,8 @@ function draftReleaseTarget(id: string, message = "") {
 
 function releaseAccessDenied(reply: string) {
   return /(?:нет|без)\s+(?:доступа|прав)(?!\p{L})|недоступ|доступ.{0,60}(?<!не\s)ограничен|cannot access|unavailable|permission denied/iu.test(reply) ||
-    /(?:отсутству(?:ет|ют)|нет)\s+[`«"]?(?:task_show|task_update|редактирован|прав[ао]?\s+на запись)/iu.test(reply);
+    /(?:отсутству(?:ет|ют)|нет)\s+(?:инструмент(?:а|ов|ы)?\s+)?[`«"]?task_(?:show|update)(?![\p{L}\p{N}_])/iu.test(reply) ||
+    /(?:отсутству(?:ет|ют)|нет)\s+[`«"]?(?:редактирован|прав[ао]?\s+на запись)/iu.test(reply);
 }
 
 // A question alone never authorizes a write. Escalate a failed verification only
@@ -385,10 +391,9 @@ function releaseHandoff(task: Task, sequence: number, event: TaskEvent) {
     return;
   }
   const question = task.history[sequence - 1]?.text ?? "";
-  const readOnly = /не\s+(?:меняй|изменяй|исправляй|трогай|назначай|добавляй|вноси)|только\s+проверь|без\s+изменений/iu;
   if (!/по правилу выпуска/iu.test(question) || !/исправлени/iu.test(question) ||
       !/включена ли|входит ли|добавлена ли/iu.test(question) || !/зависимост/iu.test(question) ||
-      readOnly.test(question) || readOnly.test(event.text ?? "")) {
+      releaseChangesForbidden(question) || releaseChangesForbidden(event.text ?? "")) {
     return;
   }
   const versions = new Set(question.match(/\b\d+\.\d+(?:\.\d+)?(?:-[\w.-]+\w)?\b/g));
@@ -412,7 +417,7 @@ function deferredDependencyReply(task: Task, sequence: number, event: TaskEvent)
     return true;
   }
   if (!event.draftDependencyId && task.status === "draft" && draftReleaseTarget(task.id, task.history[sequence - 1]?.text)) {
-    return releaseAccessDenied(reply) || /не могу подтвердить/iu.test(reply);
+    return !releaseChangesForbidden(reply) && (releaseAccessDenied(reply) || /не могу подтвердить/iu.test(reply));
   }
   return !event.draftDependencyId && event.text?.includes("ID отдельной карточки неизвестен.") &&
     event.text.includes("В этом сеансе нет инструментов для поиска, создания и связывания карточек.") &&

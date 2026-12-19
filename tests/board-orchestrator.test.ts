@@ -801,6 +801,7 @@ test("release dependency repair leaves ordinary dependency questions with the ma
     "Нужно ли исправить направление зависимости T-0101 от выпуска T-0102?",
     "Исправить направление зависимости T-0101 от выпуска T-0102?",
     "Исправь направление зависимости T-0101 от выпуска T-0102. Пока ничего не меняй.",
+    "Исправь направление зависимости T-0101 от выпуска T-0102. Не менять зависимости.",
     "Можешь проверить, нужно ли исправить направление зависимости T-0101 от выпуска T-0102?",
     "Is the release dependency direction between T-0101 and T-0102 correct?",
     "Should we reverse the release dependency between T-0101 and T-0102?",
@@ -840,6 +841,12 @@ test("release dependency repair recognizes direct instructions and the original 
       expertMessage: { from: draft.id, to: "manager" },
     });
     assert.equal(managerInbox([draft])[0].releaseTarget, "T-0102", text);
+    draft.history.push({
+      action: "coordination", actor: "manager", at: draft.createdAt, messageKind: "update",
+      text: "Нет инструмента task_show. Не менять зависимости.",
+      expertMessage: { from: "manager", to: draft.id, replyTo: draft.history.length },
+    });
+    assert.deepEqual(managerInbox([draft]), [], text);
   }
 });
 
@@ -860,19 +867,33 @@ test("release dependency repair escalates a denied milestone check but not an or
   const [pending] = managerInbox([draft]);
   assert.equal(pending.releaseTarget, "T-0102");
   assert.equal(pending.releaseVersion, "3.1-beta");
-  for (const extra of [" T-0103", " Или 3.2-beta?", " Не меняй зависимости."]) {
+  for (const extra of [" T-0103", " Или 3.2-beta?", " Не меняй зависимости.", " Не менять зависимости."]) {
     draft.history[replyTo - 1].text = question + extra;
     assert.equal(managerInbox([draft]).length, 0);
   }
   draft.history[replyTo - 1].text = question;
   const denial = draft.history.at(-1)!;
   const original = denial.text;
-  for (const extra of [" Или T-0103.", " Или 3.2-beta.", " Не меняйте зависимости.", " Только проверь.", " Без изменений."]) {
+  for (const extra of [
+    " Или T-0103.", " Или 3.2-beta.", " Не меняйте зависимости.", " Не менять зависимости.",
+    " Только проверь.", " Без изменений.",
+  ]) {
     denial.text = original + extra;
     assert.equal(managerInbox([draft]).length, 0, extra);
   }
   denial.text = "Доступ к T-0102 не ограничен. Для версии 3.1-beta нет правок.";
   assert.equal(managerInbox([draft]).length, 0);
+  denial.text = "Нет инструмента task_show_extra. Проверьте T-0102 и версию 3.1-beta.";
+  assert.equal(managerInbox([draft]).length, 0);
+  for (const missing of [
+    "Нет инструмента task_show", "Отсутствует инструмент `task_show`",
+    "Нет инструментов task_update", "Отсутствует task_show",
+  ]) {
+    denial.text = missing + ". Проверьте T-0102 и версию 3.1-beta.";
+    assert.deepEqual(managerInbox([draft]), [pending], missing);
+    denial.text += " Не менять зависимости.";
+    assert.equal(managerInbox([draft]).length, 0, missing);
+  }
   denial.text = original;
   draft.history.push({ ...draft.history.at(-1)!, messageKind: "decision", text: "Связь проверена." });
   assert.equal(managerInbox([draft]).length, 0);
@@ -902,7 +923,7 @@ test("release dependency repair verifies a missing milestone after denied tool a
   });
   await cli(["expert-message", fix.id], {
     actor: "manager", to: fix.id, kind: "update", replyTo: question.sequence,
-    text: `В этой очереди отсутствует task_show. Проверьте ${release.id} и версию ${milestone.title}.`,
+    text: `Нет инструмента task_show. Проверьте ${release.id} и версию ${milestone.title}.`,
   });
   const board = await cli(["list", "--compact"]);
   assert.equal(board.managerInbox[0]?.releaseTarget, release.id);
