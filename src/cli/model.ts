@@ -319,6 +319,7 @@ export interface Task {
   unavailableChatReason?: string;
   limitChatSettings?: BoardAgentSettings & { index: number };
   limitChatContinuation?: { index: number; threadId: string };
+  draftThread?: { id: string; through: number; turnId?: string };
   draftManagerReplyThrough?: number;
   expertId?: string;
   expertTeam?: { work?: ExpertPhase; review?: ExpertPhase };
@@ -626,7 +627,7 @@ export function record(
   }
   // Outside a draft, awaitingAnswer tracks the dialogue independently of approval.
   if (task.status === "draft" && next !== "draft") {
-    task = { ...task, draftConfirmed: hasDraftConfirmation(task) };
+    task = { ...task, draftConfirmed: hasDraftConfirmation(task), draftThread: undefined };
   } else if (task.status !== "draft" && next === "draft") {
     if (task.awaitingAnswer === false && !task.draftConfirmed) {
       task = { ...task, awaitingAnswer: undefined };

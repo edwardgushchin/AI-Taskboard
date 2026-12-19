@@ -3,7 +3,18 @@ import localization from "../src/desktop/localization.cjs";
 import { activeRunSummary } from "../src/desktop/active-runs.ts";
 import { acceptanceActivity, duringAcceptance } from "../src/desktop/cli.ts";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { randomUUID } from "node:crypto";
+import { initializeBoard, BoardStore } from "../src/cli/storage.ts";
+import { readTask } from "../src/cli/archive.ts";
+import { sendTeamMessage } from "../src/cli/expert-team.ts";
+import { incompleteDraftReply } from "../src/cli/legacy-draft-discussion.ts";
+import { draftManagerQuestion, draftManagerReply, linkedDraftManagerReply } from "../src/cli/task-messages.ts";
+import { codexThreadPattern, record } from "../src/cli/model.ts";
+import { callCli } from "../src/desktop/cli.ts";
+import { CodexResponseTimeout, type replyToTask } from "../src/desktop/codex-chat.ts";
+import { findQueuedTurn } from "../src/desktop/codex-queued-turn.ts";
 import { stripTypeScriptTypes } from "node:module";
 import { basename, extname, join } from "node:path";
 import { test } from "node:test";
@@ -26,6 +37,7 @@ import { pendingReviewApprovals } from "../src/desktop/automation-delivery.ts";
 const source = readFileSync(new URL("../src/desktop/main.ts", import.meta.url), "utf8");
 const parsed = ts.createSourceFile("main.ts", source, ts.ScriptTarget.Latest, true);
 const names = new Set([
+  "legacyInterruptedDiscussion", "savedDraftManagerQuestion", "draftDiscussionReplyText",
   "scheduleLimitChat", "limitChatRetries", "maxRestoredDraftDiscussions", "restoredLimitChats",
   "scheduleAgentWork", "schedulingAgentWork", "queuedRecoveryDelay", "projectClosing", "restartQuiescing",
   "activeAgents", "stopChat", "beginOperation", "projectOperations", "closingProjects", "frame", "send", "notifyRunChange", "sendChat", "saveTaskTokenUsage", "windowStates", "chatRuns", "replyingTasks",
@@ -47,6 +59,10 @@ const activitySource = parsed.statements.filter(node => {
 }).map(node => node.getText(parsed)).join("\n");
 
 function fixture(options: {
+  draft?: {
+    reply: (...args: Parameters<typeof replyToTask>) => Promise<unknown>;
+    read: Function;
+  };
   discussion?: (settings: object, onControl: Function) => Promise<{ text: string }>;
   upload?: boolean;
   writeFailure?: boolean;
@@ -84,6 +100,10 @@ function fixture(options: {
     `\n({ sendChat, stopChat, returnTaskToDraft, activeAgents, frame, windowStates, runningTasks, launchingTasks,
       notifyRunChange, chatRuns, replyingTasks, taskOperations, projectOperations, scheduleAgentWork, scheduleLimitChat, limitChatRetries })`, {
     process: { pid: process.pid },
+    incompleteDraftReply, draftManagerQuestion, draftManagerReply, linkedDraftManagerReply, codexThreadPattern,
+    taskAgentSettings: () => ({ model: "test", effort: "low" }),
+    rememberTaskCodexThread: () => {},
+    CodexResponseTimeout, readDraftDiscussion: options.draft?.read,
     currentActiveGoal: activeManagerGoal,
     readAutoBoardVersion: async () => undefined,
     currentManagerGoal: managerGoalState,
@@ -146,7 +166,7 @@ function fixture(options: {
     taskChatActions: (project: string, card: typeof task, text: string, changed: () => void, callback: any) =>
       taskChatActions(project, structuredClone(card), text, changed, callback),
     maxAttachmentBytes: 64 * 1024 * 1024,
-    callCli: async (_project: string, args: string[], input: {
+    callCli: options.draft ? callCli : async (_project: string, args: string[], input: {
       provider?: "codex" | "kimi";
       actor?: string; text?: string; model?: string; effort?: string; replyTo?: number; revision?: number;
       reason?: string; unavailableAt?: number; retryAt?: number; attachmentSources?: { name: string }[]; file?: string;
@@ -207,7 +227,7 @@ function fixture(options: {
       }
       return { ok: true, data: task };
     },
-    replyToTask: async (...args: unknown[]) => {
+    replyToTask: options.draft?.reply ?? (async (...args: unknown[]) => {
       const settings = args[2] as { model: string };
       if (options.discussion) {
         return options.discussion(structuredClone(settings), args[10] as Function);
@@ -230,7 +250,7 @@ function fixture(options: {
       });
       started.resolve();
       return response.promise;
-    },
+    }),
   });
   const windows = ["project-a", "project-a", "project-b"].map((project, index) => {
     const updates: string[][] = [];
@@ -268,6 +288,122 @@ function fixture(options: {
     created, deliveredImages, action: (args: unknown, name = "task_request_changes") => action(name, args),
     publish: (items: RunActivity[]) => publish(items), started: started.promise, launches, subscriptions };
 }
+
+test("T-0218 sendChat resumes saved manager mail, recovers twice and steers only new events", async t => {
+  const root = mkdtempSync(join(tmpdir(), "draft-handoff-"));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const location = { root, directory: join(root, ".tasks"), repository: null };
+  const store = initializeBoard(location, store => store);
+  const id = "T-0218";
+  const threadId = randomUUID();
+  const turnId = randomUUID();
+  const read = () => readTask(new BoardStore(location), id);
+  const draft = createTask(id, { actor: "user", title: "Publication" });
+  draft.history.push({ actor: "agent", action: "comment", text: "Already discussed", at: new Date().toISOString() });
+  store.create({ ...draft, draftDiscussion: { phase: "running" }, awaitingAnswer: true });
+  const question = sendTeamMessage(store, id, id, { to: "manager", kind: "question", text: "Which format?" });
+  const waiting = read();
+  store.save({ ...waiting, draftDiscussion: undefined, draftThread: { id: threadId, through: waiting.history.length } });
+  const answer = { to: id, text: "Use CSV.", replyTo: question.sequence };
+  sendTeamMessage(store, id, "manager", answer);
+  sendTeamMessage(store, id, "manager", answer);
+
+  // Run the production turn lookup against a provider with one completed turn.
+  const chat = readFileSync(new URL("../src/desktop/codex-chat.ts", import.meta.url), "utf8");
+  const functions = ts.createSourceFile("codex-chat.ts", chat, ts.ScriptTarget.Latest, true).statements
+    .filter(node => ts.isFunctionDeclaration(node) && node.name &&
+      ["readDraftDiscussion", "draftDiscussionOutcome", "parseTaskDiscussion"].includes(node.name.text))
+    .map(node => node.getText().replace(/^export /, "")).join("\n");
+  const clientId = randomUUID();
+  const completed = {
+    id: turnId, status: "completed", completedAt: 1,
+    items: [
+      { type: "userMessage", clientId },
+      { type: "agentMessage", text: JSON.stringify({ text: "Ready.", awaitingAnswer: false }) },
+    ],
+  };
+  const recover = runInNewContext(stripTypeScriptTypes(functions) + "\nreadDraftDiscussion", {
+    AbortSignal, findQueuedTurn,
+    withServer: (_profile: string, _root: string, run: Function) => run({
+      async request(method: string, params: { threadId: string }) {
+        assert.equal(params.threadId, threadId);
+        if (method === "thread/resume") {
+          return { thread: { id: threadId, status: { type: "idle" } } };
+        }
+        assert.equal(method, "thread/turns/list");
+        return { data: [completed] };
+      },
+    }),
+  });
+  const started = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const prompts: string[] = [];
+  const steered: string[] = [];
+  const f = fixture({ draft: {
+    read: recover,
+    async reply(...args) {
+      const prompt = args[3];
+      const binding = args[22];
+      assert.equal(binding?.id, threadId);
+      prompts.push(prompt);
+      const checkpoint = args[20];
+      if (checkpoint) {
+        await checkpoint.prepare(threadId, prompts.length === 1 ? clientId : randomUUID());
+        args[18]!(threadId);
+        throw new Error("Connection lost");
+      }
+      args[10]!({
+        async steer(text) {
+          steered.push(text);
+        },
+        async interrupt() {},
+      });
+      args[19]!.accepted(threadId, randomUUID());
+      started.resolve();
+      await finish.promise;
+      return { text: "Confirmed.", awaitingAnswer: false, confirmsDraft: true };
+    },
+  } });
+  const send = async (phase?: string, text = "Keep the scope") => {
+    const { result } = await f.runtime.sendChat(root, id, { ...f.request, text }, () => {}, phase);
+    if (phase === "queued") {
+      assert.equal(result.error?.code, "CHAT_FAILED");
+      assert.match(result.error.message, /^(Error: )?Connection lost$/);
+    } else if (!result.ok) {
+      assert.fail(JSON.stringify(result.error));
+    }
+    return result;
+  };
+  assert.equal(read().draftDiscussion?.phase, "queued");
+  await send("queued");
+  assert.equal(read().draftDiscussion?.phase, "recovering");
+  assert.equal(JSON.parse(prompts[0]).managerReplies.length, 1);
+  assert.doesNotMatch(prompts[0], /Already discussed/);
+  await send("recovering");
+  assert.equal(read().draftThread?.turnId, turnId);
+  assert.equal(read().draftConfirmed, true);
+  assert.equal(read().status, "draft");
+
+  // Another dispatch breaks before reaching Codex. Its predecessor is still the tip.
+  new BoardStore(location).save({ ...read(), draftConfirmed: false, draftDiscussion: { phase: "queued" } });
+  await send("queued");
+  await send("recovering");
+  assert.equal(read().draftDiscussion?.phase, "queued");
+  assert.equal(read().history.filter(event => event.text === "Ready.").length, 1);
+  const owner = send();
+  await Promise.race([started.promise, owner]);
+  new BoardStore(location).save(record(read(), "comment", "user", "draft", "New context"));
+  await send(undefined, "Also keep the header");
+  await send(undefined, "Use UTF-8");
+  finish.resolve();
+  await owner;
+  assert.deepEqual(steered.map(text => JSON.parse(text).latestUserMessage.text), ["Also keep the header", "Use UTF-8"]);
+  assert.deepEqual(JSON.parse(steered[0]).history.map((event: { text: string }) => event.text), ["New context"]);
+  assert.deepEqual(JSON.parse(steered[1]).history, []);
+  assert.equal([...prompts, ...steered].join("").split("Use CSV.").length, 2);
+  assert.equal(f.runtime.activeAgents.size, 0);
+  assert.equal(f.claimedWriters.size, 0);
+});
 
 test("review discussion retries the original model and effort after a provider failure", async () => {
   const kimi = { provider: "kimi", model: "kimi-code/k3.1-pro", effort: "high" } as const;

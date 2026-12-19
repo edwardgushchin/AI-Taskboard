@@ -7,7 +7,7 @@ import { readdirSync, realpathSync, rmdirSync, statSync, writeFileSync } from "n
 import { basename, join, resolve } from "node:path";
 import { gzipSync, gunzipSync } from "node:zlib";
 import { unzipSync, zipSync } from "fflate";
-import { isAgentProvider, hasDraftConfirmation, imageAttachmentPattern, invalidateDraftDiscussion, maxAttachmentBytes, number, object, record, registerTags, requireRevision, requireState, strings, TaskboardError, text } from "./model.ts";
+import { codexThreadPattern, isAgentProvider, hasDraftConfirmation, imageAttachmentPattern, invalidateDraftDiscussion, maxAttachmentBytes, number, object, record, registerTags, requireRevision, requireState, strings, TaskboardError, text } from "./model.ts";
 import type { ArchiveLink, Attachment, BoardTag, Task } from "./model.ts";
 import { directory, exists, readBinary, removeFile, validateCard, writeAtomic, writeJson } from "./storage.ts";
 import type { BoardStore } from "./storage.ts";
@@ -308,6 +308,7 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
   const managerReply = draftDiscussion && input.managerReply !== undefined
     ? number(input.managerReply, "managerReply") : undefined;
   let draftRevision: number | undefined;
+  let draftTurnId: string | undefined;
   if (draftDiscussion) {
     const state = task.draftDiscussion;
     const recovery = state?.phase === "recovering" ? state.request : undefined;
@@ -323,6 +324,14 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
       throw new TaskboardError("CHAT_CHANGED", "The saved draft discussion request changed.");
     }
     // Entering recovery records one transition after the original request.
+    draftTurnId = state?.phase === "running" ? state.request?.turnId : recovery?.turnId;
+    if (recovered && input.draftTurnId !== undefined) {
+      if (typeof input.draftTurnId !== "string" || !codexThreadPattern.test(input.draftTurnId) ||
+          (draftTurnId && draftTurnId !== input.draftTurnId)) {
+        throw new TaskboardError("CHAT_CHANGED", "The recovered draft turn does not match the request.");
+      }
+      draftTurnId = input.draftTurnId;
+    }
     draftRevision = recovered ? recovery.revision + 1 : number(input.revision, "revision");
     if (recoveredLegacy && (legacy.revised || draftRevision < task.revision)) {
       return store.save(resumeLegacyDraft(task, legacy.first));
@@ -341,9 +350,14 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
         }, "draft-discussion-failed", "agent"));
       }
       // Let the queued turn explain the new decision before publishing readiness.
+      const request = state?.phase === "running" || state?.phase === "recovering" ? state.request : undefined;
+      const running = task.history.findLastIndex(event => event.action === "draft-discussion-running");
       return store.save(record({
-        ...task, draftConfirmed: false, draftDiscussion: {
-          phase: "queued", managerReply: pendingManagerReply,
+        ...task,
+        draftThread: request ? { id: request.threadId, through: running + 1, turnId: draftTurnId } : task.draftThread,
+        draftManagerReplyThrough: request?.managerReply ?? task.draftManagerReplyThrough,
+        draftConfirmed: false, draftDiscussion: {
+          phase: "queued", managerReply: pendingManagerReply === request?.managerReply ? undefined : pendingManagerReply,
           readOnlyReplay: state?.readOnlyReplay, timeoutReplay: state?.timeoutReplay,
         },
       }, "draft-discussion-queued", "agent"));
@@ -462,6 +476,16 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
     const current = attachments.length
       ? invalidateDraftDiscussion({ ...task, attachments: [...task.attachments, ...attachments] })
       : { ...task };
+    const state = task.draftDiscussion;
+    const dispatched = draftDiscussion && (state?.phase === "running" || state?.phase === "recovering")
+      ? state.request : undefined;
+    if (dispatched) {
+      current.draftThread = { id: dispatched.threadId, through: task.history.length + 1, turnId: draftTurnId };
+    } else if (ordinaryDraftReply && task.draftThread && !task.closedAt && provider === "codex" &&
+        typeof input.draftThreadId === "string" && codexThreadPattern.test(input.draftThreadId) &&
+        typeof input.draftTurnId === "string" && codexThreadPattern.test(input.draftTurnId)) {
+      current.draftThread = { id: input.draftThreadId, through: task.history.length + 1, turnId: input.draftTurnId };
+    }
     if (actor === "user" && (waitForLimit || pending?.length)) {
       current.pendingLimitChat = [...(pending ?? []), task.history.length];
     } else if (pendingAfterReply !== pending) {

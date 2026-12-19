@@ -1164,6 +1164,51 @@ test("draft edits recheck open questions without a new chat message", t => {
   assert.equal(cli(root, ["approve", id], { revision: complete.revision }).status, "ready");
 });
 
+test("a draft keeps its discussion across CLI restarts and rejects duplicate deliveries", t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const draft = cli(root, ["create"], { title: "T-0218" });
+  const other = cli(root, ["create"], { title: "Independent draft" });
+  const lifecycle = ["draft-discussion", draft.id];
+  const running = cli(root, lifecycle, { revision: draft.revision, phase: "running", checkpoints: true });
+  const threadId = "00000000-0000-4000-8000-000000000001";
+  const clientId = "00000000-0000-4000-8000-000000000002";
+  const turnId = "00000000-0000-4000-8000-000000000003";
+  const prepare = {
+    revision: running.revision,
+    request: { threadId, clientId, model: "fixture", effort: "low" },
+    snapshot: { prompt: "Review the draft", files: [], images: [] },
+  };
+  cli(root, lifecycle, prepare);
+  cli(root, lifecycle, prepare, "CHAT_CHANGED");
+  cli(root, lifecycle, { clientId, turnId });
+  cli(root, lifecycle, { revision: running.revision, phase: "recovering", reason: "unconfirmed" });
+  const answer = {
+    actor: "agent", draftDiscussion: true, draftRequestId: clientId, revision: running.revision,
+    model: "fixture", effort: "low", text: "Ready for approval.", awaitingAnswer: false,
+  };
+  cli(root, ["chat", draft.id], answer);
+  cli(root, ["chat", draft.id], answer, "CHAT_CHANGED");
+  const saved = cli(root, ["show", draft.id]);
+  assert.deepEqual(saved.draftThread, { id: threadId, through: saved.history.length, turnId });
+  assert.equal(saved.codexThreadId, undefined);
+  assert.equal(saved.status, "draft");
+  assert.equal(saved.draftConfirmed, true);
+  assert.equal(cli(root, ["show", other.id]).draftThread, undefined);
+  const settings = { model: "fixture", effort: "low", provider: "codex" };
+  const owner = cli(root, ["chat", draft.id], { ...settings, actor: "user", text: "Keep the existing scope." });
+  const draftTurnId = "00000000-0000-4000-8000-000000000004";
+  const confirmed = cli(root, ["chat", draft.id], {
+    ...settings, actor: "agent", text: "Ready.", replyTo: owner.history.length - 1,
+    revision: owner.revision, awaitingAnswer: false, confirmsDraft: true, draftThreadId: threadId, draftTurnId,
+  });
+  assert.equal(confirmed.status, "draft");
+  assert.deepEqual(confirmed.draftThread, { id: threadId, through: confirmed.history.length, turnId: draftTurnId });
+  const approved = cli(root, ["approve", draft.id], { revision: confirmed.revision });
+  assert.equal(approved.status, "ready");
+  assert.equal(approved.draftThread, undefined);
+});
+
 test("an incomplete draft reply queues one read-only retry against the latest revision", t => {
   const root = fixture(t);
   cli(root, ["init"]);

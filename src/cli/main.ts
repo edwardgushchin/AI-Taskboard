@@ -1511,8 +1511,13 @@ function run(
         managerReply,
         inputSnapshot: true as const,
       };
+      const prepared = {
+        ...task,
+        draftThread: task.draftThread?.id === request.threadId ? task.draftThread : { id: request.threadId, through: 0 },
+        draftDiscussion: { ...discussion, request },
+      };
       if (discussion.replayInput) {
-        return store.save({ ...task, draftDiscussion: { ...discussion, request } });
+        return store.save(prepared);
       }
       const snapshot = object(input.snapshot);
       if (typeof snapshot.prompt !== "string" || !snapshot.prompt.trim()) {
@@ -1525,7 +1530,7 @@ function run(
       }
       // This checkpoint identifies a provider request without changing the reviewed card revision.
       return store.saveDraftDiscussionInput(
-        { ...task, draftDiscussion: { ...discussion, request } }, request.clientId, snapshot.prompt, files, images,
+        prepared, request.clientId, snapshot.prompt, files, images,
       );
     }
     requireRevision(task, input.revision, true);
@@ -1549,6 +1554,16 @@ function run(
     const readOnlyReplay = discussion?.readOnlyReplay;
     const timeoutReplay = discussion?.timeoutReplay;
     const replayInput = discussion?.replayInput;
+    if (input.lostRequestId !== undefined) {
+      if (input.phase !== "queued" || discussion?.phase !== "recovering" ||
+          discussion.request?.clientId !== input.lostRequestId) {
+        throw new TaskboardError("CHAT_CHANGED", "The lost draft request changed.");
+      }
+      return store.save(record({
+        ...task, draftThread: undefined, draftConfirmed: false,
+        draftDiscussion: { phase: "queued", managerReply, readOnlyReplay: true },
+      }, "draft-discussion-queued", "agent"));
+    }
     if (input.crashedTurnId !== undefined) {
       const request = discussion?.phase === "recovering" ? discussion.request : undefined;
       if (input.phase !== "queued" || !request?.turnId || request.turnId !== input.crashedTurnId) {

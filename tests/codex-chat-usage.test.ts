@@ -10,7 +10,8 @@ import { join } from "node:path";
 import { CodexQuotaExceeded, CodexRpcRejection, codexOverload, codexRpc, dailyBudgetInterruption, DesktopRestartInterruption, isCodexQuotaError,
   stopCodexProcess, turnControl } from "../src/desktop/codex-rpc.ts";
 import { isRoutingDiscoveryFailure } from "../src/desktop/codex-routing-retry.ts";
-import { findQueuedTurn } from "../src/desktop/codex-queued-turn.ts";
+import { findQueuedTurn, missingCodexThread } from "../src/desktop/codex-queued-turn.ts";
+import { setTimeout as delay } from "node:timers/promises";
 import type { ReviewTurn } from "../src/desktop/codex-chat.ts";
 import { saveChatImages } from "../src/desktop/chat-images.ts";
 import { test } from "node:test";
@@ -138,6 +139,8 @@ test("task discussion streams task usage before success, provider failure, or a 
     const outcome = process.argv[2];
     const quota = outcome.startsWith("quota");
     const discussion = outcome.startsWith("rules-");
+    let resumed = false;
+    let busy = outcome === "rules-handoff";
     const thread = outcome.startsWith("review") || quota || discussion ? "01234567-1234-5678-1234-123456789012" : "root";
     require("node:readline").createInterface({ input: process.stdin }).on("line", async line => {
       const { id, method, params } = JSON.parse(line);
@@ -147,6 +150,10 @@ test("task discussion streams task usage before success, provider failure, or a 
       if (method === "experimentalFeature/list") result = { data: [{ name: "multi_agent", enabled: true }] };
       if (method === "thread/start") {
         const assert = require("node:assert/strict");
+        if (discussion) {
+          assert.ok(["rules-initial", "rules-lost"].includes(outcome));
+          assert.equal(params.ephemeral, false);
+        }
         const reviewing = outcome.startsWith("review");
         assert.ok(process.argv.includes(reviewing ? 'web_search="disabled"' : 'web_search="live"'));
         assert.equal(params.permissions, undefined);
@@ -181,7 +188,21 @@ test("task discussion streams task usage before success, provider failure, or a 
       }
       if (method === "thread/resume") {
         const assert = require("node:assert/strict");
-        assert.ok(["quota-resume", "rules-resume", "review-resume", "review-recovered", "review-interrupted", "review-retry"].includes(outcome));
+        assert.equal(params.sandbox, "read-only");
+        if (outcome === "rules-lost") {
+          send({ id, error: { code: -1, message: "no rollout found for thread id " + params.threadId } });
+          return;
+        }
+        if (busy) {
+          busy = false;
+          send({ id, error: { code: -1, message: "thread already has an active writer" } });
+          return;
+        }
+        assert.ok([
+          "quota-resume", "rules-resume", "rules-handoff", "rules-dialogue",
+          "review-resume", "review-recovered", "review-interrupted", "review-retry",
+        ].includes(outcome));
+        resumed = true;
         assert.equal(params.threadId, thread);
         assert.match(params.developerInstructions, /You may mention skills and methods used when relevant to the work/);
         assert.doesNotMatch(params.developerInstructions, /Do not announce skill/i);
@@ -207,7 +228,7 @@ test("task discussion streams task usage before success, provider failure, or a 
       }
       if (method === "turn/start") {
         if (discussion) {
-          require("node:fs").writeFileSync(outcome + ".json", JSON.stringify(params));
+          require("node:fs").writeFileSync(outcome + ".json", JSON.stringify({ ...params, resumed }), { flag: "wx" });
         }
         require("node:assert/strict").notEqual(outcome, "review-recovered");
         require("node:assert/strict").deepEqual(params.sandboxPolicy, { type: "readOnly", networkAccess: false });
@@ -319,18 +340,18 @@ test("task discussion streams task usage before success, provider failure, or a 
     "review-recovered", "review-interrupted", "review-lost-start", "review-retry",
     "quota-failed", "quota-interrupted", "quota-resume",
     "stop-active", "stop-finished", "stop-race", "stop-no-ack", "draft-checkpoint",
-    "rules-initial", "rules-handoff", "rules-dialogue", "rules-resume",
+    "rules-initial", "rules-handoff", "rules-dialogue", "rules-resume", "rules-lost",
   ]) {
     const reports: TokenUsageReport[] = [];
     const registered: string[] = [];
     const runtime = runInNewContext(stripTypeScriptTypes(source) + "\n({ replyToTask, reviewWithCodex })", {
-      boardProjectRulesPrompt, reviewModeInstruction,
+      boardProjectRulesPrompt, reviewModeInstruction, delay,
       registerReviewSkillAttempt: (_project: string, _task: string, revision: number, _target: unknown,
         attempt: { sessionId: string }) => {
         assert.equal(revision, 3);
         registered.push(attempt.sessionId);
       },
-      randomUUID, stopCodexProcess, isRoutingDiscoveryFailure, findQueuedTurn, codexThreadPattern, threadAgentProvider, universalSessionHistory, withUniversalHistory,
+      randomUUID, stopCodexProcess, isRoutingDiscoveryFailure, findQueuedTurn, missingCodexThread, codexThreadPattern, threadAgentProvider, universalSessionHistory, withUniversalHistory,
       CodexQuotaExceeded, CodexRpcRejection, codexOverload, dailyBudgetInterruption, DesktopRestartInterruption, isCodexQuotaError, turnControl,
       executorExpertTools, expertCommands, trackActiveRun, trackProvider, claimDiscussion, spawn, codexRpc, CodexTokenUsage, manualContext: () => "", readBoardSettings: () => ({}), locateBoard: (path: string) => path, responseLanguageInstructions, boardAgentInstructions, boardCodexArgs, managerCodexArgs, providerActions, boardWorklog, worklogReminder, worklogTool, withBoardMcp, process, setTimeout, clearTimeout, runActivity, runLog,
       githubReadTool, leadInstructions, AbortController, AbortSignal, performance, phaseStageReporter, subagentInstructions,
@@ -441,7 +462,8 @@ test("task discussion streams task usage before success, provider failure, or a 
       continue;
     }
     if (outcome.startsWith("rules-")) {
-      const mode = outcome === "rules-initial" ? "initial" : outcome === "rules-handoff" ? "handoff" : undefined;
+      const handoff = outcome === "rules-handoff" || outcome === "rules-lost";
+      const mode = outcome === "rules-initial" ? "initial" : handoff ? "handoff" : undefined;
       const resume = outcome === "rules-resume";
       if (resume) {
         writeBoardProjectRules(folder, {
@@ -458,21 +480,42 @@ test("task discussion streams task usage before success, provider failure, or a 
           discussionThreadId = threadId;
         },
       };
-      if (outcome === "rules-dialogue") {
-        discussionThreadId = undefined;
+      const binding = outcome === "rules-initial" || resume ? undefined : {
+        id: outcome === "rules-lost" ? randomUUID() : discussionThreadId,
+        fullPrompt: () => JSON.stringify({ ...JSON.parse(prompt), history: ["previous", "change"] }),
+      };
+      if (outcome === "rules-lost") {
+        discussionThreadId = binding?.id;
       }
       const draft = {
-        async prepare() {},
+        async prepare(id: string) {
+          discussionThreadId = id;
+        },
         async accepted() {},
         settled() {},
         trackWrites() {},
       };
-      await runtime.replyToTask("profile", folder, { model: "selected", effort: "low" }, outcome, [],
+      const prompt = JSON.stringify({
+        history: binding ? ["change"] : ["previous", "change"],
+        managerReplies: mode === "handoff" ? [{ text: "decision" }] : undefined,
+      });
+      await runtime.replyToTask("profile", folder, { model: "selected", effort: "low" }, prompt, [],
         () => {}, async () => ({ ok: true }), folder, 1024, undefined, undefined, undefined, "T-0001", undefined,
-        mode, false, false, true, undefined, mode ? undefined : discussion, mode ? draft : undefined);
+        mode, false, false, true, undefined, mode ? undefined : discussion, mode ? draft : undefined, false, binding);
       const request = JSON.parse(readFileSync(join(folder, outcome + ".json"), "utf8"));
+      assert.equal(activeRunSummary().total, 0);
+      const continued = outcome === "rules-handoff" || outcome === "rules-dialogue";
+      assert.equal(request.resumed, continued || resume);
+      assert.deepEqual(JSON.parse(request.input[0].text).history, continued ? ["change"] : ["previous", "change"]);
+      if (mode === "handoff") {
+        assert.equal(request.input[0].text.split("decision").length, 2);
+      }
+      if (outcome === "rules-lost") {
+        assert.notEqual(discussionThreadId, binding?.id);
+        assert.equal(discussionThreadId, request.threadId);
+      }
       const rules = request.additionalContext?.ai_taskboard_project_rules?.value;
-      assert.match(rules, resume ? /Updated discussion rule/ : /Reviewer CURRENT rule/, outcome);
+      assert.match(rules, resume || outcome === "rules-lost" ? /Updated discussion rule/ : /Reviewer CURRENT rule/, outcome);
       assert.doesNotMatch(JSON.stringify(request), /Reviewer (OLD|DISABLED) rule|Disabled discussion rule/);
       if (resume) {
         assert.equal(request.threadId, discussion.id);
