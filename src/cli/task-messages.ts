@@ -350,6 +350,10 @@ export function draftDependencyRequest(task: Task, sequence: number) {
 }
 
 function releaseChangesForbidden(text: string) {
+  const change = /(?:изменить|менять|исправить|развернуть|добавить|убрать|снять|трогать|вносить)(?!\p{L})/iu;
+  if (/нельзя/iu.test(text) && text.split(/[.!?;]/u).some(part => /нельзя/iu.test(part) && change.test(part))) {
+    return true;
+  }
   return /не\s+(?:(?:(?:из)?меня|исправля|трога|назнача|добавля)(?:й(?:те)?|ть)|вноси(?:те|ть)?)(?!\p{L})/iu.test(text) ||
     /только\s+проверь|без\s+изменений|\b(?:do not|don't)\b/iu.test(text);
 }
@@ -384,7 +388,7 @@ function releaseAccessDenied(reply: string) {
 
 function confirmedReleaseReversal(task: Task, question: string, reply: string) {
   const exchange = question + " " + reply;
-  const uncertain = /не\s+(?:нужно|надо|следует|разворачива|убира|снимай|подтвержда|уверен)|запре[тщ]|возможно|может быть|пока не|нельзя менять/iu;
+  const uncertain = /не\s+(?:нужно|надо|следует|разворачива|убира|снимай|подтвержда|уверен)|запре[тщ]|возможно|может быть|пока не/iu;
   const denied = /доступен только ответ|доступ ограничен ответом|нет доступа|нет прав|в доступе отказано|отказано в доступе/iu;
   if (!task.milestone || task.draftConfirmed || task.awaitingOwnerAnswer ||
       /[?？]/u.test(reply) || uncertain.test(exchange) || !denied.test(reply)) {
@@ -403,24 +407,33 @@ function confirmedReleaseReversal(task: Task, question: string, reply: string) {
   const fix = task.id;
   const request = question.replace(/#(?=T-\d)/g, "");
   const answer = reply.replace(/#(?=T-\d)/g, "");
-  const replyIds = new Set(answer.match(/\bT-\d{4,}\b/g));
-  if (replyIds.size !== 2 || !replyIds.has(fix) || !replyIds.has(releaseTarget)) {
-    return;
-  }
   const remove = `${releaseTarget} из зависимостей ${fix}`;
   const add = `${fix} в зависимости ${releaseTarget}`;
   const requested = request.includes(`направление связи, убрав ${remove} и добавив ${add}?`) ||
     request.includes(`убрать ${remove} и добавить ${add}?`) ||
     (request.includes("передать исправление") &&
       request.includes(`${fix} больше не ждёт ${releaseTarget}, а в зависимостях ${releaseTarget} есть ${fix}.`));
-  if (!requested || answer.includes(`${fix} должна ждать ${releaseTarget}`) ||
+  if (!requested || /[?？].*[?？]|(?:^|\s)или\s/isu.test(request)) {
+    return;
+  }
+  // The linked question can supply both IDs only for an explicit, unqualified confirmation.
+  const sentences = answer.trim().split(/(?<=[.!])\s+/u);
+  const confirmation = /^(?:да,\s*)?подтверждаю\s+(?:именно\s+)?эту\s+правку[.!]?$/iu;
+  const noWriteAccess = /^(?:нет доступа к (?:записи|редактированию)|нет прав на (?:запись|редактирование)|в доступе к записи отказано)[.!]?$/iu;
+  if (sentences.length === 2 && sentences.some(part => confirmation.test(part)) &&
+      sentences.some(part => noWriteAccess.test(part))) {
+    return { releaseTarget, releaseVersion };
+  }
+  const replyIds = new Set(answer.match(/\bT-\d{4,}\b/g));
+  if (replyIds.size !== 2 || !replyIds.has(fix) || !replyIds.has(releaseTarget) ||
+      answer.includes(`${fix} должна ждать ${releaseTarget}`) ||
       answer.includes(`${releaseTarget} в зависимости ${fix}`) ||
       answer.includes(`${fix} из зависимостей ${releaseTarget}`)) {
     return;
   }
   const direction = answer.startsWith("Связь нужно развернуть.") &&
     answer.includes(`${fix} — исправление`) && answer.includes(`${releaseTarget} должна ждать его приёмки.`);
-  const instruction = answer.split(/(?<=[.!])\s+/u).some(sentence => {
+  const instruction = sentences.some(sentence => {
     const action = sentence.replace(/^Менеджеру с правом редактирования /u, "");
     return action === `${releaseTarget} должна ждать ${fix}.` ||
       action === `нужно убрать ${remove}, проверить наличие ${fix} в зависимостях ${releaseTarget} и добавить её при отсутствии.` ||

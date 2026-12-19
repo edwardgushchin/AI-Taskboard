@@ -995,10 +995,26 @@ test("release dependency repair requires an unambiguous manager confirmation of 
     return managerInbox([draft]);
   };
   assert.equal(inbox(question, reply)[0].releaseTarget, "T-0102");
+  const confirmation = "Да, подтверждаю именно эту правку. Нет доступа к записи.";
+  assert.equal(inbox(question, confirmation)[0]?.releaseTarget, "T-0102");
+  assert.equal(inbox(question, "Нет прав на запись. Подтверждаю эту правку.")[0]?.releaseTarget, "T-0102");
+  assert.deepEqual(inbox("Верна ли зависимость T-0101 от выпуска T-0102?", confirmation), []);
+  assert.deepEqual(inbox(question + " Или оставить всё как есть?", confirmation), []);
+  assert.deepEqual(inbox(question + " А T-0103?", confirmation), []);
+  for (const ban of ["Нельзя менять связь.", "Связь менять нельзя.", "Изменять зависимости нельзя."]) {
+    assert.deepEqual(inbox(question + " " + ban, confirmation), [], ban);
+    assert.deepEqual(inbox(question, confirmation + " " + ban), [], ban);
+    assert.deepEqual(inbox(question, reply + " " + ban), [], ban);
+  }
   assert.deepEqual(inbox("Верна ли зависимость T-0101 от выпуска T-0102?", reply), []);
   assert.deepEqual(inbox(question + " Только проверь.", reply), []);
   for (const answer of [
     "Нет доступа.",
+    "Да, подтверждаю именно эту правку.",
+    "Да, подтверждаю ошибку. Нет доступа к записи.",
+    "Не подтверждаю эту правку. Нет доступа к записи.",
+    confirmation + " Для T-0103.",
+    confirmation + " Но только после согласования.",
     "Зависимость T-0101 и T-0102 неверна. Нет доступа.",
     "T-0102 должна ждать T-0101.",
     "T-0101 должна ждать T-0102. Нет доступа.",
