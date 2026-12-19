@@ -125,6 +125,16 @@ async function finishPrompt(id, params) {
     const { editDocument } = await import("./editing-session.mjs");
     await editDocument(received.prompt, process.cwd(), received.mcpServers[0]);
   }
+  const chunk = (text, messageId) => send({
+    method: "session/update",
+    params: {
+      sessionId: params.sessionId,
+      update: { sessionUpdate: "agent_message_chunk", messageId, content: { type: "text", text } },
+    },
+  });
+  if (scenario === "review") {
+    chunk("Checking the diff");
+  }
   send({ method: "session/update", params: { sessionId: params.sessionId,
     update: { sessionUpdate: "tool_call", toolCall: { id: "call-1", title: "npm test", kind: "command", status: "in_progress" } } } });
   send({ method: "session/update", params: { sessionId: params.sessionId,
@@ -140,13 +150,17 @@ async function finishPrompt(id, params) {
     const { url, headers } = received.mcpServers[0];
     text = await submitWithWorklogFailure(process.cwd(), url, headers, scenario);
   }
-  send({
-    method: "session/update",
-    params: {
-      sessionId: params.sessionId,
-      update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
-    },
-  });
+  if (scenario === "review") {
+    const report = JSON.stringify({ summary: "Checked", findings: ["Fix"], evidence: [null], needsHuman: false });
+    const messageId = received.sessionLoads.length ? "final" : undefined;
+    if (messageId) {
+      chunk("Preparing report", "progress");
+    }
+    chunk(report.slice(0, 10), messageId);
+    chunk(report.slice(10), messageId);
+  } else {
+    chunk(text);
+  }
   send({ id, result: { stopReason: "end_turn" } });
   if (dumpPath) {
     const { writeFileSync } = await import("node:fs");

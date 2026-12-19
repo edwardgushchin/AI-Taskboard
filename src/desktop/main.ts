@@ -95,7 +95,7 @@ import { transcribeVoice } from "./voice-transcription.ts";
 import { startWindowsDictation } from "./windows-dictation.ts";
 import { draftManagerQuestion, draftManagerReply, linkedDraftManagerReply, matchesDraftDependency, needsManagerAttention } from "../cli/task-messages.ts";
 import { readReviewReports, saveReviewReports } from "./review-history.ts";
-import { routingRetryDelayMs } from "./codex-routing-retry.ts";
+import { CodexRoutingRetry, routingRetryDelayMs } from "./codex-routing-retry.ts";
 import { reviewDecisionSequence } from "../cli/expert-team.ts";
 import { readReviewerChatPage, readReviewerCommandOutput, reviewerActivity, withReviewerChat } from "./reviewer-chat.ts";
 import { reclaimReviewerChats } from "./reviewer-chat-reclaim.ts";
@@ -757,8 +757,8 @@ function frame(state: ProjectTab) {
         }
       }
       const reviewRetry = reviewRetryFor(task, state.board!.settings, sharedRuns);
-      if (reviewRetry) return [[task.id, {
-        reason: reviewRetry.invalidReports ? t("ui.review_report_retry_exhausted") : reviewRetry.reason,
+      if (reviewRetry && !reviewRetry.invalidReports) return [[task.id, {
+        reason: reviewRetry.reason,
         exhausted: Boolean(reviewRetry.exhausted),
       }]];
       const planRefusal = sharedRuns.find(entry => entry.recoveryPlan?.refusal?.revision === task.revision &&
@@ -7621,6 +7621,10 @@ function reviewRetryFor(task: Board["tasks"][number], settings: Board["settings"
     if (retry.reconcile) {
       return { ...retry, exhausted: undefined, reason: t("draft_discussion.recovering_unconfirmed") };
     }
+    // Older versions permanently stopped after a failed correction.
+    if (retry.invalidReports && retry.exhausted && !retry.manual) {
+      return { ...retry, exhausted: undefined };
+    }
     return retry;
   }
 }
@@ -7954,8 +7958,11 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
             report = await runReviewPass(model, JSON.stringify({ ...JSON.parse(prompt), reportCorrection }), true);
             problem = reviewReportProblem(report, evidence.criteria.length);
           }
-          if (problem) {
+          // A corrected or retried report must still belong to this revision before it enters the cache.
+          if (problem || checkpoint.correctionUsed || retry?.invalidReports || retry?.reportAttempts) {
             await verifyCurrentSubmission();
+          }
+          if (problem) {
             invalidReportBinding = {
               binding: JSON.stringify([submissionSequence, evidence.reviewDecision ?? 0, expectedMode, evidence.reviewModeVersion]),
               reportBinding: JSON.stringify([evidence.revision, evidence.targetHead, evidence.submitted]),
@@ -7966,7 +7973,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
         };
 
         let unsettled = false;
-        let keepBusyCheckpoint = false;
+        let keepCheckpoint = false;
         try {
           const initial = checkpoint.candidate ?? await reviewPass(settings, context);
           const candidate = initial as Partial<ReviewReport> | null;
@@ -7985,7 +7992,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
         } catch (error) {
           if (error instanceof CodexProviderOverload) {
             providerOverload = error;
-            throw Object.assign(error, { code: "CODEX_REVIEW_OVERLOAD" });
+            Object.assign(error, { code: "CODEX_REVIEW_OVERLOAD" });
           }
           const failure = error as Error & { code?: string };
           unsettled = failure.code === "CODEX_START_UNCONFIRMED";
@@ -7996,8 +8003,16 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
             failure.code = checkpoint.turn ? "CODEX_START_UNCONFIRMED" : "CODEX_REVIEW_INTERRUPTED";
             unsettled = Boolean(checkpoint.turn);
           }
-          keepBusyCheckpoint = error instanceof KimiQuotaRejection || error instanceof TaskboardError &&
+          keepCheckpoint = error instanceof KimiQuotaRejection || error instanceof TaskboardError &&
             (error.code === "BOARD_CODEX_BUDGET" || (error.code === "BOARD_BUSY" && Boolean(checkpoint.candidate)));
+          if (checkpoint.candidate && !reviewSignal.aborted && !unsettled &&
+              (error instanceof CodexRoutingRetry || failure.code === "REVIEW_REPORT_INVALID" ||
+               failure.code === "CODEX_REVIEW_INTERRUPTED" || failure.code === "CODEX_REVIEW_OVERLOAD")) {
+            // Retry only verification. The failed turn and its skill attempt cannot be reused.
+            writeJson(path, { binding: JSON.stringify(identity), candidate: checkpoint.candidate });
+            keepCheckpoint = true;
+            checkpointToRemove = undefined;
+          }
           throw error;
         } finally {
           if (signal.reason instanceof DesktopRestartInterruption) {
@@ -8008,7 +8023,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
                 signal.reason.failures.push("Could not save reviewer recovery for " + id + ": " + (error as Error).message);
               }
             }
-          } else if (!retry && !unsettled && !keepBusyCheckpoint && !interruptedForLimit(signal)) {
+          } else if (!retry && !unsettled && !keepCheckpoint && !interruptedForLimit(signal)) {
             try { rmSync(path, { force: true }); }
             catch (error) { console.warn("Could not remove the completed reviewer checkpoint.", error); }
           }
@@ -8165,17 +8180,29 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
           return;
         }
         if (!signal.aborted && result.error.code === "REVIEW_REPORT_INVALID" && invalidReportBinding) {
-          setRetry({ ...invalidReportBinding, reason: result.error.message, notBefore: 0, exhausted: true, invalidReports: true });
+          const attempts = retry?.reportAttempts ?? 0;
+          const delay = Math.min(60, 2 ** attempts) * 60_000;
+          setRetry({
+            ...invalidReportBinding,
+            reason: result.error.message,
+            notBefore: Date.now() + delay,
+            invalidReports: true,
+            reportAttempts: attempts + 1,
+            skillRetry: retry?.skillRetry && !retry.manual,
+            ...(resumeStagePause ? { pauseRevision: task.revision } : {}),
+          });
           if (checkpointToRemove) rmSync(checkpointToRemove, { force: true });
           return;
         }
         if (!signal.aborted && result.error.code === "CODEX_ROUTING_RETRY") {
-          const exhausted = Boolean(retry && !retry.manual && retry.providerAttempts === undefined);
+          const exhausted = Boolean(retry && !retry.manual && !retry.invalidReports && retry.providerAttempts === undefined);
           // Keep the turn available for reconciliation until the queue records its outcome.
           setRetry({
             binding,
             reason: result.error.message,
             notBefore: Date.now() + routingRetryDelayMs,
+            reportAttempts: retry?.reportAttempts,
+            reportBinding: retry?.reportBinding,
             skillRetry: retry?.skillRetry && !retry.manual,
             ...(exhausted ? { exhausted: true } : {}),
             ...(resumeStagePause ? { pauseRevision: task.revision } : {}),

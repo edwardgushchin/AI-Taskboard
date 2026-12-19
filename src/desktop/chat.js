@@ -479,7 +479,6 @@ function reviewPacketMessage(item, context, previous) {
     section("ui.submission_1577a02d", packet.result?.summary);
     if (strings(packet.result?.checks)) section("ui.checks_33b2cadc", packet.result.checks.join("\n\n"));
     if (strings(packet.result?.limitations)) section("ui.limitations_499c4317", packet.result.limitations.join("\n\n"));
-    section("work.review_findings_label", packet.reportCorrection);
   } else {
     if (typeof packet.summary !== "string" || !strings(packet.findings) || typeof packet.needsHuman !== "boolean" ||
         !Array.isArray(packet.evidence) || !packet.evidence.every(value => value === null || typeof value === "string")) return;

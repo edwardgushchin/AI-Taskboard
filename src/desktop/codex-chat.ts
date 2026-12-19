@@ -423,6 +423,9 @@ export async function reviewWithCodex(profile: string, project: string, settings
       { ...args as object, actor: "reviewer", ...(name === "expert_skill" ? { source: "tool" } : {}) });
   };
   const { mcpTools, ...replyOptions } = options;
+  if (settings?.provider === "kimi") {
+    replyOptions.instructions += "\nReturn only JSON matching " + JSON.stringify(replyOptions.finalAnswerSchema);
+  }
   // Native specialists can use the board MCP tools even when they do not inherit dynamic tools.
   const stageReads = plan?.stages.some(stage => stage.skills?.length)
     ? tools.filter(tool => reviewSkillTools.some(name => name === tool.name)) : [];

@@ -310,7 +310,7 @@ export async function withReviewerChat<T>(project: string, id: string, notify: (
   } catch (error) {
     if (interrupted?.()) {
       attempt.interrupted = true;
-    } else {
+    } else if (!(error instanceof Error && "code" in error && error.code === "REVIEW_REPORT_INVALID")) {
       attempt.error = (error instanceof Error ? error.message : String(error)).slice(0, 2000);
     }
     throw error;

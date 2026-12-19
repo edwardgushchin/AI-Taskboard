@@ -484,6 +484,15 @@ test("reviewer chat displays the active attempt and retains every success and fa
   assert.equal(older.before, undefined);
   assert.ok(older.attempts[0]?.finishedAt);
   assert.equal(history.at(-1)?.error, "Provider disconnected");
+  const invalid = Object.assign(new Error("Return a JSON object."), { code: "REVIEW_REPORT_INVALID" });
+  await assert.rejects(withReviewerChat(project, task, () => {}, async publish => {
+    publish([item]);
+    throw invalid;
+  }), invalid);
+  const retry = readReviewerChat(project, task).at(-1);
+  assert.equal(retry?.error, undefined);
+  assert.deepEqual(retry?.items, [item]);
+  assert.ok(retry?.finishedAt);
 });
 
 test("late deltas and equal event IDs in different streams stay in their own attempts", async t => {

@@ -73,6 +73,7 @@ export async function replyToBoardWithKimi(
   let sessionId = session.id && kimiSessionPattern.test(session.id) ? session.id : "";
   const resuming = Boolean(sessionId);
   let replyText = "";
+  let messageId: string | undefined;
   let stopRequested = false;
   const pending: AcpContentBlock[][] = [];
   const emit = (item: RunActivity) => {
@@ -87,9 +88,16 @@ export async function replyToBoardWithKimi(
     if (update.sessionUpdate === "agent_message_chunk") {
       const chunk = (update.content as { text?: string } | undefined)?.text;
       if (!chunk) return;
+      if (role === "reviewer" && "messageId" in update && typeof update.messageId === "string" && update.messageId !== messageId) {
+        messageId = update.messageId;
+        replyText = "";
+      }
       replyText = (replyText + chunk).slice(-100_000);
       emit({ id: "kimi:manager:reply", type: "agentMessage", title: "", text: replyText, status: "inProgress", phase: "final_answer" });
     } else if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
+      if (role === "reviewer" && update.sessionUpdate === "tool_call") {
+        replyText = "";
+      }
       const call = update.toolCall as AcpToolCall | undefined;
       if (!call?.id) return;
       const previous = activity.get("kimi:manager:tool:" + call.id);
@@ -176,6 +184,10 @@ export async function replyToBoardWithKimi(
     let next = await contentBlocks(resuming ? initialPrompt : withUniversalHistory(initialPrompt, session.universalHistory), images);
     for (;;) {
       session.onTurnStarting?.();
+      if (role === "reviewer") {
+        // Loading a session can replay chunks from earlier turns.
+        replyText = "";
+      }
       const result = await acpPrompt(rpc, sessionId, next);
       emit({ id: "kimi:manager:reply", type: "agentMessage", title: "", text: replyText, status: "completed", phase: "final_answer" });
       if (result.stopReason === "refusal") {
