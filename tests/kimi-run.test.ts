@@ -1,8 +1,9 @@
 import { readProjectWorklog } from "../src/cli/worklog-migration.ts";
 import { editingTask, checkEditingProof } from "./fixtures/editing-skills.ts";
 import assert from "node:assert/strict";
-import { EventEmitter } from "node:events";
-import type { ChildProcess } from "node:child_process";
+import { EventEmitter, once } from "node:events";
+import { spawn, type ChildProcess } from "node:child_process";
+import { createServer } from "node:http";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync, chmodSync } from "node:fs";
 import { readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -13,11 +14,11 @@ import { describe, test } from "node:test";
 import type { TestContext } from "node:test";
 import { setTimeout as delay } from "timers/promises";
 import { readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-agents.ts";
-import { initializeBoard } from "../src/cli/storage.ts";
+import { initializeBoard, locateBoard, onBoard } from "../src/cli/storage.ts";
 import { createTask } from "../src/cli/tasks.ts";
 import { configuredKimi, kimiCandidatePaths, kimiStatus, setKimiAuthMode, setKimiExecutable } from "../src/desktop/kimi.ts";
 import localization from "../src/desktop/localization.cjs";
-import { approvePermissionOptions, KimiAuthRequired, KimiMalformedMessage, kimiAcp } from "../src/desktop/kimi-acp.ts";
+import { acpNewSession, approvePermissionOptions, KimiAuthRequired, KimiMalformedMessage, kimiAcp } from "../src/desktop/kimi-acp.ts";
 import { startKimiRun } from "../src/desktop/kimi-run.ts";
 import { replyToBoardWithKimi } from "../src/desktop/kimi-chat.ts";
 import { listKimiModels } from "../src/desktop/kimi-models.ts";
@@ -183,6 +184,50 @@ function kimiClient(env: NodeJS.ProcessEnv = {}) {
   return { path: process.execPath, args: [fixture], version: "1.2.3", env: { ...process.env, ...env } };
 }
 
+test("fake Kimi discovers tools on one socket and reports a rejected catalog", async t => {
+  const methods: string[] = [];
+  const server = createServer(async (request, response) => {
+    let body = "";
+    for await (const chunk of request) {
+      body += chunk;
+    }
+    const { id, method } = JSON.parse(body);
+    methods.push(method);
+    if (method === "tools/list" && rejectCatalog) {
+      response.writeHead(403).end();
+      return;
+    }
+    response.end(JSON.stringify({ jsonrpc: "2.0", id, result: { tools: [] } }));
+  });
+  let rejectCatalog = false;
+  let connections = 0;
+  server.on("connection", () => {
+    connections++;
+  });
+  t.after(() => {
+    server.close();
+    server.closeAllConnections();
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const url = `http://127.0.0.1:${address.port}/mcp`;
+  const child = spawn(process.execPath, [fixture, "acp"], { windowsHide: true });
+  const closed = once(child, "close");
+  t.after(async () => {
+    child.stdin.end();
+    assert.deepEqual(await closed, [0, null]);
+  });
+  const rpc = kimiAcp(child, {}, 10_000);
+  const open = () => acpNewSession(rpc, process.cwd(), { ai_taskboard: { type: "http", url, headers: {} } });
+  await open();
+  assert.deepEqual(methods, ["initialize", "tools/list"]);
+  assert.equal(connections, 1);
+  rejectCatalog = true;
+  await assert.rejects(open(), /MCP tools\/list: HTTP 403/);
+});
+
 // Each ACP test has its own temporary board, client process and output files.
 describe("isolated Kimi sessions", { concurrency: 3 }, () => {
   test("task discussion starts independent Kimi turns and reports unavailable settings", async t => {
@@ -217,7 +262,10 @@ describe("isolated Kimi sessions", { concurrency: 3 }, () => {
   });
 
   function launchTask(work: string) {
-    return { ...createTask("T-0001", { actor: "user", title: "Kimi run", description: "" }), workingDirectory: work } as unknown as ExecutorTask;
+    return onBoard(locateBoard(join(work, "..")), store => {
+      const task = createTask(store.allocateId(), { actor: "user", title: "Kimi run", description: "" });
+      return store.create({ ...task, status: "in_progress", workingDirectory: work });
+    }) as ExecutorTask;
   }
 
   test("Kimi writes one executor report in fresh ACP sessions with and without transferred history", async t => {
