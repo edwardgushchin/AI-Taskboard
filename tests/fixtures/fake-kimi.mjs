@@ -4,6 +4,8 @@
 // Scenarios through FAKE_KIMI_SCENARIO: "ok" (default), "auth-required", "cancel".
 // With FAKE_KIMI_DUMP set, received launch metadata, prompt/mcpServers and the
 // board MCP tool list are written to that file as JSON.
+import { Agent, request } from "node:http";
+
 const scenario = process.env.FAKE_KIMI_SCENARIO ?? "ok";
 const dumpPath = process.env.FAKE_KIMI_DUMP;
 
@@ -29,18 +31,47 @@ function readMcpServers(params) {
 }
 
 async function probeBoardTools(server) {
-  if (!server?.url) return;
+  if (!server?.url) {
+    return;
+  }
+  // Consecutive fetch calls can open a second socket before the first becomes idle.
+  const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+  async function discover(method, params) {
+    const id = nextId++;
+    const headers = { "Content-Type": "application/json", ...server.headers };
+    try {
+      const response = await new Promise((resolve, reject) => {
+        const req = request(server.url, { method: "POST", headers, agent }, resolve);
+        req.on("error", reject);
+        req.end(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
+      });
+      let body = "";
+      response.setEncoding("utf8");
+      for await (const chunk of response) {
+        body += chunk;
+      }
+      if (response.statusCode !== 200) {
+        throw new Error(`HTTP ${response.statusCode}`);
+      }
+      const reply = JSON.parse(body);
+      if (reply.id !== id || reply.error || !reply.result) {
+        throw new Error("invalid MCP reply");
+      }
+      return reply.result;
+    } catch (error) {
+      throw new Error(`MCP ${method}: ${error.code ?? error.message}`);
+    }
+  }
   try {
-    const headers = { "Content-Type": "application/json", ...(server.headers ?? {}) };
-    const init = await fetch(server.url, { method: "POST", headers,
-      body: JSON.stringify({ jsonrpc: "2.0", id: nextId++, method: "initialize", params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "fake-kimi", version: "1.2.3" } } }) });
-    await init.text();
-    const listed = await fetch(server.url, { method: "POST", headers,
-      body: JSON.stringify({ jsonrpc: "2.0", id: nextId++, method: "tools/list", params: {} }) });
-    const body = JSON.parse(await listed.text());
-    received.toolNames = (body.result?.tools ?? []).map(tool => tool.name);
-  } catch {
-    received.toolNames = ["probe-failed"];
+    await discover("initialize", {
+      protocolVersion: "2025-11-25",
+      capabilities: {},
+      clientInfo: { name: "fake-kimi", version: "1.2.3" },
+    });
+    const listed = await discover("tools/list", {});
+    received.toolNames = listed.tools.map(tool => tool.name);
+  } finally {
+    agent.destroy();
   }
 }
 
@@ -130,7 +161,13 @@ const handlers = {
       hasKey: Boolean(process.env.KIMI_MODEL_API_KEY),
     };
     received.mcpServers = readMcpServers(params);
-    if (scenario !== "missing-mcp") await probeBoardTools(received.mcpServers[0]);
+    if (scenario !== "missing-mcp") {
+      try {
+        await probeBoardTools(received.mcpServers[0]);
+      } catch (error) {
+        return { error: { code: -32603, message: error.message } };
+      }
+    }
     return { sessionId: SESSION_ID, configOptions: catalogOptions(), modes: [{ modeId: "auto", name: "Auto" }, { modeId: "yolo", name: "YOLO" }] };
   },
   "session/set_mode": () => ({}),
