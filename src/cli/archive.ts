@@ -438,7 +438,8 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
   const ordinaryDraftReply = !draftDiscussion && actor === "agent" && task.status === "draft";
   const replyRevision = ordinaryDraftReply && input.revision !== undefined
     ? number(input.revision, "revision") : undefined;
-  const staleDraftReply = replyRevision !== undefined && replyRevision < task.revision && !queuedDuringReply;
+  const staleDraftReply = replyRevision !== undefined && replyRevision < task.revision &&
+    !repliesToPending && !pendingAfterReply?.length;
   if (!queuedDuringReply && !staleDraftReply) {
     const revisableDraftReply = !draftDiscussion && actor === "agent" && task.status === "draft" && input.awaitingAnswer === false;
     requireRevision(task, draftRevision ?? input.revision, draftDiscussion || revisableDraftReply || awaitingExpertPlan === true);
