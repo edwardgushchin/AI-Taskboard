@@ -6899,8 +6899,15 @@ test("skill command recovery requires a matching repair and fresh proof", async 
     ["quoted spaces", "node --test 'a  b'"],
     ["unclosed quote", 'node "--version'],
     ["second edit", corrected],
+    ["repair quote", corrected],
+    ["restore failed command", "node --test"],
+    ["paused after typo", corrected],
   ]);
-  for (const scenario of [...timeouts.keys(), "prefix", "quoted option", "option", "reassess", "test failure", "exit only", "other command",
+  const afterTypo = new Set(["repair quote", "restore failed command", "paused after typo", "repair option", "restore bad option"]);
+  const resumes = new Set(["timeout", "option", "reassess", "prefix", "quoted option", "quoted spaces",
+    "second edit", "repair quote", "repair option"]);
+  for (const scenario of [...timeouts.keys(), "repair option", "restore bad option",
+    "prefix", "quoted option", "option", "reassess", "test failure", "exit only", "other command",
     "paused", "held", "disabled", "extra blocker", "still invalid", "bare 124", "stale failure"]) {
     await t.test(scenario, async () => {
       let command = "node --bad-flag";
@@ -6961,12 +6968,18 @@ test("skill command recovery requires a matching repair and fresh proof", async 
           revision: 1, paused: scenario === "paused", held: scenario === "held" ? [id] : [], order: [],
         };
         store.saveIndex();
-        if (scenario === "second edit") {
-          blocked = createExpertPlan(store, id, { ...plan("node  --test"), revision: blocked.revision }).parent;
+        if (scenario === "second edit" || afterTypo.has(scenario)) {
+          const intermediate = scenario === "second edit" ? "node  --test" : 'node "--version';
+          blocked = createExpertPlan(store, id, { ...plan(intermediate), revision: blocked.revision }).parent;
           assert.equal(blocked.status, "blocked");
+          assert.equal(runtimeEntries(f.project).some(entry => entry.task === id), false);
+          if (scenario === "paused after typo") {
+            store.index.settings.autoQueue.paused = true;
+            store.saveIndex();
+          }
         }
         let replacement = timeouts.get(scenario) ?? corrected;
-        if (scenario === "still invalid") {
+        if (scenario === "still invalid" || scenario === "restore bad option") {
           replacement = 'node "--bad-flag" --version';
         }
         const repair = scenario === "other command" ? plan(command, corrected) : plan(replacement);
@@ -6984,7 +6997,7 @@ test("skill command recovery requires a matching repair and fresh proof", async 
       });
       const queue = runtimeEntries(f.project).filter(entry => entry.task === id);
       assert.equal(readFileSync(file, "utf8"), "unfinished work");
-      if (!["timeout", "option", "reassess", "prefix", "quoted option", "quoted spaces", "second edit"].includes(scenario)) {
+      if (!resumes.has(scenario)) {
         assert.equal(updated.status, "blocked");
         assert.equal(queue.length, 0);
         return;

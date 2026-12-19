@@ -442,13 +442,14 @@ function resumeCorrectedCommand(store: BoardStore, task: Task, updated: Task) {
     return updated;
   }
   const failed = skillCommandArgs(failure.command);
-  const replacement = skillCommandArgs(check.command);
-  const current = skillCommandArgs(oldCheck.command);
-  const stillBlocked = failure.invalidOption
-    ? current?.includes(failure.invalidOption)
-    : isDeepStrictEqual(current, failed);
-  if (!failed || !replacement?.[0] || !stillBlocked || isDeepStrictEqual(replacement, failed) ||
-      (failure.invalidOption && replacement.includes(failure.invalidOption))) {
+  const correctsFailure = (command: string) => {
+    const args = skillCommandArgs(command);
+    if (!args?.[0] || isDeepStrictEqual(args, failed)) {
+      return false;
+    }
+    return !failure.invalidOption || !args.includes(failure.invalidOption);
+  };
+  if (!failed || correctsFailure(oldCheck.command) || !correctsFailure(check.command)) {
     return updated;
   }
   const resumed = changeTask(updated, "resume", {
