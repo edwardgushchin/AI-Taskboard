@@ -12,8 +12,8 @@ import { discoverRepository, excludeBoard, git } from "./git.ts";
 import type { Repository } from "./git.ts";
 import { boardAgentRoles, codexThreadPattern, defaultBoardAgents, defaultCodexDailyResetTime, defaultKimiBoardAgents, githubRepositoryPattern, hexTagColor, isAgentProvider, legacyTagColors, reasoningEffortPattern, registerTags, reviewModes, scheduleTimePattern, tagKey, TaskboardError, taskIdPattern, taskStates, validAgentLimitOverrides, validDueDate, validScheduleDate } from "./model.ts";
 import type { BoardIndex, Task } from "./model.ts";
-import { parseMeasurementOrder, parseUsageReport, taskUsageByModel, tokenFields, totalTokenUsage } from "./token-usage.ts";
-import type { ModelTokenUsage } from "./token-usage.ts";
+import { parseMeasurementOrder, parseUsageReport, taskUsageByModel, tokenFields } from "./token-usage.ts";
+import { restoreUsageFailure } from "./legacy-draft-discussion.ts";
 import { migrateBoardProjectRules } from "./board-agents.ts";
 
 function stat(path: string) {
@@ -390,7 +390,7 @@ function readIndex(path: string): BoardIndex {
   return { ...index, settings: { codexDailyResetTime: defaultCodexDailyResetTime, ...defaultBoardAgents, ...settings } } as unknown as BoardIndex;
 }
 
-export function validateCard(value: unknown, id: string): Task {
+export function validateCard(value: unknown, id: string, omitInvalidUsage = false): Task {
   if (!isRecord(value) || value.id !== id || typeof value.title !== "string" ||
       !(taskStates.includes(value.status as typeof taskStates[number]) || typeof value.status === "string" && /^manual:[a-zA-Z0-9-]+$/.test(value.status)) || !Number.isSafeInteger(value.revision) ||
       Number(value.revision) < 1 || typeof value.createdAt !== "string" || typeof value.updatedAt !== "string" ||
@@ -443,6 +443,7 @@ export function validateCard(value: unknown, id: string): Task {
     throw new TaskboardError("CORRUPT_STORAGE", "Invalid card for " + id + ".", { id });
   }
   const task = value as unknown as Task;
+  const hasUsage = task.tokenUsage !== undefined;
   if (task.tokenUsage !== undefined) {
     try {
       const usage = task.tokenUsage;
@@ -450,18 +451,22 @@ export function validateCard(value: unknown, id: string): Task {
       const reports = usage.reports.map(parseUsageReport);
       const measurementOrder = usage.measurementOrder === undefined ? undefined : parseMeasurementOrder(usage.measurementOrder, reports);
       const totals = taskUsageByModel({ reports, measurementOrder });
-      const matches = (models: ModelTokenUsage[]) =>
-        usage.byModel.length === models.length && usage.byModel.every((entry, index) =>
-          isRecord(entry) && (["model", "incomplete", "conflict", ...tokenFields] as const)
-            .every(key => entry[key] === models[index][key]));
-      if (new Set(reports.map(report => report.id)).size !== reports.length) throw new Error();
-      if (!matches(totals)) {
-        const legacy = totalTokenUsage(reports.flatMap(report => report.records));
-        if (measurementOrder || !matches(legacy)) throw new Error();
+      if (new Set(reports.map(report => report.id)).size !== reports.length) {
+        throw new Error();
+      }
+      const matches = usage.byModel.length === totals.length && usage.byModel.every((entry, index) =>
+        isRecord(entry) && (["model", "incomplete", "conflict", ...tokenFields] as const)
+          .every(key => entry[key] === totals[index][key]));
+      if (!matches) {
+        if (!reports.length) throw new Error();
+        console.warn("Recomputed stale token totals for " + id + ".");
         task.tokenUsage = { ...usage, byModel: totals };
       }
     } catch {
-      throw new TaskboardError("CORRUPT_STORAGE", "Invalid token usage for " + id + ".", { id });
+      const message = "Invalid token usage for " + id + ".";
+      if (!omitInvalidUsage) throw new TaskboardError("CORRUPT_STORAGE", message, { id });
+      console.warn(message);
+      delete task.tokenUsage;
     }
   }
   const files = new Set(task.attachments.map(file => file.file));
@@ -496,6 +501,9 @@ export function validateCard(value: unknown, id: string): Task {
           Number(chat.usage.used) < 0 || !Number.isSafeInteger(chat.usage.limit) || Number(chat.usage.limit) < 1))) {
       throw new TaskboardError("CORRUPT_STORAGE", "Invalid chat message for " + id + ".", { id });
     }
+  }
+  if (!hasUsage || task.tokenUsage) {
+    restoreUsageFailure(task);
   }
   // Older cards kept the active queue on cancellation. Keep later closed-card messages.
   if (task.status === "cancelled" && task.pendingLimitChat?.length) {
@@ -606,11 +614,11 @@ export class BoardStore {
     return path;
   }
 
-  card(id: string): Task {
+  card(id: string, view?: "board"): Task {
     if (!taskIdPattern.test(id) || !Object.hasOwn(this.index.tasks, id)) {
       throw new TaskboardError("TASK_NOT_FOUND", "Unknown task " + id + ".", { id });
     }
-    return this.readIndexedCard(id, this.cardPath(id));
+    return this.readIndexedCard(id, this.cardPath(id), view);
   }
 
   captureCard(id: string): () => Task {
@@ -625,9 +633,13 @@ export class BoardStore {
     }
   }
 
-  private readIndexedCard(id: string, path: string): Task {
+  private readIndexedCard(id: string, path: string, view?: "board"): Task {
     try {
-      const task = this.readCardFile(id, path);
+      const raw = readJson(path);
+      const usage = isRecord(raw) ? raw.tokenUsage : undefined;
+      const task = validateCard(raw, id, view === "board");
+      // Never persist a board projection that omitted damaged telemetry.
+      if (usage !== undefined && !task.tokenUsage) return task;
       // This storage upgrade leaves the plan epoch and card revision intact.
       if (lockedStores.has(this) && migrateImplicitWorkflow(task)) {
         writeJson(path, task);
@@ -650,7 +662,7 @@ export class BoardStore {
       const path = join(directory, id + ".json");
       const file = requireRegular(path);
       if (!file) throw missingTaskFile(id);
-      yield [id, file, () => this.readIndexedCard(id, path)] as const;
+      yield [id, file, () => this.readIndexedCard(id, path, "board")] as const;
     }
   }
 
@@ -745,12 +757,12 @@ export class BoardStore {
     return task;
   }
 
-  snapshot() {
+  snapshot(view?: "board") {
     return {
       project: this.location.root,
       settings: this.index.settings,
       tags: this.index.tags ?? [],
-      tasks: Object.keys(this.index.tasks).map(id => this.card(id)),
+      tasks: Object.keys(this.index.tasks).map(id => this.card(id, view)),
       archived: this.archivedCards(),
     };
   }

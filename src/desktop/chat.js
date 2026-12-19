@@ -2299,9 +2299,11 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
       ? t(reason === "unlinked" ? "draft_discussion.recovering_unlinked" : "draft_discussion.recovering_unconfirmed")
       : t("draft_discussion." + phase, { reason })));
     if (phase === "recovering") {
-      const retry = button(() => t("draft_discussion.retry"), () => {}, "quiet");
-      retry.disabled = true;
-      discussion.append(" ", retry);
+      if (!task.draftDiscussion.usageRecovery) {
+        const retry = button(() => t("draft_discussion.retry"), () => {}, "quiet");
+        retry.disabled = true;
+        discussion.append(" ", retry);
+      }
     } else if (!frame.replyingTasks?.includes(task.id)) {
       discussion.append(" ", draftReviewButton(true));
     }
