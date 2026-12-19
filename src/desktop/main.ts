@@ -8822,8 +8822,11 @@ ipcMain.handle("board:projectRules", async (event, project: unknown, input?: Par
   }
 });
 
-ipcMain.handle("board:command", async (event, command: unknown, id: unknown, input: unknown) => {
+ipcMain.handle("board:command", async (event, command: unknown, id: unknown, input: unknown, expectedProject?: unknown) => {
   const state = stateOf(event);
+  if (expectedProject !== undefined && expectedProject !== state.project) {
+    return cliFailure("INVALID_INPUT", t("errors.38d774058da8c2d9"));
+  }
   if (command === "auto-queue-pause") {
     const { project, revision, paused } = (input ?? {}) as Record<string, unknown>;
     if (id !== undefined || !state.project || project !== state.project || !Number.isSafeInteger(revision) ||
