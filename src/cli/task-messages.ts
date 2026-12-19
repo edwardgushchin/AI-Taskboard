@@ -382,18 +382,80 @@ function releaseAccessDenied(reply: string) {
     /(?:отсутству(?:ет|ют)|нет)\s+[`«"]?(?:редактирован|прав[ао]?\s+на запись)/iu.test(reply);
 }
 
-// A question alone never authorizes a write. Escalate a failed verification only
-// when the manager explicitly hands off a single fix, version and release.
+function confirmedReleaseReversal(task: Task, question: string, reply: string) {
+  const exchange = question + " " + reply;
+  const uncertain = /не\s+(?:нужно|надо|следует|разворачива|убира|снимай|подтвержда|уверен)|запре[тщ]|возможно|может быть|пока не|нельзя менять/iu;
+  const denied = /доступен только ответ|доступ ограничен ответом|нет доступа|нет прав|в доступе отказано|отказано в доступе/iu;
+  if (!task.milestone || task.draftConfirmed || task.awaitingOwnerAnswer ||
+      /[?？]/u.test(reply) || uncertain.test(exchange) || !denied.test(reply)) {
+    return;
+  }
+  const ids = new Set(question.match(/\bT-\d{4,}\b/g));
+  if (!ids.delete(task.id) || ids.size !== 1) {
+    return;
+  }
+  const [releaseTarget] = ids;
+  const releaseVersion = task.milestone.title;
+  const versions = exchange.match(/\b\d+\.\d+(?:\.\d+)?(?:-[\w.-]+\w)?\b/g) ?? [];
+  if (versions.some(version => version !== releaseVersion)) {
+    return;
+  }
+  const fix = task.id;
+  const request = question.replace(/#(?=T-\d)/g, "");
+  const answer = reply.replace(/#(?=T-\d)/g, "");
+  const replyIds = new Set(answer.match(/\bT-\d{4,}\b/g));
+  if (replyIds.size !== 2 || !replyIds.has(fix) || !replyIds.has(releaseTarget)) {
+    return;
+  }
+  const remove = `${releaseTarget} из зависимостей ${fix}`;
+  const add = `${fix} в зависимости ${releaseTarget}`;
+  const requested = request.includes(`направление связи, убрав ${remove} и добавив ${add}?`) ||
+    request.includes(`убрать ${remove} и добавить ${add}?`) ||
+    (request.includes("передать исправление") &&
+      request.includes(`${fix} больше не ждёт ${releaseTarget}, а в зависимостях ${releaseTarget} есть ${fix}.`));
+  if (!requested || answer.includes(`${fix} должна ждать ${releaseTarget}`) ||
+      answer.includes(`${releaseTarget} в зависимости ${fix}`) ||
+      answer.includes(`${fix} из зависимостей ${releaseTarget}`)) {
+    return;
+  }
+  const direction = answer.startsWith("Связь нужно развернуть.") &&
+    answer.includes(`${fix} — исправление`) && answer.includes(`${releaseTarget} должна ждать его приёмки.`);
+  const instruction = answer.split(/(?<=[.!])\s+/u).some(sentence => {
+    const action = sentence.replace(/^Менеджеру с правом редактирования /u, "");
+    return action === `${releaseTarget} должна ждать ${fix}.` ||
+      action === `нужно убрать ${remove}, проверить наличие ${fix} в зависимостях ${releaseTarget} и добавить её при отсутствии.` ||
+      action === `нужно убрать ${remove} и добавить ${add}.` ||
+      action === `Нужно убрать ${remove} и добавить ${add}.`;
+  });
+  if (direction || instruction) {
+    return { releaseTarget, releaseVersion };
+  }
+}
+
 function releaseHandoff(task: Task, sequence: number, event: TaskEvent) {
-  if (event.messageKind !== "update" || event.expertMessage?.from !== "manager" ||
-      event.expertMessage.to !== task.id || event.expertMessage.replyTo !== sequence ||
-      !releaseAccessDenied(event.text ?? "")) {
+  if ((event.messageKind !== "update" && event.messageKind !== "decision") ||
+      event.actor !== "manager" || event.expertMessage?.from !== "manager" ||
+      event.expertMessage.to !== task.id || event.expertMessage.replyTo !== sequence) {
     return;
   }
   const question = task.history[sequence - 1]?.text ?? "";
-  if (!/по правилу выпуска/iu.test(question) || !/исправлени/iu.test(question) ||
-      !/включена ли|входит ли|добавлена ли/iu.test(question) || !/зависимост/iu.test(question) ||
-      releaseChangesForbidden(question) || releaseChangesForbidden(event.text ?? "")) {
+  const reply = event.text ?? "";
+  if (releaseChangesForbidden(question) || releaseChangesForbidden(reply)) {
+    return;
+  }
+  const reversal = confirmedReleaseReversal(task, question, reply);
+  if (reversal) {
+    // A follow-up addressed to this decision supersedes the original request.
+    const decision = task.history.indexOf(event) + 1;
+    if (decision && task.history.some((item, index) => item.expertMessage?.replyTo === decision &&
+        draftManagerQuestion(task, index + 1)?.from === task.id)) {
+      return;
+    }
+    return reversal;
+  }
+  if (event.messageKind !== "update" || !releaseAccessDenied(reply) ||
+      !/по правилу выпуска/iu.test(question) || !/исправлени/iu.test(question) ||
+      !/включена ли|входит ли|добавлена ли/iu.test(question) || !/зависимост/iu.test(question)) {
     return;
   }
   const versions = new Set(question.match(/\b\d+\.\d+(?:\.\d+)?(?:-[\w.-]+\w)?\b/g));

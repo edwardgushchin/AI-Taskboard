@@ -977,6 +977,129 @@ test("release dependency repair verifies a missing milestone after denied tool a
   assert.deepEqual(await cli(["manager-inbox"]), []);
 });
 
+test("release dependency repair requires an unambiguous manager confirmation of both cards", () => {
+  const question = "Можно убрать T-0102 из зависимостей T-0101 и добавить T-0101 в зависимости T-0102?";
+  const reply = "T-0102 должна ждать T-0101. Нет доступа к записи.";
+  const inbox = (request: string, answer: string) => {
+    const draft = createTask("T-0101", { actor: "user", title: "Fix" });
+    draft.milestone = { repository: "owner/repo", number: 2, title: "3.1-beta" };
+    const replyTo = draft.history.push({
+      action: "coordination", actor: "agent", at: draft.createdAt, messageKind: "question", text: request,
+      expertMessage: { from: draft.id, to: "manager" },
+    });
+    draft.history.push({
+      action: "coordination", actor: "manager", at: draft.createdAt, messageKind: "decision", text: answer,
+      expertMessage: { from: "manager", to: draft.id, replyTo },
+    });
+    return managerInbox([draft]);
+  };
+  assert.equal(inbox(question, reply)[0].releaseTarget, "T-0102");
+  assert.deepEqual(inbox("Верна ли зависимость T-0101 от выпуска T-0102?", reply), []);
+  assert.deepEqual(inbox(question + " Только проверь.", reply), []);
+  for (const answer of [
+    "Нет доступа.",
+    "Зависимость T-0101 и T-0102 неверна. Нет доступа.",
+    "T-0102 должна ждать T-0101.",
+    "T-0101 должна ждать T-0102. Нет доступа.",
+    "Не подтверждаю, что T-0102 должна ждать T-0101. Нет доступа.",
+    reply + " Не меняй связь.",
+    reply + " Или наоборот?",
+    reply + " T-0101 должна ждать T-0102.",
+    reply + " В выпуске 3.2-beta.",
+    reply + " Добавь T-0103.",
+  ]) {
+    assert.deepEqual(inbox(question, answer), [], answer);
+  }
+});
+
+test("release dependency repair follows the linked decision and update once", async t => {
+  const f = fixture(t);
+  const cli = async (args: string[], input?: unknown) => {
+    const result = await f.cli(args, input);
+    assert.equal(result.ok, true, JSON.stringify(result));
+    return result.data;
+  };
+  await cli(["init"], { git: false });
+  const create = (title: string, dependencies: string[] = []) =>
+    cli(["create"], plannedDraft({ title, criteria: ["Verified"], dependencies, workingDirectory: f.project }));
+  const release = await create("Release");
+  await cli(["approve", release.id]);
+  const { id } = await create("Fix", [release.id]);
+  const milestone = { repository: "owner/repo", number: 2, title: "0.2.0-alpha" };
+  onBoard(locateBoard(f.project), store => {
+    for (const key of [id, release.id]) {
+      const task = store.card(key);
+      store.save({ ...task, revision: task.revision + 1, milestone });
+    }
+  });
+  writeBoardProjectRules(f.project, {
+    revision: readBoardProjectRules(f.project).revision,
+    text: `До приёмки ${release.id} добавляй каждое новое исправление 0.2.0-alpha в её зависимости.`,
+  });
+
+  // T-0712, messages 6/8 and 10/12 with fixture IDs.
+  const question = await cli(["expert-message", id], {
+    actor: "agent", to: "manager", kind: "question",
+    text: `У ${id} указана зависимость от ${release.id}, хотя ${release.id} требует приёмки всех исправлений 0.2.0-alpha, включая ${id}. ` +
+      `Исправите направление связи, убрав ${release.id} из зависимостей ${id} и добавив ${id} в зависимости ${release.id}? ` +
+      `Иначе проверка выпуска будет ждать исправления, которое сама блокирует.`,
+  });
+  assert.equal((await cli(["manager-inbox"]))[0].releaseTarget, undefined);
+  const decision = await cli(["expert-message", id], {
+    actor: "manager", to: id, kind: "decision", replyTo: question.sequence,
+    text: `Связь нужно развернуть. ` +
+      `#${id} — исправление для 0.2.0-alpha, поэтому по правилу выпуска проверка #${release.id} должна ждать его приёмки. ` +
+      `В #${id} подтверждена зависимость от #${release.id}. ` +
+      `Менеджеру с правом редактирования нужно снять её, затем проверить зависимости #${release.id} и добавить #${id}, если её там нет. ` +
+      `В этом сеансе доступен только ответ по черновику. ` +
+      `Прочитать #${release.id} не удалось, связи не менял. ` +
+      `Решение владельца не требуется.`,
+  });
+  assert.equal((await cli(["manager-inbox"]))[0]?.releaseTarget, release.id);
+  assert.equal((await cli(["show", id])).draftDiscussion?.managerReply, undefined);
+  const followUp = await cli(["expert-message", id], {
+    actor: "agent", to: "manager", kind: "question", replyTo: decision.sequence,
+    text: `Можете передать исправление менеджеру с правом редактирования и подтвердить результат после сохранения? ` +
+      `В ${id} всё ещё указана ${release.id}. ` +
+      `Нужно подтвердить, что ${id} больше не ждёт ${release.id}, а в зависимостях ${release.id} есть ${id}.`,
+  });
+  await cli(["expert-message", id], {
+    actor: "manager", to: id, kind: "update", replyTo: followUp.sequence,
+    text: `В ревизии 6 #${id} по-прежнему ждёт #${release.id}. ` +
+      `Передать запрос другому менеджеру и сохранить изменения в этом сеансе нельзя. ` +
+      `Доступ ограничен ответом по назначенному черновику, чтение #${release.id} отклонено. ` +
+      `Менеджеру с правом редактирования нужно убрать #${release.id} из зависимостей #${id}, ` +
+      `проверить наличие #${id} в зависимостях #${release.id} и добавить её при отсутствии. ` +
+      `Подтвердить результат можно после повторного чтения обеих карточек. ` +
+      `Решение владельца не требуется.`,
+  });
+  const board = await cli(["list", "--compact"]);
+  assert.deepEqual(board.managerInbox.map((item: { sequence: number }) => item.sequence), [followUp.sequence]);
+  assert.equal(board.managerInbox[0].releaseTarget, release.id);
+  const before = await cli(["show", id]);
+  assert.equal(before.draftDiscussion?.managerReply, undefined);
+  const setReleaseNumber = (number: number) => onBoard(locateBoard(f.project), store => {
+    const current = store.card(release.id);
+    store.save({ ...current, revision: current.revision + 1, milestone: { ...milestone, number } });
+  });
+  setReleaseNumber(3);
+  assert.equal((await f.draftNotice(await cli(["list", "--compact"]))).error.code, "USER_DIRECTION_REQUIRED");
+  assert.deepEqual((await cli(["show", id])).dependencies, [release.id]);
+  setReleaseNumber(2);
+  const fresh = await cli(["list", "--compact"]);
+  assert.equal((await f.draftNotice(fresh)).ok, true);
+  const queued = await cli(["show", id]);
+  assert.deepEqual(queued.dependencies ?? [], []);
+  assert.deepEqual((await cli(["show", release.id])).dependencies, [id]);
+  assert.equal(queued.status, "draft");
+  assert.ok(!queued.draftConfirmed);
+  assert.equal(queued.draftDiscussion.phase, "queued");
+  assert.equal(queued.draftDiscussion.managerReply, before.history.length + 2);
+  assert.deepEqual(await cli(["manager-inbox"]), []);
+  assert.equal((await f.draftNotice(fresh)).ok, true);
+  assert.equal((await cli(["show", id])).revision, queued.revision);
+});
+
 test("release dependency repair survives denied manager mail, restart, busy board and stale revisions", async t => {
   const f = fixture(t);
   const cli = async (args: string[], input?: unknown) => {
