@@ -265,12 +265,24 @@ interface BoardWatch {
 
 const ipcMain: Pick<typeof electronIpc, "handle"> = {
   handle(channel, handler) {
-    electronIpc.handle(channel, (event, ...args) => withBoardRequest(
-      project => !event.sender.isDestroyed() && !projectClosing(project),
-      () => handler(event, ...args),
-    ));
+    electronIpc.handle(channel, (event, ...args) => {
+      const origin = windowStates.get(event.sender.id)?.active;
+      return withBoardRequest(
+        project => canRetryBoardRequest(event.sender, origin, project),
+        () => handler(event, ...args),
+      );
+    });
   },
 };
+
+function canRetryBoardRequest(sender: IpcMainInvokeEvent["sender"], origin: ProjectTab | undefined, project: string) {
+  if (sender.isDestroyed() || projectClosing(project)) return false;
+  const owner = windowStates.get(sender.id);
+  if (!owner) return false;
+  // Closing can finish during backoff. Reopening the same path creates a different tab.
+  if (origin?.project === project) return owner.tabs.includes(origin);
+  return owner.tabs.some(tab => tab.project === project);
+}
 
 const html = new URL("./index.html", import.meta.url);
 const markdownAsset = "taskboard-assets://vendor/markdown-it.js";
@@ -8791,7 +8803,8 @@ async function confirmHumanAcceptance(state: ProjectTab, project: string, id: st
   try {
     const data = await duringAcceptance(project, id, () => applyDesktopAcceptance(locateBoard(project), id, {
       revision, targetHead, reviewModeVersion, actor: "user", message: input.message, commit: input.commit,
-    }, state.window, card.data.title, () => state.project === project && !projectClosing(project)));
+    }, state.window, card.data.title, () => state.project === project &&
+      canRetryBoardRequest(state.window.webContents, state, project)));
     return { ok: true as const, data };
   } catch (error) {
     const code = error instanceof TaskboardError ? error.code : "IO_ERROR";
