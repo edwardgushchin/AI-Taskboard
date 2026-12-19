@@ -93,13 +93,15 @@ const renderer = readFileSync(new URL("../src/desktop/renderer.js", import.meta.
 const renderStatusSource = renderer.slice(renderer.indexOf("function boardPausedByLimit("), renderer.indexOf("\nfunction taskIndicator("));
 const russian = (key: string) => localization.text(key, {}, "ru");
 
-function visibleRunStatus(frame: object, task: Task, compactQueue: boolean) {
+function visibleRunStatus(frame: object, task: Task, compactQueue: boolean, translate = russian) {
   const render = runInNewContext(renderStatusSource + "\nrenderAgentRunStatus", {
     frame,
-    t: russian,
+    t: translate,
     element: (_tag: string, textContent: string) => ({ textContent, setAttribute() {} }),
     bindLocalized: (node: { title?: string }, property: string, render: () => string) => {
-      if (property === "title") node.title = render();
+      if (property === "title") {
+        node.title = render();
+      }
     },
     button: () => ({ dataset: {} }),
   });
@@ -110,6 +112,9 @@ function visibleRunStatus(frame: object, task: Task, compactQueue: boolean) {
     querySelector: () => null,
     replaceChildren(label: { textContent: string; title?: string }, retry?: { dataset: object }) {
       if (label.title) {
+        if (task.status === "review" && compactQueue) {
+          assert.equal(label.textContent, "\u231B\uFE0E");
+        }
         this.textContent = label.title;
         return;
       }
@@ -130,11 +135,19 @@ test("acceptance hourglass follows the last overlapping operation and clears on 
   const previous = acceptanceActivity.changed;
   acceptanceActivity.changed = (project, id, active) => {
     events.push(project + ":" + active);
+    assert.equal(acceptanceActivity.has(project, id), active);
+    const frame = {
+      reviewingTasks: active ? { [id]: "accepting" } : {},
+      waitingReviewTasks: [id],
+    };
     if (active) {
-      const frame = { reviewingTasks: { [id]: "accepting" }, waitingReviewTasks: [id] };
       for (const compact of [true, false]) {
         assert.equal(visibleRunStatus(frame, task, compact), russian("ui.accepting_task_39473c27"));
       }
+      const english = (key: string) => localization.text(key, {}, "en");
+      assert.equal(visibleRunStatus(frame, task, true, english), "Accepting task");
+    } else {
+      assert.equal(visibleRunStatus(frame, task, true), russian("ui.waiting_for_a_reviewer_slot_8918dd95"));
     }
   };
   try {
@@ -142,7 +155,9 @@ test("acceptance hourglass follows the last overlapping operation and clears on 
       await duringAcceptance("a", task.id, async () => {});
       await duringAcceptance("b", task.id, async () => {});
     });
-    await assert.rejects(duringAcceptance("a", task.id, async () => { throw Error("conflict"); }), /conflict/);
+    await assert.rejects(duringAcceptance("a", task.id, async () => {
+      throw Error("conflict");
+    }), /conflict/);
     assert.deepEqual(events, ["a:true", "b:true", "b:false", "a:false", "a:true", "a:false"]);
   } finally {
     acceptanceActivity.changed = previous;
