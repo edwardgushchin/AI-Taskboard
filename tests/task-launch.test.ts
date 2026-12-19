@@ -478,7 +478,8 @@ function fixture(outcome: "busy" | "missing" | "missing-rollout" | "failed" | "s
           task.status = task.acceptanceRepair ? "review" : "in_progress";
           if (task.acceptanceRepair) task.acceptanceRepair.phase = "running";
           task.revision++;
-          task.mergeRepair = true;
+          if (task.acceptanceRepair) delete task.mergeRepair;
+          else task.mergeRepair = true;
         }
         const execution = task.execution ?? { provider: "codex", model: "executor-model", effort: "low" };
         const feedback = task.history.findLast(event => event.action === "request-changes")?.text;
@@ -634,6 +635,29 @@ test("merge conflict repair and its next turn use reviewer capacity while the ex
   assert.equal(f.slots.available("project", "reviewer", taskLimits), 1);
   assert.equal(f.slots.available("project", "executor", taskLimits), 0);
   executor();
+});
+
+test("acceptance repair uses executor capacity while the reviewer pool is full", async () => {
+  const f = fixture("disconnect", undefined, true);
+  const taskLimits = { executor: 1, reviewer: 1 };
+  f.task.acceptanceRepair = { phase: "queued", targetHead: "a".repeat(40), attempts: 0, message: "fix: integrate" };
+  f.openBoard({ taskLimits });
+  f.setSlotLimits(taskLimits);
+  const executor = f.slots.acquire("project", "executor", taskLimits)!;
+  const reviewer = f.slots.acquire("project", "reviewer", taskLimits)!;
+  const repair = () => f.runtime.launchTask("project", f.task.id, undefined, false, f.task.revision, undefined, false, true);
+  assert.equal((await repair()).error.code, "EXECUTOR_LIMIT");
+  assert.equal(f.task.status, "review");
+  assert.equal(f.calls.some(call => call.args[0] === "start"), false);
+  executor();
+  assert.equal((await repair()).ok, true);
+  assert.equal(f.slots.available("project", "reviewer", taskLimits), 0);
+  assert.equal(f.slots.available("project", "executor", taskLimits), 0);
+  f.completion.resolve(undefined);
+  await waitFor(() => f.runtime.projectOperations.size === 0, "acceptance repair released its executor");
+  assert.equal(f.slots.available("project", "executor", taskLimits), 1);
+  assert.equal(f.slots.available("project", "reviewer", taskLimits), 0);
+  reviewer();
 });
 
 test("the scheduler launches a due approved card once, waits for an executor slot and returns it to ready", async () => {
@@ -3463,11 +3487,16 @@ test("restored acceptance completes checked results once and stops an orphaned r
 });
 
 
-test("a pending acceptance cannot launch a separate executor or reviewer context", async () => {
+test("a pending acceptance allows its executor repair but rejects another context", async () => {
   const f = fixture("started");
   f.task.acceptanceRepair = { phase: "queued", targetHead: "a".repeat(40), attempts: 0, message: "fix: integrate" };
-  const result = await f.runtime.launchTask("project", f.task.id, undefined, false, f.task.revision, {}, false, true);
+  const repaired = await f.runtime.launchTask("project", f.task.id, undefined, false, f.task.revision, {}, false, true);
+  assert.equal(repaired.ok, true);
+  assert.equal(f.task.acceptanceRepair.phase, "running");
+  assert.equal(f.calls.filter(call => call.args[0] === "start").length, 1);
+  f.completion.resolve(undefined);
+  await waitFor(() => f.runtime.projectOperations.size === 0, "acceptance repair released its executor");
+  const result = await f.runtime.launchTask("project", f.task.id, undefined, false, f.task.revision, {}, false, false);
   assert.equal(result.error.code, "ACCEPTANCE_PENDING");
-  assert.equal(f.launched.length, 0);
-  assert.equal(f.calls.filter(call => call.args[0] === "start").length, 0);
+  assert.equal(f.calls.filter(call => call.args[0] === "start").length, 1);
 });

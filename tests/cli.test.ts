@@ -2267,42 +2267,60 @@ test("automatic settings and task deadlines survive CLI restarts and guard start
   assert.equal(cli(root, ["accept", task.id], input).status, "done");
 });
 
-test("automatic integration reports conflicts once and repaired submissions require the selected acceptance again", t => {
-  for (const reviewMode of ["human", "reviewer"]) {
+test("acceptance conflicts queue one executor repair and preserve its original actor", t => {
+  for (const { reviewMode, autoMode } of [
+    { reviewMode: "human", autoMode: false },
+    { reviewMode: "reviewer", autoMode: false },
+    { reviewMode: "reviewer", autoMode: true },
+  ] as const) {
     const root = fixture(t, true);
     const { task, worktree } = submitFixture(root, path => writeFileSync(join(path, "source.txt"), "task version\n"));
-    cli(root, ["settings"], { autoMode: true, reviewMode });
+    cli(root, ["settings"], { autoMode, reviewMode });
     writeFileSync(join(root, "source.txt"), "target version\n");
     git(root, "commit", "-am", "fix: update target");
     const head = git(root, "rev-parse", "HEAD");
     const approval = { revision: task.revision, targetHead: head, summary: "Verified", evidence: ["Checked task result"] };
     if (reviewMode === "reviewer") cli(root, ["review-approve", task.id], approval);
-    const accept = { revision: task.revision, targetHead: head,
-      ...(reviewMode === "reviewer" ? { autoMode: true, actor: "manager", reviewMode } : {}) };
-    for (let attempt = 0; attempt < 2; attempt++) cli(root, ["accept", task.id], accept, "MERGE_CONFLICT");
-    const notices = cli(root, ["manager-inbox"]).filter((entry: any) => entry.id === task.id && entry.kind === "question");
-    assert.equal(notices.length, 1); assert.match(notices[0].text, /MERGE_CONFLICT/);
-    assert.equal(cli(root, ["show", task.id]).status, "review");
+    const accept = {
+      revision: task.revision,
+      targetHead: head,
+      ...(reviewMode === "reviewer" ? { actor: "manager", reviewMode, autoMode } : { actor: "user" }),
+      ...(autoMode ? { message: "fix: integrate result" } : {}),
+    };
+    const queued = cli(root, ["accept", task.id], accept);
+    assert.equal(queued.status, "review");
+    assert.equal(queued.acceptanceRepair.phase, "queued");
+    assert.equal(queued.acceptanceRepair.actor, reviewMode === "reviewer" ? "manager" : "user");
+    assert.equal(queued.acceptanceRepair.message, accept.message ?? task.git.submission.message);
+    const repeated = cli(root, ["accept", task.id], { ...accept, revision: queued.revision });
+    assert.equal(repeated.revision, queued.revision);
+    assert.equal(repeated.history.filter((event: TaskEvent) => event.action === "acceptance-requested").length, 1);
+    assert.equal(cli(root, ["manager-inbox"]).filter((entry: any) => entry.id === task.id && entry.kind === "question").length, 0);
     const dependent = cli(root, ["create"], { title: "After integration", criteria: ["Verified"], dependencies: [task.id] });
     approveFixture(root, ["approve", dependent.id]);
     cli(root, ["start", dependent.id], undefined, "DEPENDENCIES_INCOMPLETE");
-    const reopened = cli(root, ["start", task.id], { revision: task.revision, resolveConflicts: true });
+    const reopened = cli(root, ["start", task.id], { revision: queued.revision, resolveConflicts: true });
     assert.equal(reopened.worktree, worktree);
-    assert.equal(cli(root, ["show", task.id, "--compact"], { launchDetails: true }).mergeRepair, true);
-    assert.equal(cli(root, ["list", "--compact"]).tasks.find((entry: { id: string }) => entry.id === task.id).mergeRepair, true);
+    assert.equal(reopened.task.status, "review");
+    assert.equal(reopened.task.acceptanceRepair.phase, "running");
+    assert.equal(reopened.task.mergeRepair, undefined);
     assert.throws(() => git(worktree, "merge", "--no-edit", head));
     writeFileSync(join(worktree, "source.txt"), "target version\ntask version\n");
-    git(worktree, "add", "source.txt"); git(worktree, "commit", "-m", "fix: resolve integration conflict\n\nTask: " + task.id);
+    git(worktree, "add", "source.txt");
+    git(worktree, "commit", "-m", "fix: resolve integration conflict\n\nTask: " + task.id);
     const preview = cli(worktree, ["preview", task.id]);
     const repaired = cli(worktree, ["submit", task.id], { token: preview.token, message: preview.commitMessage ?? "fix: combine task and target",
       summary: "Combined", checks: ["Checked combined result"] });
-    assert.equal(cli(root, ["show", task.id, "--compact"], { launchDetails: true }).mergeRepair, undefined);
-    const repairedInput = { ...accept, revision: repaired.revision };
+    assert.equal(repaired.acceptanceRepair.phase, "checking");
+    const repairedInput = { ...accept, revision: repaired.revision, continueRepair: true };
     if (reviewMode === "reviewer") {
       cli(root, ["accept", task.id], repairedInput, "REVIEW_REQUIRED");
       cli(root, ["review-approve", task.id], { ...approval, revision: repaired.revision });
-    } else assert.equal(cli(root, ["show", task.id]).status, "review");
-    assert.equal(cli(root, ["accept", task.id], repairedInput).status, "done");
+    }
+    const accepted = cli(root, ["accept", task.id], repairedInput);
+    assert.equal(accepted.status, "done");
+    assert.equal(accepted.history.findLast((event: TaskEvent) => event.action === "accept").actor,
+      reviewMode === "reviewer" ? "manager" : "user");
     assert.deepEqual(cli(root, ["show", dependent.id]).unfinishedDependencies, []);
     assert.equal(readFileSync(join(root, "source.txt"), "utf8"), "target version\ntask version\n");
   }
@@ -7858,7 +7876,7 @@ test("user acceptance repairs remain review and continue only after checked subm
   for (const outcome of ["accept", "cancel", "advance", "fail", "return-queued", "return-running"]) {
     const root = fixture(t, true);
     const { task, worktree } = submitFixture(root, path => writeFileSync(join(path, "source.txt"), "task version\n"));
-    cli(root, ["settings"], { autoMode: false, reviewMode: "human", reviewer: { provider: "codex", model: "review-model", effort: "high" } });
+    cli(root, ["settings"], { autoMode: false, reviewMode: "human", executor: { provider: "codex", model: "executor-model", effort: "high" } });
     writeFileSync(join(root, "source.txt"), "target version\n");
     git(root, "commit", "-am", "fix: update target");
     const head = git(root, "rev-parse", "HEAD");
@@ -7882,7 +7900,7 @@ test("user acceptance repairs remain review and continue only after checked subm
     if (outcome === "return-queued") { returnRepair(queued); continue; }
     const run = cli(root, ["start", task.id, "--compact"], { revision: queued.revision, resolveConflicts: true, launchDetails: true });
     assert.equal(run.worktree, worktree); assert.equal(run.task.status, "review");
-    assert.equal(run.task.execution.model, "review-model");
+    assert.equal(run.task.execution.model, "executor-model");
     const running = cli(root, ["show", task.id]);
     if (outcome === "return-running") { returnRepair(running); continue; }
     cli(root, ["start", task.id], { revision: running.revision, resolveConflicts: true }, "REPAIR_UNFINISHED");
