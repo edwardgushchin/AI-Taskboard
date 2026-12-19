@@ -2214,6 +2214,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
   let queuedRetry = false;
   let awaitingKimiReply = false;
   let discussionThreadId: string | undefined;
+  let discussionTurnId: string | undefined;
   let settledReplyIndex: (() => Promise<number>) | undefined;
   const finishOwnerDiscussion = !automatic && !active && !persistOnly ? Promise.withResolvers<void>() : undefined;
   const ownerDiscussion = finishOwnerDiscussion && { ended: false, finished: finishOwnerDiscussion.promise };
@@ -2279,12 +2280,19 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
           return { saved, result: current, missingHistory: outcome?.status === "missing-history" };
         }
         const mode = request.managerReply === undefined ? "initial" : "handoff";
-        const outcome = await readDraftDiscussion(app.getPath("userData"), project, request, mode, signal,
+        const outcome = await readDraftDiscussion(app.getPath("userData"), project, {
+          ...request, previousTurnId: task.draftThread?.turnId,
+        }, mode, signal,
           mode === "initial" && savedDraftManagerQuestion(task))
           .catch((error: unknown) => error instanceof CodexRpcRejection && missingCodexThread(error.message, request.threadId)
             ? { status: "missing-history" as const } : undefined);
         signal.throwIfAborted();
-        if (outcome?.status === "missing-history") return { saved, result: current, missingHistory: true };
+        if (outcome?.status === "missing-history") {
+          const result = await callCli<Task>(project, ["draft-discussion", id], {
+            revision: task.revision, phase: "queued", lostRequestId: request.clientId,
+          });
+          return { saved, result };
+        }
         if (!outcome || outcome.status === "pending") return { saved, result: current };
         if (outcome.status === "completed") {
           const result = await callCli<Task>(project, ["chat", id], {
@@ -2446,6 +2454,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
         description: result.data.description, criteria: result.data.criteria, summary: result.data.summary } :
         { id: dependency, error: result.error.message };
     })) : undefined;
+    const replySequences = new Set(managerReplies?.map(reply => reply.sequence));
     const prompt = replay?.prompt ?? JSON.stringify({
       continuation: continuation ?
         "Finish the interrupted reply in this conversation. Use the current saved card below. Preserve changes already made and do not repeat successful actions." :
@@ -2461,7 +2470,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
       history: (automatic ? task.history : task.history.slice(0, last)).map((event, index) => ({
         actor: event.actor, action: event.action, text: event.text, from: event.from, to: event.to, files: event.chat?.files,
         ...(event.expertMessage ? { sequence: index + 1, expertMessage: event.expertMessage, kind: event.messageKind } : {}),
-      })),
+      })).filter(event => !event.sequence || !replySequences.has(event.sequence)),
       subsequentEvents: automatic ? undefined : task.history.slice(last + 1)
         .filter((_event, index) => !pending?.includes(last + index + 1)),
       attachments,
@@ -2556,6 +2565,8 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
     const boundProvider = executor?.model === model ? executor.provider : undefined;
     const inferredProvider = /^kimi(?:[-/]|$)/i.test(model) ? "kimi" : boundProvider;
     const provider = automatic ? "codex" : savedProvider ?? inferredProvider ?? "codex";
+    const draftThread = inspectDraft && !task.closedAt && provider === "codex" && !continuation &&
+      !isManual(readBoardSettings(runtimeLocation(project))) ? task.draftThread : undefined;
     awaitingKimiReply = provider === "kimi";
     const answer = await writer!.run(() => replyToTask(app.getPath("userData"), project, { model, effort, provider }, prompt, images,
       text => notify({ type: "commentary", text }),
@@ -2578,7 +2589,10 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
       }, automatic ? undefined : {
         kimiClient: () => configuredKimiProfile(app.getPath("userData")),
         id: continuation?.threadId,
-        accepted: threadId => { discussionThreadId = threadId; },
+        accepted: (threadId, turnId) => {
+          discussionThreadId = threadId;
+          discussionTurnId = turnId;
+        },
       }, automatic ? {
         async prepare(threadId, clientId) {
           signal.throwIfAborted();
@@ -2605,7 +2619,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
             .finally(() => draftWrites.delete(writes));
         },
         settled() { discussionPending = false; },
-      } : undefined, task.draftDiscussion?.readOnlyReplay === true || task.draftDiscussion?.timeoutReplay === true))
+      } : undefined, task.draftDiscussion?.readOnlyReplay === true || task.draftDiscussion?.timeoutReplay === true, draftThread))
       .finally(() => ready.reject(new Error("The agent session ended.")));
     awaitingKimiReply = false;
     signal.throwIfAborted();
@@ -2647,6 +2661,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
       ...(ownerDiscussion ? { queueUnsteered: true } : {}),
       ...(inspectDraft ? { revision: replyTarget.revision } : {}),
       ...(automatic ? { draftDiscussion: true, managerReply } : {}),
+      ...(!automatic && draftThread ? { draftThreadId: discussionThreadId, draftTurnId: discussionTurnId } : {}),
     });
     if (result.ok) {
       discussionStarted = false;

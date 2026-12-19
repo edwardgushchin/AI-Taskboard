@@ -625,11 +625,12 @@ export function replyToTask(
   beforeStart?: (threadId: string) => void,
   discussionThread?: {
     id?: string;
-    accepted: (threadId: string) => void;
+    accepted: (threadId: string, turnId: string) => void;
     kimiClient?: () => Promise<import("./kimi.ts").KimiClient | undefined>;
   },
   draftTurn?: DraftDiscussionTurn,
   readOnlyReplay = false,
+  draftThread?: { id: string; through: number },
 ) {
   const worklog = boardWorklog(project, "executor", taskId);
   const draftDialogue = draft && mode === undefined;
@@ -720,6 +721,8 @@ export function replyToTask(
     beforeStart,
     taskDiscussion: true,
     draftTurn,
+    draftThread: draft && !manual && !closedCard && !reviewCard && draftThread && codexThreadPattern.test(draftThread.id)
+      ? draftThread : undefined,
     discussionThread,
     onTokenUsage, onControl, signal,
     imageDirectory: mode === "initial" ? undefined : imageDirectory, imageLimit,
@@ -1203,11 +1206,11 @@ export function readManagerTurn(profile: string, project: string, reference: { t
     undefined, signal ? AbortSignal.any([signal, timeout]) : timeout, { providerTools: false });
 }
 
-export async function readDraftDiscussion(profile: string, project: string, reference: TurnReference,
+export async function readDraftDiscussion(profile: string, project: string, reference: TurnReference & { previousTurnId?: string },
   mode: "initial" | "handoff", signal: AbortSignal, sentManagerQuestion: boolean) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
   const turn = await withServer(profile, project, async ({ request }) => {
-    const find = () => findQueuedTurn(request, reference.threadId, { ...reference, requireCompletion: true }).catch(async error => {
+    const find = () => findQueuedTurn(request, reference.threadId, { ...reference, requireCompletion: true }, true).catch(async error => {
       if (error.cause instanceof InterruptedCodexTurn &&
           await confirmExecutorTurn(request, reference, deadline, () => {}, true) === "crashed") return "crashed" as const;
       throw error;
@@ -1219,8 +1222,7 @@ export async function readDraftDiscussion(profile: string, project: string, refe
       return undefined;
     });
     if (saved) return saved;
-    // A read-only view can omit a writer's in-flight start. Prove the dedicated
-    // thread is empty after obtaining the provider's exclusive writer.
+    // A read-only view can omit an in-flight start. Check the previous tip under the writer lock.
     const { thread } = await request<{ thread: { id: string; status?: { type: string } } }>(
       "thread/resume", { threadId: reference.threadId, excludeTurns: true, permissions: ":read-only" });
     if (thread.id !== reference.threadId || thread.status?.type !== "idle") {
@@ -1230,9 +1232,12 @@ export async function readDraftDiscussion(profile: string, project: string, refe
       const loaded = await find();
       if (loaded) return loaded;
     }
-    const { data, nextCursor } = await request<{ data: unknown[]; nextCursor?: string | null }>("thread/turns/list", {
+    const { data, nextCursor } = await request<{ data: { id: string }[]; nextCursor?: string | null }>("thread/turns/list", {
       threadId: thread.id, sortDirection: "desc", limit: 1, itemsView: "full",
     });
+    if (reference.previousTurnId && data[0]?.id === reference.previousTurnId) {
+      return undefined;
+    }
     if (data.length || nextCursor) throw new Error("Codex has not confirmed the saved discussion request.");
     return undefined;
   }, undefined, deadline, { providerTools: false, experimentalApi: true });
@@ -1475,7 +1480,8 @@ function reply(profile: string, project: string, prompt: string, images: string[
   beforeStart?: (threadId: string) => void;
   sharedBoardTurn?: boolean;
   taskDiscussion?: boolean;
-  discussionThread?: { id?: string; accepted: (threadId: string) => void };
+  draftThread?: { id: string; through: number };
+  discussionThread?: { id?: string; accepted: (threadId: string, turnId: string) => void };
   draftTurn?: DraftDiscussionTurn;
 }) {
   const { onCommentary, onTokenUsage, onControl, onActivity, signal, imageDirectory, imageLimit = 0, session } = options;
@@ -1510,8 +1516,8 @@ function reply(profile: string, project: string, prompt: string, images: string[
       throw new Error("Choose a model that supports images.");
     }
     const savedThread = session?.separateTurn && !session.keepThread ? undefined :
-      session?.id ?? options.reviewThread?.id ?? options.discussionThread?.id;
-    const existing = threadAgentProvider(savedThread) === "kimi" ? undefined : savedThread;
+      session?.id ?? options.reviewThread?.id ?? options.discussionThread?.id ?? options.draftThread?.id;
+    let existing = threadAgentProvider(savedThread) === "kimi" ? undefined : savedThread;
     const method = existing ? "thread/resume" : "thread/start";
     const researchInstructions = research ? await options.prepareResearch?.(request, client) : undefined;
     const params = {
@@ -1544,6 +1550,20 @@ function reply(profile: string, project: string, prompt: string, images: string[
         started = await request<StartedThread>(method, params);
         break;
       } catch (error) {
+        if (existing && "threadId" in params && existing === options.draftThread?.id && error instanceof CodexRpcRejection &&
+            missingCodexThread(error.message, existing)) {
+          const { threadId, excludeTurns, ...fresh } = params;
+          started = await request<StartedThread>("thread/start", {
+            ...fresh, ephemeral: false, dynamicTools: options.tools,
+          });
+          existing = undefined;
+          break;
+        }
+        if (existing && options.draftThread && !waiting && /active writer|temporarily unavailable|timed out/i.test((error as Error).message)) {
+          waiting = true;
+          await delay(retryDelay, undefined, { signal });
+          continue;
+        }
         if (!existing || !session || !/already has an active writer/i.test((error as Error).message)) throw error;
         if (!waiting) {
           waiting = true;
@@ -1555,7 +1575,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
       }
     }
     const { thread } = started;
-    if (options.discussionThread && (!codexThreadPattern.test(thread.id) || (existing && existing !== thread.id))) {
+    if ((options.discussionThread || options.draftThread) && (!codexThreadPattern.test(thread.id) || (existing && existing !== thread.id))) {
       throw new Error("Codex returned an unexpected discussion thread ID.");
     }
     if (research && (started.activePermissionProfile?.id !== permissionProfile || started.approvalPolicy !== approvalPolicy ||
@@ -1840,7 +1860,12 @@ function reply(profile: string, project: string, prompt: string, images: string[
         options.beforeStart?.(thread.id);
         signal?.throwIfAborted();
         startingTurn = true;
-        const turnPrompt = launchChange && launchChange.next !== session?.goal ? launchChange.next : prompt;
+        let turnPrompt = launchChange && launchChange.next !== session?.goal ? launchChange.next : prompt;
+        if (existing && options.draftThread) {
+          const context = JSON.parse(prompt);
+          context.history = context.history.slice(options.draftThread.through);
+          turnPrompt = JSON.stringify(context);
+        }
         const inheritedHistory = session?.universalHistory ?? options.universalHistory;
         const response = await request<{ turn: NonNullable<TurnNotification["turn"]> }>("turn/start", {
           threadId: thread.id, effort,
@@ -1872,7 +1897,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
         startingTurn = false;
         turn = response.turn;
         if (draftClientId) await options.draftTurn?.accepted(draftClientId, turn.id);
-        options.discussionThread?.accepted(thread.id);
+        options.discussionThread?.accepted(thread.id, turn.id);
         const needsBudgetTurn = !notifiedTurn && turn.status === "inProgress";
         if (needsBudgetTurn) {
           activeBudgetTurn = turn.id;

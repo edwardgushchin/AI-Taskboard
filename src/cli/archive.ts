@@ -7,7 +7,7 @@ import { readdirSync, realpathSync, rmdirSync, statSync, writeFileSync } from "n
 import { basename, join, resolve } from "node:path";
 import { gzipSync, gunzipSync } from "node:zlib";
 import { unzipSync, zipSync } from "fflate";
-import { isAgentProvider, hasDraftConfirmation, imageAttachmentPattern, invalidateDraftDiscussion, maxAttachmentBytes, number, object, record, registerTags, requireRevision, requireState, strings, TaskboardError, text } from "./model.ts";
+import { codexThreadPattern, isAgentProvider, hasDraftConfirmation, imageAttachmentPattern, invalidateDraftDiscussion, maxAttachmentBytes, number, object, record, registerTags, requireRevision, requireState, strings, TaskboardError, text } from "./model.ts";
 import type { ArchiveLink, Attachment, BoardTag, Task } from "./model.ts";
 import { directory, exists, readBinary, removeFile, validateCard, writeAtomic, writeJson } from "./storage.ts";
 import type { BoardStore } from "./storage.ts";
@@ -341,9 +341,14 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
         }, "draft-discussion-failed", "agent"));
       }
       // Let the queued turn explain the new decision before publishing readiness.
+      const request = state?.phase === "running" || state?.phase === "recovering" ? state.request : undefined;
+      const running = task.history.findLastIndex(event => event.action === "draft-discussion-running");
       return store.save(record({
-        ...task, draftConfirmed: false, draftDiscussion: {
-          phase: "queued", managerReply: pendingManagerReply,
+        ...task,
+        draftThread: request ? { id: request.threadId, through: running + 1, turnId: request.turnId } : task.draftThread,
+        draftManagerReplyThrough: request?.managerReply ?? task.draftManagerReplyThrough,
+        draftConfirmed: false, draftDiscussion: {
+          phase: "queued", managerReply: pendingManagerReply === request?.managerReply ? undefined : pendingManagerReply,
           readOnlyReplay: state?.readOnlyReplay, timeoutReplay: state?.timeoutReplay,
         },
       }, "draft-discussion-queued", "agent"));
@@ -462,6 +467,16 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
     const current = attachments.length
       ? invalidateDraftDiscussion({ ...task, attachments: [...task.attachments, ...attachments] })
       : { ...task };
+    const state = task.draftDiscussion;
+    const dispatched = draftDiscussion && (state?.phase === "running" || state?.phase === "recovering")
+      ? state.request : undefined;
+    if (dispatched) {
+      current.draftThread = { id: dispatched.threadId, through: task.history.length + 1, turnId: dispatched.turnId };
+    } else if (ordinaryDraftReply && task.draftThread && !task.closedAt && provider === "codex" &&
+        typeof input.draftThreadId === "string" && codexThreadPattern.test(input.draftThreadId) &&
+        typeof input.draftTurnId === "string" && codexThreadPattern.test(input.draftTurnId)) {
+      current.draftThread = { id: input.draftThreadId, through: task.history.length + 1, turnId: input.draftTurnId };
+    }
     if (actor === "user" && (waitForLimit || pending?.length)) {
       current.pendingLimitChat = [...(pending ?? []), task.history.length];
     } else if (pendingAfterReply !== pending) {
