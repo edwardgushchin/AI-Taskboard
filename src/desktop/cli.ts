@@ -36,14 +36,18 @@ export function cliSpawnFailure(operation: string, phase: "spawn" | "error", cau
   };
 }
 
-function cliChild(project: string, args: string[], onError: (error: Error) => void, input?: unknown): ChildProcess {
+function cliChild(project: string, args: string[], onError: (error: Error) => void, input?: unknown, deadline?: number): ChildProcess {
   const packaged = existsSync(bundled);
   const command = packaged ? bundled : process.execPath;
   const prefix = packaged ? [] : ["--disable-warning=ExperimentalWarning", entry];
   const payload = input === undefined ? undefined : JSON.stringify(input);
   const child = spawn(command, [...prefix, "--project", project, "--json", ...args, ...(input === undefined ? [] : ["--stdin"])], {
     cwd: project,
-    env: packaged ? process.env : { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+    env: {
+      ...process.env,
+      ...(!packaged && { ELECTRON_RUN_AS_NODE: "1" }),
+      AI_TASKBOARD_LOCK_DEADLINE: deadline?.toString(),
+    },
     windowsHide: true,
     stdio: "pipe",
   });
@@ -109,34 +113,43 @@ export function withBoardRequest<T>(active: NonNullable<BoardRequest["active"]>,
 
 // Only retry the lock-taking step, never the IPC handler or its earlier effects.
 export async function waitForBoard<T>(project: string, step: () => T | Promise<T>,
-  busy: (value: T) => boolean = () => false): Promise<T> {
+  busy: (value: T) => boolean = () => false, deadline = Infinity): Promise<T> {
   const request = boardRequest.getStore();
   for (let delay = 150; ; delay = Math.min(delay * 2, 2000)) {
     let value: T;
     try {
       value = await step();
     } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code !== "BOARD_BUSY" || !request?.active?.(project)) throw error;
-      await wait(delay);
-      if (!request.active?.(project)) throw error;
+      if ((error as NodeJS.ErrnoException)?.code !== "BOARD_BUSY" || !request?.active?.(project) ||
+          Date.now() >= deadline) throw error;
+      await wait(Math.min(delay, deadline - Date.now()));
+      if (!request.active?.(project) || Date.now() >= deadline) throw error;
       continue;
     }
-    if (!busy(value) || !request?.active?.(project)) return value;
-    await wait(delay);
-    if (!request.active?.(project)) return value;
+    if (!busy(value) || !request?.active?.(project) || Date.now() >= deadline) return value;
+    await wait(Math.min(delay, deadline - Date.now()));
+    if (!request.active?.(project) || Date.now() >= deadline) return value;
   }
 }
 
 async function runCli<T>(project: string, args: string[], input: unknown, retryBusy: boolean): Promise<CliReply<T>> {
-  const run = () => callCliOnce<T>(project, args, input);
+  const interactive = boardRequest.getStore()?.active;
+  let deadline;
+  if (interactive && args[0] === "approve") {
+    deadline = Date.now() + 15_000;
+  } else if (interactive && args[0] === "show" && !retryBusy) {
+    // A failed details worker falls back to one CLI read with the same lock budget.
+    deadline = Date.now() + 1000;
+  }
+  const run = () => callCliOnce<T>(project, args, input, deadline);
   const busy = (result: CliReply<T>) => !result.ok && result.error.code === "BOARD_BUSY";
   if (!retryBusy) return run();
-  if (boardRequest.getStore()?.active) return waitForBoard(project, run, busy);
+  if (interactive) return waitForBoard(project, run, busy, deadline);
   const result = await run();
   return busy(result) ? run() : result;
 }
 
-async function callCliOnce<T>(project: string, args: string[], input?: unknown): Promise<CliReply<T>> {
+async function callCliOnce<T>(project: string, args: string[], input?: unknown, deadline?: number): Promise<CliReply<T>> {
   try {
     const check = ensureCliSnapshot();
     if (check) await check;
@@ -148,7 +161,7 @@ async function callCliOnce<T>(project: string, args: string[], input?: unknown):
     try {
       child = cliChild(project, args, error => {
         resolve({ ok: false, error: cliSpawnFailure(args[0], "error", error) });
-      }, input);
+      }, input, deadline);
     } catch (error) {
       resolve({ ok: false, error: cliSpawnFailure(args[0], "spawn", error) });
       return;

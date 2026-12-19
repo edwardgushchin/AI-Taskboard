@@ -1930,6 +1930,16 @@ function fail(error: unknown) {
   process.exitCode = 1;
 }
 
+function desktopLockTimeout() {
+  const deadline = process.env.AI_TASKBOARD_LOCK_DEADLINE;
+  if (!deadline || !/^\d{13}$/.test(deadline)) return undefined;
+  const remaining = Number(deadline) - Date.now();
+  if (remaining <= 0) {
+    throw new TaskboardError("BOARD_BUSY", "Another command is working on this board. Retry shortly.");
+  }
+  return Math.min(remaining, 15_000);
+}
+
 async function main() {
   const { values, positionals } = parseArgs({
     allowPositionals: true,
@@ -2236,7 +2246,7 @@ async function main() {
             data = onBoard(location, store => taskLaunchState(readTask(store, id)));
           } else {
             const compact = values.compact || input.compact === true;
-            const task = readTaskDetails(location, id, undefined, compact ? "board" : undefined);
+            const task = readTaskDetails(location, id, desktopLockTimeout(), compact ? "board" : undefined);
             data = compact ? compactTaskDetails(task, input) : task;
           }
         } else if (command === "review") {
@@ -2270,7 +2280,8 @@ async function main() {
           data = command === "init" ? initializeBoard(location, store => snapshotBoard(store, values.compact === true), input.boardType,
             input.provider === undefined ? "codex" : member(input.provider, agentProviders, "provider")) :
             onBoard(location, (store, lockWaitMs) => run(store, command, id, extra, input, values, lockWaitMs),
-              command === "token-usage" && values.compact ? 0 : undefined);
+              command === "approve" ? desktopLockTimeout() :
+                command === "token-usage" && values.compact ? 0 : undefined);
         }
         if (id && ["accept", "cancel", "submit", "cleanup"].includes(command)) {
           reconcileTaskArtifacts(location, id);

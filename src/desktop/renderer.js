@@ -5282,7 +5282,38 @@ function syncTaskLane(task) {
   render();
 }
 
-async function showTask(id, dialogue = false, source, retryStale = true) {
+const pendingApprovals = new Set();
+
+async function approveFromSheet(task, control) {
+  const project = frame.project;
+  const key = project + "\0" + task.id;
+  const request = taskSheetRequest;
+  const current = () => request === taskSheetRequest && project === frame.project &&
+    sheet.open && sheetKind === "task" && taskInSheet === task;
+  if (!current() || control.disabled || pendingApprovals.has(key)) return;
+  pendingApprovals.add(key);
+  control.disabled = true;
+  let approved = false;
+  try {
+    const result = await api.command("approve", task.id, { revision: task.revision }, project);
+    if (!current()) return;
+    if (!result.ok) {
+      notice(boardError(result.error));
+      return;
+    }
+    approved = true;
+    notice();
+    syncTaskLane(result.data);
+    if (current()) await showTask(task.id, false, undefined, true, 3);
+  } catch (error) {
+    if (current()) notice(error.message);
+  } finally {
+    pendingApprovals.delete(key);
+    if (!approved) control.disabled = false;
+  }
+}
+
+async function showTask(id, dialogue = false, source, retryStale = true, approvalReads = Infinity) {
   const request = ++taskSheetRequest;
   const project = frame.project;
   const isCurrentRequest = () => request === taskSheetRequest && project === frame.project && sheet.open && sheetKind === "task";
@@ -5310,11 +5341,12 @@ async function showTask(id, dialogue = false, source, retryStale = true) {
 
   let result;
   for (let delay = 150; ; delay = Math.min(delay * 2, 2000)) {
-    result = await api.command("show", id).catch(error => ({
+    approvalReads--;
+    result = await api.command("show", id, undefined, project).catch(error => ({
       ok: false, error: { code: "IO_ERROR", message: error.message ?? String(error) },
     }));
     if (!isCurrentRequest()) return;
-    if (result.ok || result.error.code !== "BOARD_BUSY") break;
+    if (result.ok || result.error.code !== "BOARD_BUSY" || !approvalReads) break;
     await new Promise(resolve => setTimeout(resolve, delay));
     if (!isCurrentRequest()) return;
   }
@@ -5338,16 +5370,21 @@ async function showTask(id, dialogue = false, source, retryStale = true) {
       (current !== activeAtRequest && (current.historyLength ?? current.history?.length) > task.history.length)
     );
     if (activeChanged || archiveChanged || (refresh && task.revision < taskInSheet.revision)) {
-      if (retryStale) return showTask(id, dialogue, source, false);
+      if (retryStale && approvalReads) return showTask(id, dialogue, source, false, approvalReads);
       result = { ok: false, error: { code: "REVISION_CONFLICT", message: "The task changed. Read it again before retrying." } };
     }
   }
   if (!result.ok) {
-    const error = element("div", () => [boardError(result.error), result.error.code].filter(Boolean).join(" · "), "notice");
+    const approved = Number.isFinite(approvalReads);
+    const error = element("div", () => [
+      approved && t("ui.task_approved_b9a6d14e"), boardError(result.error), result.error.code,
+    ].filter(Boolean).join(" · "), "notice");
     error.id = "task-details-load-error";
     error.setAttribute("role", "status");
     byId("sheet-notice").after(error);
-    const retry = button(() => t("ui.retry_loading_d44dbc69"), () => showTask(id, dialogue, source), "quiet");
+    const retry = button(() => t("ui.retry_loading_d44dbc69"), () => {
+      if (isCurrentRequest()) return showTask(id, dialogue, source, true, approved ? 3 : Infinity);
+    }, "quiet");
     retry.id = "task-retry-load";
     close.before(retry);
     return;
@@ -5489,7 +5526,9 @@ async function showTask(id, dialogue = false, source, retryStale = true) {
         actions.append(button(() => t("task_question.open_dialogue_button"), () => showTask(task.id, true)));
       }
     } else if (!task.approvalRequirements?.length) {
-      actions.append(button(() => t("ui.approve_535c27a7"), () => act("approve"), "primary"));
+      const approve = button(() => t("ui.approve_535c27a7"), () => approveFromSheet(task, approve), "primary");
+      approve.id = "task-approve";
+      actions.append(approve);
     }
   }
   if (["ready", "in_progress", "blocked", "review", "cancelled"].includes(task.status) ||
@@ -7920,7 +7959,7 @@ function update(next) {
     const task = frame.board?.tasks.find(entry => entry.id === taskInSheet.id);
     const archived = frame.board?.archived.find(entry => entry.id === taskInSheet.id);
     const cleaned = taskInSheet.cleanupAvailable && frame.board?.cleanedTasks?.includes(taskInSheet.id);
-    if (byId("task-details-loading") || byId("task-details-load-error")) return;
+    if (byId("task-details-loading") || byId("task-details-load-error") || byId("task-approve")?.disabled) return;
     if (Boolean(byId("task-unconfirmed-launch")) !== showUnconfirmedLaunch(taskInSheet) ||
         Boolean(byId("acceptance-local-wait")) !== (task?.acceptanceWaitUnchanged === true) ||
         (task?.acceptanceWaitUnchanged === true && task.acceptanceWait?.fingerprint !== taskInSheet.acceptanceWait?.fingerprint) ||

@@ -58,7 +58,7 @@ contextBridge.exposeInMainWorld("taskboard", {
   customTitleBar: process.platform === "win32",
   isMac: process.platform === "darwin",
   isWindows: process.platform === "win32",
-  command: (action, id, input) => ipcRenderer.invoke("board:command", action, id, input),
+  command: (action, id, input, project) => ipcRenderer.invoke("board:command", action, id, input, project),
   projectRules: (project, input) => ipcRenderer.invoke("board:projectRules", project, input),
   saveAttachment: (id, file, name) => ipcRenderer.invoke("board:saveAttachment", id, file, name),
   attachmentPreview: (id, file) => ipcRenderer.invoke("board:attachmentPreview", id, file),
