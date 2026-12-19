@@ -301,7 +301,7 @@ type ReviewThread = {
   id?: string;
   save: (id: string) => void;
   turn?: ReviewTurn;
-  retryInterrupted?: boolean;
+  beforeResumeInterrupted?: () => Promise<void>;
   saveTurn?: (turn?: ReviewTurn) => void;
 };
 
@@ -366,7 +366,7 @@ export async function reviewWithCodex(profile: string, project: string, settings
     threadAgentProvider(reviewThread.id) !== (settings?.provider ?? "codex");
   let universalHistory: string | undefined;
   if (providerChanged && reviewThread) {
-    reviewThread = { ...reviewThread, id: undefined, turn: undefined, retryInterrupted: undefined };
+    reviewThread = { ...reviewThread, id: undefined, turn: undefined };
     if (taskId) {
       const full = await callCli<Task>(project, ["show", taskId]);
       if (!full.ok) throw new TaskboardError(full.error.code, full.error.message, full.error.details);
@@ -1785,16 +1785,19 @@ function reply(profile: string, project: string, prompt: string, images: string[
         signal?.throwIfAborted();
         const reviewThread = options.reviewThread;
         if (reviewThread?.turn) {
-          const saved = await findQueuedTurn(request, thread.id, { ...reviewThread.turn, requireCompletion: true });
-          if (!saved || saved.status === "inProgress") {
+          const saved = await findQueuedTurn(request, thread.id, {
+            ...reviewThread.turn, requireCompletion: true, requireTerminal: true, resumedReviewer: true,
+          });
+          if (!saved || !["completed", "failed", "interrupted"].includes(saved.status)) {
             throw Object.assign(new Error("Codex has not confirmed the reviewer turn's completion."),
               { code: "CODEX_START_UNCONFIRMED" });
           }
           const recovered = tokens.recover(thread.id, saved);
           tokens.save(await tokens.recoverRollout(thread.path, thread.id, saved) ?? recovered, onTokenUsage);
           if (isRoutingDiscoveryFailure(saved)) throw new CodexRoutingRetry(saved.error!.message!);
-          if (saved.status === "interrupted" && reviewThread.retryInterrupted) {
-            reviewThread.saveTurn?.(undefined);
+          if (saved.status === "interrupted" && reviewThread.beforeResumeInterrupted) {
+            // Keep the old reference until saveTurn atomically replaces it before turn/start.
+            await reviewThread.beforeResumeInterrupted();
           } else {
             if (saved.status !== "completed") {
               const overload = codexOverload(saved.error);

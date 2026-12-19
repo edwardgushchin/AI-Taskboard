@@ -81,6 +81,7 @@ export function rolloutStamp(path: string) {
 export async function findQueuedTurn(request: Request,
   threadId: string, queued: {
     clientId?: string; turnId?: string; requireCompletion?: boolean; requireTerminal?: boolean;
+    resumedReviewer?: boolean;
     onMatch?: (turnId: string) => void;
   },
   allowMissingThread = false, firstPage?: TurnPage): Promise<SavedTurn | undefined> {
@@ -102,6 +103,10 @@ export async function findQueuedTurn(request: Request,
           queued.onMatch?.(turn.id);
           if (queued.requireCompletion && turn.status !== "inProgress" && !Number.isFinite(turn.completedAt)) {
             if (turn.id === queued.turnId && turn.itemsView === "full" && turn.status === "interrupted" && turn.completedAt === null) {
+              // Only the resumed reviewer owns the writer for this exact interrupted turn.
+              if (queued.resumedReviewer) {
+                return turn;
+              }
               throw new InterruptedCodexTurn("Codex has not confirmed the queued turn's completion.");
             }
             throw new Error("Codex has not confirmed the queued turn's completion.");

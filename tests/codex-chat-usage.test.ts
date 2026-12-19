@@ -160,17 +160,19 @@ test("task discussion streams task usage before success, provider failure, or a 
       }
       if (method === "thread/resume") {
         const assert = require("node:assert/strict");
-        assert.ok(["quota-resume", "rules-resume", "review-resume", "review-recovered"].includes(outcome));
+        assert.ok(["quota-resume", "rules-resume", "review-resume", "review-recovered", "review-interrupted"].includes(outcome));
         assert.equal(params.threadId, thread);
         assert.match(params.developerInstructions, /You may mention skills and methods used when relevant to the work/);
         assert.doesNotMatch(params.developerInstructions, /Do not announce skill/i);
         assert.match(params.developerInstructions, /Internally verify recorded:true and staged:false/);
         result = { thread: { id: thread }, model: "actual" };
       }
-      if (method === "thread/turns/list" && outcome === "review-recovered") {
+      if (method === "thread/turns/list" && ["review-recovered", "review-interrupted"].includes(outcome)) {
         require("node:assert/strict").equal(params.threadId, thread);
         result = { data: [{
-          id: "recovered-turn", status: "completed", completedAt: 1,
+          id: "recovered-turn", itemsView: "full",
+          status: outcome === "review-interrupted" ? "interrupted" : "completed",
+          completedAt: outcome === "review-interrupted" ? null : 1,
           items: [{ id: "recovered-answer", type: "agentMessage", phase: "final_answer", text: '{"evidence": [' }],
         }] };
       }
@@ -277,13 +279,19 @@ test("task discussion streams task usage before success, provider failure, or a 
   let discussionThreadId: string | undefined;
   for (const outcome of [
     "ok", "unknown", "failed", "closed", "storage-failed", "review", "review-resume", "review-storage-failed", "review-malformed",
-    "review-recovered", "quota-failed", "quota-interrupted", "quota-resume",
+    "review-recovered", "review-interrupted", "quota-failed", "quota-interrupted", "quota-resume",
     "stop-active", "stop-finished", "stop-race", "stop-no-ack", "draft-checkpoint",
     "rules-initial", "rules-handoff", "rules-dialogue", "rules-resume",
   ]) {
     const reports: TokenUsageReport[] = [];
+    const registered: string[] = [];
     const runtime = runInNewContext(stripTypeScriptTypes(source) + "\n({ replyToTask, reviewWithCodex })", {
       boardProjectRulesPrompt, reviewModeInstruction,
+      registerReviewSkillAttempt: (_project: string, _task: string, revision: number, _target: unknown,
+        attempt: { sessionId: string }) => {
+        assert.equal(revision, 3);
+        registered.push(attempt.sessionId);
+      },
       randomUUID, stopCodexProcess, isRoutingDiscoveryFailure, findQueuedTurn, codexThreadPattern, threadAgentProvider, universalSessionHistory, withUniversalHistory,
       CodexQuotaExceeded, CodexRpcRejection, codexOverload, dailyBudgetInterruption, DesktopRestartInterruption, isCodexQuotaError, turnControl,
       executorExpertTools, expertCommands, trackActiveRun, trackProvider, claimDiscussion, spawn, codexRpc, CodexTokenUsage, manualContext: () => "", readBoardSettings: () => ({}), locateBoard: (path: string) => path, responseLanguageInstructions, boardAgentInstructions, boardCodexArgs, managerCodexArgs, providerActions, boardWorklog, worklogReminder, worklogTool, withBoardMcp, process, setTimeout, clearTimeout, runActivity, runLog,
@@ -301,24 +309,43 @@ test("task discussion streams task usage before success, provider failure, or a 
       let activity: RunActivity[] = [];
       const checkpoints: { clientId: string; turnId?: string }[] = [];
       const recovering = outcome === "review-recovered";
-      const resume = recovering || outcome === "review-resume";
+      const interrupted = outcome === "review-interrupted";
+      const resume = recovering || interrupted || outcome === "review-resume";
+      let verified = 0;
       const review = await runtime.reviewWithCodex("profile", folder, { model: "selected", effort: "low" },
-        "Review prompt", [], async () => ({ ok: true }), new AbortController().signal,
+        JSON.stringify({ revision: 3 }), [], async () => ({ ok: true }), new AbortController().signal,
         async (report: TokenUsageReport) => {
           if (outcome === "review-storage-failed") throw new Error("Usage storage denied");
           reports.push(report);
         }, "T-0001", (items: RunActivity[]) => { activity = items; }, {
+          skills: interrupted || recovering ? ["workflow"] : [],
           lead: "qa-engineer", stages: [{ key: "check-api", expertId: "backend-developer", title: "Check API",
             description: "Verify the contract", criteria: ["Contract is compatible"], inputs: [], outputs: ["Evidence"], dependsOn: [] }],
         }, undefined, 0, {
           id: resume ? "01234567-1234-5678-1234-123456789012" : undefined,
-          turn: recovering ? { clientId: "recover-request", turnId: "recovered-turn" } : undefined,
+          turn: recovering || interrupted ? {
+            clientId: "recover-request", turnId: "recovered-turn",
+            skillAttempt: { agentId: "01234567-1234-5678-1234-123456789012", sessionId: "previous" },
+          } : undefined,
+          beforeResumeInterrupted: async () => {
+            verified++;
+          },
           save: () => assert.equal(resume, false),
           saveTurn: (turn?: { clientId: string; turnId?: string }) => {
-            if (turn) checkpoints.push(turn);
+            assert.equal(verified, interrupted ? 1 : 0);
+            assert.ok(turn);
+            checkpoints.push(turn);
           },
+        }, (attempt: { sessionId: string }) => {
+          assert.equal(attempt.sessionId, recovering ? "previous" : registered[0]);
         });
+      if (interrupted) {
+        assert.equal(registered.length, 1);
+        assert.ok(registered[0]);
+        assert.notEqual(registered[0], "previous");
+      }
       if (recovering) {
+        assert.deepEqual(registered, []);
         assert.equal(review, '{"evidence": [');
         assert.deepEqual(checkpoints, []);
         assert.deepEqual(Array.from(activity, ({ id, text }) => [id, text]), [["recovered-answer", review]]);
@@ -326,6 +353,7 @@ test("task discussion streams task usage before success, provider failure, or a 
         continue;
       }
       const clientId = readFileSync(join(folder, "review-client-id"), "utf8");
+      assert.notEqual(clientId, "recover-request");
       assert.deepEqual(Array.from(checkpoints, ({ clientId, turnId }) => [clientId, turnId]), [
         [clientId, undefined],
         [clientId, "turn-1"],
