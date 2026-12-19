@@ -661,7 +661,7 @@ export function replyToTask(
   },
   draftTurn?: DraftDiscussionTurn,
   readOnlyReplay = false,
-  draftThread?: { id: string; through: number },
+  draftThread?: { id: string; fullPrompt: () => string },
 ) {
   const worklog = boardWorklog(project, "executor", taskId);
   const draftDialogue = draft && mode === undefined;
@@ -1274,7 +1274,7 @@ export async function readDraftDiscussion(profile: string, project: string, refe
   }, undefined, deadline, { providerTools: false, experimentalApi: true });
   if (!turn) return { status: "not-started" as const };
   if (turn === "crashed") return { status: "crashed" as const };
-  return draftDiscussionOutcome(turn, mode, sentManagerQuestion);
+  return { ...draftDiscussionOutcome(turn, mode, sentManagerQuestion), turnId: turn.id };
 }
 
 export async function readLegacyDraftDiscussion(profile: string, project: string,
@@ -1511,7 +1511,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
   beforeStart?: (threadId: string) => void;
   sharedBoardTurn?: boolean;
   taskDiscussion?: boolean;
-  draftThread?: { id: string; through: number };
+  draftThread?: { id: string; fullPrompt: () => string };
   discussionThread?: { id?: string; accepted: (threadId: string, turnId: string) => void };
   draftTurn?: DraftDiscussionTurn;
 }) {
@@ -1892,10 +1892,8 @@ function reply(profile: string, project: string, prompt: string, images: string[
         signal?.throwIfAborted();
         startingTurn = true;
         let turnPrompt = launchChange && launchChange.next !== session?.goal ? launchChange.next : prompt;
-        if (existing && options.draftThread) {
-          const context = JSON.parse(prompt);
-          context.history = context.history.slice(options.draftThread.through);
-          turnPrompt = JSON.stringify(context);
+        if (!existing && options.draftThread) {
+          turnPrompt = options.draftThread.fullPrompt();
         }
         const inheritedHistory = session?.universalHistory ?? options.universalHistory;
         const response = await request<{ turn: NonNullable<TurnNotification["turn"]> }>("turn/start", {

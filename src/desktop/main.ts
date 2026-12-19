@@ -1726,6 +1726,7 @@ imageTypes.set(".jpeg", "image/jpeg");
 const chatRuns = new Set<string>();
 const replyingTasks = new Set<string>();
 interface ActiveAgent {
+  draftHistoryThrough?: () => number;
   ownerDiscussion?: { ended: boolean; finished: Promise<void> };
   control: AgentControl;
   directories: Set<string>;
@@ -2327,7 +2328,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
             text: draftDiscussionReplyText(outcome.answer.text, outcome.answer.awaitingAnswer),
             actor: "agent", model: request.model, effort: request.effort,
             revision: request.revision, draftDiscussion: true, managerReply: request.managerReply,
-            draftRequestId: request.clientId,
+            draftRequestId: request.clientId, draftTurnId: outcome.turnId,
           });
           return { saved, result };
         }
@@ -2450,7 +2451,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
       ? await readDraftReplayInput(runtimeLocation(project), id, task.draftDiscussion.replayInput.clientId, scratchDirectory) : undefined;
     const images: string[] = replay?.images ?? [];
     const snapshotFiles: string[] = [];
-    const attachments = [];
+    const attachments: Record<string, unknown>[] = [];
     for (const [index, file] of (replay ? [] : task.attachments).entries()) {
       let path = join(project, ".tasks", "attachments", id, file.file);
       const extension = extname(file.name).toLowerCase();
@@ -2482,7 +2483,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
         { id: dependency, error: result.error.message };
     })) : undefined;
     const replySequences = new Set(managerReplies?.map(reply => reply.sequence));
-    const prompt = replay?.prompt ?? JSON.stringify({
+    const buildPrompt = (historyStart: number) => JSON.stringify({
       continuation: continuation ?
         "Finish the interrupted reply in this conversation. Use the current saved card below. Preserve changes already made and do not repeat successful actions." :
         undefined,
@@ -2494,9 +2495,9 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
         expertPlanReview: task.expertPlanReview, summary: task.summary, nextStep: task.nextStep },
       dependencyContext: context,
       managerReplies,
-      history: (automatic ? task.history : task.history.slice(0, last)).map((event, index) => ({
+      history: task.history.slice(historyStart, automatic ? undefined : last).map((event, index) => ({
         actor: event.actor, action: event.action, text: event.text, from: event.from, to: event.to, files: event.chat?.files,
-        ...(event.expertMessage ? { sequence: index + 1, expertMessage: event.expertMessage, kind: event.messageKind } : {}),
+        ...(event.expertMessage ? { sequence: historyStart + index + 1, expertMessage: event.expertMessage, kind: event.messageKind } : {}),
       })).filter(event => !event.sequence || !replySequences.has(event.sequence)),
       subsequentEvents: automatic ? undefined : task.history.slice(last + 1)
         .filter((_event, index) => !pending?.includes(last + index + 1)),
@@ -2511,6 +2512,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
       }
       // A finished turn must not silently turn a steering message into another run.
       if (activeAgents.get(key) !== active) throw new Error(t("ui.the_agent_finished_before_receiving_this_message_88246090"));
+      const prompt = buildPrompt(active.draftHistoryThrough?.() ?? 0);
       const finishSteering = active.updateMessage?.(task, last);
       // The request owns its staging files until it hands them to the active turn.
       if (scratch) {
@@ -2518,8 +2520,11 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
         directories.delete(scratch);
       }
       try {
-        if (active.steerMessage) await active.steerMessage(prompt, images, last);
-        else await active.control.steer(prompt, images);
+        if (active.steerMessage) {
+          await active.steerMessage(prompt, images, last);
+        } else {
+          await active.control.steer(prompt, images);
+        }
       } catch (error) {
         if (error instanceof CodexRpcRejection && scratch && activeAgents.get(key) === active) {
           active.directories.delete(scratch);
@@ -2563,7 +2568,8 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
     let runAction = actionsFor(task, replyTarget);
     const ready = Promise.withResolvers<AgentControl>();
     void ready.promise.catch(() => {});
-    activeAgents.set(key, { directories, chatWindow, ownerDiscussion, draftDiscussion: automatic ? true : undefined, control: {
+    activeAgents.set(key, { directories, chatWindow, ownerDiscussion, draftDiscussion: automatic ? true : undefined,
+      draftHistoryThrough: inspectDraft ? () => actionIndex + 1 : undefined, control: {
       steer: async (text, images) => (await ready.promise).steer(text, images),
       interrupt: async () => (await ready.promise).interrupt(),
     }, updateMessage: (latest, index) => {
@@ -2593,7 +2599,17 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
     const inferredProvider = /^kimi(?:[-/]|$)/i.test(model) ? "kimi" : boundProvider;
     const provider = automatic ? "codex" : savedProvider ?? inferredProvider ?? "codex";
     const draftThread = inspectDraft && !task.closedAt && provider === "codex" && !continuation &&
-      !isManual(readBoardSettings(runtimeLocation(project))) ? task.draftThread : undefined;
+      !isManual(readBoardSettings(runtimeLocation(project))) && task.draftThread && codexThreadPattern.test(task.draftThread.id)
+      ? task.draftThread : undefined;
+    const fullPrompt = () => replay?.prompt ?? buildPrompt(0);
+    let prompt: string;
+    if (draftThread && replay) {
+      const original = JSON.parse(replay.prompt);
+      original.history = original.history.slice(draftThread.through);
+      prompt = JSON.stringify(original);
+    } else {
+      prompt = draftThread ? buildPrompt(draftThread.through) : fullPrompt();
+    }
     awaitingKimiReply = provider === "kimi";
     const answer = await writer!.run(() => replyToTask(app.getPath("userData"), project, { model, effort, provider }, prompt, images,
       text => notify({ type: "commentary", text }),
@@ -2627,7 +2643,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
             revision: task.revision,
             request: { threadId, clientId, model, effort, managerReply },
             snapshot: {
-              prompt,
+              prompt: draftThread ? fullPrompt() : prompt,
               files: snapshotFiles,
               images,
             },
@@ -2646,7 +2662,8 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
             .finally(() => draftWrites.delete(writes));
         },
         settled() { discussionPending = false; },
-      } : undefined, task.draftDiscussion?.readOnlyReplay === true || task.draftDiscussion?.timeoutReplay === true, draftThread))
+      } : undefined, task.draftDiscussion?.readOnlyReplay === true || task.draftDiscussion?.timeoutReplay === true,
+      draftThread && { id: draftThread.id, fullPrompt }))
       .finally(() => ready.reject(new Error("The agent session ended.")));
     awaitingKimiReply = false;
     signal.throwIfAborted();

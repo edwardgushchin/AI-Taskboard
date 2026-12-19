@@ -393,7 +393,7 @@ test("task discussion streams task usage before success, provider failure, or a 
       };
       const binding = outcome === "rules-initial" || resume ? undefined : {
         id: outcome === "rules-lost" ? randomUUID() : discussionThreadId,
-        through: 1,
+        fullPrompt: () => JSON.stringify({ ...JSON.parse(prompt), history: ["previous", "change"] }),
       };
       if (outcome === "rules-lost") {
         discussionThreadId = binding?.id;
@@ -407,7 +407,7 @@ test("task discussion streams task usage before success, provider failure, or a 
         trackWrites() {},
       };
       const prompt = JSON.stringify({
-        history: ["previous", "change"],
+        history: binding ? ["change"] : ["previous", "change"],
         managerReplies: mode === "handoff" ? [{ text: "decision" }] : undefined,
       });
       await runtime.replyToTask("profile", folder, { model: "selected", effort: "low" }, prompt, [],

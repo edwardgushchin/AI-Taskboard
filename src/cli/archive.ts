@@ -308,6 +308,7 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
   const managerReply = draftDiscussion && input.managerReply !== undefined
     ? number(input.managerReply, "managerReply") : undefined;
   let draftRevision: number | undefined;
+  let draftTurnId: string | undefined;
   if (draftDiscussion) {
     const state = task.draftDiscussion;
     const recovery = state?.phase === "recovering" ? state.request : undefined;
@@ -323,6 +324,14 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
       throw new TaskboardError("CHAT_CHANGED", "The saved draft discussion request changed.");
     }
     // Entering recovery records one transition after the original request.
+    draftTurnId = state?.phase === "running" ? state.request?.turnId : recovery?.turnId;
+    if (recovered && input.draftTurnId !== undefined) {
+      if (typeof input.draftTurnId !== "string" || !codexThreadPattern.test(input.draftTurnId) ||
+          (draftTurnId && draftTurnId !== input.draftTurnId)) {
+        throw new TaskboardError("CHAT_CHANGED", "The recovered draft turn does not match the request.");
+      }
+      draftTurnId = input.draftTurnId;
+    }
     draftRevision = recovered ? recovery.revision + 1 : number(input.revision, "revision");
     if (recoveredLegacy && (legacy.revised || draftRevision < task.revision)) {
       return store.save(resumeLegacyDraft(task, legacy.first));
@@ -345,7 +354,7 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
       const running = task.history.findLastIndex(event => event.action === "draft-discussion-running");
       return store.save(record({
         ...task,
-        draftThread: request ? { id: request.threadId, through: running + 1, turnId: request.turnId } : task.draftThread,
+        draftThread: request ? { id: request.threadId, through: running + 1, turnId: draftTurnId } : task.draftThread,
         draftManagerReplyThrough: request?.managerReply ?? task.draftManagerReplyThrough,
         draftConfirmed: false, draftDiscussion: {
           phase: "queued", managerReply: pendingManagerReply === request?.managerReply ? undefined : pendingManagerReply,
@@ -471,7 +480,7 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
     const dispatched = draftDiscussion && (state?.phase === "running" || state?.phase === "recovering")
       ? state.request : undefined;
     if (dispatched) {
-      current.draftThread = { id: dispatched.threadId, through: task.history.length + 1, turnId: dispatched.turnId };
+      current.draftThread = { id: dispatched.threadId, through: task.history.length + 1, turnId: draftTurnId };
     } else if (ordinaryDraftReply && task.draftThread && !task.closedAt && provider === "codex" &&
         typeof input.draftThreadId === "string" && codexThreadPattern.test(input.draftThreadId) &&
         typeof input.draftTurnId === "string" && codexThreadPattern.test(input.draftTurnId)) {
