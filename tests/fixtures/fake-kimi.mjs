@@ -50,6 +50,18 @@ async function finishPrompt(id, params) {
     return;
   }
   if (received.toolNames === undefined) await probeBoardTools(received.mcpServers?.[0]);
+  if (scenario === "review-skills") {
+    const server = received.mcpServers[0];
+    received.results = [];
+    for (const call of JSON.parse(process.env.FAKE_REVIEW_CALLS)) {
+      const response = await fetch(server.url, {
+        method: "POST", headers: { "Content-Type": "application/json", ...server.headers },
+        body: JSON.stringify({ jsonrpc: "2.0", id: nextId++, method: "tools/call", params: call }),
+      });
+      const reply = JSON.parse((await response.json()).result.content[0].text);
+      received.results.push(reply.ok ? "ok" : reply.error.code);
+    }
+  }
   if (scenario === "worklog") {
     const server = received.mcpServers[0];
     const name = received.toolNames.find(tool => tool === "worklog_record");
@@ -79,6 +91,9 @@ async function finishPrompt(id, params) {
   let text = scenario === "discussion"
     ? JSON.stringify({ text: "Ответ", awaitingAnswer: false, awaitingOwnerAnswer: false, dialogueAudience: "owner" })
     : "Готово: " + (received.toolNames?.join(",") ?? "no-tools");
+  if (scenario === "review-skills" && received.prompt.includes('"reportCorrection"')) {
+    text = JSON.stringify({ summary: "Checked", evidence: ["Result added"], findings: [], needsHuman: false });
+  }
   if (scenario === "no-worklog" || scenario === "write-failure") {
     const { submitWithWorklogFailure } = await import("./worklog-submission.mjs");
     const { url, headers } = received.mcpServers[0];
