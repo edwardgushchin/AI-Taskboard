@@ -794,8 +794,13 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     // Codex returns its ID, before tool discovery can be interrupted by closing.
     const earlyLink = linkBeforeTools ? await beforeTurn?.(threadId, !existing) : undefined;
     signal?.throwIfAborted();
-    const discoveryRequest = <T>(method: string, params: object) =>
-      request<T>(method, params, toolDiscoveryPageTimeoutMs);
+    const discoveryRequest = <T>(method: string, params: object) => {
+      // Discovery is still preflight during the backoff between page requests.
+      if (!recoverTurnWithoutProbe) {
+        preflight = { method, since: performance.now() };
+      }
+      return rpc.request<T>(method, params, undefined, toolDiscoveryPageTimeoutMs);
+    };
     const discover = () => verifyExecutorTools(discoveryRequest, threadId, task.toolGrants, [
       ...(assigned.size ? executorExpertTools.map(tool => tool.name) : []), ...(task.schedule ? [recurringChildTool.name] : []),
       ...(hasSkillCommand ? [skillCommandTool.name] : [])], signal);
@@ -803,6 +808,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     if (!localTools.includes(worklogTool.name)) {
       localTools = await discover();
     }
+    preflight = undefined;
     const hasWorklog = localTools.includes(worklogTool.name);
     worklog.setToolListed(hasWorklog);
     const githubTools = localTools.filter(name => name.startsWith("github_") || name === milestonesListTool.name);

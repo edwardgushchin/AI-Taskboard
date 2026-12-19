@@ -3087,6 +3087,85 @@ test("restart advances when an interrupted operation does not acknowledge cancel
   }
 });
 
+test("a saved MCP timeout respects delay and quota across restart and cannot launch a third time", async () => {
+  const project = "project";
+  const method = "mcpServerStatus/list";
+  const details = { method, stage: "request", code: preflightTimeoutCode, reason: "executor startup deadline expired", attempt: 1 };
+  const timeout = (ms: number) => Object.assign(
+    new Error(`Codex startup exceeded 60 seconds while waiting for ${method} (${ms} ms in this request).`),
+    { code: preflightTimeoutCode, afterLink: true, details },
+  );
+  for (const failAgain of [true, false]) {
+    const first = fixture("started", undefined, true);
+    first.task.status = "in_progress";
+    first.task.codexThreadId = undefined;
+    first.openBoard({ autoMode: false });
+    const initial = timeout(12000);
+    first.startupFailures.push(initial);
+    deferExecutor(first.location(project), first.task.id, {
+      revision: first.task.revision,
+      manualStart: true,
+      earlyLaunch: { cwd: first.task.git!.worktree! },
+    });
+    const started = Date.now();
+    first.runtime.scheduleAgentWork();
+    await waitFor(() => first.slots.entries(project).some(row => row.writeProbeRetry) &&
+      first.slots.entries(project).every(row => row.kind !== "slot"), "MCP timeout releases the slot");
+    assert.equal(first.launched.length, 1);
+    assert.deepEqual(first.sentTurns, []);
+    const retry = fixture("started", undefined, true, { registry: first.registry, task: structuredClone(first.task) });
+    retry.openBoard({ autoMode: false });
+    const pending = retry.slots.entries(project).find(row => row.kind === "queue");
+    assert.ok(pending?.writeProbeRetry);
+    assert.ok(pending.writeProbeRetry.notBefore >= started + 5000);
+    assert.equal(pending.writeProbeRetry.firstTimeout, initial.message);
+    const dispatch = async () => {
+      retry.runtime.scheduleAgentWork();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(retry.automationErrors, []);
+    };
+    await dispatch();
+    assert.equal(retry.launched.length, 0);
+    runtimeTransaction(retry.location(project), rows => {
+      rows.find(row => row.id === pending.id)!.writeProbeRetry!.notBefore = 0;
+    });
+    retry.quota.now = Date.now();
+    await dispatch();
+    assert.equal(retry.launched.length, 0);
+    assert.ok(!retry.slots.entries(project).some(row => row.kind === "slot"));
+    const second = timeout(6400);
+    if (failAgain) {
+      retry.startupFailures.push(second);
+    }
+    retry.quota.snapshots.push({
+      provider: "Codex", state: "ready", windows: [{ name: "weekly", remaining: 40 }], observedAt: retry.quota.now,
+    });
+    await dispatch();
+    assert.equal(retry.launched.length, 1);
+    assert.equal(retry.launched[0].codexThreadId, nextThread);
+    assert.equal(Boolean(retry.launched[0].fullAccess), false);
+    if (failAgain) {
+      assert.equal(retry.task.status, "blocked");
+      assert.equal(retry.task.blocked?.retryExecutor, true);
+      assert.equal(retry.task.blocked?.reason, initial.message + "\n" + second.message);
+      assert.deepEqual(retry.sentTurns, []);
+    } else {
+      assert.deepEqual(retry.sentTurns, [nextThread]);
+      retry.task.status = "review";
+      retry.completion.resolve(undefined);
+    }
+    await dispatch();
+    assert.equal(retry.launched.length, 1);
+    assert.equal(retry.runtime.activeAgents.size, 0);
+    const reopened = fixture("started", undefined, true, { registry: retry.registry, task: structuredClone(retry.task) });
+    reopened.openBoard({ autoMode: true });
+    reopened.runtime.scheduleAgentWork();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(reopened.launched.length, 0);
+    assert.ok(!reopened.slots.entries(project).some(row => row.kind === "queue" || row.kind === "slot"));
+  }
+});
+
 test("a preflight timeout releases the slot and the dispatcher retries exactly once", async () => {
   const project = "project";
   const probe = "Codex write probe timed out after 15 seconds.";
