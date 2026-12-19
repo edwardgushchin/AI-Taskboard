@@ -7573,6 +7573,10 @@ function reviewRetryFor(task: Board["tasks"][number], settings: Board["settings"
   if (retry?.binding === reviewRetryBinding(task, settings) &&
       (retry.pauseRevision === undefined || retry.pauseRevision === task.revision) &&
       (!retry.reportBinding || retry.reportBinding === JSON.stringify([task.revision, task.reviewTargetHead, task.reviewSubmitted]))) {
+    // Older versions exhausted the provider retry budget while checking an existing turn.
+    if (retry.reconcile) {
+      return { ...retry, exhausted: undefined, reason: t("draft_discussion.recovering_unconfirmed") };
+    }
     return retry;
   }
 }
@@ -7875,7 +7879,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
                 writeJson(path, checkpoint);
               },
               turn: correct ? undefined : checkpoint.turn,
-              retryInterrupted: checkpoint.restart,
+              beforeResumeInterrupted: verifyCurrentSubmission,
               saveTurn: (turn?: typeof checkpoint.turn) => {
                 if (turn && !turn.turnId && quotaPlanPaused(Date.now(), provider)) {
                   throw new TaskboardError("BOARD_CODEX_BUDGET", quotaPlanFailure(provider).error.message);
@@ -8139,8 +8143,10 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
         if (!signal.aborted && ["CODEX_START_UNCONFIRMED", "CODEX_REVIEW_INTERRUPTED", "CODEX_REVIEW_OVERLOAD"].includes(result.error.code)) {
           const reconcile = result.error.code === "CODEX_START_UNCONFIRMED";
           const attempts = retry?.manual ? 0 : retry?.providerAttempts ?? 0;
-          const fallback = managerRecoveryDelays[attempts];
-          const reason = reconcile && retry?.reconcile ? retry.reason : result.error.message;
+          const fallback = reconcile
+            ? Math.min(60_000, managerRecoveryDelays[0] * 2 ** attempts)
+            : managerRecoveryDelays[attempts];
+          const reason = reconcile ? t("draft_discussion.recovering_unconfirmed") : result.error.message;
           setRetry({
             binding, reason,
             notBefore: Date.now() + (providerOverload?.retryAfterMs ?? fallback ?? 0),
