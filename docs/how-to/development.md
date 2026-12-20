@@ -43,6 +43,26 @@ npm run taskboard -- --project "C:/projects/example" --json list
 
 Не используйте настоящую доску для тестовых фикстур. Создавайте отдельный временный каталог и удаляйте его после проверки.
 
+## Подключить deslop-please к независимому ревью
+
+Для пилота в репозитории AI Taskboard установите [deslop-please](https://github.com/deterministic-machines/deslop-please) отдельно от приложения. Нужны Cargo и компилятор C для вашей платформы. Выполните под учётной записью, которая запускает приложение, в PowerShell или Bash.
+
+```sh
+cargo install deslop-please --version '=0.3.0' --locked --root "$HOME/.local/share/ai-taskboard/deslop-0.3.0"
+```
+
+На Windows приложение ищет в каталоге установки `bin/deslop-please.exe`, на Linux и macOS — `bin/deslop-please`. В поставку линтер не входит. Проверить установку можно без открытия окон.
+
+```sh
+node --test tests/deslop-please.test.ts
+```
+
+Убедитесь, что оба теста прошли без пропусков. Если в целевом `package.json` указано имя `ai-taskboard` и сдача меняет TypeScript или JavaScript, перед независимым ревью приложение читает исходники и конфигурацию обоих деревьев из Git во временные каталоги. Скрипты проекта не запускаются.
+
+Во время ревью откройте `deslop-please.json` через `task_review_artifact` с форматом `text`, текущей ревизией и SHA-256 из `artifacts`. Отчёт существует только в рамках запуска ревьюера. Сверьте `targetHead` и `submitted` со сдачей. В `findings` остаются новые пары правила и ключа с указанием файла и строки. Счётчик `withoutLocation` показывает число новых замечаний без координат.
+
+Статус `deslop.status` сообщает об отсутствии линтера (`unavailable`), другой версии (`version-mismatch`), сбое (`failed`) или превышении 60 секунд (`timeout`). Замечания и сбои сами по себе не меняют решение по карточке.
+
 ## Документация
 
 Проверьте локальные ссылки, якоря, точные пути исходников и npm scripts:

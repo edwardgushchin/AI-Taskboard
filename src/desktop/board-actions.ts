@@ -1,4 +1,5 @@
 import { isManual } from "../cli/manual-board.ts";
+import { deslopReview } from "./deslop-please.ts";
 import { CodexRoutingRetry } from "./codex-routing-retry.ts";
 import { readBoardSettings, locateBoard } from "../cli/storage.ts";
 import { deleteGitHubMilestone } from "../cli/repository.ts";
@@ -357,7 +358,7 @@ type TaskReview = { revision: number; targetHead: string | null; stale: boolean;
   result?: Task["result"];
   reviewerApproval?: NonNullable<Task["history"][number]["reviewApproval"]> & { summary?: string };
   artifacts: Pick<NonNullable<Task["artifacts"]>[number], "source" | "sha256">[];
-  submitted?: string; mergeBase?: string; submissionSequence: number;
+  submitted?: string; mergeBase?: string; submissionSequence: number; paths?: string[];
   targetChangesSinceReview?: ReviewChanges; submissionChangesSinceReview?: ReviewChanges };
 export type ReviewReport = {
   summary: string;
@@ -932,7 +933,11 @@ export function boardActions(project: string, attachments: { path: string; name:
             if (!reply.ok && ["REVISION_CONFLICT", "INVALID_TRANSITION"].includes(reply.error.code)) outdated = true;
             return reply;
           };
-          const reviewer = await runReview(reviewerSettings, JSON.stringify({ ...data, previousReview: previous }), (name, input) => {
+          const deslop = await deslopReview(project, data, signal);
+          const report = deslop && "artifact" in deslop ? deslop : undefined;
+          const context = { ...data, previousReview: previous, deslop,
+            artifacts: report ? [...artifacts, report.artifact] : artifacts };
+          const reviewer = await runReview(reviewerSettings, JSON.stringify(context), (name, input) => {
             signal.throwIfAborted();
             const args = input as Record<string, unknown> | null;
             if (name === "task_review_diff" && targetHead !== null && args?.id === id && args.revision === revision &&
@@ -949,6 +954,10 @@ export function boardActions(project: string, attachments: { path: string; name:
                 paths: args.paths, offset: args.offset, line: args.line, lineRadius: args.lineRadius, contextLines: args.contextLines, ...comparison }));
             }
             if (name === "task_review_artifact" && args?.id === id) {
+              const page = report?.read(args);
+              if (page) {
+                return Promise.resolve({ ok: true, data: page });
+              }
               return guardRead(readArtifact(id, data, args));
             }
             if (name === "project_sha256" && args?.commit !== undefined &&

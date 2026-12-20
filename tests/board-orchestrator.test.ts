@@ -77,6 +77,7 @@ import { expertActions, expertCommands, leadInstructions, phaseStageReporter } f
 import { executorFullAccess, managerAccess, setTaskExecutorAccess } from "../src/desktop/codex.ts";
 import { CodexProviderOverload, CodexQuotaExceeded, CodexRpcRejection, codexOverload, dailyBudgetInterruption, DesktopRestartInterruption,
   isCodexQuotaError, isCodexTransportClosed, ProjectClosed } from "../src/desktop/codex-rpc.ts";
+import { deslopBinary, deslopReview } from "../src/desktop/deslop-please.ts";
 import { CodexRoutingRetry, routingRetryDelayMs } from "../src/desktop/codex-routing-retry.ts";
 import { saveManagerImage } from "../src/desktop/manager-images.ts";
 import { boardIsVisible, OwnerNotifications, windowsOwnerToast } from "../src/desktop/owner-notifications.ts";
@@ -212,7 +213,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
   const { autoReviewInstructions, autoReviewReadTools, autoReviewTaskTools, boardActions, boardInstructions, boardMcpTools, boardTools,
     manualReviewInstructions, reviewerTools, reviewReportProblem } = runInNewContext(
     boardSource + "\n({ autoReviewInstructions, autoReviewReadTools, autoReviewTaskTools, boardActions, boardInstructions, boardMcpTools, boardTools, manualReviewInstructions, reviewerTools, reviewReportProblem })",
-    { AbortSignal, CodexRoutingRetry, expertActions, expertCommands, leadInstructions, autoQueueSettings, earliestOpenRelease, releaseWait, isManual, manualContext, locateBoard, readBoardSettings, boardReviewMode, usesIndependentReviewer, callCli, cliFailure, commitFileHashes, defaultBoardAgents, hexTagColor, inspectProjectPath, managerInbox, needsManagerAttention, projectSha256, reviewVerifier, russianWriting, TaskboardError, taskAgentSettings, taskIdPattern,
+    { AbortSignal, CodexRoutingRetry, deslopReview, expertActions, expertCommands, leadInstructions, autoQueueSettings, earliestOpenRelease, releaseWait, isManual, manualContext, locateBoard, readBoardSettings, boardReviewMode, usesIndependentReviewer, callCli, cliFailure, commitFileHashes, defaultBoardAgents, hexTagColor, inspectProjectPath, managerInbox, needsManagerAttention, projectSha256, reviewVerifier, russianWriting, TaskboardError, taskAgentSettings, taskIdPattern,
       DOMException, deleteGitHubMilestone: (_location: unknown, input: Record<string, unknown>, signal: AbortSignal) => milestoneDeletion.run!(input, signal),
       taskFields: { title: {}, description: {}, criteria: {}, tags: {} },
     },
@@ -5161,6 +5162,39 @@ test("a second skill refusal stops automatic review until a manual retry", { tim
   assert.equal(retry?.exhausted, true);
   assert.equal(retry?.reason, "Missing proof");
   assert.equal((await f.cli(["review", task.id, "--compact"])).data.reviewerApproval, undefined);
+});
+
+test("independent reviewer reads deslop findings through task_review_artifact", {
+  skip: !existsSync(deslopBinary), timeout: 180_000,
+}, async t => {
+  const { f, git, cli } = await noChangesReviewFixture(t);
+  await writeFile(join(f.project, "package.json"), '{"name":"ai-taskboard"}');
+  git("add", "package.json");
+  git("commit", "-m", "Set up pilot");
+  const task = await cli(["create"], plannedDraft({ title: "Review scripts", criteria: ["Checked"] }));
+  await cli(["approve", task.id]);
+  const started = await cli(["start", task.id]);
+  await writeFile(join(started.worktree, "new.ts"), "void 0;\n".repeat(2001));
+  const { token } = await cli(["preview", task.id]);
+  await cli(["submit", task.id], {
+    token, message: "feat: add script", summary: "Ready", checks: ["Checked"],
+  });
+  let read = false;
+  f.setReviewer(async ({ id, revision, targetHead, submitted, artifacts }, call) => {
+    const [{ source, sha256 }] = artifacts;
+    const page = await call("task_review_artifact", { id, revision, source, sha256, format: "text" });
+    const report = JSON.parse(page.data.text);
+    assert.equal(report.targetHead, targetHead);
+    assert.equal(report.submitted, submitted);
+    assert.equal(report.findings[0].file, "new.ts");
+    read = true;
+    return { summary: "Reviewed", needsHuman: false, findings: [], evidence: ["Checked"] };
+  });
+  const watch = f.schedule(await cli(["list", "--compact"]), async () => ({ text: "Reviewed" }));
+  watch.tick();
+  await watch.done();
+  assert.ok(read);
+  assert.ok((await cli(["review", task.id, "--compact"])).reviewerApproval);
 });
 
 test("a saved report retries once in a fresh skill attempt after SKILL_USE_REQUIRED", { timeout: 180_000 }, async t => {
