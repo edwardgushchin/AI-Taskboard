@@ -676,12 +676,75 @@ app.whenReady().then(async () => {
       byId('task-chat-dialogue').textContent.includes('Проверка отправки') &&
       getComputedStyle(byId('task-chat-input')).resize === 'vertical'`, "Dialogue restores saved messages and its input");
     report.push("1000 × 700. Оформление активной кнопки остановки совпало в обеих темах. В тёмной теме Enter и пробел активировали кнопки. Проверены выбор вложения, отправка текста с файлом, переключение отправки и остановки при изменении черновика, фокус поля и подсказка диктовки, возврат к сохранённым сообщениям из вкладки «Ход работы».");
+    window.setContentSize(1600, 900);
+    for (const theme of ["light", "dark"]) {
+      nativeTheme.themeSource = theme;
+      await evaluate(`
+        sheet.close();
+        applyTheme('${theme}');
+        dialogueCard.id = '${theme === "light" ? "T-0102" : "T-0103"}';
+        dialogueCard.status = 'in_progress';
+        dialogueCard.history.length = 2;
+        dialogueCard.attachments = [{ file: 'notes', name: 'notes.txt', bytes: 8 }];
+        dialogueCard.openOwnerQuestionSequences = [];
+        showTask(dialogueCard.id, true);
+      `);
+      await evaluate(`
+        dialogueCard.history.push(
+          { action: 'comment', actor: 'manager', at: sampleAt, text: 'Откройте **отчёт** [здесь](docs/README.md).' },
+          { action: 'request-changes', actor: 'reviewer', at: sampleAt, text: 'Уточните вывод.' },
+          { action: 'chat', actor: 'agent', at: sampleAt, text: 'Добавить пример?', ownerQuestion: true,
+            chat: { files: ['notes'] } }
+        );
+        dialogueCard.openOwnerQuestionSequences = [5];
+        showTask(dialogueCard.id, true);
+      `);
+      for (const phase of ["new", "reopened"]) {
+        if (phase === "reopened") {
+          await evaluate(`
+            sheet.close();
+            showTask(dialogueCard.id, true);
+          `);
+        }
+        await check(`(() => {
+          const log = taskSide.querySelector('.task-dialogue');
+          const rows = [...log.querySelectorAll('.chat-entry[data-actor]')];
+          const [user, agent, managerRow, reviewer, question] = rows;
+          const bubble = row => styles(row, ['alignSelf', 'backgroundColor', 'borderRadius', 'padding']).join('|');
+          return rows.map(row => row.dataset.actor).join() === 'user,agent,manager,reviewer,agent' &&
+            getComputedStyle(user).alignSelf === 'flex-end' && getComputedStyle(agent).alignSelf === 'flex-start' &&
+            log.querySelector('.chat-day')?.innerText && managerRow.querySelector('strong')?.textContent === 'отчёт' &&
+            managerRow.querySelector('a')?.getAttribute('href') === 'docs/README.md' &&
+            reviewer.innerText.includes('Уточните вывод.') && question.querySelector('.chat-attachment')?.innerText.includes('notes.txt') &&
+            rows.slice(1).every(row => {
+              const author = row.querySelector('.chat-author');
+              return bubble(row) === bubble(agent) && getComputedStyle(row).borderWidth === '0px' &&
+                getComputedStyle(row.querySelector('.chat-text')).borderTopWidth === '0px' &&
+                author.textContent && getComputedStyle(author).clipPath === 'inset(50%)' &&
+                row.querySelector('time')?.dateTime === sampleAt;
+            });
+        })()`, theme + " " + phase + " card messages retain content and share incoming bubble styles");
+      }
+      await capture("questions-" + theme + ".png");
+      await evaluate(`(() => {
+        window.sent = [];
+        const targetQuestion = taskSide.querySelector('.owner-question-select');
+        targetQuestion.value = '5';
+        targetQuestion.dispatchEvent(new Event('change'));
+        enterText(byId('task-chat-input'), 'Да, добавьте.');
+        control(taskSide, 'send').click();
+      })()`);
+      await check("window.sent.length === 1 && window.sent[0].ownerQuestionSequence === 5 && window.sent[0].text === 'Да, добавьте.'",
+        theme + " sends the reply to the selected question");
+      await evaluate("frame.replyingTasks = []");
+    }
+    report.push("В обеих темах проверены новые и повторно открытые сообщения трёх ролей, подписи авторов, дата, время, ссылка, вложение и ответ на выбранный вопрос.");
     report.push("Использованы обычные компоненты рендерера Electron, тестовые данные и заглушки выбора файла и провайдера. Системное распознавание речи, macOS и Linux не проверялись.");
     const git = args => spawnSync("git", args, { cwd: root, encoding: "utf8", windowsHide: true }).stdout.trim();
     const sources = ["src/desktop/styles.css", "src/desktop/themes.css", "src/desktop/chat.js",
       "src/desktop/renderer.js", "src/desktop/index.html", "scripts/check-chat.mjs"];
     writeFileSync(join(artifacts, "dialogue-parity.txt"), [
-      "Команда:\nnode scripts/check-chat.mjs --dialogue-parity --artifacts .tasks/qa/T-0235",
+      "Команда:\nnode scripts/check-chat.mjs --dialogue-parity --artifacts .tasks/qa/dialogue",
       JSON.stringify({ platform: process.platform, electron: process.versions.electron, chromium: process.versions.chrome,
         node: spawnSync(process.env.TASKBOARD_CHECK_NODE, ["--version"], { encoding: "utf8", windowsHide: true }).stdout.trim() }),
       "Git HEAD: " + git(["rev-parse", "HEAD"]),

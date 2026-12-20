@@ -597,7 +597,7 @@ body:has(> .project-tabs:not([hidden]))::before {
 }
 .board-chat .chat-run > .chat-entry[data-actor="user"] { justify-self: end; }
 .board-chat-log:not(.board-work) .board-manager-message,
-.task-dialogue .chat-entry[data-actor="agent"]:not(.chat-coordination, .chat-event) {
+.task-dialogue .chat-entry[data-actor]:not([data-actor="user"], .chat-event) {
   justify-self: start;
   align-self: flex-start;
   width: fit-content;
@@ -1051,6 +1051,7 @@ body:has(.sheet[open])::after { position: fixed; inset: 0; z-index: 4; content: 
 .chat-text, .chat-action { overflow-wrap: anywhere; line-height: 1.7; }
 /* Codex content typography. */
 .chat-entry:is([data-actor="agent"], .chat-coordination) .chat-text,
+.task-dialogue .chat-entry:is([data-actor="manager"], [data-actor="reviewer"]) .chat-text,
 .chat-run .chat-text, .chat-turn .chat-text, .task-work .chat-agent-text {
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   font-size: 15px;
