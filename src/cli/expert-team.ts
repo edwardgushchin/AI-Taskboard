@@ -13,7 +13,7 @@ import { assignedExpertSkills, expertSkill, projectEditingSkills, expertSkillRea
 import { readTask } from "./archive.ts";
 import { artifactSource, canReadReviewArtifact, reviewArtifactFiles } from "./artifacts.ts";
 import type { ReviewArtifactTask } from "./artifacts.ts";
-import { withDraftQuestionMail, acceptedOwnerAnswer, confirmedOwnerRelay, activeManagerQuestion, currentReviewApproval, draftDependencyDecision, draftDependencySubject, draftManagerQuestion, draftManagerReply, linkedDraftManagerReply, matchesOwnerAnswer, ownerRelayQuestion, pendingDraftDependency, taskQuestionAudience } from "./task-messages.ts";
+import { withDraftQuestionMail, draftCommandSkill, taskMessages, acceptedOwnerAnswer, confirmedOwnerRelay, activeManagerQuestion, currentReviewApproval, draftDependencyDecision, draftDependencySubject, draftManagerQuestion, draftManagerReply, linkedDraftManagerReply, matchesOwnerAnswer, ownerRelayQuestion, pendingDraftDependency, taskQuestionAudience } from "./task-messages.ts";
 import { deferExecutor, runtimeEntries } from "../desktop/board-runtime.ts";
 import { autoQueuePaused } from "./auto-queue.ts";
 import { dependencyStatus, unfinishedDependencies } from "./dependencies.ts";
@@ -465,8 +465,55 @@ function resumeCorrectedCommand(store: BoardStore, task: Task, updated: Task) {
   return queued ? resumed : updated;
 }
 
+function legacyCommandQuestion(task: Task) {
+  // Older plans lack a request ID. Match the exact command across all three messages.
+  const wait = task.history.at(-2);
+  const through = task.draftManagerReplyThrough;
+  if (!task.awaitingAnswer || !through || wait?.actor !== "agent" || wait.action !== "chat") return;
+  const reply = task.history[through - 1];
+  const question = reply?.expertMessage?.replyTo;
+  if (!question || question >= through || reply.actor !== "manager" || reply.action !== "coordination" ||
+      reply.expertMessage?.from !== "manager" || reply.expertMessage.to !== task.id || reply.messageKind === "question" ||
+      !reply.text?.includes("expert_plan") || draftManagerReply(task, question, task.id) ||
+      !/нет [`«"]?task_show|недоступны [`«"]?task_show/iu.test(reply.text)) return;
+  const skill = draftCommandSkill(task, question);
+  const check = skill && task.expertTeam?.work?.skillChecks?.[skill];
+  if (!check || !("command" in check)) return;
+  const quoted = "`" + check.command + "`";
+  const assignment = quoted + " в `work.skillChecks." + skill + ".command`";
+  if (!task.history[question - 1].text?.includes(assignment) || !reply.text.includes(assignment) ||
+      !wait.text?.includes(quoted) || !/ожидается сохранение/iu.test(wait.text)) return;
+  if (task.history.slice(through, -1).some(event => event.to || event.action === "expert-plan" ||
+      event.actor === "user" || event.messageKind === "question")) return;
+  return question;
+}
+
+export function correctedDraftCommand(task: Task, settings: BoardSettings) {
+  if (task.status !== "draft" || task.closedAt || task.draftConfirmed || task.draftDiscussion ||
+      task.expertPlanReview || task.awaitingOwnerAnswer || isManual(settings)) return;
+  const plan = task.history.at(-1);
+  if (plan?.action !== "expert-plan" || plan.actor !== "manager" || plan.expertPhase !== "work") return;
+  const question = plan.draftCommandQuestion ?? legacyCommandQuestion(task);
+  if (!question || !draftCommandSkill(task, question) || taskQuestionAudience(task) === "owner") return;
+  try {
+    requireApprovalPlan(task, settings);
+  } catch (error) {
+    if (!(error instanceof TaskboardError)) throw error;
+    return;
+  }
+  return question;
+}
+
+export function resumeDraftCommand(store: BoardStore, task: Task, question: number) {
+  sendTeamMessage(store, task.id, "manager", {
+    to: task.id, kind: "decision", replyTo: question,
+    text: "Команда проверки сохранена в плане. Ревизия " + task.revision + ".",
+  });
+  return store.card(task.id);
+}
+
 export function createExpertPlan(store: BoardStore, parentId: string, input: Record<string, unknown>) {
-  const parent = store.card(parentId);
+  const parent = withDraftQuestionMail(store.card(parentId));
   const phase = taskExpertPhase(input.phase ?? "work");
   requireState(parent, ["draft", "ready", "in_progress", "blocked", "review"]);
   const previous = parent.expertTeam?.[phase];
@@ -497,7 +544,25 @@ export function createExpertPlan(store: BoardStore, parentId: string, input: Rec
     throw new TaskboardError("INVALID_TRANSITION", "The submission already has a review decision or is being integrated.");
   const updated = record({ ...parent, expertTeam: { ...parent.expertTeam, [phase]: plan } }, "expert-plan", "manager", parent.status, plan.reason);
   Object.assign(updated.history.at(-1)!, expertPlanHistory(parent, phase));
+  if (phase === "work" && parent.status === "draft" && previous?.lead === plan.lead && !isManual(settings)) {
+    const requests = taskMessages(parent, "manager").filter(message => {
+      const skill = message.draftCommandSkill;
+      const check = skill && plan.skillChecks?.[skill];
+      return skill && check && "command" in check && !isDeepStrictEqual(previous?.skillChecks?.[skill], check);
+    });
+    if (requests.length === 1) {
+      updated.history.at(-1)!.draftCommandQuestion = requests[0].sequence;
+    }
+  }
   const saved = store.save(phase === "work" ? resumeCorrectedCommand(store, parent, updated) : updated);
+  if (saved.history.at(-1)?.draftCommandQuestion) {
+    const current = store.card(parentId);
+    requireRevision(current, saved.revision, true);
+    const replyTo = correctedDraftCommand(current, settings);
+    if (replyTo && isDeepStrictEqual(current.expertTeam?.work, plan)) {
+      return { parent: resumeDraftCommand(store, current, replyTo), phase, ...plan };
+    }
+  }
   return { parent: saved, phase, ...plan };
 }
 
@@ -916,6 +981,12 @@ export function sendTeamMessage(store: BoardStore, taskId: string, sender: strin
     return { parentId: parent.id, sequence, at: parent.history[sequence - 1].at };
   }
   if (!planQuestion && parent.status === "draft" && sender === parent.id && to === "manager" && kind === "question") {
+    if (message.includes("work.skillChecks.")) {
+      const duplicate = taskMessages(parent, "manager").find(item => item.draftCommandSkill && item.text === message);
+      if (duplicate) {
+        return { parentId: parent.id, sequence: duplicate.sequence, at: duplicate.at };
+      }
+    }
     const subject = draftDependencySubject(message);
     if (subject && !isManual(store.index.settings)) {
       const decision = draftDependencyDecision(parent, subject);

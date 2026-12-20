@@ -502,8 +502,22 @@ function releaseHandoff(task: Task, sequence: number, event: TaskEvent) {
   }
 }
 
+export function draftCommandSkill(task: Task, sequence: number) {
+  if (draftManagerQuestion(task, sequence)?.from !== task.id || task.expertPlanReview) return;
+  const request = task.history[sequence - 1].text ?? "";
+  const fields = [...request.matchAll(/\bwork\.skillChecks\.([\w-]+)\.command\b/g)];
+  if (fields.length !== 1 || !/^(?:Исправить команду|Correct command): |(?:сохран|закреп|замен|передать).*expert_plan/iu.test(request)) return;
+  const skill = fields[0][1];
+  const work = task.expertTeam?.work;
+  const check = work?.skillChecks?.[skill];
+  if (work?.skills?.includes(skill) && check && "command" in check) return skill;
+}
+
 function deferredDependencyReply(task: Task, sequence: number, event: TaskEvent) {
   const reply = event.text ?? "";
+  if (draftCommandSkill(task, sequence) && releaseAccessDenied(reply)) {
+    return true;
+  }
   if (task.status === "draft" && releaseHandoff(task, sequence, event)) {
     return true;
   }
@@ -817,7 +831,7 @@ export function taskMessages(task: Task, recipient: "manager" | "agent") {
     return [{
       id: task.id, title: task.title, sequence: index + 1, at: event.at, status: task.status,
       ...(event.expertMessage ? { expertMessage: event.expertMessage } : {}),
-      ...(question ? { draftQuestion: true as const,
+      ...(question ? { draftQuestion: true as const, draftCommandSkill: draftCommandSkill(task, index + 1),
         releaseTarget: releaseTarget || handoff?.releaseTarget, releaseVersion: handoff?.releaseVersion,
         ...(pendingDraftDependency(task, index + 1) ? { draftDependencyPending: true as const } : {}) } : {}),
       kind: message ? event.messageKind ?? "update" : event.action, replyTo: event.replyToMessage,
