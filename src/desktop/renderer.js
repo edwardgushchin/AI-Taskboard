@@ -1295,7 +1295,8 @@ function renderAgentRunStatus(target, task, { compactQueue = false, meta } = {})
       if (!waitsForReview && (task.mergeRepair || boardTask?.mergeRepair)) {
         status = t(reviewerSlotLabel);
       } else {
-        const queueLabel = () => t(waitsForReview ? reviewerSlotLabel : "ui.waiting_for_an_available_executor_cc0934a8");
+        const reviewLabel = frame.retryingReviewTasks?.includes(task.id) ? "ui.awaiting_reviewer_approval" : reviewerSlotLabel;
+        const queueLabel = () => t(waitsForReview ? reviewLabel : "ui.waiting_for_an_available_executor_cc0934a8");
         if (compactQueue) {
           showQueueHourglass(target, queueLabel);
           return;
@@ -1397,7 +1398,8 @@ function cardSignature(task, cover) {
   return JSON.stringify([frame.localization?.locale, task.title, task.description,
     task.tags?.map(name => boardTags.get(tagKey(name)) ?? { name }), cover?.file,
     frame.runningTasks?.includes(task.id) ?? false, waitsForExecutor,
-    frame.reviewingTasks?.[task.id], waitsForReview, frame.queuePauses?.[task.id], frame.routingRetries?.[task.id],
+    frame.reviewingTasks?.[task.id], waitsForReview, frame.retryingReviewTasks?.includes(task.id),
+    frame.queuePauses?.[task.id], frame.routingRetries?.[task.id],
     frame.budgetPausedTasks?.includes(task.id), task.status, task.mergeRepair, task.acceptanceRepair,
     task.acceptanceWaitUnchanged, task.expertPlanPending, task.expertPlanMissing, task.reviewStagePause, Boolean(task.codexThreadId),
     task.reviewModeOverride?.mode ?? frame.board?.settings.reviewMode, task.reviewApproved,

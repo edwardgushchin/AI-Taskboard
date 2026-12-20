@@ -5111,6 +5111,65 @@ async function submitForAutoReview(f: ReturnType<typeof fixture>, mode: "reviewe
   return submission.data;
 }
 
+test("reviewer indicator continuity across busy preparation and decision writes", { timeout: 150_000 }, async t => {
+  const f = fixture(t);
+  const { id } = await submitForAutoReview(f, "reviewer", false);
+  const { data: board } = await f.cli(["list", "--compact"]);
+  const watch = f.schedule(board, async () => assert.fail("Unexpected manager run"));
+  const now = Date.now();
+  f.setClock(now);
+  let turns = 0;
+  f.setReviewer(async () => {
+    turns++;
+    assert.equal(watch.reviewing()[id], "reviewer");
+    assert.deepEqual(f.waitingReviews(), []);
+    return { summary: "Verified", needsHuman: false, findings: [], evidence: ["Read the submission"] };
+  });
+  f.busyDecisions.set("review " + id, 1);
+  f.busyDecisions.set("review-approve " + id, 1);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    watch.tick();
+    await watch.done();
+    assert.equal(turns, attempt);
+    assert.equal(watch.reviewing()[id], undefined);
+    assert.deepEqual(f.waitingReviews(), [id]);
+    watch.tick();
+    assert.equal(watch.reviewDone(id), undefined);
+    f.setClock(now + (attempt + 1) * 1000);
+    assert.deepEqual(f.waitingReviews(), [id]);
+  }
+  watch.tick();
+  await watch.done();
+  await watch.refresh();
+  watch.tick();
+  await watch.done();
+  assert.equal(turns, 1);
+  const { data: reviewed } = await f.cli(["show", id]);
+  assert.equal(reviewed.history.filter((event: { action: string }) => event.action === "review-approve").length, 1);
+  assert.equal(watch.reviewing()[id], undefined);
+  assert.deepEqual(f.waitingReviews(), []);
+});
+
+test("reviewer indicator continuity ends on cancellation and does not cross submissions", { timeout: 150_000 }, async t => {
+  const f = fixture(t);
+  const { id } = await submitForAutoReview(f, "reviewer", false);
+  const { data: board } = await f.cli(["list", "--compact"]);
+  const task = board.tasks[0];
+  const watch = f.schedule(board, async () => assert.fail("Unexpected manager run"));
+  f.busyDecisions.set("review " + id, 1);
+  watch.tick();
+  await watch.done();
+  assert.deepEqual(f.waitingReviews(), [id]);
+  task.reviewSubmissionSequence++;
+  assert.deepEqual(f.waitingReviews(), []);
+  task.reviewSubmissionSequence--;
+  task.status = "cancelled";
+  watch.tick();
+  assert.deepEqual(f.waitingReviews(), []);
+  assert.equal(watch.reviewing()[id], undefined);
+  assert.equal(watch.reviewDone(id), undefined);
+});
+
 for (const mode of ["reviewer", "manager"] as const) {
   const scenario = mode === "manager"
     ? "BOARD_BUSY from rememberTaskCodexThread retries manager review before a report"

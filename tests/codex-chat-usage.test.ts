@@ -337,7 +337,7 @@ test("task discussion streams task usage before success, provider failure, or a 
   let lostStart: ReviewTurn | undefined;
   for (const outcome of [
     "ok", "unknown", "failed", "closed", "storage-failed", "review", "review-resume", "review-storage-failed", "review-malformed",
-    "review-recovered", "review-interrupted", "review-lost-start", "review-retry",
+    "review-recovered", "review-interrupted", "review-lost-start", "review-retry", "review-busy", "review-cancel",
     "quota-failed", "quota-interrupted", "quota-resume",
     "stop-active", "stop-finished", "stop-race", "stop-no-ack", "draft-checkpoint",
     "rules-initial", "rules-handoff", "rules-dialogue", "rules-resume", "rules-lost",
@@ -383,8 +383,10 @@ test("task discussion streams task usage before success, provider failure, or a 
         };
       }
       let verified = 0;
+      let bindings = 0;
+      const controller = new AbortController();
       const pendingReview = runtime.reviewWithCodex("profile", folder, { model: "selected", effort: "low" },
-        JSON.stringify({ revision: 3 }), [], async () => ({ ok: true }), new AbortController().signal,
+        JSON.stringify({ revision: 3 }), [], async () => ({ ok: true }), controller.signal,
         async (report: TokenUsageReport) => {
           if (outcome === "review-storage-failed") throw new Error("Usage storage denied");
           reports.push(report);
@@ -398,7 +400,18 @@ test("task discussion streams task usage before success, provider failure, or a 
           beforeResumeInterrupted: async () => {
             verified++;
           },
-          save: () => assert.equal(resume, false),
+          save: (id: string) => {
+            assert.equal(resume, false);
+            assert.equal(id, threadId);
+            bindings++;
+            if (outcome === "review-cancel") {
+              queueMicrotask(() => controller.abort());
+            }
+            if (outcome === "review-busy" || outcome === "review-cancel" || (outcome === "review" && bindings <= 2)) {
+              assert.equal(checkpoints.length, 0);
+              throw Object.assign(new Error("Board locked"), { code: "BOARD_BUSY" });
+            }
+          },
           saveTurn: (turn?: ReviewTurn) => {
             assert.equal(verified, interrupted ? 1 : 0);
             assert.ok(turn);
@@ -407,6 +420,14 @@ test("task discussion streams task usage before success, provider failure, or a 
         }, (attempt: { sessionId: string }) => {
           assert.equal(attempt.sessionId, recovering ? "previous" : registered[0]);
         });
+      if (outcome === "review-busy" || outcome === "review-cancel") {
+        const cancelled = outcome === "review-cancel";
+        await assert.rejects(pendingReview, cancelled ? { name: "AbortError" } : { code: "BOARD_BUSY" });
+        assert.equal(bindings, cancelled ? 1 : 4);
+        assert.equal(checkpoints.length, 0);
+        assert.equal(activeRunSummary().total, 0);
+        continue;
+      }
       if (outcome === "review-lost-start") {
         await assert.rejects(pendingReview, { code: "CODEX_START_UNCONFIRMED" });
         assert.equal(checkpoints.length, 1);
@@ -418,6 +439,9 @@ test("task discussion streams task usage before success, provider failure, or a 
         continue;
       }
       const review = await pendingReview;
+      if (outcome === "review") {
+        assert.equal(bindings, 3);
+      }
       if (interrupted) {
         assert.equal(registered.length, 1);
         assert.ok(registered[0]);

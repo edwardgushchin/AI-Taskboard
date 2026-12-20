@@ -637,8 +637,9 @@ function frame(state: ProjectTab) {
       return { resetsAt: plan?.nextAt };
     }
   }
+  const retryingReviewTasks: string[] = [];
   const waitingReviewTasks = watch && canScheduleAutoReview(watch) && autoReviewTab(watch)
-    ? readyReviews(watch, (task, ready) => {
+    ? readyReviews(watch, (task, ready, retrying) => {
       if (Object.hasOwn(reviewingTasks, task.id)) {
         return false;
       }
@@ -652,7 +653,10 @@ function frame(state: ProjectTab) {
       if (pause) {
         queuePauses[task.id] = pause;
       }
-      return Boolean(pause) || (ready && reviewCapacity === 0);
+      if (retrying && !pause && !(ready && reviewCapacity === 0)) {
+        retryingReviewTasks.push(task.id);
+      }
+      return Boolean(pause) || retrying || (ready && reviewCapacity === 0);
     }).map(task => task.id)
     : [];
   let goalLimitLabel: string | undefined;
@@ -749,6 +753,7 @@ function frame(state: ProjectTab) {
     }).map(task => task.id),
     reviewingTasks,
     waitingReviewTasks,
+    retryingReviewTasks,
     routingRetries: Object.fromEntries(state.board?.tasks.flatMap<[string, {
       reason: string; exhausted: boolean; stoppedExecutor?: true; executorRecovery?: string; waitingForChat?: true;
     }]>(task => {
@@ -7814,7 +7819,7 @@ function writeReviewRetry(project: string, id: string, next?: NonNullable<Runtim
   });
 }
 
-function readyReviews(watch: BoardWatch, display?: (task: Board["tasks"][number], ready: boolean) => boolean) {
+function readyReviews(watch: BoardWatch, display?: (task: Board["tasks"][number], ready: boolean, retrying: boolean) => boolean) {
   const { project, tasks, settings } = watch.board;
   const entries = agentSlots.entries(project);
   const now = Date.now();
@@ -7848,8 +7853,13 @@ function readyReviews(watch: BoardWatch, display?: (task: Board["tasks"][number]
       retryAfter !== undefined || previous?.targetHead !== task.reviewTargetHead;
     const ready = !waiting && !(retryAfter !== undefined && retryAfter > now) &&
       (pending ? pending.retryAfter <= now : attempt);
-    // A provider retry can be waiting on quota even before it is eligible to run.
-    if (!ready && (!display || !retry || retry.invalidReports)) {
+    const retrying = independent && !retry?.exhausted && (
+      (sameSubmission && Boolean(previous.retryAfter) && !previous.waitForExecutor) ||
+      (pending?.revision === task.revision && pending.targetHead === task.reviewTargetHead &&
+        pending.reviewMode === mode && pending.reviewModeVersion === taskReviewModeVersion(task, settings))
+    );
+    // A deferred review stays visible through the next admission, without consuming a slot.
+    if (!ready && (!display || (!retrying && (!retry || retry.invalidReports)))) {
       return false;
     }
     return (settings.autoMode || independent) && mode !== "human" && (!task.reviewPending || pending) &&
@@ -7860,7 +7870,7 @@ function readyReviews(watch: BoardWatch, display?: (task: Board["tasks"][number]
       (!task.reviewStagePause || retry?.pauseRevision === task.revision ||
         (pending?.resumeStagePause && pending.revision === task.revision)) &&
       ((independent && task.reviewHasCommit) || !executorBusy(project, task.id)) &&
-      (!display || display(task, ready));
+      (!display || display(task, ready, retrying));
   });
 }
 
