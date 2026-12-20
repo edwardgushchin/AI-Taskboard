@@ -1840,7 +1840,6 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
     const entry = element("li", undefined, "chat-entry");
     entry.dataset.actor = event.actor;
     const coordination = returned || ownerQuestion || (event.actor === "manager" && event.text);
-    if (coordination) entry.classList.add("chat-coordination");
     entry.append(element("span", author, "chat-author"));
     if (task.unavailableChat === index) {
       entry.append(element("span", () => task.unavailableChatReason || t("task_chat.unavailable_settings"), "chat-status"));
