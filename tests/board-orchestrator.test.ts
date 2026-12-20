@@ -4,6 +4,7 @@ import { activeManagerGoal, managerGoalBinding, managerGoalState } from "../src/
 import { boardReviewModeTool, reviewModeConfirmation, reviewModeQuestion, reviewModeReceipt,
   reviewModeReply, setReviewModeFromChat } from "../src/desktop/chat-actions.ts";
 import { confirmFixtureDraft, plannedDraft, plannedFields } from "./fixtures/planned-draft.ts";
+import { providerResult } from "./fixtures/task-provider.ts";
 import { isManual, manualContext } from "../src/cli/manual-board.ts";
 import { hasPendingMaintenance } from "../src/cli/maintenance-state.ts";
 import { captureFileLink, isFileLink, verifyFileLink } from "../src/cli/attachment-links.ts";
@@ -1218,6 +1219,81 @@ test("late draft manager reply checks the release again before confirming the cu
   assert.deepEqual(await cli(["manager-inbox"]), []);
   assert.equal((await cli(["expert-message", id], mail)).sequence, answer.sequence);
   assert.deepEqual(await show(), confirmed);
+});
+
+test("draft technical threshold routes agreement to the manager unless reserved for the owner", async t => {
+  const f = fixture(t);
+  const cli = async (args: string[], input?: unknown) => {
+    const result = await f.cli(args, input);
+    assert.equal(result.ok, true, JSON.stringify(result));
+    return result.data;
+  };
+  await cli(["init"], { git: false });
+  for (const route of ["mail", "fallback", "owner"]) {
+    const owner = route === "owner";
+    const description = "До пробного замера согласовать предложенный порог задержки 80 мс." +
+      (owner ? " Решение принимает только владелец." : "");
+    const task = await cli(["create"], plannedDraft({ title: "Замер задержки", description, workingDirectory: f.project }));
+    const { id } = task;
+    const show = () => cli(["show", id, "--compact"]);
+    const run = (revision: number) => cli(["draft-discussion", id], { revision, phase: "running" });
+    await run(task.revision);
+    const questions = "Согласуете 80 мс для пробного замера?";
+    const output = {
+      questions,
+      dialogueAudience: owner ? "owner" : "manager",
+      awaitingOwnerAnswer: owner,
+    };
+    const initial = providerResult({ text: JSON.stringify(output) }, "initial", undefined, true,
+      JSON.stringify({ task }), route !== "fallback");
+    const reply = await initial.pending;
+    const instructions = initial.options().instructions;
+    assert.match(instructions, /working test threshold.*ask the manager via team_message/);
+    assert.match(instructions, /Ask the owner directly if the decision is explicitly reserved/);
+    assert.match(instructions, /Wait for agreement even when a value is proposed/);
+    assert.match(instructions, /without inferring release acceptance limits/);
+    assert.match(instructions, /return the manager question with dialogueAudience set to manager/);
+    assert.equal(initial.tools().includes("team_message"), route !== "fallback");
+    const chat = { actor: "agent", model: "fixture", effort: "low", draftDiscussion: true };
+    if (route === "mail") {
+      await cli(["expert-message", id], { actor: "agent", to: "manager", kind: "question", text: questions });
+    }
+    await cli(["chat", id], { ...chat, ...reply, revision: (await show()).revision });
+    const waiting = await show();
+    assert.equal(waiting.draftConfirmed, false);
+    assert.equal(waiting.awaitingOwnerAnswer, owner);
+    assert.equal(waiting.questionAudience, owner ? "owner" : "manager");
+    const inbox = await cli(["manager-inbox"]);
+    if (owner) {
+      assert.deepEqual(inbox, []);
+      continue;
+    }
+    assert.equal(inbox.length, 1);
+    assert.equal(inbox[0].text, questions);
+    const answer = await cli(["expert-message", id], {
+      actor: "manager", to: id, kind: "update", replyTo: inbox[0].sequence, text: "Согласую 80 мс только для замера.",
+    });
+    const queued = await show();
+    assert.equal(queued.draftDiscussion.managerReply, answer.sequence);
+    const resumed = await run(queued.revision);
+    const summary = {
+      text: "Для замера согласованы 80 мс. Черновик готов к утверждению.",
+      awaitingAnswer: false,
+      awaitingOwnerAnswer: false,
+      dialogueAudience: "owner",
+    };
+    const handoff = providerResult({ text: JSON.stringify(summary) }, "handoff", undefined, true,
+      JSON.stringify({ task: resumed, managerReplies: [answer] }));
+    const outcome = await handoff.pending;
+    assert.match(handoff.options().instructions, /Do not repeat a resolved question/);
+    await cli(["chat", id], { ...chat, ...outcome, revision: resumed.revision, managerReply: answer.sequence });
+    const ready = await show();
+    assert.equal(ready.status, "draft");
+    assert.equal(ready.draftConfirmed, true);
+    assert.equal(ready.awaitingAnswer, false);
+    assert.equal(ready.draftDiscussion, undefined);
+    assert.deepEqual(await cli(["manager-inbox"]), []);
+  }
 });
 
 test("invalid draft handoff retries once after manager mail and leaves approval to the owner", async t => {

@@ -716,6 +716,10 @@ export function replyToTask(
       ] : []),
       ...(!manual ? [
         ...(mode || draft ? [
+          "A requirement to agree before testing sets timing only. Ask the owner directly if the decision is explicitly reserved for them. " +
+          "Otherwise, for unresolved technical choices such as a working test threshold, ask the manager via team_message with kind question. " +
+          "If team_message is unavailable, return the manager question with dialogueAudience set to manager and awaitingOwnerAnswer false. " +
+          "Wait for agreement even when a value is proposed. Apply a confirmed working threshold only to that test, without inferring release acceptance limits.",
           "For a disproportionate mandatory check, use team_message addressed to manager with kind question. Name the check, the affected criterion and the lighter evidence that would verify it, or ask for the missing justification. Keep the draft awaiting the manager's resolution. If team_message is unavailable, return the concrete unresolved question with dialogueAudience set to manager. Ask the owner only when their decision is needed.",
         ] : []),
         "For a draft, use team_message with to manager and kind question for a material gap the manager can resolve from board context. " +
