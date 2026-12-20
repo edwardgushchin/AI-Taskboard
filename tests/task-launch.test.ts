@@ -168,6 +168,10 @@ test("a ready skill retry shows the reviewer slot wait until capacity returns", 
   const task = { ...createTask("T-0001", { actor: "user", title: "Review" }), status: "review" as const };
   const routingRetries = { [task.id]: { reason: "Missing proof", exhausted: false } };
   const waiting = { routingRetries, waitingReviewTasks: [task.id] };
+  for (const compact of [true, false]) {
+    assert.equal(visibleRunStatus({ ...waiting, retryingReviewTasks: [task.id] }, task, compact),
+      russian("ui.awaiting_reviewer_approval"));
+  }
   assert.equal(visibleRunStatus({ routingRetries }, task, false), russian("ui.waiting_for_codex_retry"));
   assert.equal(visibleRunStatus(waiting, task, false), russian("ui.waiting_for_a_reviewer_slot_8918dd95"));
   assert.equal(visibleRunStatus({

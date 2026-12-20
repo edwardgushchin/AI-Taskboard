@@ -1629,7 +1629,21 @@ function reply(profile: string, project: string, prompt: string, images: string[
       if (!codexThreadPattern.test(thread.id) || (existing && existing !== thread.id)) {
         throw new Error("Codex returned an unexpected reviewer thread ID.");
       }
-      if (!existing) options.reviewThread.save(thread.id);
+      if (!existing) {
+        // The thread already exists. Retry only its zero-timeout board binding before turn/start.
+        for (let backoff = 150; ; backoff *= 2) {
+          signal?.throwIfAborted();
+          try {
+            options.reviewThread.save(thread.id);
+            break;
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException)?.code !== "BOARD_BUSY" || backoff > 600) {
+              throw error;
+            }
+            await delay(backoff, undefined, { signal });
+          }
+        }
+      }
     }
     options.onProviderReady?.(request, thread.id);
     if (session) {
