@@ -3075,6 +3075,152 @@ function attemptWhileBoardLocked<T>(project: string, attempt: () => T): T {
   }, 0);
 }
 
+test("BOARD_BUSY delays only the affected board and rebuilds manager notices after auto mode resumes", async () => {
+  const createWatch = (project: string) => ({
+    board: {
+      project, settings: { autoMode: true, reviewMode: "reviewer" }, tasks: [],
+      managerInbox: [{ id: "T-0001", sequence: 1, revision: 3, kind: "question" }],
+    },
+    tabs: new Set([{ window: { isDestroyed: () => false, webContents: {} } }]),
+    reviewerRuns: new Map(),
+  });
+  const first = createWatch("first");
+  const second = createWatch("second");
+  const subscriptions = new Map([["first", first], ["second", second]]);
+  const requests: string[] = [];
+  const errors: string[] = [];
+  const runtime = runInNewContext(dispatcherSource + "\n({ scheduleAutoBoard, autoBoards })", {
+    ...dispatcherRecovery, subscriptions, closingProjects: new Set(), applicationUpdates: { installing: false },
+    quotaWait: undefined, quotaPlanPaused: () => false, boardBudgetFailure: () => undefined,
+    isManual, taskReviewMode, usesIndependentReviewer, launchableTasks, nextReadyTask, pendingReviewApprovals,
+    agentSlots: { entries: () => [], available: () => 1 }, projectIdentity: (key: string) => key,
+    currentActiveGoal: () => undefined, boardWorkRequests: new Map(), backgroundManagerRequests: new Map(),
+    boardRequests: new Map(), chatRuns: new Map(), executorBusy: () => false,
+    callCli: (project: string) => ({ ok: true, data: subscriptions.get(project)!.board }),
+    runBoardRequest: async (_sender: unknown, board: typeof first.board, prompt: string) => {
+      requests.push(board.project + ":" + prompt);
+      if (requests.length === 1) return cliFailure("BOARD_BUSY", "Locked");
+      if (requests.length === 4) return cliFailure("INVALID_INPUT", "Rejected");
+      return { ok: true };
+    },
+    broadcastBoardChat: (_project: string, _type: string, data: { error: string }) => errors.push(data.error),
+  });
+  const tick = async (watch: typeof first, now: number) => {
+    runtime.scheduleAutoBoard(watch, now);
+    while (runtime.autoBoards.get(watch)?.running) {
+      await wait(1);
+    }
+  };
+  const start = Date.now() + 60_000;
+  await tick(first, start);
+  await tick(first, start + 999);
+  await tick(second, start + 999);
+  assert.deepEqual(errors, []);
+  assert.equal(requests.length, 2);
+  assert.match(requests[1], /^second:/);
+  first.board.settings.autoMode = false;
+  await tick(first, start + 1000);
+  assert.equal(requests.length, 2);
+  first.board.settings.autoMode = true;
+  first.board.managerInbox[0].revision++;
+  await tick(first, start + 1001);
+  await tick(first, start + 2000);
+  assert.equal(requests.length, 3);
+  assert.match(requests[2], /^first:.*"revision":4/);
+  first.board.managerInbox[0].sequence++;
+  await tick(first, start + 3000);
+  assert.deepEqual(errors, ["Rejected"]);
+});
+
+test("BOARD_BUSY clears a stale automatic review warning and preserves real errors", () => {
+  const renderer = source("renderer.js");
+  const start = renderer.indexOf("let reviewErrorTask;");
+  const progress = { textContent: "", hidden: true };
+  const editor = runInNewContext(renderer.slice(start, renderer.indexOf("const busy = value", start)) + "\neditor", {
+    editor: {}, progress, t: (key: string) => key,
+  });
+  const busy = "Another command is working on this board. Retry shortly.";
+  editor.reviewError("locked", "T-0001", "BOARD_BUSY");
+  assert.equal(progress.hidden, true);
+  progress.hidden = false;
+  progress.textContent = "ui.automatic_review_was_interrupted_2fded29c\nRequest failed\n" + busy;
+  editor.clearTransientReviewNotice();
+  assert.equal(progress.hidden, true);
+  editor.reviewError("Rejected", "T-0001", "INVALID_INPUT");
+  editor.reviewError(busy, "T-0002");
+  editor.clearTransientReviewNotice();
+  assert.match(progress.textContent, /Rejected/);
+  editor.reviewError("", "T-0001");
+  assert.equal(progress.hidden, true);
+});
+
+test("BOARD_BUSY during manager preparation releases the writer alongside two reviews", { timeout: 300_000 }, async t => {
+  const f = fixture(t);
+  await f.cli(["init"], { git: false });
+  await f.cli(["settings"], { reviewMode: "reviewer-human", autoMode: true, taskLimits: { reviewer: 1 } });
+  for (const title of ["First", "Second"]) {
+    const { data: task } = await f.cli(["create"], plannedDraft({ title, criteria: ["Verified"] }));
+    await f.cli(["approve", task.id]);
+    await f.cli(["start", task.id]);
+    const { data: preview } = await f.cli(["preview", task.id]);
+    const result = await f.cli(["submit", task.id], {
+      token: preview.token, noChanges: true, summary: "External result", checks: ["Verified"],
+    });
+    assert.equal(result.ok, true, JSON.stringify(result));
+  }
+  const { data: board } = await f.cli(["list", "--compact"]);
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const reviews: string[] = [];
+  f.setReviewer(async ({ id }) => {
+    reviews.push(id);
+    started.resolve();
+    await release.promise;
+    return { summary: "Checked", needsHuman: true, findings: [], evidence: ["Checked"] };
+  });
+  let turns = 0;
+  const timers = () => process.getActiveResourcesInfo().filter(type => type === "Timeout").length;
+  const watch = f.schedule(board, async (_action, _prompt, _images, _id, _context, _waiting, _signal, session) => {
+    turns++;
+    session!.activity([]);
+    return { text: "Handled" };
+  });
+  watch.tick();
+  try {
+    await Promise.race([started.promise, watch.done()]);
+    assert.equal(reviews.length, 1, JSON.stringify(f.reviewNotices));
+    const baseline = timers();
+    let locked = true;
+    f.onPrepareProvider(async () => {
+      if (locked) {
+        attemptWhileBoardLocked(f.project, () => onBoard(locateBoard(f.project), () => undefined, 0));
+      }
+    });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = await f.automaticNotice(board);
+      assert.equal(result.error?.code, "BOARD_BUSY", JSON.stringify(result));
+      assert.equal(runtimeEntries(f.project).some(entry => entry.task === "manager:background"), false);
+      assert.equal(turns, 0);
+      assert.equal(timers(), baseline);
+    }
+    locked = false;
+    const result = await f.automaticNotice(board);
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(turns, 1);
+    assert.equal(timers(), baseline);
+  } finally {
+    release.resolve();
+    await watch.done();
+  }
+  watch.tick();
+  await watch.done();
+  assert.deepEqual(reviews.sort(), ["T-0001", "T-0002"]);
+  assert.deepEqual(f.reviewNotices.filter(item => item.error), []);
+  assert.equal(f.activeOperations(), 0);
+  assert.equal(f.boardListeners.size, 0);
+  assert.equal(runtimeEntries(f.project).some(entry => entry.kind === "slot"), false);
+});
+
 test("CLI expert directory recovery", async t => {
   const f = fixture(t);
   await f.cli(["init"], { git: false });
