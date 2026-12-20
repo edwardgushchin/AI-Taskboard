@@ -1230,8 +1230,9 @@ function renderAgentRunStatus(target, task, { compactQueue = false, meta } = {})
     const waitsForExecutor = frame.waitingTasks?.includes(task.id);
     const budgetPaused = frame.budgetPausedTasks?.includes(task.id);
     const queuePause = frame.queuePauses?.[task.id];
-    const pauseLabel = t(budgetPaused ? "ui.waiting_to_resume" : queuePause?.label ?? "task_chat.waiting_for_limit") +
+    const pauseText = () => t(budgetPaused ? "ui.waiting_to_resume" : queuePause?.label ?? "task_chat.waiting_for_limit") +
       (queuePause?.resetsAt ? " · " + shortDate(queuePause.resetsAt) : "");
+    const pauseLabel = pauseText();
     const reviewerSlotLabel = "ui.waiting_for_a_reviewer_slot_8918dd95";
     let status = "";
     if (repair && !stagePause && !(hybridReview && repair.phase === "checking" && !task.reviewApproved)) {
@@ -1242,6 +1243,10 @@ function renderAgentRunStatus(target, task, { compactQueue = false, meta } = {})
       status = routingRetry.reason;
     } else if ((budgetPaused || queuePause) && (compactQueue || !routingRetry?.exhausted)) {
       status = pauseLabel;
+      if (compactQueue && waitsForExecutor && queuePause && !budgetPaused) {
+        showQueueHourglass(target, pauseText);
+        return;
+      }
       if (budgetPaused && meta) {
         const badge = taskStatusBadge("debug-pause", "ui.waiting_to_resume", "task-resume");
         badge.title = pauseLabel;

@@ -26,6 +26,7 @@ import type { RunActivity, Task } from "../src/cli/model.ts";
 import { missingCodexThread, preflightTimeoutCode, writeProbeTimeoutCode, type ExecutorTask } from "../src/desktop/codex-run.ts";
 import { CodexRpcRejection, dailyBudgetInterruption, DesktopRestartInterruption, ProjectClosed } from "../src/desktop/codex-rpc.ts";
 import { createAgentSlots, parseAgentLimits } from "../src/desktop/agent-limits.ts";
+import { recordProvider } from "../src/cli/timeline.ts";
 import type { DeferredExecutor } from "../src/desktop/board-runtime.ts";
 import { beginTurnRecovery, bindRecoveredExecutorTurn, deferExecutor, forgetExecutor, isManualExecutorRequest, legacyAutomaticContinuation, legacyRecoveryPlanRefusal, linkQueuedExecutor, markQueuedExecutorManual,
   matchesQueuedExecutor, prepareQueuedTurn,
@@ -81,9 +82,8 @@ const frameProperties = frameReturn.expression.properties;
 function frameValue(name: string) {
   const property = frameProperties.find(node => ts.isPropertyAssignment(node) && node.name.getText(parsed) === name);
   assert.ok(property && ts.isPropertyAssignment(property));
-  return stripTypeScriptTypes(`(state, sharedRuns, t) => {
+  return stripTypeScriptTypes(`(state, sharedRuns, t, queuePauses = {}) => {
     const watch = subscriptions.get(state.project);
-    const queuePauses = {};
     const queuePause = () => quotaWait;
     const now = Date.now();
     return ${property.initializer.getText(parsed)};
@@ -97,6 +97,7 @@ function visibleRunStatus(frame: object, task: Task, compactQueue: boolean, tran
   const render = runInNewContext(renderStatusSource + "\nrenderAgentRunStatus", {
     frame,
     t: translate,
+    icon: () => ({ classList: { add() {} }, removeAttribute() {}, setAttribute() {} }),
     element: (_tag: string, textContent: string) => ({ textContent, setAttribute() {} }),
     bindLocalized: (node: { title?: string }, property: string, render: () => string) => {
       if (property === "title") {
@@ -112,7 +113,7 @@ function visibleRunStatus(frame: object, task: Task, compactQueue: boolean, tran
     querySelector: () => null,
     replaceChildren(label: { textContent: string; title?: string }, retry?: { dataset: object }) {
       if (label.title) {
-        if (task.status === "review" && compactQueue) {
+        if (compactQueue && !("classList" in label)) {
           assert.equal(label.textContent, "\u231B\uFE0E");
         }
         this.textContent = label.title;
@@ -381,6 +382,8 @@ function fixture(outcome: "busy" | "missing-rollout" | "failed" | "started" | "r
     rememberExecutor: (project: string, ...args: Parameters<typeof rememberExecutor> extends [string, ...infer Rest] ? Rest : never) =>
       rememberExecutor(location(project), ...args),
     runtimeEntries: (project: string) => runtimeEntries(location(project)),
+    recordProvider: (project: string, task: string, attempt: string | undefined, result: string) =>
+      recordProvider(location(project), task, attempt, result),
     runtimeTransaction: (project: string, update: Parameters<typeof runtimeTransaction>[1]) =>
       runtimeTransaction(location(project), update),
     forgetExecutor: (project: string, ...args: [string, boolean?, boolean?]) => forgetExecutor(location(project), ...args),
@@ -1669,15 +1672,44 @@ test("a completed turn respects a blocker, an explicit stop and an access denial
   }
 });
 
-test("a manager grant continues a sandboxed executor with full access without blocking the card", async () => {
+test("executor access requeue switches from the sandbox to the same chat after a slot opens", async () => {
   const f = fixture("started", { id: "approval", type: "autoApprovalReview", status: "denied", title: "Sandbox access", text: "Denied" }, true);
   f.task.status = "in_progress";
-  f.openBoard();
+  const settings = { taskLimits: { executor: 2, reviewer: 1 } };
+  f.openBoard(settings);
+  f.setSlotLimits(settings.taskLimits);
+  const release = f.slots.acquire("project", "executor", settings.taskLimits)!;
   assert.equal((await f.runtime.launchTask("project", f.task.id)).ok, true);
   assert.equal(f.launched[0].fullAccess, false);
+  const watch = f.subscriptions.get("project");
+  watch.runtime = f.slots.entries("project");
+  settings.taskLimits.executor = 1;
+  f.setSlotLimits(settings.taskLimits);
   f.access.full = true;
   f.completion.resolve({ interrupted: true, reason: "The board interrupted the old turn." });
+  await waitFor(() => !f.runtime.runningTasks.size, "old turn released");
+  assert.equal(f.launched.length, 1);
+  const frame = { project: "project", board: watch.board };
+  const waitingTasks = f.runtime.waitingTasks(frame, watch.runtime, russian);
+  assert.deepEqual(Array.from(waitingTasks), [f.task.id]);
+  f.quota.now = Date.now();
+  const queuePauses = {};
+  f.runtime.waitingTasks(frame, watch.runtime, russian, queuePauses);
+  for (const compact of [true, false]) {
+    assert.equal(visibleRunStatus({ ...frame, waitingTasks }, f.task, compact), "Ожидает свободного исполнителя");
+    assert.equal(visibleRunStatus({ ...frame, waitingTasks, queuePauses }, f.task, compact), "Ожидание квоты провайдера");
+  }
+  release();
+  f.runtime.scheduleAgentWork();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.launched.length, 1);
+  f.quota.snapshots.push({
+    provider: "Codex", state: "ready", windows: [{ name: "weekly", remaining: 40 }], observedAt: f.quota.now,
+  });
+  f.runtime.scheduleAgentWork();
   await waitFor(() => f.launched.length === 2, "full-access turn started");
+  assert.ok(f.runtime.runningTasks.has("project\0" + f.task.id));
+  assert.equal(visibleRunStatus({ ...frame, waitingTasks, runningTasks: [f.task.id] }, f.task, true), "Агент работает");
   assert.equal(f.launched[1].fullAccess, true);
   assert.equal(f.launched[1].codexThreadId, previousThread);
   assert.equal(f.launched[1].git.worktree, "worktree");
@@ -1800,7 +1832,7 @@ test("a block and resume during the turn preserve the follow-up with auto mode o
         const routingRetries = reopened.runtime.routingRetries(frame, reopened.slots.entries(project), russian);
         const waitingTasks = reopened.runtime.waitingTasks(frame, reopened.slots.entries(project), russian);
         for (const compactQueue of [true, false]) {
-          assert.equal(visibleRunStatus({ ...frame, routingRetries, waitingTasks }, task, compactQueue), "В очереди");
+          assert.equal(visibleRunStatus({ ...frame, routingRetries, waitingTasks }, task, compactQueue), "Ожидает свободного исполнителя");
         }
       } else {
         assert.equal(pending?.turnRequest, undefined);
@@ -1935,7 +1967,7 @@ test("a reopened dispatcher checks missing work while preserving a neighboring r
   const routingRetries = reopened.runtime.routingRetries(frame, reopened.slots.entries(project), russian);
   const waitingTasks = reopened.runtime.waitingTasks(frame, reopened.slots.entries(project), russian);
   assert.equal(pending()?.turnRecovery?.reason, "The previous turn has no terminal record");
-  assert.equal(visibleRunStatus({ ...frame, routingRetries, waitingTasks }, task, true), "В очереди");
+  assert.equal(visibleRunStatus({ ...frame, routingRetries, waitingTasks }, task, true), "Ожидает свободного исполнителя");
 
   runtimeTransaction(reopened.location(project), entries => {
     entries.find(entry => entry.task === task.id)!.turnRecovery!.notBefore = 0;
@@ -3518,13 +3550,13 @@ test("the first writer refusal queues the same chat and only resumes after histo
   assert.ok(pending()!.writerRetryAt! > Date.now());
   assert.equal(pending()?.turnRequest, undefined);
   assert.equal(pending()?.writerRetryReason, "CODEX_START_UNCONFIRMED");
-  await assertReopenedStatus("В очереди");
+  await assertReopenedStatus("Ожидает свободного исполнителя");
   assert.deepEqual(reads, [latest]);
   assert.equal(f.preparedTurns.length, 0);
   runtimeTransaction(f.location(project), entries => {
     delete entries.find(entry => entry.kind === "queue")!.writerRetryReason;
   });
-  await assertReopenedStatus("В очереди");
+  await assertReopenedStatus("Ожидает свободного исполнителя");
   completedAt = 123;
   makeDue();
   await tick();

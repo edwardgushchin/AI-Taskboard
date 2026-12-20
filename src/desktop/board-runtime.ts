@@ -826,6 +826,7 @@ export function registerRuntime(project: string, value: Omit<RuntimeEntry, "id" 
       }
       const reason = typeof restart === "string" ? restart : undefined;
       if (restart || followUp) queueRestart(entries, entry, reason, budgetPaused, turnSettled, followUp);
+      if (entry.kind === "slot" && entry.role === "executor") return entries;
     }
   });
   return Object.assign(release, { id, run: <T>(callback: () => T) => context.run(id, callback) });
