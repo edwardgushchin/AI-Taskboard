@@ -114,7 +114,7 @@ async function verifyDependencies() {
   console.warn("Restored missing or changed CLI dependency junction from the running version");
 }
 
-async function verify() {
+async function verify(retryMissingParent = true): Promise<void> {
   for (const dir of directories) {
     const stat = await lstat(join(root, dir));
     if (!stat.isDirectory()) throw new Error("Invalid CLI source directory: " + dir);
@@ -122,7 +122,8 @@ async function verify() {
   await verifyDependencies();
   // Check each parent before touching its children. Never repair through a junction.
   for (const level of expertLevels) {
-    await Promise.all(level.map(async dir => {
+    // Drain sibling mkdir calls before another scan can touch this level.
+    const results = await Promise.allSettled(level.map(async dir => {
       const path = join(root, dir);
       const stat = await lstat(path).catch(error => {
         if (error.code !== "ENOENT") {
@@ -136,6 +137,19 @@ async function verify() {
         throw new Error("Invalid CLI source directory: " + dir);
       }
     }));
+    let missingParent = false;
+    for (const result of results) {
+      if (result.status === "rejected") {
+        if (result.reason?.code !== "ENOENT" || !retryMissingParent) {
+          throw result.reason;
+        }
+        missingParent = true;
+      }
+    }
+    if (missingParent) {
+      // Recheck every ancestor before writing through a recreated path.
+      return verify(false);
+    }
   }
   const changed: string[] = [];
   await Promise.all(Array.from(files, async ([path, saved]) => {

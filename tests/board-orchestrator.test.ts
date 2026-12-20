@@ -14,15 +14,15 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash, hash, randomUUID } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from "node:fs";
-import { rename, rm, symlink, writeFile } from "node:fs/promises";
+import fs, { rename, rm, symlink, writeFile } from "node:fs/promises";
 import { createAttachmentScratch, removeAttachmentScratch } from "../src/desktop/attachment-scratch.ts";
-import { stripTypeScriptTypes } from "node:module";
+import { stripTypeScriptTypes, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, extname, join } from "node:path";
 import { after, describe, test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import type { TestContext } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import { build, stop as stopEsbuild } from "esbuild";
@@ -43,7 +43,7 @@ import type { BoardAgentSettings, BoardSettings, ChatSettings } from "../src/cli
 import type { CliReply } from "../src/desktop/cli.ts";
 import { directory as storageDirectory, locateBoard, onBoard, readBoardSettings, readJson, withProjectRulesLock, writeJson } from "../src/cli/storage.ts";
 import { isManualExecutorRequest, matchesQueuedExecutor, queueMissingExecutorContinuations, registerRuntime, runtimeEntries, runtimeLocation, runtimeTransaction,
-  taskWriterId } from "../src/desktop/board-runtime.ts";
+  reviewOutcome, taskWriterId } from "../src/desktop/board-runtime.ts";
 import { CodexResponseTimeout, type BoardActivity, type BoardGoal, type BoardGoalAction, type BoardSession, type readBoardHistory,
   type reviewWithCodex } from "../src/desktop/codex-chat.ts";
 import { commitFileHashes, inspectProjectPath, projectSha256 } from "../src/desktop/project-files.ts";
@@ -166,6 +166,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
   let clock: number | undefined;
   const milestoneDeletion = { run: undefined as ((input: Record<string, unknown>, signal: AbortSignal) => unknown) | undefined };
   let beforeReviewRead: (() => void) | undefined;
+  let snapshot: typeof import("../src/desktop/cli-snapshot.ts") | undefined;
   let beforeReviewDecision: ((input: unknown) => ReturnType<typeof cliFailure> | undefined) | undefined;
   const callCli = async (cwd: string, args: string[], input?: unknown, track = true) => {
     assert.equal(cwd, project);
@@ -186,6 +187,13 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
       beforeReviewDecision = undefined;
       const failure = change(input);
       if (failure) return failure;
+    }
+    if (snapshot && args[0] === "review") {
+      try {
+        await snapshot.ensureCliSnapshot();
+      } catch (error) {
+        return cliFailure("CLI_UNAVAILABLE", snapshot.snapshotFailure(error));
+      }
     }
     const executable = await fixtureCli();
     const cliEnv = { ...env, NODE_COMPILE_CACHE: join(dirname(executable), "cache") };
@@ -378,7 +386,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
     launchingTasks: new Set(), runningTasks, chatRuns: new Map(), activeAgents, managerInbox, needsManagerAttention, subscriptions, reviewerTools,
     process, closingProjects: new Set(), setImmediate, setTimeout, clearTimeout, performance, console, agentSlots, wait,
     hasPendingMaintenance, Date: class extends Date { static now() { return clock ?? Date.now(); } },
-    russianWriting, isManual, manualContext, runtimeEntries, runtimeLocation, runtimeTransaction, onBoard, readBoardSettings, TaskboardError,
+    russianWriting, isManual, manualContext, reviewOutcome, runtimeEntries, runtimeLocation, runtimeTransaction, onBoard, readBoardSettings, TaskboardError,
     availableRoleModel, managerModelChain, roleModelChain, preferredRoleModel: async (role: string, settings: unknown) => {
       if (role === "reviewer" && reviewerProvider) {
         return { ...settings as ChatSettings, provider: reviewerProvider() };
@@ -585,6 +593,9 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
   return {
     folder, project, threadId, dialogueId, binding, chatBinding, idleGoalActions, cliCalls, boardListeners, executorNotifications, managerNotifications,
     reviewing, agentSlots, env,
+    useSnapshot(guard: NonNullable<typeof snapshot>) {
+      snapshot = guard;
+    },
     pauses: () => runtime.frame({ project, board: subscriptions.get(project)?.board, window: { webContents: {} } }).queuePauses,
     waitingReviews: () => runtime.frame({ project, board: subscriptions.get(project)?.board, window: { webContents: {} } }).waitingReviewTasks,
     onPrepareProvider: (prepare: () => Promise<void>) => {
@@ -2782,6 +2793,101 @@ function attemptWhileBoardLocked<T>(project: string, attempt: () => T): T {
     return result;
   }, 0);
 }
+
+test("CLI expert directory recovery", async t => {
+  const f = fixture(t);
+  await f.cli(["init"], { git: false });
+  const reviewer = { provider: "codex", model: "initial-reviewer", effort: "medium" };
+  await f.cli(["settings"], { reviewer });
+  const { data: task } = await f.cli(["create"], plannedDraft({ title: "Review", criteria: ["Check evidence."] }));
+  await f.cli(["approve", task.id]);
+  await f.cli(["start", task.id]);
+  const { data: preview } = await f.cli(["preview", task.id]);
+  const submission = await f.cli(["submit", task.id], {
+    token: preview.token, noChanges: true, summary: "Submitted", checks: ["Checked"],
+  });
+  assert.equal(submission.ok, true);
+  const { data: board } = await f.cli(["list", "--compact"]);
+
+  const root = join(f.folder, "snapshot");
+  const parent = join(root, "src", "experts", "library", "plugins");
+  const child = join(parent, "design");
+  const file = join(child, "SKILL.md");
+  const modulePath = join(root, "src", "desktop", "cli-snapshot.ts");
+  const outside = join(f.folder, "outside");
+  for (const dir of [child, join(root, "src", "cli"), join(dirname(modulePath), "locales"), outside]) {
+    mkdirSync(dir, { recursive: true });
+  }
+  await symlink(outside, join(root, "node_modules"), "junction");
+  await writeFile(join(root, "package.json"), '{"type":"module"}');
+  await writeFile(file, "running version");
+  cpSync(new URL("../src/desktop/cli-snapshot.ts", import.meta.url), modulePath);
+  const guard: typeof import("../src/desktop/cli-snapshot.ts") = await import(pathToFileURL(modulePath).href);
+  const close = await guard.captureCliSnapshot();
+  const mkdir = fs.mkdir;
+  let attempts = 0;
+  let fault: "once" | "persistent" | "link" = "once";
+  let queued: Promise<void> | undefined;
+  const mock = t.mock.method(fs, "mkdir", async (path: string, options?: import("node:fs").MakeDirectoryOptions) => {
+    if (path === child) {
+      attempts++;
+      if (fault !== "once" || attempts === 1) {
+        await rm(parent, { recursive: true });
+        if (fault === "once") {
+          queued = guard.ensureCliSnapshot();
+        }
+        try {
+          return await mkdir(path);
+        } finally {
+          if (fault === "link") {
+            await symlink(outside, parent, "junction");
+          }
+        }
+      }
+    }
+    return mkdir(path, options);
+  });
+  syncBuiltinESMExports();
+  try {
+    f.useSnapshot(guard);
+    await rm(child, { recursive: true });
+    let reviews = 0;
+    f.setReviewer(async () => {
+      reviews++;
+      assert.equal(readFileSync(file, "utf8"), "running version");
+      return { summary: "Verified", needsHuman: false, verifyRisk: false, findings: [], evidence: ["Checked"] };
+    });
+    const watch = f.schedule(board, async () => assert.fail("Unexpected manager run"));
+    watch.tick();
+    watch.tick();
+    await watch.done();
+    assert.ok(queued);
+    await queued;
+    assert.deepEqual(f.reviewNotices.filter(notice => notice.error), []);
+    assert.equal(reviews, 1);
+    assert.equal(attempts, 2);
+    assert.deepEqual(readdirSync(child), ["SKILL.md"]);
+    assert.equal((await f.cli(["show", task.id])).data.history.at(-1).action, "review-approve");
+
+    fault = "persistent";
+    attempts = 0;
+    await rm(child, { recursive: true });
+    const check = guard.ensureCliSnapshot()!;
+    assert.equal(guard.ensureCliSnapshot(), check);
+    await assert.rejects(check, { code: "ENOENT" });
+    assert.equal(attempts, 2);
+
+    fault = "link";
+    attempts = 0;
+    await assert.rejects(guard.ensureCliSnapshot()!, /Invalid CLI source directory/);
+    assert.equal(attempts, 1);
+    assert.deepEqual(readdirSync(outside), []);
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+    close();
+  }
+});
 
 test("a board snapshot with auto-review on wakes the manager once per submitted revision", async t => {
   const f = fixture(t);
