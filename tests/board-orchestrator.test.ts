@@ -1254,6 +1254,22 @@ test("draft plan command handoff uses the planning manager and resumes once", as
   const waiting = await show();
   assert.equal(waiting.draftDiscussion?.managerReply, undefined);
   assert.deepEqual(waiting.expertTeam.work.skillChecks, work.skillChecks);
+  const scope = await ask("Which records should be exported?");
+  const answer = await cli(["expert-message", id], {
+    actor: "manager", kind: "decision", replyTo: scope.sequence, to: id, text: "Only selected records.",
+  });
+  const review = await cli(["draft-discussion", id], { revision: waiting.revision, phase: "running" });
+  await cli(["chat", id], {
+    actor: "agent", model: "fixture", effort: "low", draftDiscussion: true, revision: review.revision,
+    managerReply: answer.sequence, awaitingAnswer: true, awaitingOwnerAnswer: false,
+    dialogueAudience: "owner", text: "Selection confirmed. Waiting for the plan.",
+  });
+  f.restartReviewRuntime();
+  const pending = await show();
+  assert.equal(pending.draftManagerReplyThrough, answer.sequence);
+  assert.equal(pending.draftDiscussion, undefined);
+  assert.deepEqual((await cli(["manager-inbox"])).map((item: { sequence: number }) => item.sequence), [question.sequence]);
+  assert.deepEqual(await ask(request), question);
   await cli(["settings"], { autoMode: true });
   const board = await cli(["list", "--compact"]);
   assert.equal(board.managerInbox[0].draftCommandSkill, "workflow");
@@ -1357,11 +1373,15 @@ test("draft plan command handoff recovers a linked legacy wait only once after r
   const recover = { phase: "queued", revision: ready.revision, correctedCommandQuestion: ask.sequence };
   const queued = await cli(["draft-discussion", id], recover);
   assert.equal(queued.draftDiscussion.phase, "queued");
-  assert.equal((await f.cli(["draft-discussion", id], recover)).error.code, "REVISION_CONFLICT");
+  const managerReply = queued.draftDiscussion.managerReply;
+  assert.equal(queued.history[managerReply - 1].expertMessage.replyTo, ask.sequence);
+  assert.equal(queued.history[managerReply - 1].messageKind, "decision");
+  assert.deepEqual(await cli(["manager-inbox"]), []);
+  assert.equal((await f.cli(["draft-discussion", id], recover)).error.code, "CHAT_CHANGED");
   const running = await cli(["draft-discussion", id], { phase: "running", revision: queued.revision });
   await cli(["chat", id], {
     actor: "agent", model: "fixture", effort: "low", draftDiscussion: true, revision: running.revision,
-    awaitingAnswer: false, awaitingOwnerAnswer: false, dialogueAudience: "owner", text: "Готово к утверждению.",
+    managerReply, awaitingAnswer: false, awaitingOwnerAnswer: false, dialogueAudience: "owner", text: "Готово к утверждению.",
   });
   f.restartReviewRuntime();
   const confirmed = await snapshot();

@@ -472,8 +472,9 @@ function legacyCommandQuestion(task: Task) {
   if (!task.awaitingAnswer || !through || wait?.actor !== "agent" || wait.action !== "chat") return;
   const reply = task.history[through - 1];
   const question = reply?.expertMessage?.replyTo;
-  if (!question || question >= through || reply.actor !== "manager" || reply.expertMessage?.to !== task.id ||
-      !reply.text?.includes("expert_plan") || !linkedDraftManagerReply(task, reply) ||
+  if (!question || question >= through || reply.actor !== "manager" || reply.action !== "coordination" ||
+      reply.expertMessage?.from !== "manager" || reply.expertMessage.to !== task.id || reply.messageKind === "question" ||
+      !reply.text?.includes("expert_plan") || draftManagerReply(task, question, task.id) ||
       !/нет [`«"]?task_show|недоступны [`«"]?task_show/iu.test(reply.text)) return;
   const skill = draftCommandSkill(task, question);
   const check = skill && task.expertTeam?.work?.skillChecks?.[skill];
@@ -504,9 +505,6 @@ export function correctedDraftCommand(task: Task, settings: BoardSettings) {
 }
 
 export function resumeDraftCommand(store: BoardStore, task: Task, question: number) {
-  if (!task.history.at(-1)?.draftCommandQuestion) {
-    return store.save(record({ ...task, draftDiscussion: { phase: "queued" } }, "draft-discussion-queued", "agent"));
-  }
   sendTeamMessage(store, task.id, "manager", {
     to: task.id, kind: "decision", replyTo: question,
     text: "Команда проверки сохранена в плане. Ревизия " + task.revision + ".",

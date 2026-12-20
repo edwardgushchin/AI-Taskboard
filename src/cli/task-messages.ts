@@ -515,7 +515,7 @@ export function draftCommandSkill(task: Task, sequence: number) {
 
 function deferredDependencyReply(task: Task, sequence: number, event: TaskEvent) {
   const reply = event.text ?? "";
-  if (sequence > (task.draftManagerReplyThrough ?? 0) && draftCommandSkill(task, sequence) && releaseAccessDenied(reply)) {
+  if (draftCommandSkill(task, sequence) && releaseAccessDenied(reply)) {
     return true;
   }
   if (task.status === "draft" && releaseHandoff(task, sequence, event)) {
