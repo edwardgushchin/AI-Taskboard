@@ -242,7 +242,10 @@ export function readReviewArtifact(opened: ReturnType<typeof openReviewArtifact>
     const { width, height, bytes } = artifact;
     return { source, sha256, width, height, pngBase64: bytes.toString("base64") };
   }
-  const content = artifact.content;
+  return artifactTextPage(source, sha256, artifact.content, offset);
+}
+
+export function artifactTextPage(source: string, sha256: string, content: string, offset: number) {
   if (offset > content.length || /[\uDC00-\uDFFF]/.test(content.charAt(offset))) {
     throw new TaskboardError("INVALID_INPUT", "Use the nextOffset returned for this artifact.");
   }
