@@ -2922,6 +2922,7 @@ const autoBoards = new WeakMap<BoardWatch, {
   pausedReviews: Map<string, string>;
   approvalRetries: Map<string, number>;
   draftQuestionRetries: Map<string, number>;
+  managerBusyUntil?: number;
   expertReassessmentRetries: Map<string, ExpertReassessmentRetry>;
 }>();
 let schedulingAgentWork = false;
@@ -3035,6 +3036,13 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
         (entry.reviewReturnFailure || isManualExecutorRequest(entry)))));
   if (cleanupOnly && !needsCleanup) return;
   queue.running = true;
+  const requestManager = async (...args: Parameters<typeof runBoardRequest>) => {
+    const result = await runBoardRequest(...args);
+    if (!result.ok && result.error.code === "BOARD_BUSY") {
+      queue.managerBusyUntil = Math.max(now, Date.now()) + boardBusyReviewDelay;
+    }
+    return result;
+  };
   const failed = (error: string, id?: string) => {
     broadcastBoardChat(project, "orchestrator-review-error", { error, id });
     boardWorkRequests.get(projectIdentity(project))?.automationEvent?.({ error });
@@ -3297,7 +3305,9 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
       const inbox = board.managerInbox ?? [];
       const notices = inbox.filter(message => !message.draftQuestion && ["question", "decision", "block"].includes(message.kind) &&
         !queue.notices.has(managerNoticeKey(message)));
-      const tab = [...watch.tabs].find(tab => !tab.window.isDestroyed());
+      // Rebuild the request from the next board snapshot after contention.
+      const tab = now < (queue.managerBusyUntil ?? 0) ? undefined :
+        [...watch.tabs].find(tab => !tab.window.isDestroyed());
       const draftQuestions = inbox.filter(message => message.draftQuestion && (!message.draftCommandSkill ||
         (board.settings.autoMode && board.tasks.some(task => task.id === message.id && !task.draftDiscussion &&
           !task.correctedCommandQuestion && task.questionAudience !== "owner"))));
@@ -3317,7 +3327,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           due.filter(message => !message.releaseTarget && !message.draftCommandSkill);
         if (questions.length) {
           for (const message of questions) queue.draftQuestionRetries.set(managerNoticeKey(message), now + 30_000);
-          void runBoardRequest(tab.window.webContents, board, "Answer the assigned draft questions.",
+          void requestManager(tab.window.webContents, board, "Answer the assigned draft questions.",
             [], false, false, undefined, undefined, undefined, { draftQuestions: questions })
             .then(result => {
               if (!result.ok && ["BOARD_REQUEST_IN_PROGRESS", "MANAGER_LIMIT", "BOARD_BUSY", "PROVIDER_QUOTA", "BOARD_CODEX_BUDGET"].includes(result.error.code)) {
@@ -3346,6 +3356,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           for (const approval of approvals) {
             queue.approvalRetries.set(approval.key, now + 30_000);
           }
+          // Each approval already has its own retry deadline, including on BOARD_BUSY.
           void runBoardRequest(tab.window.webContents, board,
             "Process the recorded reviewer approvals for the assigned cards and finish the turn.",
             [], false, false, undefined, undefined, undefined, approvals)
@@ -3492,7 +3503,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
                 requiredDraftId: state.requiredDraftId,
                 intervalDueAt: due === undefined ? undefined : new Date(due).toISOString(),
               });
-            void runBoardRequest(tab.window.webContents, board, prompt, [], "iterate", false, undefined, undefined,
+            void requestManager(tab.window.webContents, board, prompt, [], "iterate", false, undefined, undefined,
               undefined, false, undefined, undefined, {
                 id: iterativeId, waitFor, questions: questionKeys, due, reasons,
                 snapshot: state, epoch, handled: events?.handled, freeExecutorSlots: reserveFreeSlots, reserveEpoch,
@@ -3537,7 +3548,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
               id: task.id, status: task.status, revision: task.revision,
               reviewSkillActionIssue: task.reviewSkillActionIssue,
             }))) : "");
-        void runBoardRequest(tab.window.webContents, board, prompt, [], false, false, undefined, undefined, undefined, true)
+        void requestManager(tab.window.webContents, board, prompt, [], false, false, undefined, undefined, undefined, true)
           .then(result => {
             if (!result.ok && ["BOARD_REQUEST_IN_PROGRESS", "MANAGER_LIMIT", "BOARD_BUSY", "AUTO_MODE_DISABLED", "PROVIDER_QUOTA", "BOARD_CODEX_BUDGET"].includes(result.error.code)) {
               for (const notice of noticeKeys) queue.notices.delete(notice);
@@ -5750,6 +5761,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   let pendingAction: Promise<unknown> = Promise.resolve();
   const iterationReceipt = pendingIteration;
   let iterationDispatched = false;
+  let noticeDispatched = false;
   const preparesReserve = iteration?.reasons?.some(reason => reason.kind === "reserve");
   let reserveInterrupted = false;
   let reserveCompleted = false;
@@ -6324,7 +6336,9 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     while (!initialSettings) {
       try { initialSettings = settingsNotices.initial(syncSettingsNotices(project, agentSlots.inherited(project))); }
       catch (error) {
-        if (expectedReviewMode === "manager" || (error as { code?: string }).code !== "BOARD_BUSY") throw error;
+        if (notice || iteration || expectedReviewMode === "manager" || (error as { code?: string }).code !== "BOARD_BUSY") {
+          throw error;
+        }
         await wait(250, undefined, { signal });
       }
     }
@@ -7085,6 +7099,8 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
             outcome = original.outcome;
             if (!saveHistory()) throw new Error(t("ui.manager_history_save_failed"));
           }
+        } : notice ? () => {
+          noticeDispatched = true;
         } : undefined,
         onTurnInterrupted: preparesReserve ? () => { reserveInterrupted = true; } : undefined,
         onTurnRejected: iteration ? () => { iterationDispatched = false; } : automaticManagerReview || lane === "chat" ? () => {
@@ -7567,7 +7583,10 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         ["BOARD_BUSY", "INVALID_INPUT", "AUTO_MODE_DISABLED"].includes(error.code)) {
       return cliFailure(error.code, error.message);
     }
-    if (expectedReviewMode === "manager" && error instanceof TaskboardError && error.code === "BOARD_BUSY") {
+    // A provider may have received the turn even if its acknowledgement was lost.
+    const pendingDispatch = (notice && !noticeDispatched) || (iteration && !iterationDispatched);
+    if (error instanceof TaskboardError && error.code === "BOARD_BUSY" &&
+        (expectedReviewMode === "manager" || (pendingDispatch && !changes.length && !providerSettled))) {
       return cliFailure(error.code, error.message);
     }
     const reason = (error instanceof Error ? error.message : String(error)).slice(0, 1500);

@@ -3584,12 +3584,21 @@ function draftComposer() {
   };
   const isReassessmentNotice = (error, code) => code === "EXPERT_PLAN_STALE" ||
     /(?:^|[\n:·]\s*)(?:EXPERT_PLAN_STALE\s*[:·]?\s*)?Reassess the expert plan against the current requirements before continuing\.$/.test(error ?? "");
-  editor.clearReassessmentNotice = () => {
-    if (isReassessmentNotice(progress.textContent)) message("");
+  const isBusyNotice = error => {
+    const reason = error?.split("\n").at(-1);
+    return reason === "Another command is working on this board. Retry shortly." ||
+      reason === t("errors.120460e73731f664");
+  };
+  editor.clearTransientReviewNotice = () => {
+    const text = progress.textContent;
+    if (isReassessmentNotice(text) ||
+        (text.startsWith(t("ui.automatic_review_was_interrupted_2fded29c") + "\n") && isBusyNotice(text))) {
+      message("");
+    }
   };
   editor.reviewError = (error, id, code) => {
-    if (isReassessmentNotice(error, code)) {
-      editor.clearReassessmentNotice();
+    if (code === "BOARD_BUSY" || (!code && isBusyNotice(error)) || isReassessmentNotice(error, code)) {
+      editor.clearTransientReviewNotice();
       return;
     }
     if (error) {
@@ -8011,7 +8020,7 @@ function update(next) {
     for (const view of boardViews.values()) view.composer[0]?.updateManagerQuota(waiting);
   }
   render(cardLayout);
-  byId("board-composer").firstChild?.clearReassessmentNotice?.();
+  byId("board-composer").firstChild?.clearTransientReviewNotice?.();
   syncBoardNotice(projectChanged);
   if (projectChanged || referenceNamesChanged) {
     syncBoardReferenceLinks(document, frame.boardReferenceNames ?? []);
