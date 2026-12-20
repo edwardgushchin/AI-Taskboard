@@ -736,8 +736,10 @@ function frame(state: ProjectTab) {
         const waiting = provider === "Kimi" && queued?.kimiRejectedAt &&
           waitingForKimi(queued.kimiRejectedAt, latestProviderLimits, now);
         const pause = waiting ? { label: "limits.kimi.five_hour" } : queuePause(provider);
-        if (pause || (queued?.newThread && quotaPlanPaused(now, provider))) {
-          queuePauses[task.id] = pause ?? {};
+        if (pause) {
+          queuePauses[task.id] = pause;
+        } else if (queued && quotaPlanPaused(now, provider) && !isManualExecutorRequest(queued)) {
+          queuePauses[task.id] = { label: "ui.waiting_for_provider_quota" };
         }
       }
       return discussion || Boolean(queued?.kimiRejectedAt) || !queued?.quotaPaused || queued.newThread || queued.reviewReturn || queued.earlyLaunch ||
@@ -978,11 +980,15 @@ function subscribe(project: string, board: Board): BoardWatch {
   const stopWatch = boardWatchProcess.subscribe(project, (snapshot, runtime) => {
     if (stopped) return;
     if (runtime) {
-      const first = watch.runtime === undefined;
+      const previous = watch.runtime;
       watch.openingRuntime = undefined;
       watch.runtime = runtime;
       for (const state of tabs) send(state);
-      if (first) scheduleAutoBoard(watch);
+      const executorCount = (entries: RuntimeEntry[]) =>
+        entries.filter(entry => entry.kind === "slot" && entry.role === "executor").length;
+      if (!previous || (runtime.some(entry => entry.kind === "queue") && executorCount(runtime) < executorCount(previous))) {
+        scheduleAutoBoard(watch);
+      }
       return;
     }
     watch.snapshotRevision = (watch.snapshotRevision ?? 0) + 1;
@@ -3917,7 +3923,13 @@ function reserveAgent(project: string, role: AgentRole, task?: string, queuedRev
   if (!release) return;
   return Object.assign((restart: ExecutorRequeueReason = false, budgetPaused = false, turnSettled = false,
     followUp?: ExecutorFollowUp) => {
-    release(restart, budgetPaused, turnSettled, followUp);
+    const released = release(restart, budgetPaused, turnSettled, followUp);
+    const watch = subscriptions.get(project);
+    // The worker may still show the old slot when the frame and dispatcher run.
+    if (watch && released) {
+      watch.openingRuntime = undefined;
+      watch.runtime = released;
+    }
     scheduleAgentWork();
     void scheduleReleaseMaintenance(project);
   }, { id: release.id, run: release.run });

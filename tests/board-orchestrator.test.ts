@@ -2612,6 +2612,40 @@ test("internal queue wakes preserve sequential questions through the manager inb
   assert.equal((await f.cli(["manager-inbox"])).data.length, 0);
 });
 
+test("executor access requeue exposes the committed restart and admits it once after quota and capacity return", async t => {
+  const f = fixture(t);
+  assert.ok((await f.cli(["init"])).ok);
+  const task = { id: "T-0001", status: "in_progress", revision: 7, codexThreadId: f.threadId };
+  const board = { project: f.project, settings: { autoMode: false }, tasks: [task] };
+  const release = registerRuntime(f.project, { kind: "slot", role: "executor", task: task.id });
+  assert.ok(release);
+  const restart = { threadId: f.threadId, cwd: f.project };
+  const snapshot = release(false, false, true, { binding: { revision: task.revision, restart } });
+  assert.ok(snapshot);
+  assert.deepEqual(JSON.parse(JSON.stringify(snapshot)), runtimeEntries(f.project));
+  assert.equal(snapshot.filter(entry => entry.kind === "queue").length, 1);
+  assert.equal(snapshot.some(entry => entry.kind === "slot"), false);
+  const slots = createAgentSlots(true, () => snapshot);
+  let paused = true;
+  const runtime = runInNewContext(dispatcherSource + "\nnextDeferredExecutor", {
+    ...dispatcherRecovery, agentSlots: slots, matchesQueuedExecutor, isManualExecutorRequest, autoQueuePaused,
+    quotaWait: undefined, quotaPlanPaused: () => paused, executorBusy: () => false,
+  });
+  const pick = (executor: number) => runtime(board, {}, { executor, reviewer: 0 }, new Map()).candidate;
+  assert.equal(pick(1), undefined);
+  paused = false;
+  assert.equal(pick(0), undefined);
+  const candidate = pick(1);
+  assert.deepEqual(candidate.entry.restart, restart);
+  const reserve = () => slots.acquire(f.project, "executor", undefined, task.id, candidate.entry.revision);
+  const finish = reserve();
+  assert.ok(finish);
+  assert.equal(reserve(), undefined, "a stale snapshot cannot admit a duplicate");
+  slots.defer(f.project, task.id, undefined, task.revision);
+  finish();
+  assert.equal(runtimeEntries(f.project).some(entry => entry.task === task.id), false);
+});
+
 test("manager grants and revokes executor access for a task", async t => {
   const f = fixture(t);
   const initialized = await f.cli(["init"]);
