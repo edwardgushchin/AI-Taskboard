@@ -54,7 +54,7 @@ import packageInfo from "../../package.json" with { type: "json" };
 import { grantTaskTool, requestTaskTool } from "./task-tools.ts";
 import { recoverTestData } from "./test-recovery.ts";
 import { assignedExpertSkills, expertContext, expertSkill, expertSkillReadEvent, listExperts, migrateExperts, readExpert, saveExpert } from "./experts.ts";
-import { approvalRequirements, finishTeamMailNotification, claimTeamMailNotification, createExpertPlan, expertStagesStatus, planNewTask, reassessExpertPlan, requireApprovalPlan, requireCurrentExpertPlan, requireExpertPlan, requireExpertResults, requireIndependentReviewResults, requireReviewSkillActions, reviewDecisionSequence, reviewSkillActionIssue, sendTeamMessage, submissionReviewSkillActionIssue, taskExpertPhase, teamInbox, updateExpertStage } from "./expert-team.ts";
+import { approvalRequirements, correctedDraftCommand, resumeDraftCommand, finishTeamMailNotification, claimTeamMailNotification, createExpertPlan, expertStagesStatus, planNewTask, reassessExpertPlan, requireApprovalPlan, requireCurrentExpertPlan, requireExpertPlan, requireExpertResults, requireIndependentReviewResults, requireReviewSkillActions, reviewDecisionSequence, reviewSkillActionIssue, sendTeamMessage, submissionReviewSkillActionIssue, taskExpertPhase, teamInbox, updateExpertStage } from "./expert-team.ts";
 import { syncTaskStatusNotices } from "../desktop/manager-history.ts";
 import { reconcileSettingsDefaults, syncSettingsNotices } from "../desktop/settings-notices.ts";
 import { cachedTaskLimits, createAgentSlots, defaultDesktopProfile, readProfileTaskLimits, savedDefaults } from "../desktop/agent-limits.ts";
@@ -184,6 +184,7 @@ function compactTask(task: Task, settings: BoardSettings) {
     questionAudience: taskQuestionAudience(task),
     ...(ownerNoticeHistory.length ? { ownerNoticeHistory } : {}),
     draftDiscussion, historyLength: task.history.length,
+    correctedCommandQuestion: correctedDraftCommand(task, settings),
     pendingLimitChat: task.pendingLimitChat,
     unavailableChat: task.unavailableChat,
     unavailableChatReason: task.unavailableChatReason,
@@ -1556,6 +1557,13 @@ function run(
       );
     }
     requireRevision(task, input.revision, true);
+    if (input.phase === "queued" && input.correctedCommandQuestion !== undefined) {
+      const question = correctedDraftCommand(task, store.index.settings);
+      if (!question || question !== input.correctedCommandQuestion) {
+        throw new TaskboardError("CHAT_CHANGED", "The draft command request changed.");
+      }
+      return resumeDraftCommand(store, task, question);
+    }
     const canStart = input.phase === "running" && (phase === "queued" || phase === "failed" ||
       (phase === undefined && task.awaitingAnswer !== true && !hasDraftConfirmation(task)));
     const canRecheck = input.phase === "queued" && phase === undefined && task.status === "draft" &&

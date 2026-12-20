@@ -220,6 +220,7 @@ export interface TaskEvent {
     outputs?: Record<string, string> };
   expertReviewAttempt?: ReviewSkillAttempt & { revision: number; targetHead: string | null; binding?: string };
   expertPhase?: "work" | "review";
+  draftCommandQuestion?: number;
   expertWorkRecheck?: true;
   previousStageOutputs?: Record<string, StageOutputSchema>;
   expertStageStart?: { expertName: string; stageTitle: string; outputSchema?: StageOutputSchema };
