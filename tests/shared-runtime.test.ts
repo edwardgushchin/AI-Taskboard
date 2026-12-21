@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
-import { on } from "node:events";
+import { on, once } from "node:events";
 import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -21,6 +21,7 @@ import { beginTurnRecovery, bindRecoveredExecutorTurn, forgetExecutor, matchesQu
 import { rolloutStamp } from "../src/desktop/codex-queued-turn.ts";
 import type { BoardWatchWorkerUpdate } from "../src/desktop/board-watch-protocol.ts";
 import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
+import { observedBroker, reviewBoard } from "./fixtures/watch-review.ts";
 
 process.env.GIT_CEILING_DIRECTORIES = realpathSync(tmpdir());
 
@@ -819,6 +820,101 @@ test("board watcher publishes queued requests before and during a busy board rea
   }
 });
 
+
+test("board watcher shares review checks and releases Git and subscriptions on switch", { timeout: 90_000 }, async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "board watch git ")));
+  const broker = observedBroker();
+  const exit = once(broker, "exit");
+  t.after(async () => {
+    if (broker.connected) {
+      broker.disconnect();
+    }
+    await exit;
+    rmSync(root, { recursive: true, maxRetries: 5 });
+  });
+  const messages = on(broker, "message", { signal: t.signal });
+  const running = new Set<number>();
+  const retired = new Set<number>();
+  const commands: string[][] = [];
+  async function next() {
+    const { value } = await messages.next();
+    assert.ok(value);
+    const [update] = value;
+    if (update.command) {
+      commands.push(update.command);
+      running.add(update.pid);
+    }
+    if (update.closed) {
+      running.delete(update.closed);
+    }
+    assert.ok(!retired.has(update.id), "Delivery after unsubscribe");
+    return update;
+  }
+  async function snapshot(id: number) {
+    for (;;) {
+      const update = await next();
+      if (update.id !== id || !update.snapshot) {
+        continue;
+      }
+      const result = JSON.parse(update.snapshot);
+      assert.ok(result.ok, update.snapshot);
+      return result.data;
+    }
+  }
+  for (const id of [1, 2]) {
+    const project = join(root, "board " + id);
+    mkdirSync(project);
+    const { location, git, base } = reviewBoard(project);
+    commands.length = 0;
+    // Handoff suppresses unrelated maintenance while the new worker starts.
+    broker.send({ action: "subscribe", id, project, preparing: true });
+    const first = await snapshot(id);
+    assert.equal(first.project, project);
+    assert.equal(first.tasks[0].reviewApproved, true);
+    assert.equal(first.tasks[1].reviewApproved, true);
+    assert.equal(commands.filter(args => args.includes("refs/heads/main^{commit}")).length, 1);
+    // One discovery at startup and one list shared by the two submissions.
+    assert.equal(commands.filter(args => args[0] === "worktree").length, 2);
+    assert.equal(commands.filter(args => args[0] === "status").length, 2);
+    if (id === 1) {
+      const file = join(project, ".worktrees", "T-0001", "tracked");
+      writeFileSync(file, "edited");
+      let board = await snapshot(id);
+      while (board.tasks[0].reviewApproved) {
+        board = await snapshot(id);
+      }
+      assert.equal(board.tasks[1].reviewApproved, true);
+      writeFileSync(file, "original");
+      while (!board.tasks[0].reviewApproved) {
+        board = await snapshot(id);
+      }
+      git("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "--allow-empty", "-qm", "Advance");
+      const head = git("rev-parse", "HEAD");
+      while (board.tasks[0].reviewTargetHead !== head) {
+        board = await snapshot(id);
+      }
+      assert.equal(board.tasks[0].reviewApproved, false);
+      git("update-ref", "refs/heads/main", base, head);
+      onBoard(location, store => {
+        store.create(createTask(store.allocateId(), { actor: "user", title: "New card" }));
+      });
+      while (!board.tasks[0].reviewApproved || board.tasks.length !== 3) {
+        board = await snapshot(id);
+      }
+      assert.equal(board.tasks[2].title, "New card");
+    }
+    broker.send({ action: "unsubscribe", id });
+    while ((await next()).released !== project) {
+      // Drain in-flight messages until the worker has exited.
+    }
+    retired.add(id);
+    while (running.size) {
+      await next();
+    }
+  }
+  broker.disconnect();
+  assert.deepEqual(await exit, [0, null]);
+});
 
 test("board watcher runtime events skip card scans without losing mixed or missed updates", { timeout: 15_000 }, async t => {
   const project = mkdtempSync(join(tmpdir(), "taskboard-watch-events-"));

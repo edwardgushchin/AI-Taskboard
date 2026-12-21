@@ -52,8 +52,8 @@ function reviewed(task: Pick<Task, "id" | "git">): TaskGit & { submission: NonNu
   return { ...context, submission: context.submission };
 }
 
-function targetHead(repo: Repository, target: string): string {
-  const head = resolveCommit(repo.root, target);
+function targetHead(repo: Repository, target: string, snapshot?: ReviewSnapshot): string {
+  const head = snapshot ? snapshot.head(repo, target) : resolveCommit(repo.root, target);
   if (!head) throw new TaskboardError("TARGET_UNAVAILABLE", "The target branch no longer has a commit.", { target });
   return head;
 }
@@ -94,11 +94,52 @@ function localChangesFingerprint(path: string, head: string, status = gitStatus(
   return hash.digest("hex");
 }
 
-export function acceptanceWaitUnchanged(repo: Repository | null, target: string, fingerprint: string): boolean {
+// Scoped to one board. Only compact board reads share these Git results.
+export class ReviewSnapshot {
+  private heads = new Map<string, string | undefined>();
+  private branches = new Map<string, string>();
+  private entries?: Worktree[];
+  readonly current = new Map<object, boolean>();
+  readonly waits = new Map<string, boolean>();
+
+  reset() {
+    this.heads.clear();
+    this.branches.clear();
+    this.entries = undefined;
+    this.current.clear();
+    this.waits.clear();
+  }
+
+  head(repo: Repository, target: string) {
+    if (!this.heads.has(target)) {
+      this.heads.set(target, resolveCommit(repo.root, target));
+    }
+    return this.heads.get(target);
+  }
+
+  branch(repo: Repository, target: string) {
+    const saved = this.branches.get(target);
+    if (saved) {
+      return saved;
+    }
+    const branch = localBranch(repo, target);
+    this.branches.set(target, branch);
+    return branch;
+  }
+
+  trees(repo: Repository) {
+    return this.entries ??= worktrees(repo.root);
+  }
+}
+
+export function acceptanceWaitUnchanged(repo: Repository | null, target: string, fingerprint: string, snapshot: ReviewSnapshot): boolean {
   try {
     const repository = requireRepository(repo);
-    const head = targetHead(repository, target);
-    const path = reviewWorktreePath(findWorktree(repository, target));
+    const head = snapshot.head(repository, target);
+    if (!head) {
+      return true;
+    }
+    const path = reviewWorktreePath(findWorktree(repository, target, snapshot.trees(repository)));
     return Boolean(path && localChangesFingerprint(path, head) === fingerprint);
   } catch (error) {
     // An unreadable checkout cannot establish that it is safe to retry.
@@ -171,22 +212,32 @@ export function reviewDetails(store: BoardStore, task: Task, compact: boolean) {
   };
 }
 
-function reviewGitState(store: BoardStore, task: Pick<Task, "id" | "git">) {
+function reviewGitState(store: BoardStore, task: Pick<Task, "id" | "git">, snapshot?: ReviewSnapshot) {
   const context = reviewed(task);
   const repo = requireRepository(store.location.repository);
-  const target = localBranch(repo, context.target);
-  const head = targetHead(repo, target);
+  const target = snapshot ? snapshot.branch(repo, context.target) : localBranch(repo, context.target);
+  const head = targetHead(repo, target, snapshot);
   const submitted = context.submission.sha;
-  const stale = submissionIsStale(store.location.root, findWorktree(repo, context.branch), submitted);
+  const stale = submissionIsStale(store.location.root, findWorktree(repo, context.branch, snapshot?.trees(repo)), submitted);
   return { context, repo, target, head, submitted, stale };
 }
 
 export function reviewSubmissionIsCurrent(
   store: BoardStore, task: Pick<Task, "id" | "git" | "workingDirectory" | "result">,
+  snapshot: ReviewSnapshot,
 ): boolean {
+  const saved = snapshot.current.get(task);
+  if (saved !== undefined) {
+    return saved;
+  }
   try {
     const noChanges = task.result?.noChanges;
-    return noChanges ? !noChangesReviewIsStale(store, task, noChanges.head) : !reviewGitState(store, task).stale;
+    const current = noChanges
+      ? !noChangesReviewIsStale(store, task, noChanges.head,
+        noChanges.head === null ? undefined : snapshot.trees(requireRepository(store.location.repository)))
+      : !reviewGitState(store, task, snapshot).stale;
+    snapshot.current.set(task, current);
+    return current;
   } catch (error) {
     if (error instanceof TaskboardError) return false;
     throw error;
@@ -399,20 +450,23 @@ function releaseTemporaryTarget(store: BoardStore, task: Task): void {
   }
 }
 
-export function migrateIntegrationWorktree(store: BoardStore, task: Task): void {
+export function migrateIntegrationWorktree(store: BoardStore, task: Task): Worktree[] | undefined {
   const repo = store.location.repository;
   if (!repo || !task.git) return;
   const target = task.git.target;
-  let item = findWorktree(repo, target);
+  let entries = worktrees(repo.root);
+  const item = findWorktree(repo, target, entries);
   if (item && [join(store.location.directory, "worktrees", ".accept-" + task.id),
-      join(repo.root, ".taskboard-worktrees", ".accept-" + task.id)].some(path => !relative(path, item!.path))) {
+      join(repo.root, ".taskboard-worktrees", ".accept-" + task.id)].some(path => !relative(path, item.path))) {
     const path = usableWorktree(item);
     directory(dirname(path));
     const destination = temporaryTargetPath(store, task);
     if (exists(destination)) throw new TaskboardError("WORKTREE_COLLISION", "The integration worktree path is occupied.");
     git(repo.root, ["worktree", "move", "--", path, destination]);
-    item = findWorktree(repo, target);
+    entries = worktrees(repo.root);
+    findWorktree(repo, target, entries);
   }
+  return entries;
 }
 
 function checkoutTarget(store: BoardStore, repo: Repository, task: Task, target: string): string {

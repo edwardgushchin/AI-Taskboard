@@ -19,7 +19,7 @@ import type { FSWatcher, Stats } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { isDeepStrictEqual, parseArgs } from "node:util";
 import { isMainThread, MessageChannel, parentPort, receiveMessageOnPort, workerData } from "node:worker_threads";
-import { acceptanceWaitUnchanged, applyAcceptance, cleanAcceptedTask, inspectReview, inspectReviewDiff, inspectReviewQueue, reopenConflictingReview, reviewDetails, reviewSubmissionIsCurrent, verifyReviewDecision, verifyStaleReviewReturn } from "./acceptance.ts";
+import { ReviewSnapshot, acceptanceWaitUnchanged, applyAcceptance, cleanAcceptedTask, inspectReview, inspectReviewDiff, inspectReviewQueue, reopenConflictingReview, reviewDetails, reviewSubmissionIsCurrent, verifyReviewDecision, verifyStaleReviewReturn } from "./acceptance.ts";
 import { restoreSavedChanges } from "./saved-changes.ts";
 import {
   addAttachment, addChatMessage, archiveCancelled, archiveDiagnostics, createWithAttachments, isArchived, reactivateArchivedTask, readAttachment, readTask, restoreReplyImages, sweepArchives,
@@ -34,7 +34,7 @@ import { inheritedLimits, recordPendingLimits, recordSettings } from "./settings
 import { autoQueuePaused, requireAutoQueue, requireReleaseTurn, updateAutoQueue } from "./auto-queue.ts";
 import { recordBoardChange } from "./timeline.ts";
 import type { BoardLocation, BoardStore } from "./storage.ts";
-import { discoverRepository, invokeGit, resolveCommit, scheduleGitMaintenance, useWatchGitInvoker, type GitResult } from "./git.ts";
+import { discoverRepository, invokeGit, scheduleGitMaintenance, useWatchGitInvoker, type GitResult } from "./git.ts";
 import { boardGitInfo, changeRepository, createGitHubMilestone, deleteGitHubMilestone, githubMilestones, githubRepository, inspectRepository, manageRepositoryBranches, publishRepository, pushRepositoryBranch, readGitHub, repositoryRefs, setGitHubMilestoneDueDate, updateGitHubMilestone } from "./repository.ts";
 import { previewSubmission, previewTask, submitTask } from "./submission.ts";
 import { boardActor, changeTask, createTask, managerTagReviewId, recordRunLog, requireTaskApproval } from "./tasks.ts";
@@ -266,11 +266,11 @@ type CachedCard = {
   inbox: ReturnType<typeof managerInbox>;
 };
 
-function snapshotBoard(store: BoardStore, compact = false, cache = new Map<string, CachedCard>()) {
+function snapshotBoard(store: BoardStore, compact = false, cache = new Map<string, CachedCard>(),
+  reviews = new ReviewSnapshot()) {
   migrateExperts(store);
   upgradeTagCatalog(store, false);
   const archived = store.archivedCards();
-  const targetHeads = new Map<string, string | undefined>();
   const header = { project: store.location.root, settings: store.index.settings, tags: store.index.tags ?? [], archived,
     expertCatalogVersion: store.index.expertCatalogVersion };
   if (compact) {
@@ -304,11 +304,14 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
         target: task.status === "review" && !task.result?.noChanges ? task.git?.target : undefined,
         inbox: managerInbox([task]),
       };
+      if (review || saved?.review) {
+        reviews.reset();
+      }
       cache.set(id, card);
       cards.push(card);
     }
     const statuses = new Map([...cards.map(card => card.task), ...archived].map(task => [task.id, task.status]));
-    const acceptanceWaits = new Map<string, boolean>();
+    const acceptanceWaits = reviews.waits;
     return { ...header, tasks: cards.map(({ task, review, target, approval, note }) => {
       let reviewTargetHead: string | null | undefined;
       const mode = taskReviewMode(task, header.settings);
@@ -319,18 +322,20 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
           waiting.reviewModeVersion === taskReviewModeVersion(task, header.settings)) {
         const key = JSON.stringify([target, waiting.fingerprint]);
         if (!acceptanceWaits.has(key)) {
-          acceptanceWaits.set(key, acceptanceWaitUnchanged(store.location.repository, target, waiting.fingerprint));
+          acceptanceWaits.set(key, acceptanceWaitUnchanged(store.location.repository, target, waiting.fingerprint, reviews));
         }
         waitUnchanged = acceptanceWaits.get(key);
       }
       if (task.status === "review" && usesIndependentReviewer(mode)) {
-        if (target && !targetHeads.has(target)) {
-          targetHeads.set(target, store.location.repository && resolveCommit(store.location.repository.root, target) || undefined);
+        const repo = store.location.repository;
+        if (!target) {
+          reviewTargetHead = null;
+        } else if (repo) {
+          reviewTargetHead = reviews.head(repo, target);
         }
-        reviewTargetHead = target ? targetHeads.get(target) : null;
         task = { ...task, reviewApproved: Boolean(approval &&
           approval.reviewModeVersion === taskReviewModeVersion(task, header.settings) && approval.targetHead === reviewTargetHead &&
-          review && reviewSubmissionIsCurrent(store, review)) };
+          review && reviewSubmissionIsCurrent(store, review, reviews)) };
       } else if (approval && approval.reviewModeVersion !== taskReviewModeVersion(task, header.settings)) {
         task = { ...task, reviewApproved: false };
       }
@@ -340,7 +345,7 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
         ? { targetHead: currentNote.targetHead, missingStages: currentNote.missingStages } : undefined;
       const reviewNoted = currentNote && !currentNote.missingStages && currentNote.targetHead === reviewTargetHead;
       const ownerAcceptanceReady = review && !reviewPending && !task.acceptanceRepair &&
-        (mode === "human" && reviewSubmissionIsCurrent(store, review) || mode === "reviewer-human" && task.reviewApproved);
+        (mode === "human" && reviewSubmissionIsCurrent(store, review, reviews) || mode === "reviewer-human" && task.reviewApproved);
       const skillActionIssue = review && submissionReviewSkillActionIssue(store, { ...task, ...review });
       const result = review?.result;
       const plan = task.expertTeam?.review;
@@ -695,10 +700,12 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
   runGit?: WatchGitRunner, refreshRuntime?: () => void, preparing = false) {
   const cards = new Map<string, CachedCard>();
   const cleanedTasks = new Set<string>();
+  const reviews = new ReviewSnapshot();
   // The old broker still maintains these boards while its replacement starts.
   // Avoid duplicate maintenance and its synchronous Git calls during handoff.
   let nextCleanup = preparing ? Infinity : 0;
   let nextGitRefresh = 0;
+  let nextReviewRefresh = 0;
   let gitChanged = false;
   let gitWatched = false;
   let gitInfo: Awaited<ReturnType<typeof boardGitInfo>> & { loading?: boolean } = {};
@@ -726,6 +733,12 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
         }
       }
     }
+    // Ref events and changed submissions invalidate immediately. Allow a quiet
+    // interval after slow Git calls before polling for unobserved checkout edits.
+    const refreshReviews = gitChanged || Date.now() >= nextReviewRefresh;
+    if (refreshReviews) {
+      reviews.reset();
+    }
     const previousRepository = location.repository;
     const board = onBoard(location, store => {
       if (!location.repository && existsSync(join(location.root, ".git"))) {
@@ -733,10 +746,13 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
         if (repo?.root === location.root) location.repository = repo;
       }
       return {
-        ...snapshotBoard(store, compact, cards),
+        ...snapshotBoard(store, compact, cards, reviews),
         managerSettingsSequence: store.index.managerSettings?.events.at(-1)?.sequence ?? 0,
       };
     }, refreshRuntime ? 0 : 15_000);
+    if (refreshReviews) {
+      nextReviewRefresh = Date.now() + 4000;
+    }
     if (previousRepository !== location.repository) observeGit();
     if (refreshGit && Date.now() >= nextCleanup) {
       try { for (const id of maintainBoard(location)) cleanedTasks.add(id); }
