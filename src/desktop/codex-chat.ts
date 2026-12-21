@@ -499,10 +499,26 @@ async function readGoal(request: Request, threadId: string, notify?: Notificatio
   return (await request<{ goal: BoardGoal | null }>("thread/goal/get", { threadId }, notify)).goal;
 }
 
-export function readDialogueGoal(profile: string, project: string, threadId: string) {
+export function readDialogueGoal(profile: string, project: string, threadId: string,
+  clearIf?: (goal: BoardGoal) => boolean) {
   return withServer(profile, project, async ({ request }) => {
-    const goal = await readGoal(request, threadId);
-    return goal && displayGoal(project, threadId, goal);
+    const read = async () => {
+      const goal = await readGoal(request, threadId);
+      if (goal === null) return null;
+      if (!goal || typeof goal.objective !== "string" || !goal.status) {
+        throw new Error("Invalid Codex goal response.");
+      }
+      return goal;
+    };
+    const goal = await read();
+    if (!goal) return null;
+    const current = displayGoal(project, threadId, goal);
+    if (!clearIf?.(current)) return current;
+    await request("thread/goal/clear", { threadId, origin: "user" });
+    const remaining = await read();
+    if (remaining) return displayGoal(project, threadId, remaining);
+    discardGoalObjective(project, threadId, goal.objective);
+    return null;
   });
 }
 

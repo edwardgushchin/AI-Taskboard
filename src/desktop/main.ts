@@ -4437,7 +4437,7 @@ async function prepareBoardAttachments(files: PastedFile[], scratch: Set<string>
   return attachments;
 }
 
-function broadcastBoardChat(project: string, type: string, details: { id?: string; goalId?: string; goal?: BoardGoal | null; goalRunning?: boolean; goalResuming?: boolean; goalResumeWaiting?: boolean; goalRecoveryWaiting?: boolean; goalConflict?: BoardGoal; error?: string;
+function broadcastBoardChat(project: string, type: string, details: { id?: string; goalId?: string; goal?: BoardGoal | null; goalRunning?: boolean; goalResuming?: boolean; goalResumeWaiting?: boolean; goalRecoveryWaiting?: boolean; goalConflict?: (BoardGoal & { threadId: string; detectedAt: string }) | null; error?: string;
   question?: ManagerQuestion | null; managerRun?: ManagerRun | null; managerBusy?: boolean;
   managerWork?: ManagerRun | null; items?: RunActivity[] } = {}, except?: Electron.WebContents) {
   for (const { window, tabs } of windowStates.values()) {
@@ -4468,16 +4468,25 @@ function boardThreadPath(project: string, dialogue = false) {
 function recordDialogueGoalConflict(project: string, threadId: string, goal: BoardGoal | null) {
   const binding = boardThreadPath(project, true);
   const dialogue = readBoardThread(binding);
-  if (dialogue?.id !== threadId || dialogue.goalConflict) return;
-  if (!goal || goal.status === "complete" || readBoardThread(boardThreadPath(project))?.id === threadId) {
+  if (dialogue?.provider !== "codex" || dialogue.id !== threadId ||
+      readBoardThread(boardThreadPath(project))?.id === threadId) return;
+  const previous = dialogue.goalConflict;
+  if (!goal || goal.status === "complete") {
+    if (previous || !dialogue.goalChecked) {
+      writeJson(binding, { ...dialogue, goalChecked: true, goalConflict: undefined });
+    }
+    if (previous) broadcastBoardChat(project, "orchestrator-goal", { goalConflict: null });
     return;
   }
+  if (previous?.goal.objective === goal.objective && previous.goal.status === goal.status) return;
   const conflict = {
     goal: { objective: goal.objective, status: goal.status },
     detectedAt: new Date().toISOString(),
   };
   writeJson(binding, { ...dialogue, goalConflict: conflict });
-  broadcastBoardChat(project, "orchestrator-goal", { goalConflict: conflict.goal });
+  broadcastBoardChat(project, "orchestrator-goal", {
+    goalConflict: { ...conflict.goal, threadId, detectedAt: conflict.detectedAt },
+  });
 }
 
 type QueuedBoardMessage = {
@@ -4867,15 +4876,12 @@ ipcMain.handle("board:history", async (event, project?: string, cursor: unknown 
     const profile = app.getPath("userData");
     const dialogue = readBoardThread(boardThreadPath(project, true));
     if (view === "chat" && cursor === null && dialogue?.provider === "codex" &&
-        dialogue.id !== saved?.id && !dialogue.goalConflict && !dialogue.goalChecked) {
+        dialogue.id !== saved?.id && (dialogue.goalConflict || !dialogue.goalChecked)) {
       void readDialogueGoal(profile, project, dialogue.id).then(goal => {
-        if (goal && goal.status !== "complete") {
+        const current = readBoardThread(boardThreadPath(project, true));
+        if (current?.id === dialogue.id && current.goalConflict?.detectedAt === dialogue.goalConflict?.detectedAt) {
           recordDialogueGoalConflict(project, dialogue.id, goal);
-          return;
         }
-        const path = boardThreadPath(project, true);
-        const current = readBoardThread(path);
-        if (current?.id === dialogue.id) writeJson(path, { ...current, goalChecked: true });
       }).catch(error => console.warn("Could not check the saved dialogue goal.", error.message));
     }
     const readLegacy = saved?.provider === "codex" && saved.history !== "local"
@@ -4896,10 +4902,13 @@ ipcMain.handle("board:history", async (event, project?: string, cursor: unknown 
     const goalRunning = Boolean(boardWorkRequests.get(key)?.goalRunning ??
       agentSlots.entries(project).find(entry => entry.task === "manager:context")?.state?.goalRunning);
     const resume = boardGoalResumes.get(key);
+    const chat = readBoardThread(boardThreadPath(project, true));
+    const conflict = chat?.provider === "codex" && chat.id !== saved?.id && chat.goalConflict
+      ? { ...chat.goalConflict.goal, threadId: chat.id, detectedAt: chat.goalConflict.detectedAt } : null;
     return { ok: true, data: { turns: [], nextCursor: null, ...data,
       goal: saved?.goal !== undefined ? saved.goal : (data && "goal" in data ? data.goal : undefined),
       model: data?.model ?? board.settings.manager?.model, goalId: saved?.goalId ?? saved?.id,
-      goalConflict: readBoardThread(boardThreadPath(project, true))?.goalConflict?.goal,
+      goalConflict: conflict,
       goalDeferred: saved?.goal?.status === "active" && Boolean(saved.budgetDeferred ||
         (saved.interruptedTurnId && board.settings.autoMode)),
       goalLogAvailable, goalRunning, goalResuming: Boolean(resume),
@@ -5025,6 +5034,36 @@ ipcMain.handle("board:answerQuestion", (event, id: unknown, answer: unknown) => 
 ipcMain.handle("board:goal", async (event, kind: unknown, objective: unknown) => {
   const board = stateOf(event).board;
   const project = board?.project;
+  if (project && kind === "clearDialogue") {
+    if (applicationUpdates.installing) return cliFailure("UPDATE_IN_PROGRESS", t("updates.preparing"));
+    const changed = () => cliFailure("GOAL_CHANGED", t("ui.independent_goal_changed"));
+    const writer = agentSlots.claim(project, "manager:dialogue");
+    if (!writer) return cliFailure("BOARD_REQUEST_IN_PROGRESS", t("ui.the_agent_is_already_handling_a_request_72b4da49"));
+    try {
+      const expected = objective as Partial<BoardGoal & { threadId: string; detectedAt: string }> | null;
+      const threadId = expected?.threadId;
+      if (!threadId || typeof threadId !== "string") return changed();
+      const matches = () => {
+        const chat = readBoardThread(boardThreadPath(project, true));
+        const conflict = chat?.goalConflict;
+        return chat?.provider === "codex" && chat.id === threadId &&
+          readBoardThread(boardThreadPath(project))?.id !== threadId &&
+          conflict && conflict.detectedAt === expected.detectedAt &&
+          conflict.goal.objective === expected.objective && conflict.goal.status === expected.status;
+      };
+      if (!matches()) return changed();
+      const remaining = await readDialogueGoal(app.getPath("userData"), project, threadId, goal =>
+        goal.status !== "complete" && goal.objective === expected.objective && goal.status === expected.status && Boolean(matches()));
+      if (!matches()) return changed();
+      recordDialogueGoalConflict(project, threadId, remaining);
+      if (remaining !== null) return changed();
+      return { ok: true, data: null };
+    } catch (error) {
+      return cliFailure("BOARD_GOAL_FAILED", (error as Error).message);
+    } finally {
+      writer();
+    }
+  }
   if (board && kind === "resume" && typeof objective === "string") {
     const saved = readBoardThread(boardThreadPath(board.project));
     const settings = readBoardSettings(runtimeLocation(board.project));

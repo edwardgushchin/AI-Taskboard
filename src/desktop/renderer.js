@@ -2600,6 +2600,7 @@ function draftComposer() {
   let currentGoal;
   let goalScope;
   let goalConflict;
+  let conflictRevision = 0;
   let goalLogAvailable = false;
   let goalAvailabilityRevision = 0;
   let goalRunning = false;
@@ -2656,7 +2657,9 @@ function draftComposer() {
   }, "quiet");
   const clearGoal = button("", () => changeGoal("clear"), "quiet danger");
   goalActions.append(saveGoal, pauseGoal, resumeGoal, clearGoal);
-  goalBody.append(goalConflictNotice, goalText, goalActions, goalPending, goalError);
+  const clearDialogueGoal = button("", () => changeGoal("clearDialogue", goalConflict), "quiet danger");
+  clearDialogueGoal.hidden = true;
+  goalBody.append(goalConflictNotice, clearDialogueGoal, goalText, goalActions, goalPending, goalError);
   goalPanel.append(goalSummary, goalBody);
   const goalLabels = {
     active: ["ui.active_goal_4b86aa5f"], paused: ["ui.goal_paused_9030eeb9"],
@@ -2664,7 +2667,17 @@ function draftComposer() {
     usageLimited: ["ui.usage_limit_reached_32616e2a"], budgetLimited: ["ui.token_budget_reached_7e820132"],
   };
   const syncGoal = () => {
-    if (!currentGoal) return;
+    clearDialogueGoal.hidden = !goalConflict;
+    clearDialogueGoal.disabled = changingGoal;
+    goalText.hidden = goalActions.hidden = !currentGoal;
+    if (!currentGoal) {
+      goalPending.hidden = true;
+      goalStatus.hidden = true;
+      goalTitle.textContent = goalTitle.title = goalConflict?.objective ?? "";
+      delete goalPanel.dataset.status;
+      return;
+    }
+    goalStatus.hidden = false;
     const settings = frame.board?.settings;
     const automatic = settings?.autoMode && frame.goalIteration?.enabled && frame.iterativeGoalId === goalScope;
     const waitingForWork = automatic && currentGoal.status === "active" && !goalRunning;
@@ -2696,11 +2709,12 @@ function draftComposer() {
     if (!goal && !goalConflict) goalPanel.open = false;
     goalTitle.textContent = goal?.objective ?? "";
     goalTitle.title = goalTitle.textContent;
-    goalText.hidden = goalActions.hidden = !goal;
     syncGoal();
   };
   editor.updateGoal = (goal, running, resuming, metadata = {}) => {
-    goalRevision++;
+    if (metadata.goalConflict === undefined || goal !== undefined || running !== undefined || resuming !== undefined) {
+      goalRevision++;
+    }
     if (running !== undefined) goalRunning = running;
     if (resuming !== undefined) goalResuming = resuming;
     if (metadata.goalResumeEvent) {
@@ -2712,12 +2726,14 @@ function draftComposer() {
     else if (running || (goal !== undefined && goal?.status !== "active")) goalDeferred = false;
     if (metadata.goalRecoveryWaiting !== undefined) goalRecoveryWaiting = metadata.goalRecoveryWaiting;
     if (metadata.goalConflict !== undefined) {
+      conflictRevision++;
       goalConflict = metadata.goalConflict;
       goalConflictNotice.hidden = !goalConflict;
-      goalConflictNotice.textContent = goalConflict
-        ? t("ui.independent_goal_conflict", { objective: goalConflict.objective }) : "";
+      bindLocalized(goalConflictNotice, "textContent", () => goalConflict
+        ? t("ui.independent_goal_conflict", { objective: goalConflict.objective }) : "");
       goalPanel.hidden = !currentGoal && !goalConflict;
       if (goalConflict) goalPanel.open = true;
+      else if (!currentGoal) goalPanel.open = false;
     }
     if (resuming === true) goalError.textContent = "";
     if (metadata.goalResumeError) goalError.textContent = metadata.goalResumeError;
@@ -2734,6 +2750,19 @@ function draftComposer() {
     syncViews();
     syncPrompt();
   };
+  // A dialogue notification can arrive while the primary goal is loading, and vice versa.
+  const historyGoalUpdater = () => {
+    const primary = goalRevision;
+    const conflict = conflictRevision;
+    return data => {
+      if (primary === goalRevision) {
+        const metadata = conflict === conflictRevision ? data : { ...data, goalConflict: undefined };
+        editor.updateGoal(data.goal, data.goalRunning, data.goalResuming, metadata);
+      } else if (conflict === conflictRevision && data.goalConflict !== undefined) {
+        editor.updateGoal(undefined, undefined, undefined, { goalConflict: data.goalConflict });
+      }
+    };
+  };
   goalText.addEventListener("input", syncGoal);
   async function changeGoal(kind, objective) {
     if (changingGoal) return;
@@ -2746,7 +2775,11 @@ function draftComposer() {
       const result = await api.boardGoal(kind, objective);
       if (!result.ok) throw new Error(boardError(result.error));
       if (kind === "edit" && goalText.value === objective) goalText.value = result.data?.objective ?? "";
-      if (revision === goalRevision) editor.updateGoal(result.data);
+      if (kind === "clearDialogue") {
+        if (goalConflict === objective) editor.updateGoal(undefined, undefined, undefined, { goalConflict: null });
+      } else if (revision === goalRevision) {
+        editor.updateGoal(result.data);
+      }
     } catch (error) {
       goalError.textContent = error.message;
     } finally {
@@ -2909,14 +2942,14 @@ function draftComposer() {
       const oldestMessage = oldest?.messages[0]?.clientId;
       const oldestItem = oldest?.items[0]?.id;
       let reachedOldest = !oldest;
-      const revision = goalRevision;
+      const updateHistoryGoal = historyGoalUpdater();
       do {
         visited.add(next);
         const result = await api.boardHistory(project, next, "work");
         if (disposed || workPanel.hidden || !canBrowseHistory()) return;
         if (!result.ok) throw new Error(boardError(result.error));
-        if (visited.size === 1 && revision === goalRevision) {
-          editor.updateGoal(result.data.goal, result.data.goalRunning, result.data.goalResuming, result.data);
+        if (visited.size === 1) {
+          updateHistoryGoal(result.data);
           if (workPanel.hidden) return;
         }
         turns.unshift(...result.data.turns);
@@ -3001,10 +3034,10 @@ function draftComposer() {
   }
   editor.invalidateWork = () => {
     if (workPanel.hidden) {
-      const revision = goalRevision;
+      const updateHistoryGoal = historyGoalUpdater();
       void api.boardHistory(project, null, "work").then(result => {
-        if (!disposed && result.ok && revision === goalRevision) {
-          editor.updateGoal(result.data.goal, result.data.goalRunning, result.data.goalResuming, result.data);
+        if (!disposed && result.ok) {
+          updateHistoryGoal(result.data);
         }
       }).catch(() => {});
       return;
@@ -3445,6 +3478,7 @@ function draftComposer() {
     bindLocalized(saveGoal, "textContent", () => t("ui.save_changes_c6c74561"));
     bindLocalized(pauseGoal, "textContent", () => t("ui.pause_2541bca6"));
     bindLocalized(resumeGoal, "textContent", () => t("ui.resume_b9681b5e"));
+    bindLocalized(clearDialogueGoal, "textContent", () => t("ui.clear_independent_goal"));
     bindLocalized(clearGoal, "textContent", () => t("ui.clear_goal_a38efd6d"));
     syncGoal();
     bindLocalized(chat, "aria-label", () => t("ui.project_manager_chat_a425db31"), true);
@@ -3943,11 +3977,11 @@ function draftComposer() {
 
   const loadHistory = () => {
     if (!historyLoaded && !loadingHistory) {
-      const revision = goalRevision;
+      const updateHistoryGoal = historyGoalUpdater();
       loadingHistory = api.boardHistory(project).then(async result => {
         if (!result.ok) throw new Error(boardError(result.error));
         if (disposed || reloadAfterHistory || !canBrowseHistory()) return;
-        if (revision === goalRevision) editor.updateGoal(result.data.goal, result.data.goalRunning, result.data.goalResuming, result.data);
+        updateHistoryGoal(result.data);
         void refreshGoalAvailability();
         const turns = result.data.turns;
         if (turns.some(turn => turn.outcome?.status === "recovering")) {
