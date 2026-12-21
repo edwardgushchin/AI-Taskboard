@@ -240,6 +240,12 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
   const dialogueId = "00000000-0000-0000-0000-000000000002";
   const binding = join(project, ".tasks", "manager-dialog.json");
   const chatBinding = join(project, ".tasks", "manager-conversation.json");
+  const dialogue = {
+    goal: null as BoardGoal | null,
+    offline: false,
+    ignoreClear: false,
+    clears: [] as string[],
+  };
   const idleGoalActions: BoardGoalAction[] = [];
   let providerHistoryReads = 0;
   let savedTurn: { status?: string; error?: { message: string; codexErrorInfo?: string; retryAfterMs?: number };
@@ -365,7 +371,16 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
     tokenUsageQueue: () => ({
       enqueue: (cwd: string, id: string, report: unknown) => callCli(cwd, ["token-usage", id], report),
     }),
-    readDialogueGoal: async () => null,
+    readDialogueGoal: async (_profile: string, cwd: string, id: string, clearIf?: (goal: BoardGoal) => boolean) => {
+      assert.equal(cwd, project);
+      assert.equal(id, dialogueId);
+      if (dialogue.offline) throw new Error("Codex offline");
+      if (dialogue.goal && clearIf?.(dialogue.goal)) {
+        dialogue.clears.push(id);
+        if (!dialogue.ignoreClear) dialogue.goal = null;
+      }
+      return dialogue.goal;
+    },
     readBoardHistory: (_profile: string, _project: string, _id: string, cursor: string | null) => {
       providerHistoryReads++;
       return legacyHistory(cursor);
@@ -593,7 +608,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
   });
   const reviewing = () => runtime.frame({ project, board: subscriptions.get(project)?.board, window: { webContents: {} } }).reviewingTasks;
   return {
-    folder, project, threadId, dialogueId, binding, chatBinding, idleGoalActions, cliCalls, boardListeners, executorNotifications, managerNotifications,
+    folder, project, threadId, dialogueId, dialogue, binding, chatBinding, idleGoalActions, cliCalls, boardListeners, executorNotifications, managerNotifications,
     reviewing, agentSlots, env,
     useSnapshot(guard: NonNullable<typeof snapshot>) {
       snapshot = guard;
@@ -806,7 +821,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
     sendNow: (request: string, files: unknown[] = [], id?: string) =>
       handlers.get("board:request")!({ sender }, request, files, undefined, false, true, id),
     queue: (action: string, ...args: unknown[]) => handlers.get("board:queue")!({ sender }, project, action, ...args),
-    goal: (kind: string, objective?: string) => handlers.get("board:goal")!({ sender }, kind, objective),
+    goal: (kind: string, objective?: unknown) => handlers.get("board:goal")!({ sender }, kind, objective),
   };
 }
 
@@ -9181,6 +9196,7 @@ test("an existing independent Codex goal remains visible as a conflict without c
   const { data: card } = await f.cli(["create"], plannedDraft({ title: "Card linked to independent goal history" }));
   const beforeCard = await f.cli(["show", card.id, "--compact"]);
   const independent = { objective: "Independent Codex pilot", status: "active" as const };
+  f.dialogue.goal = independent;
   const result = await f.run("Inspect the existing goal", async (_act, _prompt, _images, _id, _context, _waiting, _signal, goal) => {
     goal!.update(independent);
     goal!.update(independent);
@@ -9190,13 +9206,64 @@ test("an existing independent Codex goal remains visible as a conflict without c
   const saved = readJson(f.chatBinding) as { goalConflict?: { goal: BoardGoal; detectedAt: string } };
   assert.deepEqual(saved.goalConflict?.goal, independent);
   assert.ok(Date.parse(saved.goalConflict?.detectedAt ?? ""));
-  assert.deepEqual((await f.history()).data.goalConflict, independent);
+  const selected = { ...independent, threadId: f.dialogueId, detectedAt: saved.goalConflict!.detectedAt };
+  assert.deepEqual({ ...(await f.history()).data.goalConflict }, selected);
   assert.match(JSON.stringify((await f.history()).data.turns), /Inspect the existing goal.*Independent goal retained/);
   assert.deepEqual(await f.cli(["show", card.id, "--compact"]), beforeCard);
   assert.deepEqual(f.idleGoalActions, []);
   f.restartReviewRuntime();
-  assert.deepEqual((await f.history()).data.goalConflict, independent);
+  assert.deepEqual({ ...(await f.history()).data.goalConflict }, selected);
   assert.deepEqual((readJson(f.chatBinding) as typeof saved).goalConflict, saved.goalConflict);
+
+  const primary = readJson(f.binding);
+  assert.equal((await f.goal("clearDialogue", selected)).ok, true);
+  assert.deepEqual(f.dialogue.clears, [f.dialogueId]);
+  f.restartReviewRuntime();
+  const after = (await f.history()).data;
+  assert.equal(after.goalConflict, null);
+  assert.match(JSON.stringify(after.turns), /Inspect the existing goal.*Independent goal retained/);
+  assert.deepEqual(readJson(f.binding), primary);
+  assert.deepEqual(await f.cli(["show", card.id, "--compact"]), beforeCard);
+});
+
+test("independent Codex goal clears with no primary goal and rejects stale or unconfirmed requests", async t => {
+  const f = fixture(t);
+  await f.cli(["init"]);
+  const primary = { provider: "codex", id: f.threadId, history: "local", goal: null };
+  writeJson(f.binding, primary);
+  const goal = { objective: "r1", status: "paused" as const };
+  const detectedAt = "2026-12-14T00:00:00.000Z";
+  const chat = { provider: "codex", id: f.dialogueId, history: "local", goalConflict: { goal, detectedAt } };
+  writeJson(f.chatBinding, chat);
+  const selected = { ...goal, threadId: f.dialogueId, detectedAt };
+  f.dialogue.goal = goal;
+  for (const stale of [null, { ...selected, threadId: f.threadId }, { ...selected, detectedAt: "old" }]) {
+    assert.equal((await f.goal("clearDialogue", stale)).ok, false);
+  }
+  f.dialogue.offline = true;
+  assert.equal((await f.goal("clearDialogue", selected)).ok, false);
+  assert.deepEqual({ ...(await f.history()).data.goalConflict }, selected);
+  assert.deepEqual(readJson(f.chatBinding), chat);
+  f.dialogue.offline = false;
+  f.dialogue.goal = { ...goal, objective: "r2" };
+  assert.equal((await f.goal("clearDialogue", selected)).ok, false);
+  const updated = (await f.history()).data.goalConflict;
+  assert.equal(updated.objective, "r2");
+  assert.deepEqual(f.dialogue.clears, []);
+  f.dialogue.ignoreClear = true;
+  assert.equal((await f.goal("clearDialogue", updated)).ok, false);
+  assert.deepEqual((await f.history()).data.goalConflict, updated);
+  f.dialogue.ignoreClear = false;
+  assert.equal((await f.goal("clearDialogue", updated)).ok, true);
+  assert.equal((await f.history()).data.goalConflict, null);
+  assert.deepEqual(readJson(f.binding), primary);
+  assert.deepEqual(f.idleGoalActions, []);
+
+  writeJson(f.chatBinding, chat);
+  f.restartReviewRuntime();
+  assert.equal((await f.history()).data.goalConflict, null);
+  assert.equal("goalConflict" in (readJson(f.chatBinding) as object), false);
+  assert.deepEqual(f.dialogue.clears, [f.dialogueId, f.dialogueId]);
 });
 
 test("dialogue edits the selected paused goal and rejects missing, stale and unauthorized edits", async t => {

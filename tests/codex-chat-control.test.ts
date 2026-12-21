@@ -314,6 +314,36 @@ test("board activity extracts actual coordination messages from successful calls
   assert.equal(activity(make("manager_ack", { id: question.id, through: question.sequence })).messagesOnly, true);
 });
 
+test("independent Codex goal requires a matching read and verifies removal before discarding the objective", async () => {
+  const goal = { objective: "r1", status: "paused" };
+  const requests: string[] = [];
+  const discarded: string[] = [];
+  const responses = [goal, goal, goal, goal, undefined, goal, null];
+  const sync = runInNewContext(stripTypeScriptTypes(source) + "\nwithServer = mockServer; readDialogueGoal", {
+    fullGoalObjective: (_project: string, _id: string, text: string) => text,
+    discardGoalObjective: (_project: string, id: string, text: string) => discarded.push(id, text),
+    mockServer: (_profile: string, _project: string, callback: Function) => callback({
+      async request(method: string, params: Record<string, unknown>) {
+        assert.equal(params.threadId, "dialogue");
+        requests.push(method);
+        if (method === "thread/goal/get") return { goal: responses.shift() };
+        assert.equal(method, "thread/goal/clear");
+        assert.equal(params.origin, "user");
+        return { cleared: true };
+      },
+    }),
+  });
+  const clear = (match: boolean) => sync("profile", "project", "dialogue", () => match);
+  assert.equal(await clear(false), goal);
+  assert.deepEqual(requests, ["thread/goal/get"]);
+  assert.equal(await clear(true), goal);
+  await assert.rejects(clear(true), /Invalid Codex goal response/);
+  assert.deepEqual(discarded, []);
+  assert.equal(await clear(true), null);
+  assert.deepEqual(requests.slice(-3), ["thread/goal/get", "thread/goal/clear", "thread/goal/get"]);
+  assert.deepEqual(discarded, ["dialogue", "r1"]);
+});
+
 test("board history recovers a steering message and its attachment in the middle of a turn", async () => {
   const quotedReferences = "Quote 1:\n```\nПояснение\n```";
   const content = [{ type: "text", text: JSON.stringify({ latestUserMessage: {
