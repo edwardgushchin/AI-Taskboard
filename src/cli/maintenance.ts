@@ -63,8 +63,8 @@ export function maintainBoard(location: BoardLocation): string[] {
         if (closed && cleanupRetryDeferred(store, id)) return;
         try {
           migrateSavedWorktree(store, task);
-          migrateIntegrationWorktree(store, task);
-          const item = findTaskWorktree(repo, task.git);
+          const entries = migrateIntegrationWorktree(store, task);
+          const item = findTaskWorktree(repo, task.git, entries);
           if (!item || item.prunable) {
             maintenanceSuccess(store, "migration", id);
             if (closed) {
