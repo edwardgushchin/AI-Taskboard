@@ -671,6 +671,31 @@ function frame(state: ProjectTab) {
     goalLimitLabel = "limits.pacing." + (quotaPlanStatus.Codex?.reason ?? "waiting");
   }
   const effectiveQuotaProvider = state.board ? taskQuotaProvider({}, state.board.settings) : "Codex";
+  // Chat and launch controls stay busy throughout reservation and teardown.
+  const busyTasks: string[] = [];
+  const startingTasks: string[] = [];
+  for (const task of state.board?.tasks ?? []) {
+    if (runningTasks.has(state.project + "\0" + task.id)) {
+      busyTasks.push(task.id);
+      continue;
+    }
+    const slot = sharedRuns.find(entry => entry.kind === "slot" && entry.task === task.id);
+    if (!slot) {
+      continue;
+    }
+    busyTasks.push(task.id);
+    if (task.status !== "in_progress") {
+      continue;
+    }
+    // A local snapshot can still refer to the previous attempt. Trust the live run above.
+    // Kimi publishes a child turn instead of a Codex turn request.
+    const bound = slot.turnRequest
+      ? slot.turnRequest.turnId && slot.turnRequest.threadId === task.codexThreadId
+      : sharedRuns.some(entry => entry.kind === "turn" && entry.parent === slot.id);
+    if (slot.owner === process.pid || slot.launchStopped || !bound) {
+      startingTasks.push(task.id);
+    }
+  }
   return {
     restoring: windowStates.get(state.window.webContents.id)?.restoring ?? false,
     tabs: projectLabels(openTabs.flatMap(tab =>
@@ -714,10 +739,8 @@ function frame(state: ProjectTab) {
       sharedRuns.some(entry => entry.budgetPaused && matchesQueuedExecutor(entry, task)) &&
       !sharedRuns.some(entry => entry.kind === "slot" && entry.task === task.id)
     ).map(task => task.id),
-    runningTasks: state.board?.tasks.filter(task => {
-      const key = state.project + "\0" + task.id;
-      return runningTasks.has(key) || sharedRuns.some(entry => entry.kind === "slot" && entry.task === task.id);
-    }).map(task => task.id),
+    runningTasks: busyTasks,
+    startingTasks,
     replyingTasks: state.board?.tasks.filter(task => (replyingTasks.has(state.project + "\0" + task.id) || sharedRuns.some(entry => entry.kind === "task" && entry.task === task.id))).map(task => task.id),
     queuePauses,
     waitingTasks: state.board?.tasks.filter(task => {

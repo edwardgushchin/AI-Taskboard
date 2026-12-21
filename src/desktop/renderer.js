@@ -1212,9 +1212,11 @@ function renderAgentRunStatus(target, task, { compactQueue = false, meta } = {})
     reason: t("ui.review_waiting_for_stages", { stages: stagePause.missingStages.map(stage => stage.title).join(", ") }),
     exhausted: true,
   });
+  const starting = frame.startingTasks?.includes(task.id);
   const label = review === "reviewer" ? t("ui.reviewer_is_reviewing_d6afb5da") :
     review === "manager" ? t("ui.project_manager_is_reviewing_730137f9") :
-    frame.runningTasks?.includes(task.id) ? t("ui.agent_is_working_28ccd334") : "";
+    boardTask.status === "in_progress" && !starting && frame.runningTasks?.includes(task.id)
+      ? t("ui.agent_is_working_28ccd334") : "";
   if (label) {
     const spinner = target.querySelector(".agent-spinner") ?? icon("sync");
     spinner.classList.add("agent-spinner");
@@ -1227,7 +1229,7 @@ function renderAgentRunStatus(target, task, { compactQueue = false, meta } = {})
     const repair = boardTask?.acceptanceRepair;
     const hybridReview = task.status === "review" && (task.reviewModeOverride?.mode ?? frame.board?.settings.reviewMode) === "reviewer-human";
     const waitsForReview = frame.waitingReviewTasks?.includes(task.id);
-    const waitsForExecutor = frame.waitingTasks?.includes(task.id);
+    const waitsForExecutor = starting || frame.waitingTasks?.includes(task.id);
     const budgetPaused = frame.budgetPausedTasks?.includes(task.id);
     const queuePause = frame.queuePauses?.[task.id];
     const pauseText = () => t(budgetPaused ? "ui.waiting_to_resume" : queuePause?.label ?? "task_chat.waiting_for_limit") +
@@ -1296,7 +1298,8 @@ function renderAgentRunStatus(target, task, { compactQueue = false, meta } = {})
         status = t(reviewerSlotLabel);
       } else {
         const reviewLabel = frame.retryingReviewTasks?.includes(task.id) ? "ui.awaiting_reviewer_approval" : reviewerSlotLabel;
-        const queueLabel = () => t(waitsForReview ? reviewLabel : "ui.waiting_for_an_available_executor_cc0934a8");
+        const executorLabel = starting ? "ui.starting_39fd3c7e" : "ui.waiting_for_an_available_executor_cc0934a8";
+        const queueLabel = () => t(waitsForReview ? reviewLabel : executorLabel);
         if (compactQueue) {
           showQueueHourglass(target, queueLabel);
           return;
@@ -1397,7 +1400,7 @@ function cardSignature(task, cover) {
   const waitsForReview = frame.waitingReviewTasks?.includes(task.id) ?? false;
   return JSON.stringify([frame.localization?.locale, task.title, task.description,
     task.tags?.map(name => boardTags.get(tagKey(name)) ?? { name }), cover?.file,
-    frame.runningTasks?.includes(task.id) ?? false, waitsForExecutor,
+    frame.runningTasks?.includes(task.id) ?? false, frame.startingTasks?.includes(task.id), waitsForExecutor,
     frame.reviewingTasks?.[task.id], waitsForReview, frame.retryingReviewTasks?.includes(task.id),
     frame.queuePauses?.[task.id], frame.routingRetries?.[task.id],
     frame.budgetPausedTasks?.includes(task.id), task.status, task.mergeRepair, task.acceptanceRepair,

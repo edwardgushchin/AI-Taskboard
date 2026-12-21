@@ -547,7 +547,7 @@ test("a confirmed correction survives reply-storage failure and a resumed discus
   assert.equal(f.corrections.length, 1);
 });
 
-test("a dependency pause keeps the spinner until release and ignores late local slots", () => {
+test("a dependency pause keeps controls busy until release and ignores late local slots", () => {
   const f = fixture();
   const project = "project-a";
   const key = project + "\0" + f.task.id;
