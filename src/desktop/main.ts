@@ -234,6 +234,7 @@ function completedReserveTurn(project: string, state: IterativeGoalState) {
 }
 
 interface BoardWatch {
+  executorReleased?: boolean;
   reserveRecovery?: { key: string; completed: boolean };
   goalRecovery?: { key: string; controller: AbortController; retryAt: number };
   dispatchedGoalTurn?: string;
@@ -992,7 +993,10 @@ function subscribe(project: string, board: Board): BoardWatch {
       for (const state of tabs) send(state);
       const executorCount = (entries: RuntimeEntry[]) =>
         entries.filter(entry => entry.kind === "slot" && entry.role === "executor").length;
-      if (!previous || (runtime.some(entry => entry.kind === "queue") && executorCount(runtime) < executorCount(previous))) {
+      if (!previous) {
+        scheduleAutoBoard(watch);
+      } else if (executorCount(runtime) < executorCount(previous)) {
+        watch.executorReleased = true;
         scheduleAutoBoard(watch);
       }
       return;
@@ -2915,6 +2919,8 @@ const expertReassessmentRetryDelay = 15_000;
 const boardBusyReviewDelay = 1000;
 type ExpertReassessmentRetry = { notBefore: number; manual?: boolean };
 const autoBoards = new WeakMap<BoardWatch, {
+  waitingForReview?: boolean;
+  executorPass?: Promise<void>;
   running: boolean; milestonesAt: number; dates: Map<number, string | null>; milestonesError?: string;
   idle?: { version: string; snapshotRevision: number | undefined; until: number };
   launches: Map<string, string | undefined>; integrations: Map<string, number>; notices: Set<string>;
@@ -2975,7 +2981,13 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
   }
   const { project } = watch.board;
   const queue = autoBoardState(watch);
-  if (queue.running) return;
+  // A review CLI read or acceptance may take seconds. Keep one dispatcher for
+  // launches, even when several notifications arrive during that wait.
+  const executorOnly = queue.running;
+  if (executorOnly && (!queue.waitingForReview || queue.executorPass ||
+      !agentSlots.available(projectIdentity(project), "executor", watch.board.settings.taskLimits))) {
+    return;
+  }
   const turnsPaused = (settings: BoardSettings) => boardBudgetFailure(project, settings);
   const integrationKey = (task: Board["tasks"][number], settings: BoardSettings, targetHead = task.reviewTargetHead) =>
     JSON.stringify([task.id, task.revision, taskReviewModeVersion(task, settings), task.reviewApprovalTargetHead, targetHead]);
@@ -3036,6 +3048,15 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
         (entry.reviewReturnFailure || isManualExecutorRequest(entry)))));
   if (cleanupOnly && !needsCleanup) return;
   queue.running = true;
+  const waitForReview = async <T>(operation: Promise<T>) => {
+    queue.waitingForReview = true;
+    try {
+      return await operation;
+    } finally {
+      queue.waitingForReview = false;
+      await queue.executorPass;
+    }
+  };
   const requestManager = async (...args: Parameters<typeof runBoardRequest>) => {
     const result = await runBoardRequest(...args);
     if (!result.ok && result.error.code === "BOARD_BUSY") {
@@ -3048,7 +3069,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
     boardWorkRequests.get(projectIdentity(project))?.automationEvent?.({ error });
     boardRequests.get(projectIdentity(project))?.automationEvent?.({ error });
   };
-  void (async () => {
+  const pass = (async () => {
     const snapshotRevision = watch.snapshotRevision;
     const version = await readAutoBoardVersion(project);
     const idle = queue.idle;
@@ -3058,6 +3079,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
     queue.idle = undefined;
     const attemptedDeferred = new Map<string, "reserve" | "skip">();
     const deferredIntegrations = new Set<string>();
+    let executorReleased = false;
     // Read again before every decision; watch snapshots can lag a CLI write.
     for (;;) {
       if (watch.unavailable || projectClosing(project) || subscriptions.get(project) !== watch) return;
@@ -3105,9 +3127,12 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
       const queued = board.settings.autoMode ? board.tasks : board.tasks.filter(task => task.launchRequested || task.schedule);
       const eligibleTasks = queued.filter(task => planned(task, board.settings));
       const key = projectIdentity(project);
+      // Keep the wake-up across a milestone refresh and its mandatory re-read.
+      executorReleased ||= Boolean(watch.executorReleased);
+      watch.executorReleased = false;
       const available = {
         executor: agentSlots.available(key, "executor", board.settings.taskLimits),
-        reviewer: agentSlots.available(key, "reviewer", board.settings.taskLimits),
+        reviewer: executorOnly ? 0 : agentSlots.available(key, "reviewer", board.settings.taskLimits),
       };
       const recordLaunchFailure = async (task: Board["tasks"][number], reason: string) => {
         const attempt = launchKey(task);
@@ -3171,6 +3196,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           return true; // A deadline, setting or card may have changed during the network request.
         }
         const attempt = launchKey(task);
+        executorReleased = false;
         queue.launches.set(attempt, undefined);
         const result = await launchTask(project, task.id, undefined, false, task.revision, undefined, Boolean(task.schedule), false, false,
           Boolean(board.settings.autoMode), false, controls?.revision ?? 0);
@@ -3188,6 +3214,12 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
       };
       // Persisted continuations used to be dispatched ahead of the board work below.
       const deferred = hardPause ? undefined : nextDeferredExecutor(board, watch, available, attemptedDeferred);
+      if (executorOnly) {
+        if (deferred && await dispatch(deferred)) {
+          continue;
+        }
+        return;
+      }
       if (deferred?.candidate) {
         if (await dispatch(deferred)) continue;
         if (turnsPaused(board.settings)) continue;
@@ -3196,6 +3228,9 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
       if (board.settings.autoMode) {
         const task = board.tasks.find(task => !deferredIntegrations.has(task.id) && canIntegrate(task, board.settings, paused));
         if (task) {
+          if (executorReleased && deferred && available.executor > deferred.reserved && await dispatch(deferred)) {
+            continue;
+          }
           const attempt = integrationKey(task, board.settings);
           const busyAttempt = integrationBusyKey(task, board.settings);
           const previousRetry = queue.integrations.get(attempt);
@@ -3218,9 +3253,9 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
               failed(message);
             }
           };
-          const review = await callCli<{ revision: number; targetHead: string | null; message?: string; stale: boolean; reviewMode: ReviewMode; reviewModeVersion?: number;
+          const review = await waitForReview(callCli<{ revision: number; targetHead: string | null; message?: string; stale: boolean; reviewMode: ReviewMode; reviewModeVersion?: number;
             reviewerApproval?: { targetHead: string | null }; reviewSkillActionIssue?: string }>(
-            project, ["review", task.id, "--compact"], undefined, { retryBusy: false });
+            project, ["review", task.id, "--compact"], undefined, { retryBusy: false }));
           if (!review.ok) {
             if (review.error.code === "BOARD_BUSY") {
               postponeBusy(Math.max(now, Date.now()) + boardBusyReviewDelay);
@@ -3257,10 +3292,10 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
             }));
             continue;
           }
-          const accepted = await callCli<Pick<Task, "status" | "acceptanceWait" | "acceptanceRepair">>(project, ["accept", task.id, "--compact"], {
+          const accepted = await waitForReview(callCli<Pick<Task, "status" | "acceptanceWait" | "acceptanceRepair">>(project, ["accept", task.id, "--compact"], {
             autoMode: true, actor: "manager", reviewMode: "reviewer", reviewModeVersion: review.data.reviewModeVersion, revision: review.data.revision,
             targetHead: review.data.targetHead, ...(review.data.message ? { message: review.data.message } : {}),
-          }, { retryBusy: false });
+          }, { retryBusy: false }));
           if (accepted.ok && (accepted.data.status === "done" || accepted.data.acceptanceWait || accepted.data.acceptanceRepair)) {
             queue.integrations.delete(attempt);
           } else if (!accepted.ok) {
@@ -3285,7 +3320,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
             if (accepted.error.code === "REVIEW_REQUIRED") {
               // Accept checks approval before the revision and status. A
               // concurrent decision can invalidate the approval we just read.
-              const latest = await callCli<{ status: string; revision: number }>(project, ["show", task.id, "--compact"]);
+              const latest = await waitForReview(callCli<{ status: string; revision: number }>(project, ["show", task.id, "--compact"]));
               if (latest.ok && (latest.data.status !== "review" || latest.data.revision !== review.data.revision)) continue;
             }
             if (accepted.error.code === "BOARD_BUSY") {
@@ -3568,7 +3603,16 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
       if (!await dispatch(nextDeferredExecutor(board, watch, available, attemptedDeferred)) &&
           !turnsPaused(board.settings)) return;
     }
-  })().catch(error => failed((error as Error).message)).finally(() => { queue.running = false; });
+  })().catch(error => failed((error as Error).message)).finally(() => {
+    if (executorOnly) {
+      queue.executorPass = undefined;
+    } else {
+      queue.running = false;
+    }
+  });
+  if (executorOnly) {
+    queue.executorPass = pass;
+  }
 }
 
 const queuedRecoveryDelay = new Set<string>();
@@ -3955,6 +3999,9 @@ function reserveAgent(project: string, role: AgentRole, task?: string, queuedRev
     followUp?: ExecutorFollowUp) => {
     const released = release(restart, budgetPaused, turnSettled, followUp);
     const watch = subscriptions.get(project);
+    if (watch && role === "executor") {
+      watch.executorReleased = true;
+    }
     // The worker may still show the old slot when the frame and dispatcher run.
     if (watch && released) {
       watch.openingRuntime = undefined;

@@ -44,7 +44,7 @@ import type { BoardAgentSettings, BoardSettings, ChatSettings } from "../src/cli
 import type { CliReply } from "../src/desktop/cli.ts";
 import { directory as storageDirectory, locateBoard, onBoard, readBoardSettings, readJson, withProjectRulesLock, writeJson } from "../src/cli/storage.ts";
 import { isManualExecutorRequest, matchesQueuedExecutor, queueMissingExecutorContinuations, registerRuntime, runtimeEntries, runtimeLocation, runtimeTransaction,
-  reviewOutcome, taskWriterId } from "../src/desktop/board-runtime.ts";
+  rememberExecutorTurn, reviewOutcome, taskWriterId } from "../src/desktop/board-runtime.ts";
 import { CodexResponseTimeout, type BoardActivity, type BoardGoal, type BoardGoalAction, type BoardSession, type readBoardHistory,
   type reviewWithCodex } from "../src/desktop/codex-chat.ts";
 import { commitFileHashes, inspectProjectPath, projectSha256 } from "../src/desktop/project-files.ts";
@@ -2034,6 +2034,144 @@ describe("acceptance of a converted queue hold dispatches once when a slot opens
       assert.equal((await cli(["show", dependent.id])).status, "in_progress");
       assert.equal((await cli(["show", heldForDecision.id])).status, "ready");
       assert.deepEqual((await cli(["show", needsCancelled.id])).unfinishedDependencies, [cancelled.id]);
+    });
+  }
+});
+
+test("executor release dispatch latency", { timeout: 60_000 }, async t => {
+  const source = stripTypeScriptTypes(main.statements.map(node => node.getText(main)).filter(text =>
+    text.startsWith("function reserveAgent(") || text.startsWith("function scheduleRecurringTasks(")).join("\n"));
+  for (const scenario of ["release", "accept", "missed", "pause", "quota", "dependencies", "continuation", "before review"]) {
+    await t.test(scenario, async subtest => {
+      const f = scenario === "release" ? fixture(subtest) : undefined;
+      const project = f?.project ?? "release-latency";
+      const settings = {
+        autoMode: true, reviewMode: "reviewer", taskLimits: { executor: 2 },
+        autoQueue: { paused: scenario === "pause", held: [], order: [], revision: 1 },
+      };
+      const plan = { revision: 1, expertWorkPlanned: true, expertReviewPlanned: true };
+      const review = { ...plan, id: "T-0010", status: "review", reviewApproved: true };
+      const ready = ["T-0001", "T-0002"].map(id => ({
+        ...plan, id, status: "ready", unfinishedDependencies: scenario === "dependencies" ? [review.id] : [],
+      }));
+      const resume = { ...plan, id: "T-0004", status: "in_progress", reviewReturn: 1 };
+      const board = { project, settings, tasks: [review, ...ready, resume] };
+      const watch = { board, tabs: new Set([{ window: { isDestroyed: () => true } }]), reviewerRuns: new Map() };
+      if (f) {
+        assert.ok((await f.cli(["init"], { git: false })).ok);
+        assert.ok((await f.cli(["settings"], { autoMode: true, taskLimits: settings.taskLimits })).ok);
+        for (const task of ready) {
+          const draft = await f.cli(["create"], plannedDraft({ title: "Dispatch " + task.id, workingDirectory: project }));
+          assert.equal(draft.data.id, task.id);
+          const approved = await f.cli(["approve", task.id]);
+          assert.ok(approved.ok);
+          task.revision = approved.data.revision;
+        }
+      }
+      const slots = createAgentSlots(Boolean(f));
+      const queue = scenario === "continuation"
+        ? [{ kind: "queue", task: resume.id, revision: 1, reviewReturn: true }] : [];
+      const subscriptions = new Map([[project, watch]]);
+      const finishReview = Promise.withResolvers<void>();
+      const errors: string[] = [];
+      const launches: string[] = [];
+      const times: number[] = [];
+      let reads = 0;
+      let releaseNext: (() => void) | undefined;
+      const runtime = runInNewContext(dispatcherSource + "\n" + source +
+        "\n({ scheduleAutoBoard, scheduleRecurringTasks, reserveAgent, autoBoards })", {
+        ...dispatcherRecovery,
+        applicationUpdates: { installing: false }, closingProjects: new Set(), subscriptions,
+        quotaWait: undefined, quotaPlanPaused: () => scenario === "quota", boardBudgetFailure: () => undefined,
+        isManual, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer, matchesQueuedExecutor,
+        isManualExecutorRequest, autoQueuePaused, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
+        agentSlots: { ...slots, entries: () => queue }, projectIdentity: (key: string) => key,
+        currentActiveGoal: () => undefined, executorBusy: () => false, runtimeLocation: () => project,
+        readBoardSettings: () => settings,
+        boardRequests: new Map(), boardWorkRequests: new Map(), backgroundManagerRequests: new Map(), chatRuns: new Map(),
+        scheduleReleaseMaintenance: async () => {}, scheduleMaintenance: async () => {},
+        scheduleAgentWork: () => runtime.scheduleAutoBoard(watch),
+        broadcastBoardChat: (_project: string, _event: string, { error }: { error: string }) => errors.push(error),
+        callCli: async (_project: string, [command]: string[]) => {
+          if (command === "list") {
+            return { ok: true, data: board };
+          }
+          if (scenario === "accept" && command === "review") {
+            return { ok: true, data: {
+              revision: review.revision, reviewMode: "reviewer", targetHead: "base", reviewerApproval: { targetHead: "base" },
+            } };
+          }
+          assert.equal(command, scenario === "accept" ? "accept" : "review");
+          reads++;
+          await finishReview.promise;
+          return cliFailure("BOARD_BUSY", "Review deferred");
+        },
+        launchTask: async (_project: string, id: string, _review: unknown, _thread: unknown, revision: number) => {
+          launches.push(id);
+          times.push(performance.now());
+          const slot = slots.acquire(project, "executor", settings.taskLimits, id);
+          assert.ok(slot);
+          releaseNext = slot;
+          times.push(performance.now());
+          if (f) {
+            const started = await f.cli(["start", id, "--compact"], { revision, autoMode: true, autoQueueRevision: 0 });
+            assert.ok(started.ok, JSON.stringify(started));
+            times.push(performance.now());
+            const request = { threadId: f.threadId, clientId: randomUUID(), turnId: randomUUID() };
+            slot.run(() => rememberExecutorTurn(project, id, request));
+            times.push(performance.now());
+            const bound = runtimeEntries(project).find(entry => entry.id === slot.id);
+            assert.deepEqual(bound?.turnRequest, request);
+          }
+          queue.length = 0;
+          board.tasks.find(task => task.id === id)!.status = "in_progress";
+          return { ok: true };
+        },
+      });
+      const first = runtime.reserveAgent(project, "executor", review.id);
+      const second = slots.acquire(project, "executor", settings.taskLimits, "T-0020");
+      assert.ok(first && second);
+      assert.equal(slots.available(project, "executor", settings.taskLimits), 0);
+      if (scenario !== "before review") {
+        runtime.scheduleAutoBoard(watch);
+        await new Promise(resolve => setImmediate(resolve));
+        assert.deepEqual(errors, []);
+        assert.equal(reads, 1);
+      }
+      const released = performance.now();
+      if (scenario === "missed") {
+        second();
+        assert.deepEqual(launches, []);
+        runtime.scheduleRecurringTasks();
+      } else {
+        first();
+        runtime.scheduleAutoBoard(watch);
+      }
+      await wait(50);
+      const beforeReviewFinished = launches.slice();
+      finishReview.resolve();
+      while (runtime.autoBoards.get(watch)?.running) {
+        await wait(1);
+      }
+      assert.deepEqual(errors, []);
+      assert.equal(reads, 1);
+      const expected = ["pause", "quota", "dependencies"].includes(scenario) ? [] :
+        [scenario === "continuation" ? resume.id : ready[0].id];
+      if (f) {
+        assert.equal(times.length, 4);
+        const phases = times.map((time, index) => (time - (times[index - 1] ?? released)).toFixed(3));
+        t.diagnostic("ms to request / admission / CLI start / test turn bound = " + phases.join(" / "));
+      }
+      assert.deepEqual(launches, expected);
+      assert.deepEqual(beforeReviewFinished, expected);
+      subscriptions.clear();
+      releaseNext?.();
+      if (scenario === "missed") {
+        first();
+      } else {
+        second();
+      }
+      assert.equal(slots.available(project, "executor", settings.taskLimits), 2);
     });
   }
 });
