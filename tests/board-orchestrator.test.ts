@@ -595,6 +595,9 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
   return {
     folder, project, threadId, dialogueId, binding, chatBinding, idleGoalActions, cliCalls, boardListeners, executorNotifications, managerNotifications,
     reviewing, agentSlots, env,
+    executorFrame: (project: string, task: object) => runtime.frame({
+      project, board: { project, settings: {}, tasks: [task] }, window: { webContents: {} },
+    }),
     useSnapshot(guard: NonNullable<typeof snapshot>) {
       snapshot = guard;
     },
@@ -2781,6 +2784,110 @@ test("internal queue wakes preserve sequential questions through the manager inb
   assert.equal(result.ok, true, JSON.stringify(result));
   assert.equal(result.data.error, undefined, JSON.stringify(result));
   assert.equal((await f.cli(["manager-inbox"])).data.length, 0);
+});
+
+test("ready executor indicator follows confirmed starts and bound turns in either order", t => {
+  const f = fixture(t);
+  const task = { id: "T-0001", status: "ready", revision: 1, codexThreadId: f.threadId };
+  const slot = { id: "slot", kind: "slot" as const, role: "executor" as const, owner: process.pid + 1, task: task.id };
+  const request = { threadId: f.threadId, clientId: "first" };
+  const bound = { ...slot, turnRequest: { ...request, turnId: "turn" } };
+  let entries: ReturnType<typeof runtimeEntries> = [];
+  f.agentSlots.entries = project => project === f.project ? entries : [];
+
+  const renderer = source("renderer.js");
+  const status = renderer.slice(renderer.indexOf("function showQueueHourglass("), renderer.indexOf("function taskIndicator("));
+  const signature = renderer.slice(renderer.indexOf("function cardSignature("), renderer.indexOf("function card(task)"));
+  let last: { key: string; expected: string } | undefined;
+  const check = (expected: string, project = f.project) => {
+    const frame = f.executorFrame(project, task);
+    const script = status + signature + "\n({ render: renderAgentRunStatus, key: cardSignature(task) })";
+    const { render, key } = runInNewContext(script, {
+      frame,
+      task,
+      manualBoard: () => false,
+      manualColumns: () => [],
+      draftApprovalState: () => undefined,
+      t: (key: string) => key,
+      icon: () => ({
+        classList: { add() {} },
+        removeAttribute() {},
+        setAttribute() {},
+      }),
+      element: () => ({ setAttribute() {} }),
+      bindLocalized(node: { title: string }, property: string, label: () => string) {
+        if (property === "title") {
+          node.title = label();
+        }
+      },
+    });
+    if (last && last.expected !== expected) {
+      assert.notEqual(key, last.key, "the cached card must refresh when the indicator changes");
+    }
+    last = { key, expected };
+    for (const compactQueue of [true, false]) {
+      const target = {
+        textContent: "",
+        hidden: true,
+        get childNodes() {
+          return this.textContent ? [this.textContent] : [];
+        },
+        querySelector: () => null,
+        replaceChildren(node: { title: string }) {
+          this.textContent = node.title;
+        },
+      };
+      render(target, task, { compactQueue });
+      assert.equal(target.textContent, expected, task.status + " / " + project);
+      assert.equal(target.hidden, !expected);
+    }
+  };
+  const waiting = "ui.starting_39fd3c7e";
+  const active = "ui.agent_is_working_28ccd334";
+  entries = [slot];
+  check("");
+  entries = []; // Admission failed before start.
+  check("");
+  entries = [slot];
+  task.status = "in_progress";
+  check(waiting);
+  const turn = { id: "provider", kind: "turn" as const, owner: slot.owner, parent: slot.id };
+  entries = [slot, { ...turn, parent: "previous-slot" }];
+  check(waiting);
+  entries = [slot, turn];
+  check(active);
+  entries = [slot];
+  check(waiting);
+  entries = [{ ...slot, turnRequest: request }];
+  check(waiting);
+  entries = [{ ...bound, launchStopped: true }];
+  check(waiting);
+  entries = [{ ...bound, turnRequest: { ...bound.turnRequest, threadId: "previous" } }];
+  check(waiting);
+  entries = [bound];
+  check(active);
+  check("ui.board_run_inactive_2a932a2f", f.project + "-other");
+
+  task.status = "ready";
+  check("");
+  entries = [{ ...bound, kind: "queue", revision: task.revision }];
+  check("");
+  task.status = "in_progress";
+  check("ui.waiting_for_an_available_executor_cc0934a8");
+  entries = [{ ...slot, id: "second" }, ...entries];
+  check(waiting);
+  task.status = "ready";
+  entries = [{ ...slot, id: "second", turnRequest: { ...request, clientId: "retry", turnId: "next" } }];
+  check("");
+  task.status = "in_progress";
+  check(active);
+  entries = [];
+  check("ui.board_run_inactive_2a932a2f");
+  f.setRunning(task.id, true);
+  check(active);
+  task.status = "ready";
+  check("");
+  f.setRunning(task.id, false);
 });
 
 test("executor access requeue exposes the committed restart and admits it once after quota and capacity return", async t => {
