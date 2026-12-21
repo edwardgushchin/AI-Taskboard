@@ -1706,6 +1706,7 @@
   "work.review_started": "Reviews begonnen",
   "work.review_finished": "Recensie voltooid",
   "work.review_failed": "Recensie mislukt",
+  "work.review_session_lost": "De chat van de beoordelaar is niet beschikbaar. De automatische beoordeling is gestopt. Probeer het opnieuw via de kaart.",
   "work.review_interrupted": "Reviews onderbroken",
   "work.review_needs_human": "Review heeft een beslissing nodig",
   "work.review_findings": "Recensie voltooid met bevindingen",

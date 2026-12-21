@@ -1722,6 +1722,7 @@
   "work.review_started": "Ревью началось",
   "work.review_finished": "Ревью завершилось",
   "work.review_failed": "Ошибка ревью",
+  "work.review_session_lost": "Чат ревьюера недоступен. Автоматическое ревью остановлено. Нажмите «Повторить ревью» в карточке.",
   "work.review_interrupted": "Ревью прервано",
   "work.review_needs_human": "Ревью ждёт решения",
   "work.review_findings": "Ревью завершилось с замечаниями",

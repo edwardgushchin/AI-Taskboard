@@ -1706,6 +1706,7 @@
   "work.review_started": "Überprüfung beginnt",
   "work.review_finished": "Überprüfung abgeschlossen",
   "work.review_failed": "Überprüfung fehlte",
+  "work.review_session_lost": "Der Chat des Prüfers ist nicht verfügbar. Die automatische Prüfung wurde gestoppt. Wiederholen Sie die Prüfung auf der Karte.",
   "work.review_interrupted": "Überprüfung unterbrochen",
   "work.review_needs_human": "Überprüfung braucht eine Entscheidung",
   "work.review_findings": "Überprüfung mit Ergebnissen abgeschlossen",

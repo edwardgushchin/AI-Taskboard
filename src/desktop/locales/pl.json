@@ -1722,6 +1722,7 @@
   "work.review_started": "Recenzja rozpoczęła się",
   "work.review_finished": "Przegląd zakończony",
   "work.review_failed": "Recenzja nie powiodła się",
+  "work.review_session_lost": "Czat recenzenta jest niedostępny. Automatyczna recenzja została zatrzymana. Ponów recenzję na karcie.",
   "work.review_interrupted": "Przegląd przerwany",
   "work.review_needs_human": "Przegląd wymaga decyzji",
   "work.review_findings": "Przegląd zakończony wynikiem",

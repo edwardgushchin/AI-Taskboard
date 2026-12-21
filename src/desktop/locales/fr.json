@@ -1706,6 +1706,7 @@
   "work.review_started": "La révision commence",
   "work.review_finished": "La révision est terminée",
   "work.review_failed": "La révision échoue",
+  "work.review_session_lost": "Le chat du réviseur est indisponible. La revue automatique est interrompue. Relancez la revue depuis la carte.",
   "work.review_interrupted": "Revue interrompue",
   "work.review_needs_human": "La révision a besoin d’une décision",
   "work.review_findings": "L’examen est terminé avec les résultats",

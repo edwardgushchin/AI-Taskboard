@@ -1706,6 +1706,7 @@
   "work.review_started": "Review started",
   "work.review_finished": "Review finished",
   "work.review_failed": "Review failed",
+  "work.review_session_lost": "The reviewer chat is unavailable. Automatic review stopped. Select “Retry review” on the card.",
   "work.review_interrupted": "Review interrupted",
   "work.review_needs_human": "Review needs a decision",
   "work.review_findings": "Review finished with findings",
