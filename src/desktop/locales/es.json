@@ -1706,6 +1706,7 @@
   "work.review_started": "Comienza la revisión",
   "work.review_finished": "Revisión terminada",
   "work.review_failed": "La revisión fracasó",
+  "work.review_session_lost": "El chat del revisor no está disponible. La revisión automática se ha detenido. Vuelve a intentarlo desde la tarjeta.",
   "work.review_interrupted": "Revisión interrumpida",
   "work.review_needs_human": "La revisión necesita una decisión",
   "work.review_findings": "La revisión terminó con los resultados",

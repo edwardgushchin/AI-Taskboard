@@ -1706,6 +1706,7 @@
   "work.review_started": "レビュー開始",
   "work.review_finished": "レビュー終了",
   "work.review_failed": "レビュー失敗",
+  "work.review_session_lost": "レビュアーのチャットを利用できないため、自動レビューを停止しました。カードからレビューを再試行してください。",
   "work.review_interrupted": "レビュー中断",
   "work.review_needs_human": "レビュー 決断が必要",
   "work.review_findings": "調査結果で終了",

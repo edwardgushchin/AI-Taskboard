@@ -7923,8 +7923,11 @@ function reviewRetryFor(task: Board["tasks"][number], settings: Board["settings"
         ...retry,
         missingRollout: retry.reason,
         exhausted: recover ? undefined : retry.exhausted,
-        reason: t(recover || retry.manual ? "ui.manager_recovery_wait" : "work.review_failed"),
+        reason: t(recover || retry.manual ? "ui.manager_recovery_wait" : "work.review_session_lost"),
       };
+    }
+    if (retry.missingRollout && retry.exhausted && retry.reason === t("work.review_failed")) {
+      return { ...retry, reason: t("work.review_session_lost") };
     }
     // Older versions exhausted the provider retry budget while checking an existing turn.
     if (retry.reconcile) {
@@ -8144,6 +8147,8 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
   let usage: TokenUsageReport | undefined;
   let skillAttempt: ReviewSkillAttempt | undefined;
   let checkpointToRemove: string | undefined;
+  let missingRolloutBinding: string | undefined;
+  let rejectedResume = false;
   let recoverMissingThread = false;
   let providerOverload: CodexProviderOverload | undefined;
   let invalidReportBinding: { binding: string; reportBinding: string } | undefined;
@@ -8183,17 +8188,23 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
           submissionSequence, evidence.revision, evidence.reviewDecision, evidence.targetHead, evidence.submitted,
           expectedMode, evidence.reviewModeVersion, settings,
         ];
+        // A TARGET_CHANGED retry can read a newer HEAD than the scheduler's snapshot.
+        missingRolloutBinding = JSON.stringify([evidence.revision, evidence.targetHead, evidence.submitted]);
         const manualBinding = JSON.stringify([...identity, "manual"]);
         const binding = retry?.manual && !retry.reconcile ? manualBinding : JSON.stringify(identity);
         let checkpoint: { binding: string; threadId?: string; candidate?: Partial<ReviewReport>; correctionUsed?: true;
           turn?: ReviewTurn; restart?: true } = { binding };
         try {
           const saved = readJson(path) as typeof checkpoint;
-          if (!retry?.manual && retry?.missingRollout && missingCodexThread(retry.missingRollout, saved.threadId)) {
-            if (saved.turn || saved.binding !== binding) {
+          if (retry?.missingRollout && missingCodexThread(retry.missingRollout, saved.threadId)) {
+            if (saved.turn && retry.manual && (saved.binding === JSON.stringify(identity) || saved.binding === manualBinding)) {
+              // The outcome is unknown. A manual retry may only read the original turn.
+              saved.binding = binding;
+            } else if (saved.turn || (!retry.manual && saved.binding !== binding)) {
               throw new Error(retry.missingRollout);
+            } else {
+              delete saved.threadId;
             }
-            delete saved.threadId;
           }
           const attempt = saved.turn?.skillAttempt;
           const canRecover = !saved.turn || !evidence.reviewTeam?.skills?.length ||
@@ -8202,7 +8213,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
           if (saved.binding === binding || (retry?.reconcile && saved.binding === manualBinding)) {
             if (canRecover) {
               checkpoint = saved;
-            } else if (retry?.reconcile) {
+            } else if (retry?.reconcile || retry?.missingRollout) {
               throw Object.assign(new Error("The saved reviewer turn has no matching skill attempt."),
                 { code: "CODEX_START_UNCONFIRMED" });
             }
@@ -8282,8 +8293,9 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
             .catch(error => {
               reviewOutcome(project, id, reviewSignal.aborted ? "interrupted" :
                 error instanceof CodexRpcRejection ? "rejected" : "unknown");
-              recoverMissingThread = !reviewSignal.aborted && !retry?.missingRollout && error instanceof CodexRpcRejection &&
+              rejectedResume = !reviewSignal.aborted && error instanceof CodexRpcRejection &&
                 missingCodexThread(error.message, resumeId);
+              recoverMissingThread = rejectedResume && !retry?.missingRollout;
               throw error;
             });
         };
@@ -8347,7 +8359,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
           }
           keepCheckpoint = error instanceof KimiQuotaRejection || error instanceof TaskboardError &&
             (error.code === "BOARD_CODEX_BUDGET" || (error.code === "BOARD_BUSY" && Boolean(checkpoint.candidate)));
-          if (!recoverMissingThread && checkpoint.turn && missingCodexThread(failure.message, checkpoint.threadId)) {
+          if (!rejectedResume && checkpoint.turn && missingCodexThread(failure.message, checkpoint.threadId)) {
             keepCheckpoint = true;
           }
           if (checkpoint.candidate && !reviewSignal.aborted && !unsettled &&
@@ -8589,7 +8601,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
         if (!signal.aborted && result.error.code === "REVIEW_FAILED") {
           const missing = result.error.message.startsWith("no rollout found for thread id ");
           const reason = missing
-            ? t(recoverMissingThread ? "ui.manager_recovery_wait" : "work.review_failed")
+            ? t(recoverMissingThread ? "ui.manager_recovery_wait" : "work.review_session_lost")
             : result.error.message;
           setRetry({
             binding, reason, notBefore: 0,
@@ -8599,10 +8611,11 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
             } : {}),
             ...(recoverMissingThread ? {} : { exhausted: true }),
             skillRetry: retry?.skillRetry && !retry.manual,
-            reportBinding: JSON.stringify([task.revision, task.reviewTargetHead, task.reviewSubmitted]),
+            reportBinding: missing && missingRolloutBinding
+              ? missingRolloutBinding : JSON.stringify([task.revision, task.reviewTargetHead, task.reviewSubmitted]),
             ...(resumeStagePause ? { pauseRevision: task.revision } : {}),
           });
-          if (checkpointToRemove && (!missing || recoverMissingThread)) {
+          if (checkpointToRemove && (!missing || rejectedResume)) {
             rmSync(checkpointToRemove, { force: true });
           }
           if (!recoverMissingThread) {

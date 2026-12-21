@@ -728,7 +728,11 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
         runChanged: () => { for (const listener of boardListeners) listener(watch.board); },
         reloadReviewReports: () => { watch.reviewReports = readReviewReports(folder, project); return watch.reviewReports; },
         reviewing,
-        retryState: (id: string) => runtime.frame({ project, board: watch.board, window: { webContents: {} } }).routingRetries[id],
+        retryState: (id: string) => {
+          // The headless fixture has no worker to replace the opening snapshot.
+          Object.assign(watch, { openingRuntime: undefined, runtime: runtimeEntries(project) });
+          return runtime.frame({ project, board: watch.board, window: { webContents: {} } }).routingRetries[id];
+        },
         reviewDone: (id: string) => watch.reviewerRuns.get(id),
         refresh: async () => { watch.board = (await callCli(project, ["list", "--compact"])).data; },
         done: async () => {
@@ -7847,7 +7851,12 @@ test("missing rollout review recovers an exhausted submission once after restart
   await queue.done();
   assert.equal(calls, 0);
   assert.equal(f.activeOperations(), 0);
-  for (const change of [{ status: "done" }, { reviewSubmissionSequence: card.reviewSubmissionSequence + 1 }]) {
+  for (const change of [
+    { status: "done" },
+    { reviewSubmissionSequence: card.reviewSubmissionSequence + 1 },
+    { revision: card.revision + 1 },
+    { reviewTargetHead: "changed" },
+  ]) {
     const stale = f.schedule({ ...board, tasks: [{ ...card, ...change }] }, async () => assert.fail());
     assert.equal(stale.retryState(id), undefined);
   }
@@ -7880,9 +7889,50 @@ async function rolloutReviewFixture(t: TestContext) {
   return { f, id, board };
 }
 
+test("missing rollout review follows the target read after TARGET_CHANGED", async t => {
+  const f = fixture(t);
+  const { id } = await submitForAutoReview(f, "reviewer", false);
+  const { data: board } = await f.cli(["list", "--compact"]);
+  const heads: string[] = [];
+  const lost = randomUUID();
+  f.setReviewer(async (context, _call, _settings, checkpoint) => {
+    assert.ok(checkpoint);
+    heads.push(context.targetHead);
+    if (heads.length === 1) {
+      const commit = spawnSync("git", ["-C", f.project, "commit", "--allow-empty", "-m", "Advance target"], {
+        encoding: "utf8", windowsHide: true,
+      });
+      assert.equal(commit.status, 0, commit.stderr);
+    } else if (heads.length === 2) {
+      checkpoint.save(lost);
+      return {};
+    } else if (context.reportCorrection) {
+      assert.equal(checkpoint.id, lost);
+      throw new CodexRpcRejection("no rollout found for thread id " + lost);
+    }
+    assert.equal(checkpoint.id, undefined);
+    return { summary: "Checked", evidence: ["Verified"], findings: [], needsHuman: false };
+  });
+  const queue = f.schedule(board, async () => assert.fail());
+  queue.tick();
+  await queue.done();
+  assert.equal(heads.length, 3, JSON.stringify(f.reviewNotices));
+  assert.notEqual(heads[0], heads[1]);
+  assert.equal(heads[1], heads[2]);
+  assert.equal(queue.retryState(id), undefined);
+  await queue.refresh();
+  assert.equal(queue.retryState(id)?.exhausted, false);
+  queue.tick();
+  await queue.done();
+  assert.deepEqual(heads.slice(2), [heads[1], heads[1]]);
+  assert.equal(queue.retryState(id), undefined);
+  assert.equal(f.activeOperations(), 0);
+});
+
 test("missing rollout review retries a lost correction in a fresh session and stops on recurrence", async t => {
   const { f, id, board } = await rolloutReviewFixture(t);
   const threads = [randomUUID(), randomUUID()];
+  const path = join(f.project, ".tasks", "reviewer-quota-" + id + ".json");
   let calls = 0;
   f.setReviewer(async (context, _call, _settings, checkpoint) => {
     assert.ok(checkpoint);
@@ -7890,9 +7940,11 @@ test("missing rollout review retries a lost correction in a fresh session and st
     if (!context.reportCorrection) {
       assert.equal(checkpoint.id, undefined);
       checkpoint.save(thread);
+      checkpoint.saveTurn!({ clientId: randomUUID(), turnId: randomUUID() });
       return {};
     }
     assert.equal(checkpoint.id, thread);
+    assert.equal(JSON.parse(readFileSync(path, "utf8")).threadId, thread);
     throw new CodexRpcRejection("no rollout found for thread id " + thread);
   });
   const queue = f.schedule(board, async () => assert.fail());
@@ -7903,14 +7955,40 @@ test("missing rollout review retries a lost correction in a fresh session and st
   await queue.done();
   const retry = runtimeEntries(f.project).find(entry => entry.kind === "review-retry")?.reviewRetry;
   assert.equal(retry?.missingRollout, "no rollout found for thread id " + threads[1]);
+  assert.equal(existsSync(path), false);
+  assert.match(f.reviewNotices.at(-1)?.error ?? "", /reviewer chat.*Retry review/);
   f.restartReviewRuntime();
   const restarted = f.schedule(board, async () => assert.fail());
   assert.equal(restarted.retryState(id).exhausted, true);
+  assert.match(restarted.retryState(id).reason, /reviewer chat.*Retry review/);
   assert.doesNotMatch(JSON.stringify([restarted.retryState(id), f.reviewNotices]), /rollout|thread|[0-9a-f]{8}/);
   restarted.tick();
   await restarted.done();
   assert.equal(calls, 4);
   assert.equal(restarted.reviewDone(id), undefined);
+  assert.equal(f.activeOperations(), 0);
+  f.setReviewer(async (_context, _call, _settings, checkpoint) => {
+    calls++;
+    assert.ok(checkpoint);
+    assert.equal(checkpoint.id, undefined);
+    assert.equal(checkpoint.turn, undefined);
+    checkpoint.save(randomUUID());
+    return { summary: "Checked", evidence: ["Verified"], findings: [], needsHuman: true };
+  });
+  await restarted.retryReview(id);
+  await restarted.retryReview(id);
+  restarted.tick();
+  await restarted.done();
+  assert.equal(restarted.retryState(id), undefined);
+  assert.deepEqual(f.reviewNotices.at(-1), { id, error: undefined });
+  await restarted.refresh();
+  restarted.tick();
+  await restarted.done();
+  assert.equal(calls, 5);
+  assert.equal(existsSync(path), false);
+  assert.equal(f.activeOperations(), 0);
+  const history = (await f.cli(["show", id])).data.history;
+  assert.equal(history.filter((item: { action: string }) => item.action === "review-note").length, 1);
 });
 
 test("missing rollout review stops after a second loss across provider overload and restart", async t => {
@@ -7992,6 +8070,14 @@ test("missing rollout review never replaces an unconfirmed turn", async t => {
   assert.equal(f.activeOperations(), 0);
   assert.equal(queue.retryState(id).exhausted, true);
   assert.doesNotMatch(JSON.stringify(f.reviewNotices), /rollout|thread|[0-9a-f]{8}/);
+  await queue.retryReview(id);
+  queue.tick();
+  await queue.done();
+  assert.equal(calls, 3);
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")).turn, turn);
+  assert.equal(queue.retryState(id).exhausted, true);
+  assert.doesNotMatch(JSON.stringify(f.reviewNotices), /rollout|thread|[0-9a-f]{8}|Assertion/);
+  assert.equal(f.activeOperations(), 0);
 });
 
 test("a failed correction does not consume the single routing retry", { timeout: 180_000 }, async t => {
