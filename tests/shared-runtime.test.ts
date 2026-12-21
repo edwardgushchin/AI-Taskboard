@@ -820,7 +820,7 @@ test("board watcher publishes queued requests before and during a busy board rea
 });
 
 
-test("runtime events skip card scans without losing mixed or missed updates", { timeout: 15_000 }, async t => {
+test("board watcher runtime events skip card scans without losing mixed or missed updates", { timeout: 15_000 }, async t => {
   const project = mkdtempSync(join(tmpdir(), "taskboard-watch-events-"));
   let watch: Worker | undefined;
   t.after(async () => {
@@ -846,12 +846,22 @@ test("runtime events skip card scans without losing mixed or missed updates", { 
     };
     syncBuiltinESMExports();
     mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
-    const scans = mock.method(BoardStore.prototype, "indexedCards");
+    let duringRead = false;
+    const indexedCards = BoardStore.prototype.indexedCards;
+    const scans = mock.method(BoardStore.prototype, "indexedCards", function* () {
+      yield* indexedCards.call(this);
+      if (duringRead) {
+        duringRead = false;
+        watchers.get("tasks")("rename", "T-0001.json");
+      }
+    });
     parentPort.on("message", steps => {
       scans.mock.resetCalls();
       for (const step of steps) {
         if (typeof step === "number") {
           mock.timers.tick(step);
+        } else if (step === "during-read") {
+          duringRead = true;
         } else {
           const directory = step?.startsWith("T-") ? "tasks" : ".tasks";
           watchers.get(directory)("rename", step);
@@ -928,6 +938,32 @@ test("runtime events skip card scans without losing mixed or missed updates", { 
   const unknown = await refresh(["runtime.json", 10, null, 25], 1);
   assert.ok(!unknown.runtime.some(entry => entry.id === missed.id));
   assert.equal(JSON.parse(unknown.snapshot).data.tasks[0].title, "Unknown file");
+
+  // A burst must not keep moving the deadline for the first change.
+  worker.postMessage(["board.json", 20, "T-0001.json", 5]);
+  assert.deepEqual(await next(), { scans: 1 });
+
+  onBoard(location, store => store.save({ ...store.card("T-0001"), title: "Busy" }));
+  await withLock(location.directory, async () => {
+    worker.postMessage(["board.json", 25]);
+    assert.deepEqual(await next(), { scans: 0 });
+  });
+  // No second event, still well before the next periodic scan.
+  worker.postMessage([250]);
+  const retry = await next();
+  assert.ok(retry.snapshot, "missing retry after BOARD_BUSY");
+  assert.equal(JSON.parse(retry.snapshot).data.tasks[0].title, "Busy");
+  assert.deepEqual(await next(), { scans: 1 });
+  worker.postMessage([500]);
+  assert.deepEqual(await next(), { scans: 0 });
+
+  // A notification during enumeration must survive publication of the old snapshot.
+  worker.postMessage(["during-read", "board.json", 25]);
+  assert.deepEqual(await next(), { scans: 1 });
+  onBoard(location, store => store.save({ ...store.card("T-0001"), title: "Latest" }));
+  worker.postMessage([25]);
+  assert.equal(JSON.parse((await next()).snapshot).data.tasks[0].title, "Latest");
+  assert.deepEqual(await next(), { scans: 1 });
 });
 
 test("manager context and reviewer capacity are shared with another process", t => {

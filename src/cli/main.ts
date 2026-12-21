@@ -738,7 +738,7 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
       };
     }, refreshRuntime ? 0 : 15_000);
     if (previousRepository !== location.repository) observeGit();
-    if (Date.now() >= nextCleanup) {
+    if (refreshGit && Date.now() >= nextCleanup) {
       try { for (const id of maintainBoard(location)) cleanedTasks.add(id); }
       catch (error) {
         try { onBoard(location, store => maintenanceFailure(store, "migration", error)); }
@@ -790,7 +790,11 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
         void refreshGitInfo().then(() => refresh(false));
       }
     } catch (error) {
-      if (error instanceof TaskboardError && error.code === "BOARD_BUSY") return;
+      if (error instanceof TaskboardError && error.code === "BOARD_BUSY") {
+        // Releasing the SQLite lock does not produce another board event.
+        refreshTimer ??= setTimeout(refresh, 100, false);
+        return;
+      }
       current = JSON.stringify({ ok: false, error: describe(error) });
     }
     if (current !== previous) {
@@ -801,8 +805,7 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
   const schedule = (gitEvent: boolean) => {
     gitChanged ||= gitEvent;
     if (!interval || gitWork.signal.aborted) return;
-    if (refreshTimer) clearTimeout(refreshTimer);
-    refreshTimer = setTimeout(refresh, 25, false);
+    refreshTimer ??= setTimeout(refresh, 25, false);
   };
   const observe = (path: string, relevant: (name: string) => boolean, gitEvent = false, recursive = false) => {
     try {
