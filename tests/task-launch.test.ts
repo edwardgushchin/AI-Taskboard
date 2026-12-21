@@ -165,6 +165,17 @@ test("acceptance hourglass follows the last overlapping operation and clears on 
   }
 });
 
+test("mergeRepair and review feedback show the slot for the current role", () => {
+  const task = { ...createTask("T-0001", { actor: "user", title: "Repair" }), status: "in_progress" as const };
+  const waiting = { waitingTasks: [task.id] };
+  const repair = { ...task, mergeRepair: true };
+  const returned = { ...task, reviewReturn: task.revision };
+  for (const compact of [true, false]) {
+    assert.equal(visibleRunStatus(waiting, repair, compact), russian("ui.waiting_for_a_reviewer_slot_8918dd95"));
+    assert.equal(visibleRunStatus(waiting, returned, compact), russian("ui.waiting_for_an_available_executor_cc0934a8"));
+  }
+});
+
 test("a ready skill retry shows the reviewer slot wait until capacity returns", () => {
   const task = { ...createTask("T-0001", { actor: "user", title: "Review" }), status: "review" as const };
   const routingRetries = { [task.id]: { reason: "Missing proof", exhausted: false } };

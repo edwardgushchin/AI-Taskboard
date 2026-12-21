@@ -36,7 +36,7 @@ import { recordBoardChange } from "./timeline.ts";
 import type { BoardLocation, BoardStore } from "./storage.ts";
 import { discoverRepository, invokeGit, resolveCommit, scheduleGitMaintenance, useWatchGitInvoker, type GitResult } from "./git.ts";
 import { boardGitInfo, changeRepository, createGitHubMilestone, deleteGitHubMilestone, githubMilestones, githubRepository, inspectRepository, manageRepositoryBranches, publishRepository, pushRepositoryBranch, readGitHub, repositoryRefs, setGitHubMilestoneDueDate, updateGitHubMilestone } from "./repository.ts";
-import { previewSubmission, previewTask, submitTask } from "./submission.ts";
+import { isMergeRepair, previewSubmission, previewTask, submitTask } from "./submission.ts";
 import { boardActor, changeTask, createTask, managerTagReviewId, recordRunLog, requireTaskApproval } from "./tasks.ts";
 import { recordTokenUsage, recordTokenUsageInput, taskMetrics } from "./token-usage.ts";
 import type { ReviewDecisionTiming } from "./token-usage.ts";
@@ -136,11 +136,6 @@ function readInput(fromStdin: boolean | undefined, file: string | undefined): Re
 }
 
 type CompactTask = ReturnType<typeof compactTask>;
-
-function isMergeRepair(task: Task) {
-  return Boolean(task.git?.submission && ["ready", "in_progress", "blocked"].includes(task.status) &&
-    task.history.findLast(event => event.action === "resolve-conflicts" || event.to === "review" || event.to === "draft")?.action === "resolve-conflicts");
-}
 
 function requireDraftApprovalPlan(task: Task, settings: BoardSettings) {
   if (taskMessages(task, "manager").some(message => message.draftDependencyPending || message.releaseTarget)) {

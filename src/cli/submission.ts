@@ -96,10 +96,19 @@ function captureArtifactEvidence(task: Task, path: string, reuse?: ReadonlyMap<s
   }));
 }
 
+export function isMergeRepair(task: Task) {
+  if (!task.git?.submission || !["ready", "in_progress", "blocked"].includes(task.status)) {
+    return false;
+  }
+  // Acceptance repair submits within review, so the event has no status transition.
+  const last = task.history.findLast(event =>
+    event.action === "resolve-conflicts" || event.action === "submit" || event.action === "request-changes" ||
+    event.to === "review" || event.to === "draft");
+  return last?.action === "resolve-conflicts";
+}
+
 function previousRepairQa(task: Task) {
-  const mergeRepair = task.git?.submission && task.history.findLast(event =>
-    event.action === "resolve-conflicts" || event.to === "review" || event.to === "draft")?.action === "resolve-conflicts";
-  return task.acceptanceRepair?.phase === "running" || mergeRepair ? task.result?.qaArtifacts ?? [] : undefined;
+  return task.acceptanceRepair?.phase === "running" || isMergeRepair(task) ? task.result?.qaArtifacts ?? [] : undefined;
 }
 
 function reusableQaArtifacts(store: BoardStore, task: Task, path: string, input: Record<string, unknown>) {

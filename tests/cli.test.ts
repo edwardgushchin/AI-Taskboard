@@ -17,6 +17,8 @@ import { nextScheduledRun, record, taskAgentSettings } from "../src/cli/model.ts
 import { locateBoard, onBoard, writeAtomic } from "../src/cli/storage.ts";
 import { writeBoardProjectRules } from "../src/cli/board-agents.ts";
 import { applyDesktopAcceptance } from "../src/cli/acceptance.ts";
+import { isMergeRepair } from "../src/cli/submission.ts";
+import { createTask } from "../src/cli/tasks.ts";
 import { restoreChangesOnStart, saveLocalChanges, inspectLocalChanges } from "../src/cli/saved-changes.ts";
 import { readWorklogBlocks } from "../src/cli/worklog-sqlite.ts";
 import { maintenanceFailure } from "../src/cli/maintenance-state.ts";
@@ -7412,6 +7414,91 @@ test("submission checks for conflicts against changes accepted after preview", t
   assert.equal(git(root, "status", "--porcelain"), "");
 });
 
+test("mergeRepair respects status and the latest repair boundary in saved history", () => {
+  const task = createTask("T-0001", { actor: "user", title: "Repair" });
+  task.git = {
+    target: "refs/heads/main", branch: "refs/heads/ai-taskboard/T-0001", base: "a".repeat(40),
+    submission: { sha: "b".repeat(40), message: "fix: conflict" },
+  };
+  let review = record(task, "submit", "agent", "review");
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const running = record(review, "resolve-conflicts", "agent");
+    assert.equal(isMergeRepair(running), false);
+    review = record(running, "submit", "agent");
+    assert.equal(review.history.at(-1)?.to, undefined);
+    assert.equal(isMergeRepair(record(review, "resume", "agent", "in_progress")), false);
+  }
+  const returned = record(review, "request-changes", "reviewer", "in_progress");
+  assert.equal(isMergeRepair(returned), false);
+  const active = record(returned, "resolve-conflicts", "agent");
+  for (const status of ["ready", "in_progress", "blocked"] as const) {
+    assert.equal(isMergeRepair({ ...active, status }), true);
+  }
+  assert.equal(isMergeRepair({ ...active, git: undefined }), false);
+  assert.equal(isMergeRepair(record(active, "request-changes", "reviewer")), false);
+});
+
+test("executor resumes after repeated review-only submissions and reviewer feedback", t => {
+  const root = fixture(t, true);
+  const { task, worktree } = submitFixture(root, path => writeFileSync(join(path, "source.txt"), "task\n"));
+  const { id } = task;
+  const { reviewModeVersion } = cli(root, ["settings"], {
+    reviewMode: "reviewer",
+    executor: { provider: "codex", model: "executor-model", effort: "high" },
+  });
+  const compact = () => cli(root, ["list", "--compact"]).tasks.find((card: Task) => card.id === id);
+  let current = task;
+  for (const attempt of [1, 2]) {
+    writeFileSync(join(root, "source.txt"), "target " + attempt + "\n");
+    git(root, "commit", "-am", "fix: update target");
+    const targetHead = git(root, "rev-parse", "HEAD");
+    const approved = cli(root, ["review-approve", id], {
+      revision: current.revision, targetHead, reviewModeVersion, summary: "Checked", evidence: ["Read source"],
+    });
+    const queued = cli(root, ["accept", id], {
+      actor: "manager", revision: approved.revision, targetHead, reviewModeVersion, continueRepair: attempt === 2,
+    });
+    const run = cli(root, ["start", id, "--compact"], {
+      revision: queued.revision, resolveConflicts: true, launchDetails: true,
+    });
+    assert.equal(run.task.status, "review");
+    assert.equal(run.task.execution.model, "executor-model");
+    assert.throws(() => git(worktree, "merge", "--no-edit", targetHead));
+    writeFileSync(join(worktree, "source.txt"), "combined " + attempt + "\n");
+    git(worktree, "add", "source.txt");
+    git(worktree, "commit", "-m", "fix: combine versions\n\nTask: " + id);
+    const preview = cli(root, ["preview", id]);
+    current = cli(root, ["submit", id], {
+      token: preview.token, message: preview.commitMessage, summary: "Combined", checks: ["Checked source"],
+    });
+    assert.equal(current.history.at(-1).action, "submit");
+    assert.equal(current.history.at(-1).to, undefined);
+    assert.equal(compact().reviewApproved, false);
+  }
+  const reason = "Correct the documentation";
+  const returned = cli(root, ["request-changes", id], {
+    actor: "reviewer", revision: current.revision, targetHead: git(root, "rev-parse", "HEAD"), reviewModeVersion, reason,
+  });
+  const card = compact();
+  assert.equal(card.status, "in_progress");
+  assert.equal(card.reviewReturn, returned.revision);
+  assert.equal(card.mergeRepair, undefined);
+  const launch = cli(root, ["show", id, "--compact"], { launchDetails: true });
+  assert.equal(launch.mergeRepair, undefined);
+  const run = cli(root, ["start", id, "--compact"], {
+    revision: returned.revision, queuedExecutor: true, launchDetails: true,
+  });
+  assert.equal(run.worktree, worktree);
+  assert.equal(run.task.execution.model, "executor-model");
+  assert.equal(run.task.feedback, reason);
+  assert.equal(run.task.mergeRepair, undefined);
+  writeFileSync(join(worktree, "docs.txt"), "corrected\n");
+  const { token } = cli(root, ["preview", id]);
+  cli(root, ["submit", id], { token, message: "docs: correct result", summary: "Corrected", checks: ["Read docs"] });
+  assert.equal(compact().status, "review");
+  assert.equal(compact().reviewApproved, false);
+});
+
 test("accept reports conflicts and an agent can reopen and resubmit the task", t => {
   const root = fixture(t, true);
   const base = git(root, "rev-parse", "HEAD");
@@ -7454,6 +7541,7 @@ test("accept reports conflicts and an agent can reopen and resubmit the task", t
   const reopened = cli(root, ["start", task.id], resolve);
   assert.equal(reopened.worktree, worktree);
   assert.equal(reopened.task.status, "in_progress");
+  assert.equal(cli(root, ["show", task.id, "--compact"], { launchDetails: true }).mergeRepair, true);
   assert.equal(reopened.task.history.at(-1).actor, "agent");
   assert.equal(reopened.targetHead, head);
   assert.equal(git(worktree, "rev-parse", "HEAD"), task.git.submission.sha);

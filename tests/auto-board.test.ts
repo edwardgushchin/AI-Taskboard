@@ -1238,7 +1238,34 @@ test("an explicitly requested child gets a plan even with automatic dispatch off
   assert.deepEqual(f.launches, ["T-0001"]);
 });
 
-test("automatic dispatch resumes a paused merge repair when only reviewer capacity is available", async () => {
+test("mergeRepair cleared after feedback leaves one executor launch subject to pause, quota and slots", async () => {
+  const f = fixture("reviewer");
+  const id = "T-0001";
+  f.add(id, { status: "in_progress", revision: 18, reviewReturn: 18 });
+  f.queued.push({ id: "queue:" + id, owner: 0, kind: "queue", task: id, revision: 18, reviewReturn: true });
+  const reviewer = f.slots.acquire("project", "reviewer", f.board.settings.taskLimits)!;
+  f.board.settings.autoQueue = { paused: true, held: [], order: [], revision: 1 };
+  await f.tick();
+  f.board.settings.autoQueue = { paused: false, held: [], order: [], revision: 2 };
+  f.waitForQuotaPlan(true);
+  await f.tick();
+  f.waitForQuotaPlan(false);
+  const executor = f.slots.acquire("project", "executor", f.board.settings.taskLimits)!;
+  await f.tick();
+  assert.deepEqual(f.launchRequests, []);
+  executor();
+  await f.tick();
+  await f.tick();
+  assert.deepEqual(f.launchRequests, [id]);
+  assert.deepEqual(f.launches, [id]);
+  assert.deepEqual(f.queued, []);
+  assert.deepEqual(f.errors, []);
+  assert.deepEqual(f.reviews, []);
+  reviewer();
+  f.finish(id);
+});
+
+test("mergeRepair resumes a paused repair when only reviewer capacity is available", async () => {
   const f = fixture();
   f.add("T-0001");
   await f.tick();
