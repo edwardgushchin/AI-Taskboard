@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import { electronCheck } from "./electron-check.mjs";
 import { saveManagerHistory } from "../src/desktop/manager-history.ts";
 import { registerRuntime, runtimeEntries } from "../src/desktop/board-runtime.ts";
+import { taskAgentSettings } from "../src/cli/model.ts";
 
 const returnCheck = process.argv.includes("--return-to-draft-only");
 const slotsCheck = process.argv.includes("--board-slots-only");
@@ -422,11 +423,67 @@ try {
   console.log('PASS: global registry, two boards, two windows, keyboard activation, zero');
   app.exit(0);
 
+  async function captureModels(win, name, width, height) {
+    const page = win.webContents;
+    page.focus();
+    const measure = () => page.executeJavaScript(`(() => {
+      const scroller = document.querySelector('.agent-activity-scroll');
+      const rect = scroller.getBoundingClientRect();
+      const item = [...scroller.querySelectorAll('li')].find(el => el.textContent.includes('T-0552'));
+      const caption = item.querySelector('span');
+      const row = item.getBoundingClientRect();
+      return {
+        width: innerWidth, height: innerHeight, scale: devicePixelRatio,
+        fits: rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight &&
+          scroller.scrollWidth <= scroller.clientWidth && scroller.scrollHeight <= scroller.clientHeight,
+        focused: item.matches(':focus'), hovered: item.matches(':hover'),
+        clipped: caption.scrollWidth > caption.clientWidth || caption.scrollHeight > caption.clientHeight,
+        x: Math.round(row.left + 10), y: Math.round(row.top + 6),
+      };
+    })()`);
+    const compact = await measure();
+    assert.equal(compact.width, width);
+    assert.equal(compact.height, height);
+    assert.ok(compact.fits && compact.clipped, JSON.stringify(compact));
+    page.sendInputEvent({ type: "mouseMove", x: compact.x, y: compact.y });
+    await wait(async () => {
+      const row = await measure();
+      return row.hovered && !row.clipped && row.fits;
+    });
+    page.sendInputEvent({ type: "mouseMove", x: 1, y: 1 });
+    await wait(async () => (await measure()).clipped);
+    // Hidden windows cannot take native focus. Keep CSS :focus active for keyboard navigation.
+    page.debugger.attach("1.3");
+    try {
+      await page.debugger.sendCommand("Emulation.setFocusEmulationEnabled", { enabled: true });
+      await page.executeJavaScript("document.querySelector('.agent-activity-scroll').focus()");
+      for (let index = 0; index < 2; index++) {
+        page.sendInputEvent({ type: "keyDown", keyCode: "Tab" });
+        page.sendInputEvent({ type: "keyUp", keyCode: "Tab" });
+        if ((await measure()).focused) {
+          break;
+        }
+      }
+      await page.executeJavaScript("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))");
+      const expanded = await measure();
+      assert.ok(expanded.focused && !expanded.clipped && expanded.fits, JSON.stringify(expanded));
+      writeFileSync(join(artifacts, name), (await page.capturePage()).toPNG());
+      return `${name} ${width} × ${height}, devicePixelRatio ${expanded.scale}, hover and Tab (emulated focus) reveal the complete row.`;
+    } finally {
+      page.debugger.detach();
+    }
+  }
+
   async function checkBoardSlots() {
-    cli(boards[0], ["settings"], { name: "Орбита", taskLimits: { executor: 0, reviewer: 2 } });
+    const captures = [];
+    const defaults = cli(boards[0], ["settings"], {
+      name: "Орбита", taskLimits: { executor: 0, reviewer: 2 },
+      manager: { provider: "codex", model: "gpt-6.2-sol", effort: "medium" },
+      executor: { provider: "codex", model: "board-default", effort: "high" },
+    });
     cli(boards[1], ["settings"], { name: "Маяк", taskLimits: { executor: 3, reviewer: 1 } });
     window.setContentSize(1280, 800);
-    second.setContentSize(820, 680);
+    second.setContentSize(1024, 768);
     window.webContents.focus();
     await evaluate("document.querySelector('#status-agents').focus()");
     window.webContents.sendInputEvent({ type: "keyDown", keyCode: "Space" });
@@ -453,7 +510,12 @@ try {
     ];
     const expectRows = async expected => {
       for (const win of [window, second]) {
-        await wait(async () => JSON.stringify(await rows(win)) === JSON.stringify(expected));
+        try {
+          await wait(async () => JSON.stringify(await rows(win)) === JSON.stringify(expected));
+        } catch (error) {
+          assert.deepEqual(await rows(win), expected);
+          throw error;
+        }
         assert.equal((await read(win)).visible, true);
       }
     };
@@ -463,7 +525,7 @@ try {
     const reserved = structuredClone(empty);
     reserved[1] = {
       name: "Маяк", slots: ["1 / 3", "0 / 1", "Свободен"],
-      operations: ["Исполнитель · Выполнение задачи · T-0007"],
+      operations: ["Исполнитель · T-0007"],
     };
     try {
       await expectRows(reserved);
@@ -482,10 +544,15 @@ try {
       kind: "task", task: "manager:context",
       state: { id: "qa-goal", phase: "running", startedAt: Date.now(), lane: "work", goalRunning: true },
     });
-    const stopGoal = goal.run(() => globalThis.agentCheck.trackActiveRun(boards[0], "manager"));
+    const { trackActiveRun } = globalThis.agentCheck;
+    const provider = goal.run(() => registerRuntime(boards[0], { kind: "provider", pid: process.pid }));
+    const stopGoal = provider.run(() => trackActiveRun(boards[0], "manager", defaults.manager));
     await expect(1);
     const goalOnly = structuredClone(empty);
-    goalOnly[0] = { name: "Орбита", slots: ["0 / без лимита", "0 / 2", "Занят"], operations: ["Менеджер · Цель"] };
+    goalOnly[0] = {
+      name: "Орбита", slots: ["0 / без лимита", "0 / 2", "Свободен"],
+      operations: ["Менеджер · Codex · gpt-6.2-sol"],
+    };
     await expectRows(goalOnly);
     const registry = new URL("../src/desktop/board-runtime.ts", import.meta.url);
     const fixture = `
@@ -495,6 +562,7 @@ try {
         state: { id: "qa-maintenance", phase: "running", startedAt: Date.now(), lane: "maintenance" } });
       const slot = registerRuntime(project, { kind: "slot", role: "reviewer", task: "review:T-0042", operation: "maintenance" });
       slot.run(() => registerRuntime(project, { kind: "turn", role: "reviewer" }));
+      registerRuntime(project, { kind: "task", task: "manager:maintenance", maintenanceTask: "T-0043" });
       process.stdin.resume();
     `;
     const child = spawn(process.env.TASKBOARD_CHECK_NODE, ["--input-type=module", "-e", fixture, boards[1]], {
@@ -507,33 +575,57 @@ try {
       both[1] = {
         name: "Маяк",
         slots: ["0 / 3", "1 / 1", "Свободен"],
-        operations: ["Ревьюер · Фоновое обслуживание · T-0042"],
+        operations: ["Ревьюер · T-0042", "Менеджер · T-0043"],
       };
       await expectRows(both);
-      for (const [win, name, width, height] of [
-        [window, "board-slots.png", 1280, 800],
-        [second, "board-slots-narrow.png", 820, 680],
-      ]) {
-        const bounds = await win.webContents.executeJavaScript(`(() => {
-          const panel = document.querySelector('#agent-activity');
-          const rect = panel.getBoundingClientRect();
-          return { width: innerWidth, height: innerHeight, fits: rect.left >= 0 && rect.right <= innerWidth &&
-            rect.top >= 0 && rect.bottom <= innerHeight && panel.scrollWidth <= panel.clientWidth };
-        })()`);
-        assert.deepEqual(bounds, { width, height, fits: true });
-        writeFileSync(join(artifacts, name), (await win.webContents.capturePage()).toPNG());
+      const model = "kimi-code/k3.1-pro-extended-context-0123456789";
+      const card = { id: "T-0552", agents: { executor: { provider: "kimi", model, effort: "high" } } };
+      const selected = taskAgentSettings(card, "executor", defaults);
+      assert.deepEqual(selected, card.agents.executor);
+      const live = structuredClone(both);
+      live[0].slots[0] = "1 / без лимита";
+      live[0].operations.push("Исполнитель · T-0552 · Kimi · " + model);
+      for (let cycle = 0; cycle < 2; cycle++) {
+        const slot = registerRuntime(boards[0], { kind: "slot", role: "executor", task: card.id });
+        const stop = slot.run(() => trackActiveRun(boards[0], "executor", selected));
+        try {
+          await expect(3);
+          await expectRows(live);
+          if (cycle === 0) {
+            // A changed limit confirms both panels received the new board settings.
+            const replacement = { provider: "kimi", model: "replacement", effort: "high" };
+            const settings = cli(boards[0], ["settings"], {
+              manager: replacement, taskLimits: { executor: 2, reviewer: 2 },
+            });
+            assert.deepEqual(settings.manager, replacement);
+            const adjusted = structuredClone(live);
+            adjusted[0].slots[0] = "1 / 2";
+            await expectRows(adjusted);
+            cli(boards[0], ["settings"], { manager: defaults.manager, taskLimits: defaults.taskLimits });
+            await expectRows(live);
+            captures.push(await captureModels(window, "agent-activity-models.png", 1280, 800));
+            captures.push(await captureModels(second, "agent-activity-models-narrow.png", 1024, 768));
+          }
+        } finally {
+          stop();
+          slot();
+        }
+        await expect(2);
+        await expectRows(both);
+        assert.ok(!runtimeEntries(boards[0]).some(entry => entry.task === card.id));
       }
       assert.ok(runtimeEntries(boards[1]).some(entry => entry.kind === "queue" && entry.task === "T-0099"));
       assert.ok(runtimeEntries(boards[1]).some(entry => entry.owner === child.pid && entry.operation === "maintenance"));
       stopGoal();
+      provider();
       goal();
       await expect(1);
       await expectRows([empty[0], both[1]]);
-      const conversation = registerRuntime(boards[1], { kind: "task", task: "manager:context" });
+      const conversation = registerRuntime(boards[1], { kind: "task", task: "manager:dialogue" });
       try {
         const withConversation = structuredClone(both[1]);
         withConversation.slots[2] = "Занят";
-        withConversation.operations.push("Менеджер · Диалог с менеджером");
+        withConversation.operations.push("Менеджер");
         await expectRows([empty[0], withConversation]);
         await expect(1);
       } finally {
@@ -544,11 +636,15 @@ try {
       child.kill();
       await exited;
       queue();
-      goal();
       stopGoal();
+      provider();
+      goal();
     }
     await expect(0);
     await expectRows(empty);
+    for (const board of boards) {
+      assert.deepEqual(runtimeEntries(board).filter(entry => ["turn", "slot", "task", "provider"].includes(entry.kind)), []);
+    }
     await evaluate(`window.taskboard.closeTab(${JSON.stringify(boards[1])})`);
     await expectRows([empty[0]]);
     second.webContents.sendInputEvent({ type: "keyDown", keyCode: "Escape" });
@@ -556,18 +652,25 @@ try {
     const git = args => execFileSync("git", ["-C", root, ...args], { encoding: "utf8", windowsHide: true }).trim();
     const paths = ["scripts/check-active-agents.mjs", "scripts/electron-check.mjs", "src/desktop/main.ts",
       "src/desktop/board-runtime.ts", "src/desktop/agent-limits.ts", "src/desktop/active-runs.ts",
+      "src/desktop/codex-chat.ts", "src/desktop/codex-run.ts", "src/desktop/kimi-chat.ts", "src/desktop/kimi-run.ts",
+      "src/desktop/kimi-acp.ts",
       "src/desktop/index.html", "src/desktop/styles.css", "src/desktop/renderer.js",
-      "src/desktop/locales/ru.json", "src/desktop/locales/en.json"];
+      "src/desktop/locales/ru.json", "src/desktop/locales/en.json", "src/cli/model.ts"];
     const hashes = paths.map(path => createHash("sha256").update(readFileSync(join(root, path), "utf8").replaceAll("\r\n", "\n"))
       .digest("hex") + "  " + path);
-    writeFileSync(join(artifacts, "board-slots-check.txt"), [
-      `PASS Windows Electron ${process.versions.electron}, Chromium ${process.versions.chrome}, Node ${process.versions.node}`,
+    writeFileSync(join(artifacts, "agent-activity-models-check.txt"), [
+      `PASS ${process.platform} Electron ${process.versions.electron}, Chromium ${process.versions.chrome}, Node ${process.versions.node}`,
       "Command: node scripts/check-active-agents.mjs --board-slots-only --artifacts .tasks/qa",
+      ...captures,
+      "Орбита: manager Codex gpt-6.2-sol remains unchanged after replacing the board setting with Kimi replacement and restoring it.",
+      "T-0552: Kimi kimi-code/k3.1-pro-extended-context-0123456789 overrides Codex board-default. Two start/stop cycles.",
+      "Маяк: T-0042 has an unknown reviewer model, T-0043 maintenance has no turn. Both show role and task only.",
       "Two boards, two windows: keyboard Space, mouse click, Escape, empty states, finite/unlimited limits.",
       "Live IPC: owner process exit drops maintenance and its reviewer slot from both open panels. Local goal stops independently.",
       "Maintenance alone leaves the manager available. A main-context conversation sets busy until its reservation is released.",
       "Queue T-0099 stays in the registry without consuming a slot. Executor T-0007 reserves a slot before the turn.",
-      "Limits change from 3/1 to 4/5 and back in both open panels. The counter tracks turns and drops 2 → 1 → 0.",
+      "Limits change from 3/1 to 4/5 and back in both open panels. Turn counts 0 → 1 → 2 → 3 → 2 → 3 → 2 → 1 → 0.",
+      "Both registries release all tasks, slots, providers and turns.",
       "Closing the final tab for the background board removes its row from both panels.",
       "Provider operations are controlled registry fixtures. No external provider is called.",
       "Tested worktree on Git HEAD " + git(["rev-parse", "HEAD"]) + ", SHA-256 of UTF-8 source bytes with LF newlines:",

@@ -266,8 +266,8 @@ export async function acpNewSession(rpc: AcpRpc, cwd: string,
 }
 
 export async function acpLoadSession(rpc: AcpRpc, sessionId: string, cwd: string,
-  mcpServers: Record<string, AcpMcpServerConfig> = {}): Promise<void> {
-  await rpc.request("session/load", {
+  mcpServers: Record<string, AcpMcpServerConfig> = {}) {
+  return rpc.request<Pick<AcpNewSessionResult, "configOptions">>("session/load", {
     sessionId,
     cwd,
     mcpServers: acpServers(mcpServers),

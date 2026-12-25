@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { directory, exists, locateBoard, readJson, withRuntimeLock, writeJson } from "../cli/storage.ts";
 import { TaskboardError, threadAgentProvider } from "../cli/model.ts";
 import type { BoardLocation } from "../cli/storage.ts";
-import type { AgentLimits, RunActivity, Task } from "../cli/model.ts";
+import type { AgentLimits, AgentProvider, RunActivity, Task } from "../cli/model.ts";
 import type { PendingLimitChange } from "../cli/settings-notices.ts";
 import type { BoardActivity } from "./codex-chat.ts";
 import { lastTurnUnconfirmed, missingCodexThread, rolloutStamp } from "./codex-queued-turn.ts";
@@ -24,6 +24,7 @@ export interface RuntimeEntry {
   operation?: "maintenance" | "acceptanceRepair" | "managerReview" | "mergeRepair";
   pid?: number;
   parent?: string;
+  session?: { provider: AgentProvider; model?: string };
   limits?: AgentLimits;
   limitsSavedAt?: number;
   pendingLimits?: PendingLimitChange[];

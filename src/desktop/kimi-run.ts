@@ -384,7 +384,11 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
 
     worklog.start(sessionId, "kimi-turn");
     const completion = (async (): Promise<KimiRunFailure | undefined> => {
-      const finishRun = trackActiveRun(project);
+      const current = session.configOptions?.find(option => option.id === "model")?.currentValue;
+      const finishRun = trackActiveRun(project, "executor", {
+        provider: "kimi",
+        model: env.KIMI_MODEL_NAME ?? model ?? (typeof current === "string" ? current : undefined),
+      });
       try {
         for (;;) {
           replyText = "";

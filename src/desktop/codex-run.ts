@@ -633,8 +633,8 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   }
   signal?.addEventListener("abort", interrupt, { once: true });
   if (signal?.aborted) interrupt();
-  async function monitor(turnId: string) {
-    const finishRun = turns.has(turnId) ? () => {} : trackActiveRun(project);
+  async function monitor(turnId: string, model?: string) {
+    const finishRun = turns.has(turnId) ? () => {} : trackActiveRun(project, "executor", { provider: "codex", model });
     let failure: RunFailure | undefined;
     try {
       while (!turns.has(turnId)) {
@@ -961,7 +961,8 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     tokens.save(completedUsage ?? startedUsage, onTokenUsage);
     clearTimeout(timeout);
     if (turn.status !== "inProgress") turns.set(turn.id, turn);
-    const completion = releaseProvider.run(() => monitor(turn.id));
+    const model = started.model ?? started.thread.model ?? task.execution?.model;
+    const completion = releaseProvider.run(() => monitor(turn.id, model));
     return {
       threadId, completion, steer: control.steer,
       async interrupt() {

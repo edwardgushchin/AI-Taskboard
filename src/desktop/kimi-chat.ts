@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { extname } from "node:path";
 import { boardAgentInstructions, boardWorklog, worklogTool } from "./board-agent-hooks.ts";
 import { openBoardMcp } from "./board-mcp.ts";
+import { runtimeTransaction } from "./board-runtime.ts";
 import { trackProvider } from "./active-runs.ts";
 import { withUniversalHistory } from "./universal-session.ts";
 import { stopCodexProcess } from "./codex-rpc.ts";
@@ -142,14 +143,17 @@ export async function replyToBoardWithKimi(
       }
     }
     if (!boardToken) throw new Error("The board MCP configuration is unavailable for the Kimi manager.");
+    let currentModel: unknown;
     if (sessionId) {
-      await acpLoadSession(rpc, sessionId, project, {
+      const loaded = await acpLoadSession(rpc, sessionId, project, {
         ai_taskboard: { type: "http", url: mcp.url, headers: { Authorization: "Bearer " + boardToken } },
       });
+      currentModel = loaded?.configOptions?.find(option => option.id === "model")?.currentValue;
     } else {
       const created = await acpNewSession(rpc, project, {
         ai_taskboard: { type: "http", url: mcp.url, headers: { Authorization: "Bearer " + boardToken } },
       });
+      currentModel = created.configOptions?.find(option => option.id === "model")?.currentValue;
       sessionId = created.sessionId;
       if (!kimiSessionPattern.test(sessionId)) throw new Error("Kimi returned an unexpected session ID.");
       session.save(sessionId);
@@ -178,6 +182,18 @@ export async function replyToBoardWithKimi(
       },
       interrupt,
     };
+    // Chat has a provider lease but no separate turn lease.
+    if ("id" in releaseProvider) {
+      runtimeTransaction(project, entries => {
+        const provider = entries.find(entry => entry.id === releaseProvider.id);
+        if (provider) {
+          provider.session = {
+            provider: "kimi",
+            model: env.KIMI_MODEL_NAME ?? model ?? (typeof currentModel === "string" ? currentModel : undefined),
+          };
+        }
+      });
+    }
     session.onControl(control, model);
     session.onWaiting(false);
     const initialPrompt = (resuming ? "" : roleInstructions + "\n\n") + prompt;

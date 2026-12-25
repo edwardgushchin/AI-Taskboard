@@ -1,7 +1,7 @@
 import { editingTask, checkEditingProof } from "./fixtures/editing-skills.ts";
 import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
 import { confirmedQuota, type ProviderLimits } from "../src/desktop/provider-limits.ts";
-import { activeRunSummary } from "../src/desktop/active-runs.ts";
+import { activeRunSummary, enableSharedRuns } from "../src/desktop/active-runs.ts";
 import { BoardCodexUsage } from "../src/desktop/codex-daily-budget.ts";
 import { CodexTokenUsage } from "../src/desktop/codex-token-usage.ts";
 import assert from "node:assert/strict";
@@ -3459,4 +3459,24 @@ test("Codex loads project editing skills from the work plan", async t => {
   });
   assert.equal(await run.completion, undefined);
   checkEditingProof(folder, worktree, card.id, run.threadId);
+});
+
+test("activity shows the resolved Codex model only during the executor turn", async t => {
+  const { folder, worktree, task, client } = await codexLaunchFixture(t);
+  enableSharedRuns();
+  const slot = registerRuntime(folder, { kind: "slot", role: "executor", task: task.id })!;
+  const session = () => activeRunSummary([{ path: folder }]).details[0].operations[0].session;
+  try {
+    const run = await slot.run(() => startCodexRun(client("control"), folder, worktree, task));
+    try {
+      assert.equal(task.execution?.model, "test-model");
+      assert.deepEqual(session(), { provider: "codex", model: "resolved-model" });
+    } finally {
+      await run.interrupt();
+      await run.completion;
+    }
+    assert.equal(session(), undefined);
+  } finally {
+    slot();
+  }
 });
