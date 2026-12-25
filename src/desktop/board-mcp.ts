@@ -39,12 +39,16 @@ export async function openBoardMcp(
 ) {
   const token = randomBytes(32).toString("hex");
   const tokenVariable = name.toUpperCase() + "_MCP_TOKEN";
+  const rulesKey = tools.some(tool => tool.name === "board_project_rules") ? randomBytes(32).toString("hex") : undefined;
   const activeCalls = new Map<string | number, { lifetime: AbortController; settled: Promise<void> }>();
   let listed: Set<string> | undefined;
   let closing: Promise<void> | undefined;
   const server = createServer((request, response) => {
     const end = (status: number) => { response.writeHead(status).end(); };
-    if (request.headers.origin !== undefined || request.headers.authorization !== "Bearer " + token) return end(403);
+    const rulesOnly = rulesKey !== undefined && request.headers.authorization === "Bearer " + rulesKey;
+    if (request.headers.origin !== undefined || (!rulesOnly && request.headers.authorization !== "Bearer " + token)) {
+      return end(403);
+    }
     if (request.url !== "/mcp") return end(404);
     if (request.method !== "POST") return end(405);
 
@@ -60,6 +64,9 @@ export async function openBoardMcp(
       }
       const message = JSON.parse(body);
       if (message?.jsonrpc !== "2.0" || typeof message.method !== "string") return end(400);
+      if (rulesOnly && (message.method !== "tools/call" || message.params?.name !== "board_project_rules")) {
+        return end(403);
+      }
       if (message.id === undefined) {
         if (message.method === "notifications/cancelled") activeCalls.get(message.params?.requestId)?.lifetime.abort();
         return end(202);
@@ -115,7 +122,10 @@ export async function openBoardMcp(
     config: `mcp_servers.${name}={url="${url}",bearer_token_env_var="${tokenVariable}",required=true,tool_timeout_sec=${toolTimeoutSeconds},tools={${policies}}}`,
     url,
     listedTools: () => listed,
-    env: { [tokenVariable]: token },
+    env: {
+      [tokenVariable]: token,
+      ...(rulesKey ? { AI_TASKBOARD_RULES_SESSION: port + "." + rulesKey } : {}),
+    } as Record<string, string>,
     close() {
       if (closing) return closing;
       const calls = [...activeCalls.values()];

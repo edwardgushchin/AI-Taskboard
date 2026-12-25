@@ -369,8 +369,11 @@ export function boardProjectRuleRequestApplied(root: string, authorization: stri
 }
 
 /** Call under the same project rules lock as settings saves. */
-export function appendBoardProjectRule(root: string, text: string, authorization: string) {
+export function appendBoardProjectRule(root: string, text: string, authorization: string, revision?: string) {
   const current = load(root);
+  if (revision !== undefined && revision !== current.revision) {
+    throw rulesConflict(root, current);
+  }
   const version = versionOf(current.source);
   const publication = publishedRules(root, version);
   const request = sha256(Buffer.from(normalize(authorization)));

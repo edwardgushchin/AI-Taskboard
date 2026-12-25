@@ -71,6 +71,7 @@ import { drainSharedQueue, runSharedCard } from "./shared-board-run.ts";
 const taskActions = new Set(["approve", "return-to-draft", "request-changes", "cancel", "comment", "progress", "checklist", "pause", "block", "resume", "unblock", "update"]);
 const help = [
   "Usage: ai-taskboard [--project PATH] [--json] COMMAND [TASK-ID] [--stdin]",
+  "  --project PATH rules list | rules add/update/delete --stdin (manager session, revision, authorization, 1-based index for update/delete)",
   "Commands: init, list, show, timeline [TASK-ID] [--stdin], create, update, comment, approve, return-to-draft, start, progress,",
   "          pause, block, resume, unblock, build, preview, submit, review, accept, restore-changes, request-changes, cancel, cleanup, cleanup-status, settings, watch, doctor",
   "          auto-queue (read controls), auto-queue --stdin (revision, paused, order, hold, release, replaceHold)",
@@ -2096,6 +2097,43 @@ async function main() {
         data = await drainSharedQueue(project, id, input);
       }
       send({ ok: true, data });
+      return;
+    }
+    if (command === "rules") {
+      if (!values.project || !id || !["list", "add", "update", "delete"].includes(id) ||
+          "action" in input || "project" in input || (id === "list" && Object.keys(input).length)) {
+        throw new TaskboardError("INVALID_INPUT", "Use --project PATH rules list|add|update|delete.");
+      }
+      const location = locateBoard(values.project);
+      const session = process.env.AI_TASKBOARD_RULES_SESSION;
+      if (!session && id === "list") {
+        readBoardSettings(location);
+        send({ ok: true, data: readBoardProjectRules(location.root) });
+        return;
+      }
+      const match = session?.match(/^([1-9]\d{0,4})\.([a-f0-9]{64})$/);
+      if (!match || Number(match[1]) > 65535) {
+        throw new TaskboardError("USER_DIRECTION_REQUIRED", "Use the current board manager session.");
+      }
+      // Only the live manager can confirm and publish a change.
+      const response = await fetch("http://127.0.0.1:" + match[1] + "/mcp", {
+        method: "POST",
+        redirect: "error",
+        headers: { authorization: "Bearer " + match[2], "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0", id: crypto.randomUUID(), method: "tools/call",
+          params: { name: "board_project_rules", arguments: { ...input, project: location.root, action: id } },
+        }),
+      });
+      if (!response.ok) {
+        throw new TaskboardError("RULES_SESSION_FAILED", "Manager session returned HTTP " + response.status);
+      }
+      const message = await response.json() as { result: { content: { text: string }[] } };
+      const result = JSON.parse(message.result.content[0].text);
+      send(result);
+      if (!result.ok) {
+        process.exitCode = 1;
+      }
       return;
     }
     if (command === "timeline") {
