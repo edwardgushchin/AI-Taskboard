@@ -1531,6 +1531,12 @@ pre { max-height: 290px; margin: 0; overflow: auto; background: var(--lane); pad
 #agent-activity dl { display: grid; grid-template-columns: 1fr auto; gap: 2px 12px; margin: 0; }
 #agent-activity dd { margin: 0; text-align: end; font-variant-numeric: tabular-nums; }
 #agent-activity ul { margin: 8px 0 0; padding-inline-start: 18px; }
+#agent-activity li > span { display: block; }
+#agent-activity li[tabindex]:not(:hover, :focus) > span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
 #agent-activity p { margin: 8px 0 0; color: var(--muted); }
 #status-limits { anchor-name: --provider-limits; flex: 0 1 auto; min-width: 36px; max-width: 150px; }
 #status-limits.quota-exhausted { max-width: none; }

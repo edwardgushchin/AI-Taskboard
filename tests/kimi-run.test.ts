@@ -1,3 +1,5 @@
+import { activeRunSummary, enableSharedRuns } from "../src/desktop/active-runs.ts";
+import { registerRuntime } from "../src/desktop/board-runtime.ts";
 import { readProjectWorklog } from "../src/cli/worklog-migration.ts";
 import { editingTask, checkEditingProof } from "./fixtures/editing-skills.ts";
 import assert from "node:assert/strict";
@@ -586,4 +588,34 @@ describe("isolated Kimi sessions", { concurrency: 3 }, () => {
     assert.equal(await run.completion, undefined);
     checkEditingProof(root, work, card.id, run.threadId);
   });
+});
+
+test("activity shows the Kimi chat model without counting an extra turn", async t => {
+  const { root } = board(t);
+  enableSharedRuns();
+  const dialogue = registerRuntime(root, { kind: "task", task: "manager:dialogue" })!;
+  const activity = () => activeRunSummary([{ path: root }]);
+  let live: ReturnType<typeof activity> | undefined;
+  const session = {
+    settings: { provider: "kimi", model: "custom-model", effort: "high" },
+    mcpTools: [],
+    save: () => {},
+    title: "Manager",
+    onActivity: () => {},
+    onControl: () => {
+      live = activity();
+    },
+    onWaiting: () => {},
+  } as unknown as BoardSession;
+  try {
+    await dialogue.run(() => replyToBoardWithKimi(root, "Reply", [], async () => ({ ok: true, data: {} }), [],
+      "Manager instructions", new AbortController().signal, session, kimiClient()));
+    assert.equal(live?.total, 0);
+    assert.equal(live?.details[0].managerBusy, true);
+    assert.deepEqual(live?.details[0].operations[0].session, { provider: "kimi", model: "custom-model" });
+    assert.equal(activity().details[0].operations[0].session, undefined);
+  } finally {
+    dialogue();
+  }
+  assert.equal(activity().details[0].managerBusy, false);
 });

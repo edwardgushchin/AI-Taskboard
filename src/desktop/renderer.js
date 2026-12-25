@@ -7758,6 +7758,9 @@ function renderActiveAgents() {
     executor: t("ui.executor_92197b27"),
     reviewer: t("ui.reviewer_50c42665"),
   };
+  const boards = byId("agent-activity-boards");
+  const focused = boards.querySelector("li:focus");
+  let restoreFocus;
   const groups = details.map(board => {
     const group = document.createElement("section");
     const heading = document.createElement("h3");
@@ -7780,8 +7783,18 @@ function renderActiveAgents() {
       const list = document.createElement("ul");
       for (const operation of board.operations) {
         const item = document.createElement("li");
-        item.textContent = [roles[operation.role], t("agentActivity." + operation.kind), operation.task]
-          .filter(Boolean).join(" · ");
+        const { provider, model } = operation.session ?? {};
+        const name = provider === "codex" ? "Codex" : provider === "kimi" ? "Kimi" : provider;
+        const caption = document.createElement("span");
+        caption.textContent = [roles[operation.role], operation.task, name, model].filter(Boolean).join(" · ");
+        item.append(caption);
+        if (model) {
+          item.tabIndex = 0;
+          item.dataset.board = board.path;
+          if (focused && focused.dataset.board === board.path && focused.textContent === item.textContent) {
+            restoreFocus = item;
+          }
+        }
         list.append(item);
       }
       group.append(list);
@@ -7792,7 +7805,13 @@ function renderActiveAgents() {
     }
     return group;
   });
-  byId("agent-activity-boards").replaceChildren(...groups);
+  if (boards.children.length === groups.length && groups.every((group, i) => group.isEqualNode(boards.children[i]))) {
+    return;
+  }
+  boards.replaceChildren(...groups);
+  if (focused) {
+    (restoreFocus ?? panel.querySelector(".agent-activity-scroll")).focus({ preventScroll: true });
+  }
 }
 
 function renderStatusBar(projectChanged) {

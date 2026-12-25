@@ -29,8 +29,8 @@ export function observeActiveRuns(listener: () => void) {
   return () => { listeners.delete(listener); };
 }
 
-export function trackActiveRun(project: string, role: Role = "executor") {
-  const release = shared ? registerRuntime(project, { kind: "turn", role }) : undefined;
+export function trackActiveRun(project: string, role: Role = "executor", session?: RuntimeEntry["session"]) {
+  const release = shared ? registerRuntime(project, { kind: "turn", role, session }) : undefined;
   const key = Symbol();
   runs.set(key, { path: project, identity: projectIdentity(project), role });
   for (const listener of listeners) listener();
@@ -44,25 +44,35 @@ function boardOperations(entries: RuntimeEntry[], overrides?: Partial<AgentLimit
   const slots = entries.filter(entry => entry.kind === "slot");
   const backgroundUsesReviewSlot = slots.some(entry =>
     entry.role === "reviewer" && entry.operation && entry.operation !== "mergeRepair");
-  const operations = entries.flatMap<{ role: Role; kind: string; task?: string }>(entry => {
+  // Codex turns belong to a provider process. Kimi executor turns belong directly to the slot.
+  const providers = new Map(entries.filter(entry => entry.kind === "provider").map(entry => [entry.id, entry]));
+  const sessions = new Map<string, RuntimeEntry["session"]>();
+  for (const entry of entries) {
+    if (!entry.session || !entry.parent || (entry.kind !== "turn" && entry.kind !== "provider")) continue;
+    const parent = providers.get(entry.parent)?.parent ?? entry.parent;
+    sessions.set(parent, entry.session);
+  }
+  const operations = entries.flatMap<{ role: Role; kind: string; task?: string; session?: RuntimeEntry["session"] }>(entry => {
+    const session = sessions.get(entry.id);
+    const details = session ? { session } : {};
     const task = entry.task?.match(/^(?:(?:review|draft):)?(T-\d+)$/)?.[1];
     if (entry.kind === "slot" && entry.role) {
       const kind = entry.operation ?? (entry.role === "reviewer" ? "review" : "execution");
-      return [{ role: entry.role, kind, task }];
+      return [{ role: entry.role, kind, task, ...details }];
     }
     if (entry.kind === "task") {
       if (entry.task === "manager:context" || entry.task === "manager:dialogue") {
         const kind = entry.task === "manager:context" ? "goal" : "managerConversation";
-        return [{ role: "manager" as const, kind, task }];
+        return [{ role: "manager" as const, kind, task, ...details }];
       }
       if (entry.task === "manager:maintenance") {
-        return [{ role: "manager" as const, kind: "maintenance", task: entry.maintenanceTask }];
+        return [{ role: "manager" as const, kind: "maintenance", task: entry.maintenanceTask, ...details }];
       }
       if (entry.task === "manager:background" && !backgroundUsesReviewSlot) {
         const kind = entry.state?.lane === "maintenance" ? "maintenance" : "boardAutomation";
-        return [{ role: "manager" as const, kind, task }];
+        return [{ role: "manager" as const, kind, task, ...details }];
       }
-      if (task) return [{ role: "executor" as const, kind: "discussion", task }];
+      if (task) return [{ role: "executor" as const, kind: "discussion", task, ...details }];
     }
     return [];
   });

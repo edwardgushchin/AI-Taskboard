@@ -1674,6 +1674,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
     }
     threadId = thread.id;
     refreshTimeout();
+    const runSession = { provider: "codex" as const, model: started.model ?? thread.model ?? modelId };
     tokens.track(thread.id, started.model ?? thread.model ?? null, true);
     let usage: ChatUsage | undefined;
     const answers: string[] = [];
@@ -2031,7 +2032,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
       };
       const publishControl = () => {
         if (turn?.status === "inProgress" && !options.sharedBoardTurn) {
-          finishRun ??= trackActiveRun(project, activityRole);
+          finishRun ??= trackActiveRun(project, activityRole, runSession);
         }
         session?.onGoalControl?.(runGoalChange);
         const control = {
@@ -2103,7 +2104,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
           } else if (followingGoal && turn.status === "completed") {
             turn = data.turn;
             if (turn?.status === "inProgress") {
-              finishRun ??= trackActiveRun(project, activityRole);
+              finishRun ??= trackActiveRun(project, activityRole, runSession);
             }
           }
         }
