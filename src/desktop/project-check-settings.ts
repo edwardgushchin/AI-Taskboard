@@ -1,0 +1,172 @@
+import { createHash } from "node:crypto";
+import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
+import { join, matchesGlob } from "node:path";
+import { directory, readJson, withLock, writeJson } from "../cli/storage.ts";
+import localization from "./localization.cjs";
+
+type Stage = "review" | "merge";
+type Rule = {
+  name: string;
+  mode: "off" | "advisory" | "required";
+  stages: Stage[];
+  cwd: string;
+  program: string;
+  args: string[];
+  seconds: number;
+  patterns: string[];
+};
+type Settings = { version: number; rules: Rule[] };
+
+function invalid(key = "checks.invalid"): never {
+  throw new Error(localization.text(key));
+}
+
+function fields(value: unknown, keys: string): asserts value is Record<string, unknown> {
+  if (!value || typeof value !== "object" || Object.keys(value).sort().join(" ") !== keys ||
+      !keys.split(" ").every(key => Object.hasOwn(value, key))) {
+    invalid();
+  }
+}
+
+function line(value: unknown): value is string {
+  return typeof value === "string" && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value);
+}
+
+function validateFolder(project: string, cwd: string) {
+  let folder = project;
+  if (cwd === ".") {
+    return;
+  }
+  for (const part of cwd.split("/")) {
+    if (!part || /[:\\]|[. ]$/.test(part)) {
+      invalid("checks.folderError");
+    }
+    folder = join(folder, part);
+    const stat = lstatSync(folder, { throwIfNoEntry: false });
+    if (!stat?.isDirectory() || stat.isSymbolicLink()) {
+      invalid("checks.folderError");
+    }
+  }
+}
+
+function parseRule(input: unknown): Rule {
+  fields(input, "args cwd mode name patterns program seconds stages");
+  const { name, mode, stages, cwd, program, args, seconds, patterns } = input;
+  if (!line(name) || !name.trim() || (mode !== "off" && mode !== "advisory" && mode !== "required")) {
+    invalid();
+  }
+  if (!Array.isArray(stages) || !stages.length || !Array.from(stages).every(s => s === "review" || s === "merge")) {
+    invalid("checks.stageError");
+  }
+  if (!line(program) || !program.trim()) {
+    invalid("checks.programError");
+  }
+  if (!line(cwd) || !cwd.trim()) {
+    invalid("checks.folderError");
+  }
+  if (!Array.isArray(args) || !Array.from(args).every(line)) {
+    invalid("checks.argsError");
+  }
+  if (typeof seconds !== "number" || !Number.isSafeInteger(seconds) || seconds <= 0) {
+    invalid("checks.timeError");
+  }
+  if (!Array.isArray(patterns) || !Array.from(patterns).every(p => line(p) && p.trim() && !p.includes("\\"))) {
+    invalid();
+  }
+  return {
+    name: name.trim(), mode, stages: [...new Set<Stage>(stages)],
+    cwd: cwd.replaceAll("\\", "/"), program: program.trim(), args: [...args], seconds, patterns: [...patterns],
+  };
+}
+
+function readSettings(file: string): Settings {
+  if (!existsSync(file)) {
+    return { version: 0, rules: [] };
+  }
+  const data = readJson(file);
+  fields(data, "rules version");
+  const { version, rules } = data;
+  if (typeof version !== "number" || !Number.isSafeInteger(version) || version < 1 || !Array.isArray(rules)) {
+    invalid();
+  }
+  return { version, rules: rules.map(parseRule) };
+}
+
+function checkSettingsKey(project: string) {
+  const root = realpathSync.native(project);
+  const stat = statSync(root, { bigint: true });
+  if (!stat.isDirectory()) {
+    invalid("checks.folderError");
+  }
+  // Neither a reused inode nor a replacement directory at the old path is sufficient.
+  return createHash("sha256").update([root, stat.dev, stat.ino].join("\0")).digest("hex");
+}
+
+// Only the main process supplies the active tab, profile and native confirmation.
+export async function projectChecks(profile: string, active: () => string | undefined, project: unknown,
+  request: unknown, confirm: (detail: string) => Promise<boolean>) {
+  if (typeof project !== "string" || !project || active() !== project) {
+    invalid();
+  }
+  const identity = checkSettingsKey(project);
+  const dir = join(profile, "project-checks");
+  const file = join(dir, identity + ".json");
+  const current = readSettings(file);
+  if (request === undefined) {
+    return current;
+  }
+  fields(request, "index rule version");
+  const { index, version, rule } = request;
+  if (version !== current.version) {
+    invalid("checks.stale");
+  }
+  if (typeof index !== "number" || !Number.isSafeInteger(index) || index < 0 || index > current.rules.length) {
+    invalid();
+  }
+  const previous = current.rules[index];
+  const next = rule === null ? null : parseRule(rule);
+  if (!previous && !next) {
+    invalid();
+  }
+  if (next) {
+    validateFolder(project, next.cwd);
+    if (current.rules.some((r, i) => i !== index && r.name === next.name)) {
+      invalid();
+    }
+  }
+  const detail = JSON.stringify({ project, before: previous ?? null, after: next }, null, 2);
+  if (!await confirm(detail)) {
+    return null;
+  }
+  directory(dir, true);
+  return withLock(dir, () => {
+    if (active() !== project || checkSettingsKey(project) !== identity || readSettings(file).version !== version) {
+      invalid("checks.stale");
+    }
+    if (next) {
+      validateFolder(project, next.cwd);
+      current.rules[index] = next;
+    } else {
+      current.rules.splice(index, 1);
+    }
+    current.version++;
+    writeJson(file, current);
+    return current;
+  }, 0);
+}
+
+export function planProjectChecks(rules: Rule[], changes: { path: string; oldPath?: string }[]) {
+  const paths = changes.flatMap(change => change.oldPath ? [change.oldPath, change.path] : [change.path]);
+  const applicable: Rule[] = [];
+  const skipped: { name: string; reason: "disabled" | "no-match" }[] = [];
+  for (const rule of rules) {
+    if (rule.mode === "off") {
+      skipped.push({ name: rule.name, reason: "disabled" });
+    } else if (rule.patterns.length && !paths.some(path => rule.patterns.some(pattern => matchesGlob(path, pattern)))) {
+      skipped.push({ name: rule.name, reason: "no-match" });
+    } else {
+      applicable.push(rule);
+    }
+  }
+  return { applicable, skipped };
+}

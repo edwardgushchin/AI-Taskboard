@@ -23,6 +23,7 @@ import { discoverBudgetBoards } from "./codex-budget-migration.ts";
 import type { ConfirmedTurnUsage, TurnUsageStatus, UsageWriter } from "./codex-token-usage.ts";
 import { CodexTokenUsage, isTerminalUsageStatus } from "./codex-token-usage.ts";
 import localization from "./localization.cjs";
+import { projectChecks } from "./project-check-settings.ts";
 import { BackupService } from "./backup-service.ts";
 import { backgroundWorklogArchive } from "./worklog-background.ts";
 import { activeRunSummary, observeActiveRuns, enableSharedRuns } from "./active-runs.ts";
@@ -11149,6 +11150,32 @@ ipcMain.handle("codex:auth", async (event, mode: unknown, key: unknown) => {
     return { outcome: "storageError" };
   } finally {
     changingCodexAuth = false;
+  }
+});
+ipcMain.handle("board:projectChecks", async (event, project: unknown, request: unknown, ...extra: unknown[]) => {
+  const state = stateOf(event);
+  if (extra.length) {
+    return cliFailure("INVALID_INPUT", t("checks.invalid"));
+  }
+  try {
+    const data = await projectChecks(app.getPath("userData"), () => {
+      if (windowForFrame(event)?.active === state) {
+        return state.project;
+      }
+    }, project, request, async detail => {
+      const result = await dialog.showMessageBox(state.window, {
+        type: "question",
+        message: t("checks.confirm"),
+        detail,
+        buttons: [t("ui.cancel_4c6dcc32"), t("ui.save_7eea8139")],
+        defaultId: 0,
+        cancelId: 0,
+      });
+      return result.response === 1;
+    });
+    return { ok: true, data };
+  } catch (error) {
+    return cliFailure("INVALID_INPUT", error instanceof Error ? error.message : t("checks.invalid"));
   }
 });
 ipcMain.handle("codex:managerAccess", (event, project: unknown, mode: unknown) => {
