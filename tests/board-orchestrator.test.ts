@@ -3510,6 +3510,111 @@ test("BOARD_BUSY during manager preparation releases the writer alongside two re
   assert.equal(runtimeEntries(f.project).some(entry => entry.kind === "slot"), false);
 });
 
+test("CLI instruction recovery", async t => {
+  const a = fixture(t);
+  const b = fixture(t);
+  const root = join(a.folder, "snapshot");
+  const desktop = join(root, "src", "desktop");
+  const folder = join(desktop, "agent-instructions");
+  const writing = join(folder, "task-writing.md");
+  const guide = join(folder, "docs", "SKILL.md");
+  cpSync(new URL("../src", import.meta.url), join(root, "src"), { recursive: true });
+  await writeFile(join(root, "package.json"), '{"type":"module"}');
+  const dependencies = import.meta.resolve("markdown-it");
+  const modules = fileURLToPath(dependencies).split("node_modules")[0] + "node_modules";
+  await symlink(modules, join(root, "node_modules"), "junction");
+  const guard: typeof import("../src/desktop/cli-snapshot.ts") =
+    await import(pathToFileURL(join(desktop, "cli-snapshot.ts")).href);
+  const close = await guard.captureCliSnapshot();
+  try {
+    const { executorInstructions } = await import(pathToFileURL(join(desktop, "codex-run.ts")).href);
+    const { boardAgentInstructions } = await import(pathToFileURL(join(desktop, "board-agent-hooks.ts")).href);
+    const rules = readFileSync(writing, "utf8");
+    const originalGuide = readFileSync(guide);
+    const expected = executorInstructions();
+    assert.ok(expected.includes(rules.trim()));
+    assert.ok(expected.includes(readFileSync(join(folder, "executor.md"), "utf8").trim()));
+
+    await rm(folder, { recursive: true });
+    boardAgentInstructions("reviewer");
+    assert.deepEqual(readFileSync(guide), originalGuide);
+
+    const { id } = await submitForAutoReview(a, "reviewer", false);
+    const { data: board } = await a.cli(["list", "--compact"]);
+    a.useSnapshot(guard);
+    let reviews = 0;
+    a.setReviewer(async () => {
+      reviews++;
+      boardAgentInstructions("reviewer");
+      assert.deepEqual(readFileSync(guide), originalGuide);
+      return { summary: "Verified", needsHuman: false, verifyRisk: false, findings: [], evidence: ["Checked"] };
+    });
+    const watch = a.schedule(board, async () => assert.fail("Unexpected manager run"));
+    const init = spawnSync("git", ["init", "-b", "main"], { cwd: b.project, windowsHide: true });
+    assert.equal(init.status, 0);
+    const commit = spawnSync("git", [
+      "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "Base",
+    ], { cwd: b.project, windowsHide: true });
+    assert.equal(commit.status, 0);
+    await b.cli(["init"]);
+    const { data: task } = await b.cli(["create"], plannedDraft({ title: "Work", criteria: ["Check"] }));
+    await b.cli(["approve", task.id]);
+    const { data: started } = await b.cli(["start", task.id]);
+    const progress = join(started.worktree, "progress.txt");
+    await writeFile(progress, "local changes");
+    assert.equal((await b.cli(["auto-queue"], { revision: 0, paused: true })).ok, true);
+
+    await rm(writing);
+    await guard.ensureCliSnapshot();
+    assert.ok(boardAgentInstructions("manager").includes(rules.trim()));
+    assert.equal(readFileSync(writing, "utf8"), rules);
+    await writeFile(writing, "different revision");
+    assert.equal(executorInstructions(), expected);
+    await rm(folder, { recursive: true });
+    watch.tick();
+    watch.tick();
+    const requests = [a, b].map(async f => {
+      await guard.ensureCliSnapshot();
+      assert.equal(executorInstructions(), expected);
+      return f.project;
+    });
+    await watch.done();
+    assert.deepEqual(await Promise.all(requests), [a.project, b.project]);
+    assert.equal(reviews, 1);
+    assert.deepEqual(a.reviewNotices.filter(notice => notice.error), []);
+    assert.equal((await a.cli(["show", id])).data.history.at(-1).action, "review-approve");
+    assert.equal((await b.cli(["show", task.id])).data.status, "in_progress");
+    assert.equal((await b.cli(["list", "--compact"])).data.settings.autoQueue.paused, true);
+    assert.equal(a.activeOperations(), 0);
+    assert.equal(readFileSync(progress, "utf8"), "local changes");
+    assert.deepEqual(readdirSync(folder).sort(), ["docs", "executor.md", "task-writing.md"]);
+
+    await rm(folder, { recursive: true });
+    await symlink(b.project, folder, "junction");
+    assert.throws(executorInstructions, /Invalid instruction directory/);
+    assert.equal(existsSync(join(b.project, "task-writing.md")), false);
+    await fs.unlink(folder);
+    assert.equal(executorInstructions(), expected);
+    assert.deepEqual(readFileSync(guide), originalGuide);
+  } finally {
+    close();
+  }
+  assert.equal(guard.snapshotEndpoint, undefined);
+  assert.equal(guard.ensureCliSnapshot(), undefined);
+  await writeFile(writing, "next version");
+  const closeNext = await guard.captureCliSnapshot();
+  try {
+    await rm(writing);
+    assert.equal(guard.prepareAgentInstructions()("task-writing"), "next version");
+    assert.equal(readFileSync(writing, "utf8"), "next version");
+  } finally {
+    closeNext();
+    await fs.unlink(join(root, "node_modules"));
+  }
+  assert.equal(guard.snapshotEndpoint, undefined);
+  assert.equal(guard.ensureCliSnapshot(), undefined);
+});
+
 test("CLI expert directory recovery", async t => {
   const f = fixture(t);
   await f.cli(["init"], { git: false });
@@ -3537,6 +3642,8 @@ test("CLI expert directory recovery", async t => {
   await symlink(outside, join(root, "node_modules"), "junction");
   await writeFile(join(root, "package.json"), '{"type":"module"}');
   await writeFile(file, "running version");
+  cpSync(new URL("../src/desktop/agent-instructions", import.meta.url),
+    join(dirname(modulePath), "agent-instructions"), { recursive: true });
   cpSync(new URL("../src/desktop/cli-snapshot.ts", import.meta.url), modulePath);
   const guard: typeof import("../src/desktop/cli-snapshot.ts") = await import(pathToFileURL(modulePath).href);
   const close = await guard.captureCliSnapshot();
