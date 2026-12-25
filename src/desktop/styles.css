@@ -723,6 +723,17 @@ select:hover:not(:disabled) {
   gap: 10px; text-align: left; padding: 11px clamp(8px, .7vw, 12px);
   border: 0; border-radius: inherit; background: transparent; cursor: pointer;
 }
+.review-stop {
+  display: grid;
+  gap: 4px;
+  padding: 8px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+  font-size: 13px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+}
 .task-card-heading { display: flex; align-items: start; gap: var(--card-group-gap); min-width: 0; }
 .task-card-heading strong { flex: 1; min-width: 0; }
 .task-description {

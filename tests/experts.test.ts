@@ -1600,6 +1600,32 @@ test("a resumed native specialist must complete in the current lead run", async 
   });
 });
 
+test("independent review plans preserve required runs and route merged-branch checks to the manager", t => {
+  const f = fixture(t);
+  const criteria = ["Ревьюер должен самостоятельно повторить Cargo и DET на Windows и Linux"];
+  const description = "После слияния менеджер проверяет объединённую ветку";
+  const task = f.run(store => store.create({
+    ...createTask(store.allocateId(), { actor: "user", title: "Проверить сборку", description, criteria }),
+    reviewModeOverride: { mode: "reviewer", version: 1 },
+  }));
+  const plan = { revision: task.revision, phase: "review", lead: "business-analyst", stages: [] };
+  assert.throws(() => f.run(store => createExpertPlan(store, task.id, {
+    ...plan, reason: "Ревьюер запускает Cargo и DET.",
+  })), { code: "EXPERT_PLAN_REQUIRED", message: /independent run.*submitted and targetHead/ });
+  const { parent } = f.run(store => createExpertPlan(store, task.id, {
+    ...plan,
+    reason: "Менеджер организует независимый прогон Cargo и DET на Windows и Linux для submitted и targetHead. Ревьюер сверяет отчёт.",
+  }));
+  assert.deepEqual(parent.criteria, criteria);
+  assert.equal(parent.description, description);
+  assert.match(parent.expertTeam!.review!.reason!, /независимый прогон/);
+  const accepted = {
+    ...parent, status: "done",
+    history: [...parent.history, { action: "accept", actor: "reviewer", to: "done", at: parent.updatedAt }],
+  } as Task;
+  assert.equal(managerInbox([accepted]).at(-1)?.postMerge, description);
+});
+
 test("independent review rejects executor commands on the lead and on specialist stages", t => {
   const f = fixture(t);
   const skill = "anthropics--skills--skills--webapp-testing";

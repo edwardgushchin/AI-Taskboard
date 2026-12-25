@@ -3362,7 +3362,8 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
       }
       // Address exceptions only. Routine dispatch and successful integration never need a manager turn.
       const inbox = board.managerInbox ?? [];
-      const notices = inbox.filter(message => !message.draftQuestion && ["question", "decision", "block"].includes(message.kind) &&
+      const notices = inbox.filter(message => !message.draftQuestion &&
+        (message.postMerge || ["question", "decision", "block"].includes(message.kind)) &&
         !queue.notices.has(managerNoticeKey(message)));
       // Rebuild the request from the next board snapshot after contention.
       const tab = now < (queue.managerBusyUntil ?? 0) ? undefined :
@@ -8407,7 +8408,9 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
     const { retryAfter: _retryAfter, resumeStagePause: _resume, skillRetry: _skillRetry, ...binding } = pending;
     const input = { ...binding, reviewModeVersion: binding.reviewModeVersion ?? null, actor: "reviewer",
       ownerQuestion: report.ownerQuestion ?? undefined, reviewArtifacts };
-    const note = (summary: string) => callCli<{ reviewStagePause?: unknown }>(project, ["review-note", id, "--compact"], { ...input, summary }, queueRetry);
+    const note = (summary: string) => callCli<{ reviewStagePause?: unknown }>(project, ["review-note", id, "--compact"], {
+      ...input, summary, evidence: report.evidence.length ? report.evidence : undefined,
+    }, queueRetry);
     const needsMoreEvidence = !report.findings.length && (!report.evidence.length || report.evidence.includes(null));
     if (report.needsHuman || needsMoreEvidence) return note(report.summary);
     const findings = report.findings.join("\n\n");

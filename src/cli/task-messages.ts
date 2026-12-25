@@ -36,8 +36,16 @@ export function executorOutcome(event: TaskEvent | undefined) {
   return event?.actor === "agent" && ["submit", "block", "progress", "pause"].includes(event.action);
 }
 
-function reviewerAcceptance(event: TaskEvent | undefined) {
-  return event?.actor === "reviewer" && event.action === "accept" && event.to === "done";
+function acceptanceNotice(task: Task, event: TaskEvent | undefined) {
+  if (event?.action !== "accept" || event.to !== "done") return;
+  const postMerge = postMergePlan(task);
+  if (event.actor !== "reviewer" && !postMerge) return;
+  return {
+    actor: event.actor,
+    target: task.git?.target,
+    commit: task.git?.accepted,
+    ...(postMerge ? { postMerge } : {}),
+  };
 }
 
 function reviewerReturn(event: TaskEvent | undefined) {
@@ -802,8 +810,62 @@ export function draftDependencyDecision(task: Task, subject: string, legacy = fa
   return { sequence, cancellation, subject: selectedSubject };
 }
 
+export function reviewDecisionSequence(task: Task) {
+  const submission = task.history.findLastIndex(event => event.action === "submit");
+  const latest = task.history.findLastIndex((event, index) =>
+    event.reviewEvidence !== undefined || event.ownerBriefSource !== undefined ||
+    ((event.expertMessage?.to === "reviewer" || event.expertMessage?.to.startsWith("review:")) &&
+      confirmedOwnerRelay(task.history, event, index)) ||
+    (event.messageKind === "decision" && event.expertMessage &&
+    event.expertMessage.from === "owner" &&
+    (["team", "reviewer", "manager"].includes(event.expertMessage.to) || event.expertMessage.to.startsWith("review:"))));
+  return latest > submission ? latest + 1 : 0;
+}
+
+// Derive the stop from history so notes saved before this field existed also work.
+export function reviewStop(task: Task) {
+  if (task.status !== "review") return;
+  const index = task.history.findLastIndex(event =>
+    event.action === "submit" || event.action === "review-note" || event.action === "review-approve");
+  const event = task.history[index];
+  const note = event?.reviewNote;
+  if (!note || note.missingStages || note.revision !== task.revision || note.decision !== reviewDecisionSequence(task)) return;
+  const sequence = index + 1;
+  const reason = event.text ?? "";
+  if (taskQuestionAudience(task) === "owner") return { sequence, kind: "owner", reason };
+
+  for (let i = index - 1; i >= note.decision; i--) {
+    const mail = task.history[i];
+    if (["submit", "review-note", "review-approve"].includes(mail.action)) break;
+    if (mail.expertMessage?.from !== "reviewer" || mail.expertMessage.to !== "manager" ||
+        mail.messageKind !== "update" || !mail.text) continue;
+    const request = /^(?:прошу|нужен|требуется|организуй(?:те)?|запрашиваю|please|request(?:ing)?|need)\s+/iu;
+    const run = /независим\p{L}*\s+(?:прогон|запуск)|independent (?:re)?run/iu;
+    const sentences = mail.text.split(/[.!?\n]/u);
+    if (sentences.some(part => request.test(part.trim()) && run.test(part) && !/\s(?:не|not)\s/iu.test(part))) {
+      return { sequence, kind: "run", reason: mail.text, request: i + 1 };
+    }
+  }
+  const missing = task.criteria.flatMap((criterion, i) =>
+    note.evidence?.[i] === null ? [String(i + 1) + ". " + criterion] : []);
+  if (missing.length) return { sequence, kind: "clarify", reason: missing.join("\n") };
+  return { sequence, kind: "note", reason };
+}
+
+function postMergePlan(task: Task) {
+  const afterMerge = /после слияния|after (?:the )?merge|post-merge/iu;
+  const manager = /менеджер|manager/iu;
+  const submission = task.history.findLastIndex(event => event.action === "submit");
+  const clarification = task.history.findLast((event, index) => index > submission && event.text &&
+    (event.ownerBriefSource !== undefined || event.expertMessage?.from === "owner" && event.messageKind === "decision") &&
+    afterMerge.test(event.text) && manager.test(event.text));
+  return clarification?.text ?? task.description.split("\n").find(line =>
+    /^(?:после слияния|after (?:the )?merge|post-merge)/iu.test(line.trim()) && manager.test(line));
+}
+
 export function taskMessages(task: Task, recipient: "manager" | "agent") {
   if (recipient === "manager") task = withDraftQuestionMail(task);
+  const stop = recipient === "manager" ? reviewStop(task) : undefined;
   const lifecycle = task.history.findLastIndex(event => event.to !== undefined || executorOutcome(event));
   const approval = recipient === "manager" ? currentReviewApproval(task) : undefined;
   const latestSubmissionEvent = recipient === "manager" && !["done", "cancelled"].includes(task.status)
@@ -811,13 +873,14 @@ export function taskMessages(task: Task, recipient: "manager" | "agent") {
   return task.history.flatMap((event, index) => {
     if (event.expertMessage && (recipient !== "manager" || event.expertMessage.from === "manager" ||
         event.expertMessage.from !== "owner" && !["manager", "owner", "team"].includes(event.expertMessage.to))) return [];
+    const notice = stop?.sequence === index + 1 && (stop.kind === "run" || stop.kind === "clarify");
     const question = recipient === "manager" ? draftManagerQuestion(task, index + 1) : undefined;
     const message = question || (event.action === "coordination" &&
       (event.expertMessage ? recipient === "manager" : event.actor === (recipient === "manager" ? "agent" : "manager")));
     const outcome = recipient === "manager" && index === lifecycle && executorOutcome(event);
-    const accepted = recipient === "manager" && index === lifecycle && reviewerAcceptance(event);
+    const accepted = recipient === "manager" && index === lifecycle && acceptanceNotice(task, event);
     const returned = index === latestSubmissionEvent && reviewerReturn(event);
-    if (!message && !outcome && !accepted && !returned && event !== approval) return [];
+    if (!notice && !message && !outcome && !accepted && !returned && event !== approval) return [];
     if (outcome && event.action === "submit" && approval) return [];
     if (question && draftManagerReply(task, index + 1, question.from)) return [];
     const releaseTarget = question && draftReleaseTarget(task.id, event.text);
@@ -834,9 +897,11 @@ export function taskMessages(task: Task, recipient: "manager" | "agent") {
       ...(question ? { draftQuestion: true as const, draftCommandSkill: draftCommandSkill(task, index + 1),
         releaseTarget: releaseTarget || handoff?.releaseTarget, releaseVersion: handoff?.releaseVersion,
         ...(pendingDraftDependency(task, index + 1) ? { draftDependencyPending: true as const } : {}) } : {}),
-      kind: message ? event.messageKind ?? "update" : event.action, replyTo: event.replyToMessage,
-      text: accepted ? task.result?.summary : event.text, ...(outcome && event.action === "submit" ? { result: task.result } : {}),
-      ...(accepted ? { actor: "reviewer" as const, target: task.git?.target, commit: task.git?.accepted } : {}),
+      ...(notice ? { reviewStop: stop.kind, submitted: task.git?.submission?.sha, targetHead: event.reviewNote?.targetHead } : {}),
+      kind: notice ? "decision" : message ? event.messageKind ?? "update" : event.action, replyTo: event.replyToMessage,
+      text: notice ? (stop.kind === "run" ? "Нужен независимый прогон. " : "Нет одобрения. Уточните критерии. ") + stop.reason
+        : accepted ? task.result?.summary : event.text, ...(outcome && event.action === "submit" ? { result: task.result } : {}),
+      ...(accepted || {}),
       ...(event === approval || returned ? { actor: "reviewer" as const, target: task.git?.target } : {}),
       ...(outcome && event.action === "block" ? { blocked: task.blocked } : {}),
       ...(outcome && event.action === "progress" ? { nextStep: task.nextStep } : {}),
@@ -860,7 +925,9 @@ export function managerInbox(tasks: Task[]) {
         answered.add(mail.replyTo);
       }
     }
+    const request = reviewStop(task)?.request;
     return taskMessages(task, "manager").filter(message => {
+      if (message.sequence === request) return false;
       if (activeManagerQuestion(task, task.history[message.sequence - 1])) {
         return !answered.has(message.sequence);
       }
@@ -895,8 +962,8 @@ export function acknowledgeTaskMessages(task: Task, input: Record<string, unknow
   const through = number(input.through, "through", 1);
   if (through <= (task.managerReadThrough ?? 0)) return task;
   const event = task.history[through - 1];
-  if (!(event?.action === "coordination" && (event.actor === "agent" || event.actor === "reviewer" || event.expertMessage?.from === "owner")) && !executorOutcome(event) && !reviewerAcceptance(event) &&
-      !reviewerReturn(event) && !(event?.action === "review-approve" && event.actor === "reviewer")) {
+  if (!(event?.action === "coordination" && (event.actor === "agent" || event.actor === "reviewer" || event.expertMessage?.from === "owner")) && !executorOutcome(event) && !acceptanceNotice(task, event) &&
+      !reviewerReturn(event) && !event?.reviewNote && !(event?.action === "review-approve" && event.actor === "reviewer")) {
     throw new TaskboardError("INVALID_INPUT", "Acknowledge an existing inbox message.");
   }
   return { ...task, managerReadThrough: through };

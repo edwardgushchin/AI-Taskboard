@@ -1438,7 +1438,7 @@ function cardSignature(task, cover) {
     frame.reviewingTasks?.[task.id], waitsForReview, frame.retryingReviewTasks?.includes(task.id),
     frame.queuePauses?.[task.id], frame.routingRetries?.[task.id],
     frame.budgetPausedTasks?.includes(task.id), task.status, task.mergeRepair, task.acceptanceRepair,
-    task.acceptanceWaitUnchanged, task.expertPlanPending, task.expertPlanMissing, task.reviewStagePause, Boolean(task.codexThreadId),
+    task.acceptanceWaitUnchanged, task.expertPlanPending, task.expertPlanMissing, task.reviewStagePause, task.reviewStop, Boolean(task.codexThreadId),
     task.reviewModeOverride?.mode ?? frame.board?.settings.reviewMode, task.reviewApproved,
     task.unfinishedDependencies, task.blocked, task.subtasks?.map(entry => entry.done),
     task.attachments?.length, task.priority, task.dueDate, task.milestone, task.schedule, task.questionAudience,
@@ -1483,6 +1483,14 @@ function card(task) {
   const heading = element("span", undefined, "task-card-heading");
   heading.append(element("strong", task.title));
   item.append(heading);
+  if (task.status === "review" && task.reviewStop) {
+    const stop = element("span", undefined, "review-stop");
+    stop.append(
+      element("strong", () => t("review_stop." + task.reviewStop.kind)),
+      element("span", task.reviewStop.reason),
+    );
+    item.append(stop);
+  }
   const block = task.status === "blocked" ? task.blocked : undefined;
   const manualWait = block && explicitDependencyWait(block.reason);
   const waiting = manualWait?.length ? manualWait : task.unfinishedDependencies ?? [];
