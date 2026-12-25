@@ -165,6 +165,32 @@ test("acceptance hourglass follows the last overlapping operation and clears on 
   }
 });
 
+test("acceptance repair follows the executor, then the independent review and integration", () => {
+  const task = createTask("T-0347", { actor: "user", title: "Repair" });
+  task.status = "review";
+  task.acceptanceRepair = { phase: "queued", targetHead: "a".repeat(40), attempts: 1, message: "fix: integrate" };
+  const running = { runningTasks: [task.id, "T-0350"] };
+  const check = (frame: object, expected: string) => {
+    for (const compact of [true, false]) {
+      assert.equal(visibleRunStatus(frame, task, compact), expected);
+    }
+  };
+  check({}, "Ожидает свободного исполнителя");
+  check({ queuePauses: { [task.id]: {} } }, russian("task_chat.waiting_for_limit"));
+  task.acceptanceRepair.phase = "running";
+  check(running, "Исполнитель разрешает конфликт");
+  check({ ...running, startingTasks: [task.id] }, russian("ui.starting_39fd3c7e"));
+  check({}, russian("ui.board_run_inactive_2a932a2f"));
+  task.acceptanceRepair.phase = "checking";
+  check(running, russian("ui.accepting_task_39473c27"));
+  check({ waitingReviewTasks: [task.id] }, russian("ui.waiting_for_a_reviewer_slot_8918dd95"));
+  check({ reviewingTasks: { [task.id]: "reviewer" } }, russian("ui.reviewer_is_reviewing_d6afb5da"));
+  check({ reviewingTasks: { [task.id]: "accepting" } }, russian("ui.accepting_task_39473c27"));
+  task.acceptanceRepair.phase = "failed";
+  task.acceptanceRepair.reason = "Merge failed";
+  check(running, "Merge failed");
+});
+
 test("mergeRepair and review feedback show the slot for the current role", () => {
   const task = { ...createTask("T-0001", { actor: "user", title: "Repair" }), status: "in_progress" as const };
   const waiting = { waitingTasks: [task.id] };
@@ -666,6 +692,8 @@ test("merge conflict repair and its next turn use reviewer capacity while the ex
   assert.equal(f.calls.some(call => call.args[0] === "start"), false);
   reviewer();
   assert.equal((await repair()).ok, true);
+  const slot = f.slots.entries("project").find(entry => entry.kind === "slot" && entry.role === "reviewer");
+  assert.equal(slot?.operation, "mergeRepair");
   assert.equal(f.slots.available("project", "reviewer", taskLimits), 0);
   assert.equal(f.slots.available("project", "executor", taskLimits), 0);
   f.completion.resolve(undefined);
@@ -693,6 +721,9 @@ test("acceptance repair uses executor capacity while the reviewer pool is full",
   assert.equal(f.calls.some(call => call.args[0] === "start"), false);
   executor();
   assert.equal((await repair()).ok, true);
+  const slot = f.slots.entries("project").find(entry => entry.kind === "slot" && entry.role === "executor");
+  assert.equal(slot?.operation, "acceptanceRepair");
+  assert.equal(f.task.status, "review");
   assert.equal(f.slots.available("project", "reviewer", taskLimits), 0);
   assert.equal(f.slots.available("project", "executor", taskLimits), 0);
   f.completion.resolve(undefined);

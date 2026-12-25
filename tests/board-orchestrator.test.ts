@@ -2958,6 +2958,7 @@ test("ready executor indicator follows confirmed starts and bound turns in eithe
   let last: { key: string; expected: string } | undefined;
   const check = (expected: string, project = f.project) => {
     const frame = f.executorFrame(project, task);
+    const classes = new Set<string>();
     const script = status + signature + "\n({ render: renderAgentRunStatus, key: cardSignature(task) })";
     const { render, key } = runInNewContext(script, {
       frame,
@@ -2967,7 +2968,7 @@ test("ready executor indicator follows confirmed starts and bound turns in eithe
       draftApprovalState: () => undefined,
       t: (key: string) => key,
       icon: () => ({
-        classList: { add() {} },
+        classList: classes,
         removeAttribute() {},
         setAttribute() {},
       }),
@@ -2995,6 +2996,10 @@ test("ready executor indicator follows confirmed starts and bound turns in eithe
         },
       };
       render(target, task, { compactQueue });
+      if (expected === "ui.resolving_acceptance_conflict") {
+        assert.ok(classes.has("agent-spinner"));
+      }
+      classes.clear();
       assert.equal(target.textContent, expected, task.status + " / " + project);
       assert.equal(target.hidden, !expected);
     }
@@ -3045,6 +3050,26 @@ test("ready executor indicator follows confirmed starts and bound turns in eithe
   task.status = "ready";
   check("");
   f.setRunning(task.id, false);
+
+  task.status = "review";
+  const repair = { phase: "queued" };
+  Object.assign(task, { acceptanceRepair: repair });
+  check("ui.waiting_for_an_available_executor_cc0934a8");
+  repair.phase = "running";
+  entries = [slot];
+  check(waiting);
+  entries = [bound];
+  check("ui.resolving_acceptance_conflict");
+  check("ui.board_run_inactive_2a932a2f", f.project + "-other");
+  entries = [];
+  check("ui.board_run_inactive_2a932a2f");
+  f.setRunning(task.id, true);
+  check("ui.resolving_acceptance_conflict");
+  repair.phase = "checking";
+  check("ui.accepting_task_39473c27");
+  f.setRunning(task.id, false);
+  task.status = "done";
+  check("");
 });
 
 test("executor access requeue exposes the committed restart and admits it once after quota and capacity return", async t => {

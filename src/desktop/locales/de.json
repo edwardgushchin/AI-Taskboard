@@ -128,7 +128,7 @@
   "draft_discussion.ready": "Die Aufgabe ist bereit zur Freigabe.",
   "draft_discussion.interrupted": "Die vorherige Entwurfsprüfung wurde unterbrochen.",
   "draft_discussion.stopped": "Codex hat bestätigt, dass der Schritt gestoppt wurde.",
-  "ui.resolving_acceptance_conflict": "Konflikt wird gelöst",
+  "ui.resolving_acceptance_conflict": "Der Ausführungsagent löst den Konflikt",
   "ui.dismiss_notification_9a17797e": "Benachrichtigung verwerfen",
   "ui.board_refresh_4c949d36": "Board-Aktualisierung",
   "worklog.migration_incomplete": "Die Worklog-Migration ist noch nicht abgeschlossen. Der überprüfte Verlauf ist verfügbar. Prüfen Sie {source}. {message}",
