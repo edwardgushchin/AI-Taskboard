@@ -72,9 +72,14 @@ export function approvalRequirements(task: Task, settings: BoardSettings) {
 function checkReviewPlan(task: Task, settings: BoardSettings, plan: ExpertPhase) {
   if (task.status !== "draft" || !usesIndependentReviewer(taskReviewMode(task, settings))) return;
   const { reason = "", stages } = plan;
-  const checks = [...task.criteria, reason, ...stages.flatMap(stage => [stage.description, ...stage.criteria])];
+  const assignments = [reason, ...stages.flatMap(stage => [stage.title, stage.description, ...stage.criteria])];
+  const checks = [...task.criteria, ...assignments];
   const run = /(?:ревьюер\p{L}*|reviewer)\s+(?:(?:должен|самостоятельно|сам|must|independently)\s+)*(?:повторить|повторяет|запустить|запускает|(?:re)?run\b|execute\b)/iu;
-  if (checks.some(check => run.test(check)) &&
+  // Review assignments can address the reviewer directly, without naming the role.
+  const instruction = /^(?:самостоятельно\s+|independently\s+)?(?:повторить|запустить|выполнить\s+(?:прогон|сборку|тесты)|(?:re)?run|execute)\s+/iu;
+  const assignedRun = assignments.some(value => value.split(/[.!?;\n:]/u).some(sentence =>
+    instruction.test(sentence.trim().replace(/^[-*]\s+/u, ""))));
+  if ((assignedRun || checks.some(check => run.test(check))) &&
       !(/менеджер|manager/iu.test(reason) && /независим\p{L}* прогон|independent run/iu.test(reason))) {
     throw new TaskboardError("EXPERT_PLAN_REQUIRED",
       "Read-only reviewer cannot execute project code. Preserve the criteria and platforms. Plan an independent run by the manager in an authorized environment for submitted and targetHead in the review rationale.");

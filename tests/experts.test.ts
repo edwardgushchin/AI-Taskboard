@@ -1600,6 +1600,28 @@ test("a resumed native specialist must complete in the current lead run", async 
   });
 });
 
+test("independent review detects a run assigned directly to a review stage", t => {
+  const f = fixture(t);
+  const task = f.run(store => store.create({
+    ...createTask(store.allocateId(), { actor: "user", title: "Сборка", criteria: ["Есть отчёт"] }),
+    reviewModeOverride: { mode: "reviewer", version: 1 },
+  }));
+  const plan = {
+    revision: task.revision, phase: "review", lead: "business-analyst", reason: "Сверить отчёт",
+  };
+  const stage = brief("verify", "qa-engineer");
+  const run = "Самостоятельно повторить Cargo и DET на Windows и Linux";
+  for (const instruction of [{ description: run }, { criteria: [run] }, { title: "Run Cargo and DET" }]) {
+    assert.throws(() => f.run(store => createExpertPlan(store, task.id, {
+      ...plan, stages: [{ ...stage, ...instruction }],
+    })), { code: "EXPERT_PLAN_REQUIRED", message: /independent run/ });
+  }
+  const saved = f.run(store => createExpertPlan(store, task.id, {
+    ...plan, stages: [{ ...stage, description: "Сверить результаты независимого прогона Cargo и DET" }],
+  }));
+  assert.equal(saved.stages.length, 1);
+});
+
 test("independent review plans preserve required runs and route merged-branch checks to the manager", t => {
   const f = fixture(t);
   const criteria = ["Ревьюер должен самостоятельно повторить Cargo и DET на Windows и Linux"];

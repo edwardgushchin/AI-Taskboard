@@ -822,6 +822,13 @@ export function reviewDecisionSequence(task: Task) {
   return latest > submission ? latest + 1 : 0;
 }
 
+function requestsIndependentRun(sentence: string) {
+  const request = sentence.trim();
+  const russian = /^(?:(?:прошу\s+)?(?:организовать|провести|выполнить|запустить|заказать)|организуй(?:те)?|проведи(?:те)?|прошу|нужен|требуется|запрашиваю)\s+(?:новый\s+)?независимый\s+(?:прогон|запуск)(?!\p{L})/iu;
+  const english = /^(?:please\s+)?(?:arrange|schedule|perform|start|request(?:ing)?|need)\s+(?:(?:an?|the)\s+)?(?:new\s+)?independent (?:re)?run\b/iu;
+  return russian.test(request) || english.test(request);
+}
+
 // Derive the stop from history so notes saved before this field existed also work.
 export function reviewStop(task: Task) {
   if (task.status !== "review") return;
@@ -839,10 +846,7 @@ export function reviewStop(task: Task) {
     if (["submit", "review-note", "review-approve"].includes(mail.action)) break;
     if (mail.expertMessage?.from !== "reviewer" || mail.expertMessage.to !== "manager" ||
         mail.messageKind !== "update" || !mail.text) continue;
-    const request = /^(?:прошу|нужен|требуется|организуй(?:те)?|запрашиваю|please|request(?:ing)?|need)\s+/iu;
-    const run = /независим\p{L}*\s+(?:прогон|запуск)|independent (?:re)?run/iu;
-    const sentences = mail.text.split(/[.!?\n]/u);
-    if (sentences.some(part => request.test(part.trim()) && run.test(part) && !/\s(?:не|not)\s/iu.test(part))) {
+    if (mail.text.split(/[.!?\n]/u).some(requestsIndependentRun)) {
       return { sequence, kind: "run", reason: mail.text, request: i + 1 };
     }
   }
@@ -860,7 +864,8 @@ function postMergePlan(task: Task) {
     (event.ownerBriefSource !== undefined || event.expertMessage?.from === "owner" && event.messageKind === "decision") &&
     afterMerge.test(event.text) && manager.test(event.text));
   return clarification?.text ?? task.description.split("\n").find(line =>
-    /^(?:после слияния|after (?:the )?merge|post-merge)/iu.test(line.trim()) && manager.test(line));
+    /^(?:после слияния|after (?:the )?merge|post-merge)/iu.test(line.trim()) && manager.test(line))
+    ?? task.criteria.find(criterion => afterMerge.test(criterion) && manager.test(criterion));
 }
 
 export function taskMessages(task: Task, recipient: "manager" | "agent") {

@@ -4540,7 +4540,7 @@ test("reviewNoted resumes once per verified run and clarification on the same su
   const list = () => cli(["list", "--compact"]);
   const request = "Прошу организовать независимый прогон Cargo и DET на Windows и Linux";
   const text = "Cargo и DET прошли на Windows x64 и Linux x64";
-  const clarification = "До слияния проверьте план. После слияния менеджер проверяет объединённую ветку.";
+  const clarification = "По критерию 6 до приёмки достаточно проверить план";
   const evidence = ["Сверен diff", "Указаны обе ОС", "Есть логи", text, "Итоги совпадают"];
   let calls = 0;
   f.setReviewer(async context => {
@@ -4553,6 +4553,12 @@ test("reviewNoted resumes once per verified run and clarification on the same su
       };
     }
     assert.deepEqual(context.reviewEvidence, { submitted, targetHead, text });
+    if (calls === 2) {
+      await cli(["expert-message", id], {
+        actor: "reviewer", to: "manager", kind: "update",
+        text: "Прошу сверить результаты независимого прогона",
+      });
+    }
     return {
       summary: "Сдача одобрена", findings: [], needsHuman: false,
       evidence: [...evidence, calls === 2 ? null : "План проверен по уточнению владельца"],
@@ -4619,7 +4625,7 @@ test("reviewNoted resumes once per verified run and clarification on the same su
   assert.deepEqual(done.criteria, criteria);
   assert.ok(done.history.some(event => event.text === clarification));
   const acceptance = (await list()).managerInbox.find((item: { kind: string }) => item.kind === "accept");
-  assert.equal(acceptance?.postMerge, clarification);
+  assert.equal(acceptance?.postMerge, criteria[5]);
   await cli(["manager-ack", id], { through: acceptance.sequence });
   assert.deepEqual((await list()).managerInbox, []);
   assert.equal(done.history.filter(event => event.action === "review-approve").length, 1);
