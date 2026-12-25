@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { boardActions } from "../src/desktop/board-actions.ts";
 import { planProjectChecks, projectChecks } from "../src/desktop/project-check-settings.ts";
+import { projectIdentity } from "../src/desktop/project-tabs.ts";
 import { plannedDraft } from "./fixtures/planned-draft.ts";
 
 const rust = {
@@ -35,6 +37,50 @@ function cli(project: string, command: string, input: object) {
     { encoding: "utf8", input: JSON.stringify(input), windowsHide: true });
   return JSON.parse(stdout).data;
 }
+
+test("different roots with the same device and inode do not inherit trusted rules", async t => {
+  const { profile, project, other, read, save } = fixture(t);
+  const original = await save(rust);
+  const identity = projectIdentity(project);
+  const moved = join(other, "replacement");
+
+  // Renaming on the same volume preserves dev:ino without relying on inode allocation order.
+  renameSync(project, moved);
+  assert.equal(projectIdentity(moved), identity);
+  assert.deepEqual(await projectChecks(profile, () => moved, moved, undefined, unexpected), {
+    version: 0, rules: [],
+  });
+  const rule = { ...rust, program: "another", mode: "off" };
+  await projectChecks(profile, () => moved, moved, { index: 0, version: 0, rule }, yes);
+  renameSync(moved, project);
+  assert.deepEqual(await read(), original);
+});
+
+test("aliases share the canonical root but an inode-only file cannot authorize commands", async t => {
+  const { profile, project, other, read, save } = fixture(t);
+  const dir = join(profile, "project-checks");
+  mkdirSync(dir);
+  const legacy = createHash("sha256").update(projectIdentity(project)).digest("hex");
+  writeFileSync(join(dir, legacy + ".json"), JSON.stringify({ version: 1, rules: [rust] }));
+  assert.deepEqual(await read(), { version: 0, rules: [] });
+
+  const saved = await save({ ...rust, mode: "advisory" });
+  const alias = join(other, "alias");
+  symlinkSync(project, alias, "junction");
+  assert.deepEqual(await projectChecks(profile, () => alias, alias, undefined, unexpected), saved);
+});
+
+test("replacing a directory at the same path invalidates an outstanding confirmation", async t => {
+  const { profile, project, other, read, save } = fixture(t);
+  await save(rust);
+  const request = { version: 1, index: 0, rule: null };
+  await assert.rejects(projectChecks(profile, () => project, project, request, async () => {
+    renameSync(project, join(other, "old"));
+    mkdirSync(project);
+    return true;
+  }));
+  assert.deepEqual(await read(), { version: 0, rules: [] });
+});
 
 test("old boards start empty and two project profiles survive a process restart", async t => {
   const { profile, project, other, read, save } = fixture(t);

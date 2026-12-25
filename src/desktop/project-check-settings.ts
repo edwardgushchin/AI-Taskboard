@@ -1,9 +1,8 @@
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync } from "node:fs";
+import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
 import { join, matchesGlob } from "node:path";
 import { directory, readJson, withLock, writeJson } from "../cli/storage.ts";
 import localization from "./localization.cjs";
-import { projectIdentity } from "./project-tabs.ts";
 
 type Stage = "review" | "merge";
 type Rule = {
@@ -93,15 +92,25 @@ function readSettings(file: string): Settings {
   return { version, rules: rules.map(parseRule) };
 }
 
+function checkSettingsKey(project: string) {
+  const root = realpathSync.native(project);
+  const stat = statSync(root, { bigint: true });
+  if (!stat.isDirectory()) {
+    invalid("checks.folderError");
+  }
+  // Neither a reused inode nor a replacement directory at the old path is sufficient.
+  return createHash("sha256").update([root, stat.dev, stat.ino].join("\0")).digest("hex");
+}
+
 // Only the main process supplies the active tab, profile and native confirmation.
 export async function projectChecks(profile: string, active: () => string | undefined, project: unknown,
   request: unknown, confirm: (detail: string) => Promise<boolean>) {
   if (typeof project !== "string" || !project || active() !== project) {
     invalid();
   }
-  const identity = projectIdentity(project);
+  const identity = checkSettingsKey(project);
   const dir = join(profile, "project-checks");
-  const file = join(dir, createHash("sha256").update(identity).digest("hex") + ".json");
+  const file = join(dir, identity + ".json");
   const current = readSettings(file);
   if (request === undefined) {
     return current;
@@ -131,7 +140,7 @@ export async function projectChecks(profile: string, active: () => string | unde
   }
   directory(dir, true);
   return withLock(dir, () => {
-    if (active() !== project || projectIdentity(project) !== identity || readSettings(file).version !== version) {
+    if (active() !== project || checkSettingsKey(project) !== identity || readSettings(file).version !== version) {
       invalid("checks.stale");
     }
     if (next) {
