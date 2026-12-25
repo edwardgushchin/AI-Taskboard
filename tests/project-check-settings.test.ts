@@ -1,0 +1,152 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { boardActions } from "../src/desktop/board-actions.ts";
+import { planProjectChecks, projectChecks } from "../src/desktop/project-check-settings.ts";
+import { plannedDraft } from "./fixtures/planned-draft.ts";
+
+const rust = {
+  name: "Rust", mode: "required", stages: ["review", "merge"], cwd: ".", program: "cargo",
+  args: ["test", "--package", "a b"], seconds: 120, patterns: ["**/*.rs", "src/**/*.rs"],
+};
+const yes = async () => true;
+const unexpected = async () => assert.fail("Unexpected confirmation");
+
+function fixture(t: TestContext) {
+  const root = mkdtempSync(join(tmpdir(), "project-checks-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const profile = join(root, "profile");
+  const project = join(root, "first board");
+  const other = join(root, "second");
+  for (const path of [profile, project, other]) {
+    mkdirSync(path);
+  }
+  const read = () => projectChecks(profile, () => project, project, undefined, unexpected);
+  const save = (rule: unknown, version = 0, index = 0) =>
+    projectChecks(profile, () => project, project, { version, index, rule }, yes);
+  return { profile, project, other, read, save };
+}
+
+function cli(project: string, command: string, input: object) {
+  const stdout = execFileSync(process.execPath, ["src/cli/main.ts", "--project", project, "--json", command, "--stdin"],
+    { encoding: "utf8", input: JSON.stringify(input), windowsHide: true });
+  return JSON.parse(stdout).data;
+}
+
+test("old boards start empty and two project profiles survive a process restart", async t => {
+  const { profile, project, other, read, save } = fixture(t);
+  for (const path of [project, other]) {
+    cli(path, "init", { git: false });
+  }
+  const legacy = cli(project, "settings", { name: "First", reviewMode: "human" });
+  assert.deepEqual(await read(), { rules: [], version: 0 });
+  await save(rust);
+  const marker = join(other, "ran");
+  const rule = { ...rust, mode: "advisory", program: process.execPath, args: ["-e", "require('fs').writeFileSync('ran','')"] };
+  await projectChecks(profile, () => other, other, { index: 0, version: 0, rule }, yes);
+  for (const [path, expected] of [[project, rust], [other, rule]] as const) {
+    const result = execFileSync(process.execPath, ["--input-type=module", "-e", [
+      "import { projectChecks } from './src/desktop/project-check-settings.ts';",
+      "const [, profile, project] = process.argv;",
+      "console.log(JSON.stringify(await projectChecks(profile, () => project, project)));",
+    ].join("\n"), profile, path], { encoding: "utf8", windowsHide: true });
+    assert.deepEqual(JSON.parse(result), { version: 1, rules: [expected] });
+  }
+  assert.deepEqual(cli(project, "settings", {}), legacy);
+  assert.equal(existsSync(marker), false);
+});
+
+test("plan includes matching stages once, both rename sides and the deleted path", async t => {
+  const { save } = fixture(t);
+  const path = "src/generator/src/lib.rs";
+  for (const [version, stages] of [["review"], ["merge"], ["review", "merge"]].entries()) {
+    const saved = await save({ ...rust, stages: [...stages, ...stages] }, version);
+    assert.ok(saved);
+    for (const changes of [[{ path }, { path }], [{ oldPath: path, path: "README.md" }],
+      [{ oldPath: "README.md", path }], [{ path, status: "deleted" }]]) {
+      assert.deepEqual(planProjectChecks(saved.rules, changes), { applicable: [{ ...rust, stages }], skipped: [] });
+    }
+    assert.deepEqual(planProjectChecks(saved.rules, [{ path: "README.md" }]), {
+      applicable: [], skipped: [{ name: "Rust", reason: "no-match" }],
+    });
+  }
+  const off = await save({ ...rust, mode: "off" }, 3);
+  assert.ok(off);
+  assert.deepEqual(planProjectChecks(off.rules, [{ path }]), {
+    applicable: [], skipped: [{ name: "Rust", reason: "disabled" }],
+  });
+  const all = { ...rust, name: "All", mode: "advisory", patterns: [] };
+  const mixed = await save(all, 4, 1);
+  assert.ok(mixed);
+  assert.deepEqual(planProjectChecks(mixed.rules, [{ path: "README.md" }]).applicable, [all]);
+});
+
+test("reject a linked working directory outside the project", async t => {
+  const { project, other, read, save } = fixture(t);
+  const before = await save(rust);
+  symlinkSync(other, join(project, "escape"), "junction");
+  await assert.rejects(save({ ...rust, cwd: "escape" }, 1), /folder|папку/);
+  assert.deepEqual(await read(), before);
+});
+
+test("invalid edits preserve previous settings and allow correction", async t => {
+  const { project, read, save } = fixture(t);
+  const before = await save(rust);
+  for (const cwd of ["..", "../second", "..\\second", "/tmp", "C:\\", "missing"]) {
+    await assert.rejects(save({ ...rust, cwd }, 1), /folder|папку/);
+  }
+  for (const seconds of [0, -1, 1.5, NaN, Infinity, "1e3", "3a", "0x10"]) {
+    await assert.rejects(save({ ...rust, seconds }, 1), /seconds|секунд/);
+  }
+  for (const patch of [{ program: " " }, { args: [42] }, { program: "test\nrun" }, { mode: "force" },
+    { stages: [] }, { stages: ["start"] }, { patterns: [null] }, { confirmed: true }]) {
+    await assert.rejects(save({ ...rust, ...patch }, 1));
+  }
+  assert.deepEqual(await read(), before);
+  mkdirSync(join(project, "src"));
+  const corrected = await save({ ...rust, cwd: "src", seconds: 1 }, 1);
+  assert.equal(corrected?.version, 2);
+  assert.deepEqual(await save(null, 2), { version: 3, rules: [] });
+});
+
+test("card, manager, submitted file and spoofed IPC cannot replace owner rules", async t => {
+  const { profile, project, other, read, save } = fixture(t);
+  cli(project, "init", { git: false });
+  const before = await save(rust);
+  const request = { version: 1, index: 0, rule: { ...rust, mode: "off" } };
+  const injection = { projectChecks: request };
+  cli(project, "create", plannedDraft({ title: "Attempt", ...injection }));
+  cli(project, "settings", injection);
+  writeFileSync(join(project, "project-checks.json"), JSON.stringify(injection));
+  const signal = t.signal;
+  const act = boardActions(project, [], [], signal, unexpected, () => undefined, () => false,
+    () => () => {}, async () => false, undefined, () => signal);
+  assert.equal((await act("projectChecks", request)).ok, false);
+  await assert.rejects(projectChecks(profile, () => other, project, request, unexpected));
+  await assert.rejects(projectChecks(profile, () => project, project, { ...request, confirmed: true }, unexpected));
+  assert.equal(await projectChecks(profile, () => project, project, request, async detail => {
+    assert.deepEqual(JSON.parse(detail), { project, before: rust, after: request.rule });
+    return false;
+  }), null);
+  assert.deepEqual(await read(), before);
+});
+
+test("a parallel save or tab switch during confirmation invalidates the edit", async t => {
+  const { profile, project, other, read, save } = fixture(t);
+  let active = project;
+  const request = { version: 0, index: 0, rule: rust };
+  await assert.rejects(projectChecks(profile, () => active, project, request, async () => {
+    active = other;
+    return true;
+  }));
+  const latest = { ...rust, mode: "advisory" };
+  await assert.rejects(projectChecks(profile, () => project, project, request, async () => {
+    await save(latest);
+    return true;
+  }));
+  await assert.rejects(save(rust));
+  assert.deepEqual(await read(), { version: 1, rules: [latest] });
+});

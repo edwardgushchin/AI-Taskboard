@@ -955,7 +955,7 @@ function openSheet(kind, title) {
   disposeStatistics?.();
   if (kind !== "task") taskSheetRequest++;
   chatPreviews.disconnect();
-  if (sheetKind === "task") releaseLocalizedTree(body);
+  if (sheetKind === "task" || sheetKind === "project-checks") releaseLocalizedTree(body);
   sheetKind = kind;
   sheet.classList.toggle("task-sheet", kind === "task");
   replaceTaskSide();
@@ -7113,6 +7113,89 @@ function appendProjectRules(project, before) {
   return form;
 }
 
+async function openProjectChecks(project, trigger) {
+  const result = await api.projectChecks(project);
+  if (!trigger.isConnected || !sheet.open || frame.project !== project) {
+    return;
+  }
+  if (!result.ok) {
+    return notice(boardError(result.error));
+  }
+  const title = () => t("checks.title") + " · " + projectName();
+  const hint = () => element("p", () => t("checks.hint"), "muted");
+
+  function list({ version, rules }) {
+    openSheet("project-checks", title);
+    body.append(hint());
+    rules.forEach((rule, index) => {
+      body.append(button(() => rule.name + " · " + t("checks." + rule.mode), () => edit(index)));
+    });
+    body.append(button(() => t("checks.add"), () => edit(rules.length), "primary"));
+
+    function edit(index) {
+      const rule = rules[index];
+      const stages = rule?.stages ?? ["review"];
+      const editor = form("project-checks", title, [
+        { name: "name", label: () => t("ui.title_6365986f"), value: rule?.name, required: true },
+        {
+          name: "mode", label: () => t("ui.mode_45d0aa30"), value: rule?.mode ?? "off",
+          options: ["off", "advisory", "required"].map(mode => [mode, () => t("checks." + mode)]),
+        },
+        ...["review", "merge"].map(stage => ({
+          name: stage, label: () => t("checks." + stage), type: "checkbox", value: stages.includes(stage),
+        })),
+        { name: "cwd", label: () => t("ui.working_directory_b37ab351"), value: rule?.cwd ?? "." },
+        { name: "program", label: () => t("checks.program"), value: rule?.program },
+        { name: "args", label: () => t("checks.args"), value: JSON.stringify(rule?.args ?? []) },
+        { name: "seconds", label: () => t("checks.time"), value: rule?.seconds ?? 300 },
+        { name: "patterns", label: () => t("checks.patterns"), type: "area", value: rule?.patterns.join("\n") },
+      ], () => t("ui.save_7eea8139"), async values => {
+        if (!/^[0-9]+$/.test(values.seconds)) {
+          return notice(t("checks.timeError"));
+        }
+        let args;
+        try {
+          args = JSON.parse(values.args);
+        } catch {
+          return notice(t("checks.argsError"));
+        }
+        await save({
+          name: values.name,
+          mode: values.mode,
+          stages: ["review", "merge"].filter(stage => values[stage]),
+          cwd: values.cwd,
+          program: values.program,
+          args,
+          seconds: Number(values.seconds),
+          patterns: values.patterns.split("\n").map(p => p.trim()).filter(Boolean),
+        });
+      });
+      body.prepend(hint());
+      const actions = element("div", undefined, "sheet-actions");
+      actions.append(editor.lastElementChild, button(() => t("ui.cancel_4c6dcc32"), () => list({ version, rules })));
+      if (rule) {
+        actions.append(button(() => t("ui.remove_ddae809b"), () => save(null)));
+      }
+      editor.append(actions);
+      editor.elements.namedItem("name").focus();
+
+      async function save(rule) {
+        const saved = await api.projectChecks(project, { version, index, rule });
+        if (!editor.isConnected || !sheet.open || frame.project !== project) {
+          return;
+        }
+        if (!saved.ok) {
+          return notice(boardError(saved.error));
+        }
+        if (saved.data) {
+          list(saved.data);
+        }
+      }
+    }
+  }
+  list(result.data);
+}
+
 function boardSettings() {
   if (!frame.board) return;
   if (manualBoard()) return manualBoardSettings();
@@ -7207,6 +7290,9 @@ function boardSettings() {
     }
   });
   appendProjectRules(project, editor);
+  const checks = button(() => t("checks.title"), () => openProjectChecks(project, checks));
+  checks.prepend(icon("checklist"));
+  body.prepend(checks);
   const [, review, ...selects] = editor.querySelectorAll("select");
   body.append(button(() => t("experts.title"), () => expertSettings()));
   const reviewHint = element("small", undefined, "muted");
@@ -8358,7 +8444,7 @@ sheet.addEventListener("close", () => {
   disposeStatistics?.();
   chatPreviews.disconnect();
   replaceTaskSide();
-  if (sheetKind === "task") {
+  if (sheetKind === "task" || sheetKind === "project-checks") {
     releaseLocalizedTree(body);
     body.replaceChildren();
   }

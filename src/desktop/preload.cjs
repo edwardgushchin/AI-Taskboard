@@ -108,6 +108,7 @@ contextBridge.exposeInMainWorld("taskboard", {
   setCodexAuth: (mode, key) => ipcRenderer.invoke("codex:auth", mode, key),
   executionModels: () => ipcRenderer.invoke("codex:executionModels"),
   setTaskAccess: (project, id, createdAt, fullAccess) => ipcRenderer.invoke("codex:taskAccess", project, id, createdAt, fullAccess),
+  projectChecks: (project, request) => ipcRenderer.invoke("board:projectChecks", project, request),
   setManagerAccess: (project, mode) => ipcRenderer.invoke("codex:managerAccess", project, mode),
   chooseCodex: () => ipcRenderer.invoke("codex:choose"),
   autoDetectCodex: () => ipcRenderer.invoke("codex:auto"),
