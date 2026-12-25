@@ -3,7 +3,7 @@ import { trackActiveRun, trackProvider } from "./active-runs.ts";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
-import { createReadStream, existsSync, readFileSync, realpathSync } from "node:fs";
+import { createReadStream, existsSync, realpathSync } from "node:fs";
 import { rmdir, stat, unlink } from "node:fs/promises";
 import { dirname, isAbsolute, join, parse } from "node:path";
 import { createInterface } from "node:readline";
@@ -63,18 +63,14 @@ type QueuedTurn = {
 };
 
 const taskProfile = "ai-taskboard";
-const instructions = new URL("./agent-instructions/", import.meta.url);
 
 export function executorInstructions() {
-  const readInstructions = (name: string) => readFileSync(new URL(name + ".md", instructions), "utf8").trim();
   return boardAgentInstructions("executor", [
     "AI Taskboard has already started this card and assigned its working directory. Work there using the linked card. Pass --project with the board root in every CLI invocation. After a restart use the current TEMP for disposable files; the previous run's temporary directory has been retired.",
     "If a provider MCP tool is missing, use task_tool_request with server, tool and a reason. The manager discovers tools with provider_tools and saves an assignment with task_tool_grant. Assignments apply on the next task run. Keep working on independent steps. If the missing tool prevents further work on a required step, record that blocker and the condition for resuming.",
     checkWaitInstructions,
     "Before starting a check with a known space requirement, call check_executor_space with the absolute output path and the estimated bytes. Without an estimate, run the check as usual.",
-    readInstructions("executor"),
-    readInstructions("task-writing"),
-  ].join("\n\n"));
+  ].join("\n\n"), { executorGuide: true });
 }
 
 const requestTool = {

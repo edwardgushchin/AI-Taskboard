@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { lstatSync, readFileSync, readdirSync, readlinkSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { lstat, mkdir, readFile, readlink, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { once } from "node:events";
@@ -9,6 +9,9 @@ import { deflateRawSync, inflateRawSync } from "node:zlib";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const dependencyLink = join(root, "node_modules");
+const instructionRoot = join(root, "src", "desktop", "agent-instructions");
+const instructionDirs: string[] = [];
+const instructions = new Map<string, { bytes: Buffer; stamp: string }>();
 const expertLevels: string[][] = [];
 const directories = ["", "src", "src/cli", "src/desktop", "src/desktop/locales"];
 const files = new Map<string, { bytes: Buffer; stamp: string }>();
@@ -19,6 +22,69 @@ export let snapshotEndpoint: string | undefined;
 
 function stamp(stat: import("node:fs").BigIntStats) {
   return [stat.dev, stat.ino, stat.size, stat.ctimeNs, stat.mtimeNs].join(":");
+}
+
+function captureInstructions(folder: string) {
+  if (!lstatSync(folder).isDirectory()) {
+    throw new Error("Invalid instruction directory: " + folder);
+  }
+  instructionDirs.push(folder);
+  for (const entry of readdirSync(folder, { withFileTypes: true })) {
+    const path = join(folder, entry.name);
+    if (entry.isDirectory()) {
+      captureInstructions(path);
+    } else if (entry.isFile()) {
+      const stat = lstatSync(path, { bigint: true });
+      instructions.set(path, { bytes: readFileSync(path), stamp: stamp(stat) });
+    } else {
+      throw new Error("Invalid instruction source: " + path);
+    }
+  }
+}
+
+// Prompts can be built after the last CLI check. Keep this small tree separate
+// so a CLI scan never races a synchronous repair or blocks unrelated commands.
+export function prepareAgentInstructions() {
+  if (instructionDirs.length) {
+    for (const folder of [root, join(root, "src"), join(root, "src", "desktop"), ...instructionDirs]) {
+      const stat = lstatSync(folder, { throwIfNoEntry: false });
+      if (!stat && instructionDirs.includes(folder)) {
+        mkdirSync(folder);
+      } else if (!stat?.isDirectory()) {
+        throw new Error("Invalid instruction directory: " + folder);
+      }
+    }
+    for (const [path, saved] of instructions) {
+      const stat = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+      if (stat && !stat.isFile()) {
+        throw new Error("Invalid instruction source: " + path);
+      }
+      if (stat && stamp(stat) === saved.stamp) {
+        continue;
+      }
+      const temporary = path + "." + randomUUID();
+      try {
+        writeFileSync(temporary, saved.bytes, { flag: "wx" });
+        renameSync(temporary, path);
+      } finally {
+        rmSync(temporary, { force: true });
+      }
+      const restored = lstatSync(path, { bigint: true });
+      if (!restored.isFile() || !readFileSync(path).equals(saved.bytes)) {
+        throw new Error("Instruction mismatch: " + path);
+      }
+      saved.stamp = stamp(restored);
+    }
+  }
+  return (name: "task-writing" | "executor") => {
+    const path = join(instructionRoot, name + ".md");
+    const bytes = instructionDirs.length ? instructions.get(path)?.bytes : readFileSync(path);
+    const text = bytes?.toString("utf8").trim();
+    if (!text) {
+      throw new Error("Missing agent instructions: " + name);
+    }
+    return text;
+  };
 }
 
 // Only bootstrap calls this, inside the private copy and before importing main.
@@ -45,6 +111,7 @@ export async function captureCliSnapshot() {
     }
   };
   captureExperts("src/experts");
+  captureInstructions(instructionRoot);
   const dependencies = lstatSync(dependencyLink);
   if (!dependencies.isSymbolicLink()) {
     throw new Error("Invalid CLI dependency junction");
@@ -77,6 +144,9 @@ export async function captureCliSnapshot() {
   return () => {
     server.close();
     files.clear();
+    instructions.clear();
+    instructionDirs.length = 0;
+    snapshotEndpoint = undefined;
     expertLevels.length = 0;
     dependencyTarget = undefined;
   };
