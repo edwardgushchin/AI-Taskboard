@@ -128,7 +128,7 @@
   "draft_discussion.ready": "L’attività è pronta per l’approvazione.",
   "draft_discussion.interrupted": "La revisione precedente della bozza è stata interrotta.",
   "draft_discussion.stopped": "Codex ha confermato l’arresto del turno.",
-  "ui.resolving_acceptance_conflict": "Risoluzione del conflitto",
+  "ui.resolving_acceptance_conflict": "L’agente esecutore sta risolvendo il conflitto",
   "ui.dismiss_notification_9a17797e": "Ignora notifica",
   "ui.board_refresh_4c949d36": "Aggiornamento della scheda",
   "worklog.migration_incomplete": "La migrazione di Worklog è incompleta. La cronologia verificata è disponibile. Controlla {source}. {message}",

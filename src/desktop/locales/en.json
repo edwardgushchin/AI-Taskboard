@@ -295,7 +295,7 @@
   "draft_discussion.ready": "The task is ready for approval.",
   "draft_discussion.interrupted": "The previous draft review was interrupted.",
   "draft_discussion.stopped": "Codex confirmed that the turn stopped.",
-  "ui.resolving_acceptance_conflict": "Resolving conflict",
+  "ui.resolving_acceptance_conflict": "Executor is resolving the conflict",
   "ui.dismiss_notification_9a17797e": "Dismiss notification",
   "ui.board_refresh_4c949d36": "Board refresh",
   "worklog.migration_incomplete": "Worklog migration is incomplete. Verified history is available. Check {source}. {message}",

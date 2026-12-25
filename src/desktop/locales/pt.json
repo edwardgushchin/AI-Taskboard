@@ -128,7 +128,7 @@
   "draft_discussion.ready": "A tarefa está pronta para aprovação.",
   "draft_discussion.interrupted": "A revisão anterior do rascunho foi interrompida.",
   "draft_discussion.stopped": "O Codex confirmou que o turno foi interrompido.",
-  "ui.resolving_acceptance_conflict": "Resolvendo conflito",
+  "ui.resolving_acceptance_conflict": "O executor está resolvendo o conflito",
   "ui.dismiss_notification_9a17797e": "Ignorar notificação",
   "ui.board_refresh_4c949d36": "Atualização do quadro",
   "worklog.migration_incomplete": "A migração do Worklog está incompleta. O histórico verificado está disponível. Verifique {source}. {message}",

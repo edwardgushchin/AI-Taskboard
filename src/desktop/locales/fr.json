@@ -128,7 +128,7 @@
   "draft_discussion.ready": "La tâche est prête à être approuvée.",
   "draft_discussion.interrupted": "L’examen précédent du brouillon a été interrompu.",
   "draft_discussion.stopped": "Codex a confirmé l’arrêt du tour.",
-  "ui.resolving_acceptance_conflict": "Résolution du conflit",
+  "ui.resolving_acceptance_conflict": "L’exécuteur résout le conflit",
   "ui.dismiss_notification_9a17797e": "Rejeter la notification",
   "ui.board_refresh_4c949d36": "Actualisation du tableau",
   "worklog.migration_incomplete": "La migration de Worklog est incomplète. L’historique vérifié est disponible. Vérifiez {source}. {message}",

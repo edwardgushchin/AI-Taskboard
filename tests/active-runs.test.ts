@@ -37,6 +37,19 @@ test("real turns retain roles across boards and ignore idle reservations, queue 
   cleanup();
   review();
   assert.deepEqual(activeRunSummary(projects).details[0].operations, []);
+  const repair = registerRuntime(scratch, { kind: "slot", role: "executor", task: "T-0347", operation: "acceptanceRepair" })!;
+  const parallel = registerRuntime(scratch, { kind: "slot", role: "executor", task: "T-0350" })!;
+  releases.push(repair, parallel);
+  const board = activeRunSummary([{ path: scratch, taskLimits: { executor: 2, reviewer: 1 } }]).details[0];
+  assert.deepEqual(board.executor, { used: 2, limit: 2 });
+  assert.deepEqual(board.reviewer, { used: 0, limit: 1 });
+  assert.deepEqual(board.operations, [
+    { role: "executor", kind: "acceptanceRepair", task: "T-0347" },
+    { role: "executor", kind: "execution", task: "T-0350" },
+  ]);
+  repair();
+  parallel();
+  assert.deepEqual(activeRunSummary(projects).details[0].operations, []);
   for (const kind of ["slot", "queue", "task", "provider"] as const) {
     releases.push(registerRuntime(scratch, { kind, role: "manager", task: "manager:work", pid: process.pid,
       state: { id: "paused-goal", phase: "waiting", startedAt: Date.now() } })!);

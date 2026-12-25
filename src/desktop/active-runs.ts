@@ -42,7 +42,8 @@ export function trackActiveRun(project: string, role: Role = "executor") {
 
 function boardOperations(entries: RuntimeEntry[], overrides?: Partial<AgentLimits>) {
   const slots = entries.filter(entry => entry.kind === "slot");
-  const backgroundUsesReviewSlot = slots.some(entry => entry.operation && entry.operation !== "mergeRepair");
+  const backgroundUsesReviewSlot = slots.some(entry =>
+    entry.role === "reviewer" && entry.operation && entry.operation !== "mergeRepair");
   const operations = entries.flatMap<{ role: Role; kind: string; task?: string }>(entry => {
     const task = entry.task?.match(/^(?:(?:review|draft):)?(T-\d+)$/)?.[1];
     if (entry.kind === "slot" && entry.role) {
