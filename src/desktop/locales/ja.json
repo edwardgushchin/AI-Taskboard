@@ -128,7 +128,7 @@
   "draft_discussion.ready": "タスクの承認準備ができました。",
   "draft_discussion.interrupted": "前回の下書き確認は中断されました。",
   "draft_discussion.stopped": "Codex がターンの停止を確認しました。",
-  "ui.resolving_acceptance_conflict": "競合を解決中",
+  "ui.resolving_acceptance_conflict": "実行エージェントが競合を解決中です",
   "ui.dismiss_notification_9a17797e": "通知を閉じる",
   "ui.board_refresh_4c949d36": "ボードのリフレッシュ",
   "worklog.migration_incomplete": "Worklog の移行が完了していません。確認済みの履歴は利用できます。{source} を確認してください。{message}",

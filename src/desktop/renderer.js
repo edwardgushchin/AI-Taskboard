@@ -1189,6 +1189,34 @@ function showQueueHourglass(target, queueLabel) {
   target.hidden = false;
 }
 
+function executorWorking(id) {
+  return frame.runningTasks?.includes(id) && !frame.startingTasks?.includes(id);
+}
+
+function queuePauseLabel(budgetPaused, pause) {
+  const label = budgetPaused ? "ui.waiting_to_resume" : pause?.label ?? "task_chat.waiting_for_limit";
+  return t(label) + (pause?.resetsAt ? " · " + shortDate(pause.resetsAt) : "");
+}
+
+function acceptanceRepairStatus(task) {
+  const { id, acceptanceRepair: repair } = task;
+  if (repair.reason) return repair.reason;
+  if (repair.phase === "queued") {
+    const budgetPaused = frame.budgetPausedTasks?.includes(id);
+    const pause = frame.queuePauses?.[id];
+    if (budgetPaused || pause) {
+      return queuePauseLabel(budgetPaused, pause);
+    }
+    return frame.routingRetries?.[id]?.reason ?? t(frame.runningTasks?.includes(id)
+      ? "ui.starting_39fd3c7e" : "ui.waiting_for_an_available_executor_cc0934a8");
+  }
+  if (repair.phase === "running") {
+    if (executorWorking(id)) return t("ui.resolving_acceptance_conflict");
+    return t(frame.startingTasks?.includes(id) ? "ui.starting_39fd3c7e" : "ui.board_run_inactive_2a932a2f");
+  }
+  return repair.phase === "checking" ? t("ui.accepting_task_39473c27") : "";
+}
+
 function renderAgentRunStatus(target, task, { compactQueue = false, meta } = {}) {
   const boardTask = frame.board?.tasks.find(card => card.id === task.id) ?? task;
   if (boardTask.status === "review" && boardTask.expertPlanPending) {
@@ -1213,9 +1241,11 @@ function renderAgentRunStatus(target, task, { compactQueue = false, meta } = {})
     exhausted: true,
   });
   const starting = frame.startingTasks?.includes(task.id);
+  const repair = boardTask.status === "review" && boardTask.acceptanceRepair;
   const label = review === "reviewer" ? t("ui.reviewer_is_reviewing_d6afb5da") :
     review === "manager" ? t("ui.project_manager_is_reviewing_730137f9") :
-    boardTask.status === "in_progress" && !starting && frame.runningTasks?.includes(task.id)
+    repair?.phase === "running" && executorWorking(task.id) ? t("ui.resolving_acceptance_conflict") :
+    boardTask.status === "in_progress" && executorWorking(task.id)
       ? t("ui.agent_is_working_28ccd334") : "";
   if (label) {
     const spinner = target.querySelector(".agent-spinner") ?? icon("sync");
@@ -1226,19 +1256,23 @@ function renderAgentRunStatus(target, task, { compactQueue = false, meta } = {})
     spinner.title = label;
     if (!spinner.parentNode) target.replaceChildren(spinner);
   } else {
-    const repair = boardTask?.acceptanceRepair;
     const hybridReview = task.status === "review" && (task.reviewModeOverride?.mode ?? frame.board?.settings.reviewMode) === "reviewer-human";
     const waitsForReview = frame.waitingReviewTasks?.includes(task.id);
     const waitsForExecutor = starting || frame.waitingTasks?.includes(task.id);
     const budgetPaused = frame.budgetPausedTasks?.includes(task.id);
     const queuePause = frame.queuePauses?.[task.id];
-    const pauseText = () => t(budgetPaused ? "ui.waiting_to_resume" : queuePause?.label ?? "task_chat.waiting_for_limit") +
-      (queuePause?.resetsAt ? " · " + shortDate(queuePause.resetsAt) : "");
+    const pauseText = () => queuePauseLabel(budgetPaused, queuePause);
     const pauseLabel = pauseText();
     const reviewerSlotLabel = "ui.waiting_for_a_reviewer_slot_8918dd95";
     let status = "";
-    if (repair && !stagePause && !(hybridReview && repair.phase === "checking" && !task.reviewApproved)) {
-      status = acceptanceRepairStatus(repair);
+    const pendingReview = repair?.phase === "checking" && (waitsForReview || (hybridReview && !task.reviewApproved));
+    if (repair && !stagePause && !pendingReview) {
+      const repairLabel = () => acceptanceRepairStatus(boardTask);
+      if (compactQueue && (repair.phase === "queued" || (repair.phase === "running" && starting))) {
+        showQueueHourglass(target, repairLabel);
+        return;
+      }
+      status = repairLabel();
     } else if (boardTask?.acceptanceWaitUnchanged === true) {
       status = t("ui.acceptance_wait_local_changes");
     } else if (routingRetry?.stoppedExecutor || (routingRetry?.waitingForChat && !queuePause)) {
@@ -5896,16 +5930,6 @@ function acceptanceWaitDetails(wait, open = false) {
   return section;
 }
 
-function acceptanceRepairStatus(repair) {
-  if (repair.reason) return repair.reason;
-  const label = {
-    queued: "ui.waiting_for_a_reviewer_slot_8918dd95",
-    running: "ui.resolving_acceptance_conflict",
-    checking: "ui.accepting_task_39473c27",
-  }[repair.phase];
-  return label ? t(label) : "";
-}
-
 function expertReassessmentStatus(id, revision, missing) {
   const section = element("section", undefined, "sheet-section");
   section.id = "expert-reassessment-status";
@@ -5936,7 +5960,7 @@ async function showReview(task, messageDraft, acceptanceError) {
       const cancelled = await command("accept", task.id, { revision: task.revision, cancelRepair: true });
       if (cancelled) sheet.close();
     });
-    const status = element("p", acceptanceRepairStatus(task.acceptanceRepair), "muted");
+    const status = element("p", acceptanceRepairStatus(task), "muted");
     status.id = "acceptance-repair-status";
     const card = frame.board?.tasks.find(entry => entry.id === task.id) ?? task;
     if (card.expertPlanPending) {
@@ -8093,7 +8117,7 @@ function update(next) {
       else void showTask(current.id);
     } else if (current?.acceptanceRepair) {
       const status = byId("acceptance-repair-status");
-      const label = acceptanceRepairStatus(current.acceptanceRepair);
+      const label = acceptanceRepairStatus(current);
       if (status && status.textContent !== label) status.textContent = label;
     }
   }

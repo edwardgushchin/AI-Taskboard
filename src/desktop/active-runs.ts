@@ -42,7 +42,8 @@ export function trackActiveRun(project: string, role: Role = "executor", session
 
 function boardOperations(entries: RuntimeEntry[], overrides?: Partial<AgentLimits>) {
   const slots = entries.filter(entry => entry.kind === "slot");
-  const backgroundUsesReviewSlot = slots.some(entry => entry.operation && entry.operation !== "mergeRepair");
+  const backgroundUsesReviewSlot = slots.some(entry =>
+    entry.role === "reviewer" && entry.operation && entry.operation !== "mergeRepair");
   // Codex turns belong to a provider process. Kimi executor turns belong directly to the slot.
   const providers = new Map(entries.filter(entry => entry.kind === "provider").map(entry => [entry.id, entry]));
   const sessions = new Map<string, RuntimeEntry["session"]>();

@@ -128,7 +128,7 @@
   "draft_discussion.ready": "De taak is klaar voor goedkeuring.",
   "draft_discussion.interrupted": "De vorige conceptbeoordeling is onderbroken.",
   "draft_discussion.stopped": "Codex heeft bevestigd dat de beurt is gestopt.",
-  "ui.resolving_acceptance_conflict": "Conflict oplossen",
+  "ui.resolving_acceptance_conflict": "De uitvoerder lost het conflict op",
   "ui.dismiss_notification_9a17797e": "Melding afwijzen",
   "ui.board_refresh_4c949d36": "Bord vernieuwen",
   "worklog.migration_incomplete": "De Worklog-migratie is onvolledig. De gecontroleerde geschiedenis is beschikbaar. Controleer {source}. {message}",

@@ -295,7 +295,7 @@
   "draft_discussion.ready": "Задача готова к утверждению.",
   "draft_discussion.interrupted": "Предыдущий разбор черновика был прерван.",
   "draft_discussion.stopped": "Codex подтвердил остановку хода.",
-  "ui.resolving_acceptance_conflict": "Разрешение конфликта",
+  "ui.resolving_acceptance_conflict": "Исполнитель разрешает конфликт",
   "ui.dismiss_notification_9a17797e": "Скрыть уведомление",
   "ui.board_refresh_4c949d36": "Обновление доски",
   "worklog.migration_incomplete": "Перенос Worklog не завершён. Проверенная история доступна. Проверьте {source}. {message}",

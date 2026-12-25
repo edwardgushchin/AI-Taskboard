@@ -684,7 +684,7 @@ function frame(state: ProjectTab) {
       continue;
     }
     busyTasks.push(task.id);
-    if (task.status !== "in_progress") {
+    if (task.status !== "in_progress" && !(task.status === "review" && task.acceptanceRepair)) {
       continue;
     }
     // A local snapshot can still refer to the previous attempt. Trust the live run above.
@@ -744,7 +744,8 @@ function frame(state: ProjectTab) {
     replyingTasks: state.board?.tasks.filter(task => (replyingTasks.has(state.project + "\0" + task.id) || sharedRuns.some(entry => entry.kind === "task" && entry.task === task.id))).map(task => task.id),
     queuePauses,
     waitingTasks: state.board?.tasks.filter(task => {
-      if (task.status !== "in_progress") {
+      const repairQueued = task.status === "review" && task.acceptanceRepair?.phase === "queued";
+      if (task.status !== "in_progress" && !repairQueued) {
         return false;
       }
       const key = state.project + "\0" + task.id;
@@ -757,7 +758,7 @@ function frame(state: ProjectTab) {
       const queued = sharedRuns.find(entry => matchesQueuedExecutor(entry, task));
       if (replyingTasks.has(key) && !queued?.automaticContinuation) return false;
       const discussion = task.discussionReturn !== undefined && (failedRevision ?? -1) < task.revision;
-      if (!queued && !discussion) {
+      if (!queued && !discussion && !repairQueued) {
         return false;
       }
       if (!task.mergeRepair) {
@@ -767,11 +768,11 @@ function frame(state: ProjectTab) {
         const pause = waiting ? { label: "limits.kimi.five_hour" } : queuePause(provider);
         if (pause) {
           queuePauses[task.id] = pause;
-        } else if (queued && quotaPlanPaused(now, provider) && !isManualExecutorRequest(queued)) {
+        } else if (quotaPlanPaused(now, provider) && (repairQueued || (queued && !isManualExecutorRequest(queued)))) {
           queuePauses[task.id] = { label: "ui.waiting_for_provider_quota" };
         }
       }
-      return discussion || Boolean(queued?.kimiRejectedAt) || !queued?.quotaPaused || queued.newThread || queued.reviewReturn || queued.earlyLaunch ||
+      return repairQueued || discussion || Boolean(queued?.kimiRejectedAt) || !queued?.quotaPaused || queued.newThread || queued.reviewReturn || queued.earlyLaunch ||
         isManualExecutorRequest(queued) || queued.writeProbeRetry || queued.confirmPreviousTurn ||
         queued.routingRetryAt || queued.writerRetryAt !== undefined || queuePauses[task.id] || settings.autoMode;
     }).map(task => task.id),
@@ -9858,8 +9859,9 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     }
     let releaseSlot: ReturnType<typeof reserveAgent>;
     try {
-      releaseSlot = reserveAgent(project, role, id, queuedRevision, undefined,
-        role === "reviewer" ? "mergeRepair" : undefined, queued && !manual);
+      const operation = role === "reviewer" ? "mergeRepair" :
+        current.data.acceptanceRepair ? "acceptanceRepair" : undefined;
+      releaseSlot = reserveAgent(project, role, id, queuedRevision, undefined, operation, queued && !manual);
     } catch (error) {
       if (queued && error instanceof TaskboardError &&
           ["AUTO_MODE_DISABLED", "AUTO_QUEUE_PAUSED"].includes(error.code)) {
