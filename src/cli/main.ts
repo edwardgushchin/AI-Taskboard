@@ -48,7 +48,7 @@ import { buildWorktree, checkoutTaskWorktree, cleanTaskWorktree, finishTaskStart
 import { prepareBuild } from "./build-output.ts";
 import { hasMultipleReviewSubmissions, openReviewArtifact, readReviewArtifact, reviewArtifactFiles } from "./artifacts.ts";
 import { readTaskDetails } from "./task-details.ts";
-import { acknowledgeTaskMessages, currentReviewApproval, draftDependencyDecision, draftDependencyRequest, draftManagerQuestion, draftManagerReply, linkedDraftManagerReply, managerInbox, matchesDraftDependency, matchesOwnerAnswer, taskQuestionState, pendingDraftDependency, sendTaskMessage, taskMessages, taskNoticeHistory, taskQuestionAudience } from "./task-messages.ts";
+import { reviewStop, acknowledgeTaskMessages, currentReviewApproval, draftDependencyDecision, draftDependencyRequest, draftManagerQuestion, draftManagerReply, linkedDraftManagerReply, managerInbox, matchesDraftDependency, matchesOwnerAnswer, taskQuestionState, pendingDraftDependency, sendTaskMessage, taskMessages, taskNoticeHistory, taskQuestionAudience } from "./task-messages.ts";
 import { taskActivity } from "./task-activity.ts";
 import packageInfo from "../../package.json" with { type: "json" };
 import { grantTaskTool, requestTaskTool } from "./task-tools.ts";
@@ -229,7 +229,7 @@ function currentReviewNote(task: Task) {
   if (task.status !== "review") return;
   const note = task.history.findLast(event => event.actor === "reviewer" &&
     (event.action === "review-note" || event.action === "review-approve"))?.reviewNote;
-  if (note?.revision === task.revision) return note;
+  if (note?.revision === task.revision) return { ...note, stop: reviewStop(task) };
 }
 
 function reviewWithSettings(store: BoardStore, task: Task, review: ReturnType<typeof inspectReview>, input: Record<string, unknown>) {
@@ -238,7 +238,13 @@ function reviewWithSettings(store: BoardStore, task: Task, review: ReturnType<ty
   const currentNote = note && note.decision === reviewDecision &&
     note.reviewMode === review.reviewMode && note.reviewModeVersion === review.reviewModeVersion &&
     (note.missingStages || note.targetHead === review.targetHead) ? note : undefined;
-  const details = { ...review, ...(currentNote?.missingStages
+  const submission = task.history.findLastIndex(event => event.action === "submit");
+  const evidence = task.history.findLast((event, index) => index > submission && event.reviewEvidence &&
+    event.reviewEvidence.submitted === task.git?.submission?.sha && event.reviewEvidence.targetHead === review.targetHead);
+  const details = { ...review,
+    ...(currentNote?.stop ? { reviewStop: currentNote.stop } : {}),
+    ...(evidence ? { reviewEvidence: { ...evidence.reviewEvidence, text: evidence.text } } : {}),
+    ...(currentNote?.missingStages
     ? { reviewStagePause: { targetHead: currentNote.targetHead, missingStages: currentNote.missingStages } } : {}) };
   if (input.includeReviewerSettings !== true) return details;
   return { ...details, questionAudience: taskQuestionAudience(task), ...(currentNote && !currentNote.missingStages ? { reviewNoted: true } : {}), reviewTeam: task.expertTeam?.review,
@@ -307,7 +313,8 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
     }
     const statuses = new Map([...cards.map(card => card.task), ...archived].map(task => [task.id, task.status]));
     const acceptanceWaits = reviews.waits;
-    return { ...header, tasks: cards.map(({ task, review, target, approval, note }) => {
+    const inbox: ReturnType<typeof managerInbox> = [];
+    const tasks = cards.map(({ task, review, target, approval, note, inbox: messages }) => {
       let reviewTargetHead: string | null | undefined;
       const mode = taskReviewMode(task, header.settings);
       const reviewPending = task.status === "review" && exists(store.pendingPath(task.id)) ? true as const : undefined;
@@ -339,6 +346,9 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
       const reviewStagePause = !task.reviewApproved && currentNote?.missingStages
         ? { targetHead: currentNote.targetHead, missingStages: currentNote.missingStages } : undefined;
       const reviewNoted = currentNote && !currentNote.missingStages && currentNote.targetHead === reviewTargetHead;
+      for (const message of messages) {
+        if (!message.reviewStop || reviewNoted) inbox.push(message);
+      }
       const ownerAcceptanceReady = review && !reviewPending && !task.acceptanceRepair &&
         (mode === "human" && reviewSubmissionIsCurrent(store, review, reviews) || mode === "reviewer-human" && task.reviewApproved);
       const skillActionIssue = review && submissionReviewSkillActionIssue(store, { ...task, ...review });
@@ -356,10 +366,10 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
         ...(skillActionIssue ? { reviewSkillActionIssue: skillActionIssue } : {}),
         acceptanceWaitUnchanged: waitUnchanged,
         ...(ownerAcceptanceReady ? { ownerAcceptanceReady: true as const } : {}),
-        ...(reviewNoted ? { reviewNoted: true } : {}), ...(task.dependencies?.length
+        ...(reviewNoted ? { reviewNoted: true, reviewStop: currentNote.stop } : {}), ...(task.dependencies?.length
         ? { unfinishedDependencies: unfinishedDependencies(task, id => statuses.get(id)) } : {}) };
-    }),
-      managerInbox: cards.flatMap(card => card.inbox).sort((left, right) => left.at.localeCompare(right.at) ||
+    });
+    return { ...header, tasks, managerInbox: inbox.sort((left, right) => left.at.localeCompare(right.at) ||
         left.id.localeCompare(right.id) || left.sequence - right.sequence) };
   }
   const board = store.snapshot("board");
@@ -1081,7 +1091,12 @@ function run(
     validateDependencies(store, task);
     return createWithAttachments(store, task.tags.length ? assignTags(store, task, input) : task, input.attachmentSources);
   }
-  if (command === "manager-inbox") return managerInbox(store.snapshot().tasks);
+  if (command === "manager-inbox") {
+    const notices = managerInbox(store.snapshot().tasks);
+    if (!notices.some(message => message.reviewStop)) return notices;
+    const board = snapshotBoard(store, true);
+    return "managerInbox" in board ? board.managerInbox : notices;
+  }
   if (command === "draft-dependency") return draftDependency(store, text(id, "task ID", true), input);
   if (command === "tool-request" || command === "tool-grant" || command === "tool-revoke") {
     if (!id) throw new TaskboardError("INVALID_INPUT", "Supply a task ID.");
@@ -1354,7 +1369,13 @@ function run(
       const version = taskReviewModeVersion(task, store.index.settings);
       const saveNote = (summary: string, missingStages?: NonNullable<Task["history"][number]["reviewNote"]>["missingStages"]) => {
         const previous = task.history.findLast(event => event.actor === "reviewer" && event.action === "review-note");
+        const evidence = input.evidence;
+        if (evidence !== undefined && (!Array.isArray(evidence) || evidence.length !== task.criteria.length ||
+            evidence.some(item => item !== null && (typeof item !== "string" || !item.trim())))) {
+          throw new TaskboardError("INVALID_INPUT", "Supply one non-empty string or null per review criterion.");
+        }
         const binding = { revision: task.revision, targetHead, reviewMode: mode, decision,
+          ...(evidence && !missingStages ? { evidence } : {}),
           ...(version === undefined ? {} : { reviewModeVersion: version }),
           ...(missingStages ? { missingStages } : {}) };
         let noted = task;

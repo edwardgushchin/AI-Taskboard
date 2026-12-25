@@ -1,3 +1,4 @@
+import { verifyReviewDecision } from "./acceptance.ts";
 import { recordDelivery } from "./timeline.ts";
 import { alive } from "./maintenance-state.ts";
 import { randomUUID } from "node:crypto";
@@ -13,7 +14,7 @@ import { assignedExpertSkills, expertSkill, projectEditingSkills, expertSkillRea
 import { readTask } from "./archive.ts";
 import { artifactSource, canReadReviewArtifact, reviewArtifactFiles } from "./artifacts.ts";
 import type { ReviewArtifactTask } from "./artifacts.ts";
-import { withDraftQuestionMail, draftCommandSkill, taskMessages, acceptedOwnerAnswer, confirmedOwnerRelay, activeManagerQuestion, currentReviewApproval, draftDependencyDecision, draftDependencySubject, draftManagerQuestion, draftManagerReply, linkedDraftManagerReply, matchesOwnerAnswer, ownerRelayQuestion, pendingDraftDependency, taskQuestionAudience } from "./task-messages.ts";
+import { withDraftQuestionMail, draftCommandSkill, taskMessages, acceptedOwnerAnswer, reviewDecisionSequence, reviewStop, activeManagerQuestion, currentReviewApproval, draftDependencyDecision, draftDependencySubject, draftManagerQuestion, draftManagerReply, linkedDraftManagerReply, matchesOwnerAnswer, ownerRelayQuestion, pendingDraftDependency, taskQuestionAudience } from "./task-messages.ts";
 import { deferExecutor, runtimeEntries } from "../desktop/board-runtime.ts";
 import { autoQueuePaused } from "./auto-queue.ts";
 import { dependencyStatus, unfinishedDependencies } from "./dependencies.ts";
@@ -68,6 +69,23 @@ export function approvalRequirements(task: Task, settings: BoardSettings) {
   ];
 }
 
+function checkReviewPlan(task: Task, settings: BoardSettings, plan: ExpertPhase) {
+  if (task.status !== "draft" || !usesIndependentReviewer(taskReviewMode(task, settings))) return;
+  const { reason = "", stages } = plan;
+  const assignments = [reason, ...stages.flatMap(stage => [stage.title, stage.description, ...stage.criteria])];
+  const checks = [...task.criteria, ...assignments];
+  const run = /(?:ревьюер\p{L}*|reviewer)\s+(?:(?:должен|самостоятельно|сам|must|independently)\s+)*(?:повторить|повторяет|запустить|запускает|(?:re)?run\b|execute\b)/iu;
+  // Review assignments can address the reviewer directly, without naming the role.
+  const instruction = /^(?:самостоятельно\s+|independently\s+)?(?:повторить|запустить|выполнить\s+(?:прогон|сборку|тесты)|(?:re)?run|execute)\s+/iu;
+  const assignedRun = assignments.some(value => value.split(/[.!?;\n:]/u).some(sentence =>
+    instruction.test(sentence.trim().replace(/^[-*]\s+/u, ""))));
+  if ((assignedRun || checks.some(check => run.test(check))) &&
+      !(/менеджер|manager/iu.test(reason) && /независим\p{L}* прогон|independent run/iu.test(reason))) {
+    throw new TaskboardError("EXPERT_PLAN_REQUIRED",
+      "Read-only reviewer cannot execute project code. Preserve the criteria and platforms. Plan an independent run by the manager in an authorized environment for submitted and targetHead in the review rationale.");
+  }
+}
+
 export function requireApprovalPlan(task: Task, settings: BoardSettings, action: "creation" | "approval" = "approval") {
   const missing = approvalRequirements(task, settings);
   if (missing.length) throw new TaskboardError("EXPERT_PLAN_REQUIRED", "Missing required card fields for " + action + ": " + missing.join(", ") + ".");
@@ -77,6 +95,7 @@ export function requireApprovalPlan(task: Task, settings: BoardSettings, action:
   for (const phase of phases) {
     const plan = task.expertTeam?.[phase];
     if (!plan) continue;
+    if (phase === "review") checkReviewPlan(task, settings, plan);
     checkSkillAssignments(plan, phase + " lead");
     for (const stage of plan.stages) checkSkillAssignments(stage, phase + ":" + stage.key);
   }
@@ -377,7 +396,10 @@ function parseExpertPlan(store: BoardStore, task: Task, phase: Phase, input: Rec
   all.forEach(stage => visit(stage.key));
   const plan: ExpertPhase = { lead, reason, ...(skills !== undefined ? { skills } : {}),
     ...(skillChecks ? { skillChecks, skillExpertRevision: expert?.revision } : {}), stages: all };
-  if (phase === "review") requireReviewSkillActions(store, { ...task, expertTeam: { review: plan } });
+  if (phase === "review") {
+    requireReviewSkillActions(store, { ...task, expertTeam: { review: plan } });
+    checkReviewPlan(task, store.index.settings, plan);
+  }
   return plan;
 }
 
@@ -963,7 +985,24 @@ export function sendTeamMessage(store: BoardStore, taskId: string, sender: strin
   const kind = input.kind ?? "update";
   if (!["update", "question", "decision"].includes(kind as string)) throw new TaskboardError("INVALID_INPUT", "Invalid message kind.");
   const replyTo = input.replyTo === undefined ? undefined : number(input.replyTo, "replyTo");
-  if (replyTo !== undefined && !(sender === "owner" || sender === "manager"
+  let reviewEvidence: TaskEvent["reviewEvidence"];
+  if (input.reviewEvidence !== undefined) {
+    const { submitted, targetHead } = object(input.reviewEvidence);
+    const stop = reviewStop(parent);
+    const note = replyTo && parent.history[replyTo - 1]?.reviewNote;
+    const settings = store.index.settings;
+    if (sender !== "manager" || to !== "reviewer" || kind !== "update" ||
+        !note || stop?.kind !== "run" || replyTo !== stop.sequence ||
+        note.reviewMode !== taskReviewMode(parent, settings) ||
+        note.reviewModeVersion !== taskReviewModeVersion(parent, settings) ||
+        typeof submitted !== "string" || submitted !== parent.git?.submission?.sha ||
+        typeof targetHead !== "string" || targetHead !== note.targetHead) {
+      throw new TaskboardError("INVALID_INPUT", "Reply to the current independent run request with both matching commit IDs.");
+    }
+    verifyReviewDecision(store, parent, targetHead);
+    reviewEvidence = { submitted, targetHead };
+  }
+  if (!reviewEvidence && replyTo !== undefined && !(sender === "owner" || sender === "manager"
     ? parent.history[replyTo - 1]?.expertMessage
     : teamInbox(store, taskId, sender).messages.some(m => m.sequence === replyTo)))
     throw new TaskboardError("INVALID_INPUT", "Reply to a team message available to you.");
@@ -1047,6 +1086,7 @@ export function sendTeamMessage(store: BoardStore, taskId: string, sender: strin
   }
   const event: Task["history"][number] = { at: new Date().toISOString(), action: "coordination",
     actor: sender === "owner" ? "user" : sender === "manager" || sender === "reviewer" ? sender : "agent", text: message,
+    ...(reviewEvidence ? { reviewEvidence } : {}),
     messageKind: kind as "update", expertMessage: { from: sender, to, replyTo,
       ...(ownerAnswerSequence === undefined ? {} : { ownerAnswerSequence }) },
     ...(dependency?.id ? { draftDependencyId: dependency.id } : {}),
@@ -1066,13 +1106,4 @@ export function sendTeamMessage(store: BoardStore, taskId: string, sender: strin
   return { parentId: parent.id, sequence, at: event.at };
 }
 
-export function reviewDecisionSequence(task: Task) {
-  const submission = task.history.findLastIndex(event => event.action === "submit" && event.to === "review");
-  const latest = task.history.findLastIndex((event, index) => event.ownerBriefSource !== undefined ||
-    ((event.expertMessage?.to === "reviewer" || event.expertMessage?.to.startsWith("review:")) &&
-      confirmedOwnerRelay(task.history, event, index)) ||
-    (event.messageKind === "decision" && event.expertMessage &&
-    event.expertMessage.from === "owner" &&
-    (["team", "reviewer", "manager"].includes(event.expertMessage.to) || event.expertMessage.to.startsWith("review:"))));
-  return latest > submission ? latest + 1 : 0;
-}
+export { reviewDecisionSequence };

@@ -4519,6 +4519,167 @@ for (const reviewMode of ["reviewer", "reviewer-human"]) {
   }
 }
 
+test("reviewNoted resumes once per verified run and clarification on the same submission", { timeout: 180_000 }, async t => {
+  const { f, cli, git, head, tick } = await noChangesReviewFixture(t);
+  const criteria = [
+    "Изменения локальны", "Платформы указаны", "Логи сохранены",
+    "Повторить Cargo и DET", "Сверить результаты", "После слияния менеджер проверяет объединённую ветку",
+  ];
+  const { id } = await cli(["create"], plannedDraft({
+    title: "Проверить сборку StellarDown", description: "Windows x64 и Linux x64", criteria,
+  }));
+  await cli(["approve", id]);
+  const { worktree } = await cli(["start", id]);
+  await writeFile(join(worktree, "evidence.txt"), "Windows x64 and Linux x64\n");
+  const { token } = await cli(["preview", id]);
+  await cli(["submit", id], { token, message: "test: add platform evidence", summary: "Submitted", checks: [] });
+  const { submitted, targetHead } = await cli(["review", id, "--compact"]);
+  assert.equal(targetHead, head);
+  assert.equal(submitted, git("-C", worktree, "rev-parse", "HEAD"));
+
+  const list = () => cli(["list", "--compact"]);
+  const request = "Прошу организовать независимый прогон Cargo и DET на Windows и Linux";
+  const text = "Cargo и DET прошли на Windows x64 и Linux x64";
+  const clarification = "По критерию 6 до приёмки достаточно проверить план";
+  const evidence = ["Сверен diff", "Указаны обе ОС", "Есть логи", text, "Итоги совпадают"];
+  let calls = 0;
+  f.setReviewer(async context => {
+    calls++;
+    if (calls === 1) {
+      await cli(["expert-message", id], { actor: "reviewer", to: "manager", kind: "update", text: request });
+      return {
+        summary: "Запуск кода недоступен", findings: [], needsHuman: false,
+        evidence: [...evidence.slice(0, 3), null, null, null],
+      };
+    }
+    assert.deepEqual(context.reviewEvidence, { submitted, targetHead, text });
+    if (calls === 2) {
+      await cli(["expert-message", id], {
+        actor: "reviewer", to: "manager", kind: "update",
+        text: "Прошу сверить результаты независимого прогона",
+      });
+    }
+    return {
+      summary: "Сдача одобрена", findings: [], needsHuman: false,
+      evidence: [...evidence, calls === 2 ? null : "План проверен по уточнению владельца"],
+    };
+  });
+  const reopen = async () => {
+    const watch = f.schedule(await list(), async () => assert.fail("Unexpected manager review"));
+    watch.reloadReviewReports();
+    watch.tick();
+    await watch.done();
+    assert.deepEqual(f.reviewNotices.filter(notice => notice.error), []);
+    return list();
+  };
+  const checkStop = async (kind: string, reason: string, expectedCalls: number) => {
+    const board = await reopen();
+    const [card] = board.tasks;
+    assert.equal(card.reviewNoted, true);
+    assert.equal(card.reviewApproved, false);
+    assert.equal(card.reviewSubmitted, submitted);
+    assert.equal(card.reviewStop.kind, kind);
+    assert.equal(card.reviewStop.reason, reason);
+    const notices = board.managerInbox.filter((message: { reviewStop?: string }) => message.reviewStop);
+    assert.equal(notices.length, 1);
+    assert.equal(notices[0].sequence, card.reviewStop.sequence);
+    assert.equal(notices[0].kind, "decision");
+    assert.ok(notices[0].text.includes(reason));
+    await cli(["manager-ack", id], { through: card.reviewStop.sequence });
+    await tick();
+    const again = await reopen();
+    assert.deepEqual(again.managerInbox, []);
+    assert.deepEqual(again.tasks[0].reviewStop, card.reviewStop);
+    assert.equal(calls, expectedCalls);
+    assert.equal(git("rev-parse", "HEAD"), head);
+    return card.reviewStop.sequence;
+  };
+
+  const replyTo = await checkStop("run", request, 1);
+  const update = { actor: "manager", to: "reviewer", kind: "update", text };
+  await cli(["expert-message", id], update);
+  for (const reviewEvidence of [{ submitted: head, targetHead }, { submitted, targetHead: submitted }]) {
+    const rejected = await f.cli(["expert-message", id], { ...update, replyTo, reviewEvidence });
+    assert.equal(rejected.error?.code, "INVALID_INPUT");
+  }
+  await reopen();
+  assert.equal(calls, 1);
+  const result = { ...update, replyTo, reviewEvidence: { submitted, targetHead } };
+  await cli(["expert-message", id], result);
+  assert.equal((await f.cli(["expert-message", id], result)).ok, false);
+  const second = await checkStop("clarify", "6. " + criteria[5], 2);
+  const stopped: Task = await cli(["show", id]);
+  assert.deepEqual(stopped.history[second - 1].reviewNote?.evidence, [...evidence, null]);
+  assert.equal(stopped.history.some(event => ["accept", "review-approve"].includes(event.action)), false);
+  assert.equal(stopped.history.some(event => event.expertMessage?.from === "owner"), false);
+
+  await cli(["expert-message", id], { actor: "user", to: "reviewer", kind: "decision", text: clarification });
+  const approved = await reopen();
+  assert.equal(approved.tasks[0].reviewApproved, true);
+  assert.equal(approved.tasks[0].reviewStop, undefined);
+  await tick();
+  await tick();
+  const done: Task = await cli(["show", id]);
+  assert.equal(done.status, "done");
+  assert.equal(calls, 3);
+  assert.deepEqual(done.criteria, criteria);
+  assert.ok(done.history.some(event => event.text === clarification));
+  const acceptance = (await list()).managerInbox.find((item: { kind: string }) => item.kind === "accept");
+  assert.equal(acceptance?.postMerge, criteria[5]);
+  await cli(["manager-ack", id], { through: acceptance.sequence });
+  assert.deepEqual((await list()).managerInbox, []);
+  assert.equal(done.history.filter(event => event.action === "review-approve").length, 1);
+  assert.equal(done.history.filter(event => event.action === "accept").length, 1);
+  git("merge-base", "--is-ancestor", submitted, "HEAD");
+  t.diagnostic(JSON.stringify({ submitted, targetHead, replyTo, second, calls, accepted: done.git?.accepted }));
+});
+
+test("reviewNoted distinguishes an ordinary update from an owner question after resubmission", { timeout: 150_000 }, async t => {
+  const { f, cli, head } = await noChangesReviewFixture(t);
+  const { id } = await cli(["create"], plannedDraft({ title: "Replace evidence" }));
+  await cli(["approve", id]);
+  const submit = async (text: string) => {
+    const { worktree } = await cli(["start", id]);
+    await writeFile(join(worktree, "evidence.txt"), text);
+    const preview = await cli(["preview", id]);
+    await cli(["submit", id], {
+      token: preview.token, message: preview.commitMessage ?? "test: update evidence", summary: text, checks: [],
+    });
+    return cli(["review", id, "--compact"]);
+  };
+  const first = await submit("Original evidence");
+  let calls = 0;
+  f.setReviewer(async () => {
+    calls++;
+    const text = calls === 1 ? "Независимый прогон уже завершён" : "Прошу организовать независимый прогон";
+    await cli(["expert-message", id], { actor: "reviewer", to: "manager", kind: "update", text });
+    return {
+      summary: "Проверка приостановлена", needsHuman: true, findings: [], evidence: ["Лог проверен"],
+      ownerQuestion: calls === 2 ? "Какой режим выбрать?" : null,
+    };
+  });
+  const reopen = async (kind: string, expectedCalls: number) => {
+    const watch = f.schedule(await cli(["list", "--compact"]), async () => assert.fail("Unexpected manager review"));
+    watch.tick();
+    await watch.done();
+    const { tasks, managerInbox } = await cli(["list", "--compact"]);
+    assert.equal(calls, expectedCalls);
+    assert.equal(tasks[0].reviewStop.kind, kind);
+    assert.equal(managerInbox.some((item: { reviewStop?: string }) => item.reviewStop), false);
+    return tasks[0];
+  };
+  await reopen("note", 1);
+  await reopen("note", 1);
+  await cli(["request-changes", id], { actor: "user", revision: first.revision, targetHead: head, reason: "Replace evidence" });
+  const second = await submit("New evidence");
+  assert.notEqual(second.submitted, first.submitted);
+  assert.equal(second.reviewStop, undefined);
+  assert.equal(second.reviewEvidence, undefined);
+  await reopen("owner", 2);
+  const waiting = await reopen("owner", 2);
+  assert.equal(waiting.questionAudience, "owner");
+});
+
 test("a saved reviewer note prevents duplicate reviews after restart for both submission types", { timeout: 180_000 }, async t => {
   const f = fixture(t);
   const git = (...args: string[]) => {
