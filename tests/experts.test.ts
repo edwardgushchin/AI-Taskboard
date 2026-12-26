@@ -12,7 +12,7 @@ import { once } from "node:events";
 import { syncBuiltinESMExports } from "node:module";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import { BoardStore, initializeBoard, locateBoard, onBoard, readJson, withLock, writeJson } from "../src/cli/storage.ts";
 import { expertAssets, expertContext, expertSkill, listExperts, readExpert, saveExpert } from "../src/cli/experts.ts";
 import { createTask } from "../src/cli/tasks.ts";
@@ -425,6 +425,8 @@ test("unchanged team mail does not spawn CLI processes after the initial claim",
   try {
     await t.waitFor(() => assert.equal(spawn.mock.callCount(), 1));
     await once(spawn.mock.calls[0].result!, "close");
+    // Let watchTeamMail apply the CLI reply before the first board update.
+    await setImmediate();
     const snapshot = [{ id: task.id, historyLength: task.history.length }];
     for (let tick = 0; tick < 3; tick++) {
       notifyTeamMail(f.root, snapshot);

@@ -5,13 +5,17 @@ import type { BoardSettings, Task, TaskEvent } from "./model.ts";
 export type TaskNotice = { kind: "done" | "taskQuestion"; sequence: number };
 
 export function taskNoticeHistory(task: Pick<Task, "history">): TaskNotice[] {
+  const closed = new Set<number>();
+  for (const event of task.history) {
+    if (event.managerResolution) closed.add(event.managerResolution.question);
+  }
   return task.history.flatMap((event, index): TaskNotice[] => {
     if (event.to === "done" && event.from !== "done") {
       return [{ kind: "done", sequence: index + 1 }];
     }
     if (event.ownerQuestion || (event.action === "coordination" && event.messageKind === "question" &&
         event.expertMessage?.to === "owner" && event.expertMessage.from !== "owner")) {
-      return [{ kind: "taskQuestion", sequence: index + 1 }];
+      return closed.has(index + 1) ? [] : [{ kind: "taskQuestion", sequence: index + 1 }];
     }
     return [];
   });
@@ -131,6 +135,10 @@ export function activeManagerQuestion(task: Task, event: TaskEvent | undefined) 
 export function linkedDraftManagerReply(task: Task, event: TaskEvent | undefined) {
   if (!event || event.action !== "coordination" || event.messageKind === "question") return;
   const mail = event.expertMessage;
+  if (task.status === "draft" && event.managerResolution && mail?.from === "manager" &&
+      mail.replyTo === event.managerResolution.question && mail.to === task.id) {
+    return { text: event.text, replyTo: mail.replyTo, question: task.history[mail.replyTo - 1].text };
+  }
   if (mail?.from !== "manager" || mail.replyTo === undefined ||
       draftManagerQuestion(task, mail.replyTo)?.from !== mail.to ||
       deferredDependencyReply(task, mail.replyTo, event)) return;
@@ -323,7 +331,9 @@ export function taskQuestionState(task: Task, targetResponse?: ReturnType<typeof
           (mail.from !== "manager" || !deferredDependencyReply(task, mail.replyTo, event))) {
         answered.add(mail.replyTo);
       } else if (mail.from === "manager" && event.actor === "manager" && !answered.has(mail.replyTo)) {
-        if (confirmedOwnerRelay(task.history, event, index)) answered.add(mail.replyTo);
+        if (event.managerResolution?.question === mail.replyTo || confirmedOwnerRelay(task.history, event, index)) {
+          answered.add(mail.replyTo);
+        }
       }
     }
   }

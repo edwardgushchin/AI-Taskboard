@@ -1463,9 +1463,11 @@ test("draft technical threshold routes agreement to the manager unless reserved 
     return result.data;
   };
   await cli(["init"], { git: false });
-  for (const route of ["mail", "fallback", "owner"]) {
+  for (const route of ["delegated", "mail", "fallback", "owner"]) {
+    const delegated = route === "delegated";
     const owner = route === "owner";
-    const description = "До пробного замера согласовать предложенный порог задержки 80 мс." +
+    const context = delegated ? "Владелец получит только отчёт. Для замера не требуется согласие владельца. " : "";
+    const description = context + "До пробного замера согласовать предложенный порог задержки 80 мс." +
       (owner ? " Решение принимает только владелец." : "");
     const task = await cli(["create"], plannedDraft({ title: "Замер задержки", description, workingDirectory: f.project }));
     const { id } = task;
@@ -1475,8 +1477,8 @@ test("draft technical threshold routes agreement to the manager unless reserved 
     const questions = "Согласуете 80 мс для пробного замера?";
     const output = {
       questions,
-      dialogueAudience: owner ? "owner" : "manager",
-      awaitingOwnerAnswer: owner,
+      dialogueAudience: owner || delegated ? "owner" : "manager",
+      awaitingOwnerAnswer: owner || delegated,
     };
     const initial = providerResult({ text: JSON.stringify(output) }, "initial", undefined, true,
       JSON.stringify({ task }), route !== "fallback");
@@ -1495,18 +1497,47 @@ test("draft technical threshold routes agreement to the manager unless reserved 
     await cli(["chat", id], { ...chat, ...reply, revision: (await show()).revision });
     const waiting = await show();
     assert.equal(waiting.draftConfirmed, false);
-    assert.equal(waiting.awaitingOwnerAnswer, owner);
-    assert.equal(waiting.questionAudience, owner ? "owner" : "manager");
+    assert.equal(waiting.awaitingOwnerAnswer, owner || delegated);
+    assert.equal(waiting.questionAudience, owner || delegated ? "owner" : "manager");
     const inbox = await cli(["manager-inbox"]);
-    if (owner) {
+    let answer;
+    if (owner || delegated) {
       assert.deepEqual(inbox, []);
-      continue;
+      assert.deepEqual(waiting.openOwnerQuestionSequences, []);
+      const replyTo = waiting.historyLength;
+      const rule = "Delegate to manager: " + questions;
+      const fields = {
+        id, to: id, kind: "decision", replyTo, revision: waiting.revision,
+        resolution: "delegated", basis: rule, text: "Согласую 80 мс только для замера.",
+      };
+      const invalid = await f.cli(["expert-message", id], { ...fields, actor: "manager" });
+      assert.equal(invalid.error.code, "INVALID_INPUT");
+      if (owner) {
+        assert.equal((await show()).questionAudience, "owner");
+        continue;
+      }
+      writeBoardProjectRules(f.project, {
+        revision: readBoardProjectRules(f.project).revision, text: rule,
+      });
+      const result = await f.run("Resolve threshold", async act => {
+        const saved = await act("team_message", fields);
+        assert.ok(saved.ok, JSON.stringify(saved.error));
+        answer = saved.data;
+        return { text: "Resolved." };
+      });
+      assert.ok(result.ok, JSON.stringify(result.error));
+      const resolved = await show();
+      assert.equal(resolved.questionAudience, undefined);
+      assert.equal(resolved.awaitingOwnerAnswer, false);
+      assert.equal(resolved.awaitingAnswer, false);
+      assert.equal(resolved.ownerNoticeHistory, undefined);
+    } else {
+      assert.equal(inbox.length, 1);
+      assert.equal(inbox[0].text, questions);
+      answer = await cli(["expert-message", id], {
+        actor: "manager", to: id, kind: "update", replyTo: inbox[0].sequence, text: "Согласую 80 мс только для замера.",
+      });
     }
-    assert.equal(inbox.length, 1);
-    assert.equal(inbox[0].text, questions);
-    const answer = await cli(["expert-message", id], {
-      actor: "manager", to: id, kind: "update", replyTo: inbox[0].sequence, text: "Согласую 80 мс только для замера.",
-    });
     const queued = await show();
     assert.equal(queued.draftDiscussion.managerReply, answer.sequence);
     const resumed = await run(queued.revision);
@@ -1527,6 +1558,10 @@ test("draft technical threshold routes agreement to the manager unless reserved 
     assert.equal(ready.awaitingAnswer, false);
     assert.equal(ready.draftDiscussion, undefined);
     assert.deepEqual(await cli(["manager-inbox"]), []);
+    if (delegated) {
+      const approved = await cli(["approve", id], { revision: ready.revision });
+      assert.equal(approved.status, "ready");
+    }
   }
 });
 
@@ -8130,24 +8165,29 @@ test("manager launches multiple tasks through the task start path and reports ea
 });
 
 test("resume owner question links only the selected answer and dispatches the saved worktree once", async t => {
-  const f = fixture(t);
-  const cli = async (args: string[], input?: unknown) => {
-    const result = await f.cli(args, input);
-    assert.ok(result.ok, JSON.stringify(result.error));
-    return result.data;
-  };
-  const git = (...args: string[]) => {
-    const result = spawnSync("git", args, { cwd: f.project, encoding: "utf8", windowsHide: true });
-    assert.equal(result.status, 0, result.stderr);
-  };
-  git("init", "-b", "main");
-  git("-c", "user.name=Taskboard", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "Initial");
-  await cli(["init"]);
-  const { id } = await cli(["create"], plannedDraft({ title: "Publish report" }));
+  const { f, cli, head } = await noChangesReviewFixture(t);
+  const criteria = ["Publish and archive"];
+  const { id } = await cli(["create"], plannedDraft({
+    title: "Publish report",
+    description: "Владелец получит только отчёт. Для замера не требуется согласие владельца.",
+    criteria,
+  }));
   const ready = await cli(["approve", id]);
-  const { task } = await cli(["start", id], { revision: ready.revision });
+  const { worktree } = await cli(["start", id], { revision: ready.revision });
+  const file = join(worktree, "report.txt");
+  await writeFile(file, "Original");
+  const preview = await cli(["preview", id]);
+  await cli(["submit", id], {
+    token: preview.token, message: "test: publish report", summary: "Original", checks: [],
+  });
+  const review = await cli(["review", id, "--compact"]);
+  await cli(["request-changes", id], {
+    actor: "user", revision: review.revision, targetHead: head, reason: "Add archive",
+  });
+  const { task } = await cli(["start", id]);
+  await writeFile(file, "Uncommitted revision");
   const show = () => cli(["show", id, "--compact"]);
-  const [first, second, ambiguous, one, two] = onBoard(locateBoard(f.project), store => {
+  const [first, second, ambiguous, one, two, proposal] = onBoard(locateBoard(f.project), store => {
     const card = store.card(id);
     const at = card.createdAt;
     const ask = (text: string) => card.history.push({ at, text, action: "coordination", actor: "agent",
@@ -8155,10 +8195,11 @@ test("resume owner question links only the selected answer and dispatches the sa
     const answer = (quote: string) => card.history.push({ at, action: "chat", actor: "user",
       chat: { model: "fixture", effort: "low" }, text: ["Yes", "Quote 1:", "```", quote, "```"].join("\n") });
     const sequences = [ask("Publish report?"), ask("Archive report?"), answer("report?"), answer("Publish"), answer("Archive")];
+    sequences.push(ask("Relax criterion 1?"));
     store.save({ ...card, codexThreadId: f.threadId });
     return sequences;
   });
-  const edited = await cli(["update", id], { actor: "user", note: "Approved", criteria: ["Publish and archive"] });
+  const edited = await cli(["update", id], { actor: "user", note: "Approved", criteria: [...criteria, "Archive locally"] });
   assert.equal((await show()).questionAudience, "owner");
   await cli(["expert-reassess", id], {
     revision: edited.revision, outcome: "editorial", reason: "Same report and verification.",
@@ -8194,6 +8235,15 @@ test("resume owner question links only the selected answer and dispatches the sa
   };
   await dispatch(1);
   const result = await f.run("Resume the report", async act => {
+    const withdraw = {
+      id, to: id, kind: "decision", replyTo: proposal, revision: before.revision,
+      resolution: "withdraw", basis: "Publish and archive", text: "Dependency fixed separately.",
+    };
+    assert.deepEqual(before.openOwnerQuestionSequences, [proposal, second, first]);
+    for (const invalid of [{ replyTo: first }, { basis: "Publish" }, { replyTo: proposal + "x" }]) {
+      const rejected = await act("team_message", { ...withdraw, ...invalid });
+      assert.equal(rejected.error.code, "INVALID_INPUT");
+    }
     const resume = (revision: number, replyTo: number, ownerAnswerSequence: unknown) =>
       act("task_start", { id, revision, replyTo, ownerAnswerSequence });
     for (const invalid of [ambiguous, two, "1e2", one + "x", undefined]) {
@@ -8205,10 +8255,16 @@ test("resume owner question links only the selected answer and dispatches the sa
     const partial = await resume(before.revision, first, one);
     assert.ok(partial.ok, JSON.stringify(partial.error));
     assert.equal(partial.data.queued, true);
-    assert.deepEqual((await show()).openOwnerQuestionSequences, [second]);
+    assert.deepEqual((await show()).openOwnerQuestionSequences, [proposal, second]);
     await dispatch(1);
     const last = await resume(partial.data.revision, second, two);
     assert.equal(last.data.queued, true);
+    assert.deepEqual((await show()).openOwnerQuestionSequences, [proposal]);
+    await dispatch(1);
+    withdraw.revision = last.data.revision;
+    const closed = await act("team_message", withdraw);
+    assert.ok(closed.ok, JSON.stringify(closed.error));
+    assert.equal((await act("team_message", withdraw)).error.code, "INVALID_INPUT");
     assert.equal((await resume(partial.data.revision, second, two)).error.code, "REVISION_CONFLICT");
     return { text: "Linked answers." };
   });
@@ -8226,6 +8282,14 @@ test("resume owner question links only the selected answer and dispatches the sa
   await dispatch(1);
   await dispatch(1);
   assert.deepEqual(launches, [task.git.worktree]);
+  assert.equal(task.git.worktree, worktree);
+  assert.equal(readFileSync(file, "utf8"), "Uncommitted revision");
+  assert.equal(saved.criteria[0], criteria[0]);
+  assert.equal((await cli(["list", "--compact"])).settings.reviewMode, "reviewer");
+  const decision = saved.history.at(-1);
+  assert.equal(decision.actor, "manager");
+  assert.ok(Date.parse(decision.at));
+  assert.deepEqual(decision.managerResolution, { question: proposal, method: "withdraw", basis: criteria[0] });
 });
 
 test("manager can create and dispatch a task in an existing working directory", async t => {

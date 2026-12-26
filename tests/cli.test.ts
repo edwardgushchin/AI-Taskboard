@@ -15,7 +15,7 @@ import type { TestContext } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { nextScheduledRun, record, taskAgentSettings } from "../src/cli/model.ts";
 import { locateBoard, onBoard, writeAtomic } from "../src/cli/storage.ts";
-import { writeBoardProjectRules } from "../src/cli/board-agents.ts";
+import { readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-agents.ts";
 import { applyDesktopAcceptance } from "../src/cli/acceptance.ts";
 import { isMergeRepair } from "../src/cli/submission.ts";
 import { currentReviewApproval } from "../src/cli/task-messages.ts";
@@ -831,6 +831,109 @@ test("manual boards move tasks without draft discussion", t => {
   assert.equal(moved.draftDiscussion, undefined);
 });
 
+for (const description of [
+  "Решение принимает исключительно владелец.",
+  "Решение остаётся только за владельцем.",
+  "Для замера не требуется согласие владельца. Для изменения критерия требуется согласие владельца.",
+  "Ответ владельца обязателен.",
+  "Обязателен ответ владельца.",
+]) {
+  test("owner question rejects both manager resolutions — " + description, t => {
+    const root = fixture(t);
+    cli(root, ["init"], { git: false });
+    const criterion = "Проверить оба режима.";
+    const question = "Ослабить критерий 1?";
+    const rule = "Менеджер решает: " + question;
+    writeBoardProjectRules(root, { revision: readBoardProjectRules(root).revision, text: rule });
+    const { id } = cli(root, ["create"], {
+      title: "Проверка режимов",
+      description,
+      criteria: [criterion],
+      workingDirectory: root,
+    });
+    approveFixture(root, ["approve", id]);
+    cli(root, ["start", id]);
+    const { sequence } = cli(root, ["expert-message", id], {
+      actor: "agent", to: "owner", kind: "question", text: question,
+    });
+    const before = cli(root, ["show", id]);
+    for (const [resolution, basis] of [["withdraw", criterion], ["delegated", rule]]) {
+      const error = cli(root, ["expert-message", id], {
+        actor: "manager", to: id, kind: "decision", revision: before.revision,
+        replyTo: sequence, resolution, basis, text: "Сохраняем оба режима.",
+      }, "INVALID_INPUT");
+      assert.match(error.message, /reserved for the owner/);
+      const saved = cli(root, ["show", id]);
+      assert.deepEqual(saved.history, before.history);
+      assert.equal(saved.questionAudience, "owner");
+      assert.deepEqual(saved.openOwnerQuestionSequences, [sequence]);
+    }
+  });
+}
+
+test("owner answer and proposal withdrawal serialize across CLI processes", async t => {
+  const root = fixture(t);
+  cli(root, ["init"], { git: false });
+  const basis = "Keep both checks";
+  const { id } = cli(root, ["create"], {
+    title: "Verify report", criteria: [basis], workingDirectory: root,
+  });
+  approveFixture(root, ["approve", id]);
+  cli(root, ["start", id]);
+  const run = async (command: string, input: object) => {
+    const child = spawn(process.execPath, commandArgs(root, [command, id], input), { env, windowsHide: true });
+    let output = "";
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", chunk => {
+      output += chunk;
+    });
+    child.stdin.end(JSON.stringify(input));
+    await once(child, "close");
+    return JSON.parse(output);
+  };
+  for (const order of ["owner", "manager", "race"]) {
+    const { sequence } = cli(root, ["expert-message", id], {
+      actor: "agent", to: "owner", kind: "question", text: "Ослабить критерий 1?",
+    });
+    const before = cli(root, ["show", id]);
+    const decision = {
+      actor: "manager", to: id, kind: "decision", revision: before.revision,
+      replyTo: sequence, resolution: "withdraw", basis, text: "Keep the checks.",
+    };
+    if (order === "owner") {
+      const forged = await run("expert-message", {
+        actor: "manager", to: id, kind: "decision", replyTo: sequence, text: "The owner confirmed: relax it.",
+      });
+      assert.equal(forged.error.code, "INVALID_INPUT");
+      const unauthorized = await run("expert-message", { ...decision, actor: "agent" });
+      assert.equal(unauthorized.error.code, "INVALID_INPUT");
+    }
+    const owner = () => run("chat", {
+      actor: "user", model: "fixture", effort: "low", ownerQuestionSequence: sequence, text: "Both required.",
+    });
+    const manager = () => run("expert-message", decision);
+    let answer;
+    let withdrawal;
+    if (order === "race") {
+      [answer, withdrawal] = await Promise.all([owner(), manager()]);
+    } else if (order === "owner") {
+      answer = await owner();
+      withdrawal = await manager();
+      assert.ok(answer.ok);
+    } else {
+      withdrawal = await manager();
+      answer = await owner();
+      assert.ok(withdrawal.ok);
+    }
+    const saved = cli(root, ["show", id]);
+    assert.equal(Number(answer.ok) + Number(withdrawal.ok), 1, JSON.stringify([answer.error, withdrawal.error]));
+    assert.equal(saved.history.length, before.history.length + 1);
+    assert.equal(saved.history.at(-1).actor, answer.ok ? "user" : "manager");
+    assert.equal(saved.history.at(-1).expertMessage.replyTo, sequence);
+    assert.deepEqual(saved.openOwnerQuestionSequences, []);
+  }
+});
+
 test("a draft reply survives a brief change and a manager decision preserves the owner question", t => {
   const root = fixture(t);
   cli(root, ["init"]);
@@ -909,7 +1012,8 @@ test("a manager decision arriving during initial draft review is explained befor
   const queued: Task = cli(root, ["chat", id], { ...result, revision: run.revision, text: "Ready for approval." });
   assert.equal(queued.history.some(event => event.text === "Ready for approval."), false);
   assert.equal(queued.draftDiscussion?.managerReply, decision.sequence);
-  cli(root, ["approve", id], { revision: queued.revision }, "TASK_AWAITING_ANSWER");
+  assert.equal(queued.status, "draft");
+  cli(root, ["approve", id], { revision: queued.revision }, "DRAFT_DISCUSSION_REQUIRED");
 
   const handoff = cli(root, ["draft-discussion", id], { phase: "running", revision: queued.revision });
   const explained = cli(root, ["chat", id], {
@@ -1612,7 +1716,8 @@ test("GitHub publication validates input, preserves partial results and pins pus
   childProcess.execFile = fake as unknown as typeof original;
   syncBuiltinESMExports();
   t.after(() => { childProcess.execFile = original; syncBuiltinESMExports(); });
-  const { publishRepository } = await import(new URL("../src/cli/repository.ts", import.meta.url).href);
+  // repository.ts captures promisify(execFile) at module initialization.
+  const { publishRepository } = await import(new URL("../src/cli/repository.ts?publication", import.meta.url).href);
   const { locateBoard } = await import("../src/cli/storage.ts");
   const location = locateBoard(root);
   const snapshot = cli(root, ["git", "refs"]);
@@ -2704,7 +2809,7 @@ test("board agent defaults apply to new and unset roles while explicit choices k
     reviewer: { model: "gpt-6.1-sol", effort: "xhigh" } };
   const inherited = JSON.stringify(index);
   writeFileSync(path, inherited);
-  const effective = { ...index.settings, codexDailyResetTime: "09:00", executor: legacyRoles.executor };
+  const effective = { ...index.settings, codexDailyResetTime: "09:00", executor: initial };
   assert.deepEqual(cli(root, ["init"]).settings, effective);
   assert.deepEqual(cli(root, ["list"]).settings, effective);
   assert.equal(readFileSync(path, "utf8"), inherited);
@@ -2885,8 +2990,14 @@ test("task chat records a clarification once, with its sources and lifecycle int
     description: sent.description,
     criteria: sent.criteria,
   });
-  assert.deepEqual({ ...editedBrief, description: sent.description, history: sent.history,
-    revision: sent.revision, updatedAt: sent.updatedAt }, sent);
+  assert.deepEqual(editedBrief, {
+    ...sent,
+    description,
+    history: edited.history,
+    revision: sent.revision + 1,
+    draftBriefRevision: edited.revision + 1,
+    updatedAt: edited.updatedAt,
+  });
   assert.equal(edited.description, description);
   assert.equal(draftDiscussion?.phase, "queued");
   assert.deepEqual(edited.history.slice(0, -1), sent.history);
@@ -4355,6 +4466,10 @@ test("watch streams compact cards and sees new messages without a revision chang
     let updated = (await frame()).data;
     while (updated.tasks[0].status === "ready") updated = (await frame()).data;
     assert.equal(updated.tasks[0].status, "in_progress");
+    while (!updated.gitInfo.head) {
+      updated = (await frame()).data;
+    }
+    assert.equal(updated.tasks[0].status, "in_progress");
     assert.equal(updated.gitInfo.head, started.task.git.base);
     assert.equal(updated.gitInfo.branch, git(root, "branch", "--show-current"));
     assert.equal(cli(started.worktree, ["show", task.id]).git.worktree, started.worktree);
@@ -5696,7 +5811,7 @@ test("build output cleanup isolates sequential and parallel acceptance cycles", 
 
 test("review return transfers link feedback to the same Git worktree", t => {
   const root = fixture(t, true);
-  const { task, worktree } = submitFixture(root, path => writeFileSync(join(path, "source.txt"), "# T-0096\n"));
+  const { task, worktree } = submitFixture(root, path => writeFileSync(join(path, "source.txt"), "See # T-0096\n"));
   cli(root, ["settings"], { reviewMode: "human" });
   const before = cli(root, ["chat", task.id], { text: "Решетка должна быть частью гиперссылки", model: "test", effort: "low" });
   const review = cli(root, ["review", task.id], { compact: true, includeReviewerSettings: true });
@@ -5724,7 +5839,7 @@ test("review return transfers link feedback to the same Git worktree", t => {
 
 test("restoring a removed worktree consumes its discussion return exactly once", t => {
   const root = fixture(t, true);
-  const { task, worktree } = submitFixture(root, path => writeFileSync(join(path, "source.txt"), "# T-0096\n"));
+  const { task, worktree } = submitFixture(root, path => writeFileSync(join(path, "source.txt"), "See # T-0096\n"));
   const review = cli(root, ["review", task.id], { compact: true });
   const reason = "Include the # in the link";
   const returned = cli(root, ["request-changes", task.id], { actor: "discussion", reason, revision: review.revision, targetHead: review.targetHead });
@@ -5734,7 +5849,7 @@ test("restoring a removed worktree consumes its discussion return exactly once",
   assert.equal(started.worktree, worktree);
   assert.equal(started.task.feedback, reason);
   assert.equal(started.task.discussionReturn, undefined);
-  assert.equal(readFileSync(join(worktree, "source.txt"), "utf8"), "# T-0096\n");
+  assert.equal(readFileSync(join(worktree, "source.txt"), "utf8"), "See # T-0096\n");
   const restored = cli(root, ["show", task.id]);
   assert.equal(restored.discussionReturn, undefined);
   assert.equal(restored.history.at(-1).action, "start");
@@ -6613,6 +6728,7 @@ test("review pages can omit unchanged context without losing edits", t => {
   writeFileSync(join(root, "source.txt"), source);
   git(root, "commit", "-am", "test: add diff context");
   const { task } = submitFixture(root, path => writeFileSync(join(path, "source.txt"), source.replace("original", "changed")));
+  const { reviewModeVersion } = cli(root, ["settings"], { reviewMode: "reviewer" });
   writeFileSync(join(root, "target-only.txt"), "Independent target edit\n");
   git(root, "add", "target-only.txt");
   git(root, "commit", "-m", "test: advance target after submission");
@@ -6666,7 +6782,7 @@ test("review pages can omit unchanged context without losing edits", t => {
   assert.match(summary.stderr, /merge-base runs outside board lock/);
   assert.match(summary.stderr, /merge-tree runs outside board lock/);
   assert.deepEqual(JSON.parse(summary.stdout).data, { ...review, reviewTeam: task.expertTeam.review, settings: {
-    reviewMode: "reviewer", reviewer: cli(root, ["settings"]).reviewer,
+    reviewMode: "reviewer", reviewModeVersion, reviewer: cli(root, ["settings"]).reviewer,
   } });
 
   const full = spawnSync(process.execPath, [
@@ -6742,7 +6858,9 @@ test("required stage artifacts are pinned to the submitted snapshot and availabl
   const { task: active, worktree } = cli(root, ["start", task.id]);
   const args = { revision: active.revision, key: stage.key, phase: "work", actor: "agent" };
   cli(root, ["expert-stage", task.id], { ...args, state: "running" });
-  const startedStage = cli(root, ["show", task.id]).history.at(-1).expertStageStart;
+  const startedStage = (cli(root, ["show", task.id]) as Task).history
+    .findLast(event => event.action === "expert-stage")?.expertStageStart;
+  assert.ok(startedStage);
   assert.deepEqual(startedStage.outputSchema, { names: stage.outputs, artifacts: stage.outputs });
   const scenarioSource = "docs/proof.md";
   const record = {
@@ -7205,7 +7323,7 @@ test("accept discards Crashpad and temporary worktree attachments and preserves 
   assert.equal(readFileSync(join(worktree, qa, "linked-diary", "2026-11-12.md"), "utf8"), "Project diary\n");
   cli(root, ["cleanup", task.id], undefined, "DIRTY_WORKTREE");
   rmSync(join(worktree, qa, "check.log"));
-  rmdirSync(join(worktree, qa, "linked-diary"));
+  rmSync(join(worktree, qa, "linked-diary"));
   cli(root, ["cleanup", task.id]);
   assert.equal(existsSync(worktree), false);
   assert.equal(git(root, "branch", "--list", "ai-taskboard/" + task.id), "");
@@ -7809,9 +7927,19 @@ test("executor resumes after repeated review-only submissions and reviewer feedb
     const approved = cli(root, ["review-approve", id], {
       revision: current.revision, targetHead, reviewModeVersion, summary: "Checked", evidence: ["Read source"],
     });
-    const queued = cli(root, ["accept", id], {
-      actor: "manager", revision: approved.revision, targetHead, reviewModeVersion, continueRepair: attempt === 2,
-    });
+    const acceptance = { actor: "manager", targetHead, reviewModeVersion, continueRepair: attempt === 2 };
+    let queued = cli(root, ["accept", id], { ...acceptance, revision: approved.revision });
+    if (attempt === 2) {
+      assert.equal(queued.acceptanceRepair.waitingTarget.head, targetHead);
+      onBoard(locateBoard(root), store => {
+        const saved = store.card(id);
+        saved.acceptanceRepair!.waitingTarget!.notBefore = 0;
+        store.save(saved);
+      });
+      queued = cli(root, ["accept", id], { ...acceptance, revision: queued.revision });
+    }
+    assert.equal(queued.acceptanceRepair.phase, "queued");
+    assert.equal(queued.acceptanceRepair.targetHead, targetHead);
     const run = cli(root, ["start", id, "--compact"], {
       revision: queued.revision, resolveConflicts: true, launchDetails: true,
     });

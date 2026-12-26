@@ -197,6 +197,7 @@ export interface TaskEvent {
     attempt: 1 | 2;
   };
   ownerQuestion?: true;
+  managerResolution?: { question: number; method: "delegated" | "withdraw"; basis: string };
   ownerQuestionsResolved?: true;
   ownerBriefSource?: number;
   addedOwnerDecision?: boolean;
