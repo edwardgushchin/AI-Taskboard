@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { boardActions } from "../src/desktop/board-actions.ts";
-import { planProjectChecks, projectChecks } from "../src/desktop/project-check-settings.ts";
+import { cliProjectChecks, planProjectChecks, projectChecks } from "../src/desktop/project-check-settings.ts";
 import { projectIdentity } from "../src/desktop/project-tabs.ts";
 import { plannedDraft } from "./fixtures/planned-draft.ts";
 
@@ -37,6 +39,101 @@ function cli(project: string, command: string, input: object) {
     { encoding: "utf8", input: JSON.stringify(input), windowsHide: true });
   return JSON.parse(stdout).data;
 }
+
+test("CLI binds owner consent to a single edit, project, profile and saved state", async t => {
+  const { project, other, profile, read } = fixture(t);
+  cli(project, "init", {});
+  cli(other, "init", {});
+  const marker = join(project, ".tasks", "review-checks.json");
+  const preview = async (request: Record<string, unknown>) => {
+    const plan = await cliProjectChecks(profile, project, "preview", request, unexpected);
+    assert.ok(plan && "token" in plan);
+    return { ...request, token: plan.token };
+  };
+  const add = await preview({ version: 0, index: 0, rule: rust });
+  assert.equal(existsSync(marker), false);
+  assert.equal(existsSync(join(profile, "project-checks")), false);
+  await assert.rejects(cliProjectChecks(profile, other, "apply", add, unexpected), /preview/);
+  await assert.rejects(cliProjectChecks(other, project, "apply", add, unexpected), /preview/);
+  await assert.rejects(cliProjectChecks(profile, project, "apply", {
+    ...add, rule: { ...rust, mode: "off" },
+  }, unexpected), /preview/);
+  const input = join(profile, "request.json");
+  writeFileSync(input, JSON.stringify(add));
+  const piped = spawnSync(process.execPath, [
+    "src/cli/main.ts", "--project", project, "--json", "project-checks", "apply",
+    "--profile", profile, "--input-file", input,
+  ], { encoding: "utf8", windowsHide: true, input: "APPLY\n" });
+  assert.equal(JSON.parse(piped.stdout).error.code, "CONFIRMATION_REQUIRED");
+  assert.equal(await cliProjectChecks(profile, project, "apply", add, async () => false), null);
+  assert.equal(existsSync(marker), false);
+  await cliProjectChecks(profile, project, "apply", add, yes);
+  await assert.rejects(cliProjectChecks(profile, project, "apply", add, unexpected));
+  const edit = await preview({ version: 1, index: 0, rule: { ...rust, seconds: 42 } });
+  await assert.rejects(cliProjectChecks(profile, project, "apply", edit, async () => {
+    const saved = JSON.parse(fs.readFileSync(marker, "utf8"));
+    writeFileSync(marker, JSON.stringify({ ...saved, fingerprint: "changed" }));
+    return true;
+  }));
+  assert.equal((await read())?.rules[0].seconds, rust.seconds);
+  await assert.rejects(cliProjectChecks(profile, project, "apply", edit, unexpected), /preview/);
+  const fresh = await preview({ version: 1, index: 0, rule: { ...rust, seconds: 42 } });
+  await cliProjectChecks(profile, project, "apply", fresh, yes);
+  assert.equal((await read())?.rules[0].seconds, 42);
+  const remove = await preview({ version: 2, index: 0, rule: null });
+  await cliProjectChecks(profile, project, "apply", remove, yes);
+  assert.deepEqual(await read(), { version: 3, rules: [] });
+});
+
+test("CLI moves only selected directories and literal mask prefixes without migrating on preview", async t => {
+  const { project, profile, save, read } = fixture(t);
+  cli(project, "init", {});
+  const marker = join(project, ".tasks", "review-checks.json");
+  mkdirSync(join(project, "src"));
+  mkdirSync(join(project, "lib"));
+  const rule = { ...rust, cwd: "src", patterns: ["src/**/*.rs", "src-old/**", "**/Cargo.toml"] };
+  const other = { ...rule, name: "Other", mode: "advisory" };
+  await save(rule);
+  await save(other, 1, 1);
+  rmSync(marker);
+  const move = { version: 2, from: "src", to: "lib", indices: [0] };
+  for (const indices of [["0a"], ["0x0"], [0, 0], [2], []]) {
+    await assert.rejects(cliProjectChecks(profile, project, "preview", { ...move, indices }, unexpected));
+  }
+  const plan = await cliProjectChecks(profile, project, "preview", move, unexpected);
+  assert.ok(plan && "token" in plan);
+  assert.equal(plan.before.status, "unbound");
+  assert.equal(existsSync(marker), false);
+  await cliProjectChecks(profile, project, "apply", { ...move, token: plan.token }, yes);
+  assert.deepEqual((await read())?.rules, [
+    { ...rule, cwd: "lib", patterns: ["lib/**/*.rs", "src-old/**", "**/Cargo.toml"] },
+    other,
+  ]);
+});
+
+test("failed profile replacement restores the previous board fingerprint", async t => {
+  const { project, profile, save, read } = fixture(t);
+  cli(project, "init", {});
+  const marker = join(project, ".tasks", "review-checks.json");
+  const before = await save(rust);
+  const fingerprint = fs.readFileSync(marker, "utf8");
+  const renameSyncOriginal = fs.renameSync;
+  const replace = t.mock.method(fs, "renameSync", (source: string, destination: string) => {
+    if (destination.startsWith(profile)) {
+      throw new Error("profile write denied");
+    }
+    renameSyncOriginal(source, destination);
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(save(null, 1), /profile write denied/);
+  } finally {
+    replace.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(fs.readFileSync(marker, "utf8"), fingerprint);
+  assert.deepEqual(await read(), before);
+});
 
 test("different roots with the same device and inode do not inherit trusted rules", async t => {
   const { profile, project, other, read, save } = fixture(t);

@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { defaultDesktopProfile } from "../src/desktop/agent-limits.ts";
 import { boardActions } from "../src/desktop/board-actions.ts";
 import { recordExecutorResult } from "../src/desktop/executor-results.ts";
-import { projectChecks } from "../src/desktop/project-check-settings.ts";
+import { cliProjectChecks, projectChecks } from "../src/desktop/project-check-settings.ts";
 import { reports, runProjectCheck, type Snapshot } from "../src/desktop/project-check-runner.ts";
 import { locateBoard, onBoard, writeJson } from "../src/cli/storage.ts";
 import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
@@ -21,7 +21,7 @@ const options = { encoding: "utf8", windowsHide: true } as const;
 
 if (isMainThread) {
   suite("pre-review checks", { concurrency: true }, () => {
-    for (const mode of ["human", "reviewer", "reviewer-human", "manager"]) {
+    for (const mode of ["human", "reviewer", "reviewer-human", "manager", "stellar"]) {
       test("workflow / " + mode, async () => {
         const worker = new Worker(new URL(import.meta.url), { workerData: mode });
         const [code] = await once(worker, "exit");
@@ -72,7 +72,7 @@ async function scenario(mode: string) {
     git("commit", "-m", "initial");
     cli(["init"]);
     const autoMode = mode === "reviewer" || mode === "manager";
-    const { reviewModeVersion } = cli(["settings"], { reviewMode: mode, autoMode });
+    const { reviewModeVersion } = cli(["settings"], { reviewMode: mode === "stellar" ? "human" : mode, autoMode });
     const { id } = cli(["create"], plannedDraft({ title: "Проверить изменения перед ревью" }));
     confirmFixtureDraft(project, id);
     cli(["approve", id]);
@@ -80,6 +80,61 @@ async function scenario(mode: string) {
       cli(["auto-queue"], { revision: 0, paused: true, hold: [id] });
     }
     const { worktree } = cli(["start", id, "--compact"], { actor: "user" });
+    if (mode === "stellar") {
+      const from = "src/generator";
+      const to = "libs/stellardawn";
+      const marker = join(project, ".tasks", "review-checks.json");
+      mkdirSync(join(project, from), { recursive: true });
+      mkdirSync(join(project, to), { recursive: true });
+      const apply = async (request: object) => {
+        const { token, after } = cli(["project-checks", "preview"], request);
+        const result = await cliProjectChecks(profile, project, "apply", { ...request, token }, async detail => {
+          assert.deepEqual(JSON.parse(detail).after, after);
+          return true;
+        });
+        assert.deepEqual(result, after);
+        return after;
+      };
+      const preset = await apply({ version: 0, preset: "stellar", cwd: from, extra: [from + "/schema/**"] });
+      rmSync(join(project, from), { recursive: true });
+      const stale = JSON.parse(readFileSync(marker, "utf8"));
+      writeJson(marker, { ...stale, fingerprint: "0".repeat(64) });
+      const article = "docs/design.md";
+      writeFileSync(join(worktree, article), "# Updated\n");
+      const status = cli(["project-checks"], { paths: [article] });
+      assert.equal(status.status, "mismatch");
+      assert.equal(status.missing.length, 4);
+      assert.deepEqual(status.plan.applicable, []);
+      const previewDocs = () => cli(["preview", id, "--compact"], { runChecks: true });
+      const submitDocs = (token: string) => ({ token, message: "docs: update design", summary: "Design", checks: ["Docs"] });
+      cli(["submit", id], submitDocs(previewDocs().token), "CHECKS_REQUIRED");
+      const moved = await apply({ version: 1, from, to, indices: [0, 1, 2, 3] });
+      for (const [i, rule] of preset.rules.entries()) {
+        assert.deepEqual(moved.rules[i], {
+          ...rule, cwd: to, patterns: [...rule.patterns.slice(0, -1), to + "/schema/**"],
+        });
+      }
+      writeJson(marker, stale);
+      await apply({ version: 2, rebind: true });
+      assert.equal(cli(["project-checks"]).status, "bound");
+      assert.deepEqual(await projectChecks(profile, () => project, project, undefined, async () => assert.fail()), moved);
+      const rust = to + "/lib.rs";
+      mkdirSync(join(worktree, to), { recursive: true });
+      writeFileSync(join(worktree, rust), "invalid\n");
+      const plan = cli(["project-checks"], { paths: [rust] }).plan;
+      assert.deepEqual(plan.applicable, moved.rules);
+      const snapshot = preview();
+      const run = await runProjectCheck(profile, project, snapshot, moved.rules[0].name, AbortSignal.abort());
+      writeJson(join(reports(profile, project), run.id + ".json"), { ...run, outcome: "failed", exitCode: 1 });
+      const failure = cli(["submit", id], submitDocs(snapshot.token), "CHECKS_REQUIRED");
+      assert.equal(failure.reports.length, 4);
+      assert.equal(failure.reports[0].outcome, "failed");
+      rmSync(join(worktree, rust));
+      const docs = previewDocs();
+      assert.deepEqual(docs.checks, []);
+      assert.equal(cli(["submit", id], submitDocs(docs.token)).status, "review");
+      return;
+    }
     const a = join(worktree, "a.ts");
     const b = join(worktree, "b.ts");
     writeFileSync(a, "old\nnew\n");
