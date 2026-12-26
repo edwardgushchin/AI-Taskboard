@@ -2064,6 +2064,210 @@ describe("acceptance of a converted queue hold dispatches once when a slot opens
   }
 });
 
+test("submit handoff isolates two boards and admits each review once without a polling tick", async t => {
+  const functions = [
+    "subscribe", "scheduleAgentWork", "scheduleAutoReview", "canScheduleAutoReview", "readyReviews",
+    "reviewAttempt", "reviewRetryFor", "reviewTaskPaused", "autoReviewTab", "availableReviewSlots",
+  ];
+  const code = stripTypeScriptTypes(main.statements.map(node => node.getText(main)).filter(text =>
+    functions.some(name => text.startsWith("function " + name + "("))).join("\n"));
+  const renderer = source("renderer.js");
+  const status = renderer.slice(renderer.indexOf("function renderAgentRunStatus("), renderer.indexOf("function taskIndicator("));
+  const render = runInNewContext(status + `\n(frameValue, task) => {
+    frame = frameValue;
+    const target = { childNodes: [] };
+    renderAgentRunStatus(target, task);
+    return target.textContent;
+  }`, { frame: {}, executorWorking: () => false, queuePauseLabel: () => "", t: (key: string) => key });
+  const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+  const task = { id: "T-0001", createdAt: "2026-12-22", status: "in_progress", codexThreadId: "thread", revision: 1 };
+  const board = (project: string, card = task) => ({
+    project, settings: { reviewMode: "reviewer" }, tasks: [card], archived: [],
+  });
+  const slot = { kind: "slot", role: "executor", id: "executor", task: task.id };
+  const manager = { kind: "slot", role: "manager", id: "manager", task: "manager:context" };
+  const reviewer = { kind: "slot", role: "reviewer", id: "reviewer" };
+  assert.equal(render({ board: board("A") }, task), "ui.board_run_inactive_2a932a2f");
+  for (const order of ["submit", "release", "commit", "busy", "stale", "locked", "watcher"]) {
+    const overlapping = ["busy", "stale", "locked", "watcher"].includes(order);
+    const reading = Promise.withResolvers<void>();
+    const submitted = {
+      ...task, status: "review", revision: 2, expertReviewPlanned: true,
+      reviewHasCommit: order === "commit", reviewTargetHead: order === "commit" ? "base" : null,
+    };
+    const subscriptions = new Map();
+    const events = new Map();
+    const timers = new Set();
+    const starts: number[] = [];
+    const done = Promise.withResolvers<void>();
+    let busy = true;
+    let quota = false;
+    let capacity = 1;
+    let reads = 0;
+    let displayed = 0;
+    let releases = 0;
+    const errors: unknown[] = [];
+    const subscribe = runInNewContext(code + "\nsubscribe", {
+      subscriptions, setImmediate, schedulingAgentWork: false, restartQuiescing: false, applicationUpdates: {},
+      setInterval: (fn: unknown, period: number) => {
+        assert.equal(period, 24 * 60 * 60 * 1000);
+        timers.add(fn);
+        return fn;
+      },
+      clearInterval: (fn: unknown) => timers.delete(fn),
+      boardWatchProcess: {
+        subscribe(project: string, fn: unknown) {
+          events.set(project, fn);
+          return () => events.delete(project);
+        },
+      },
+      app: { getPath: () => "" }, localization: {}, readReviewReports: () => new Map(),
+      callCli: async (project: string, [command]: string[]) => {
+        if (command === "list") {
+          if (project === "B") {
+            return { ok: false, error: { code: "BOARD_BUSY" } };
+          }
+          reads++;
+          if (overlapping && reads === 1) {
+            await reading.promise;
+          }
+          if (overlapping && (reads === 1 || order === "locked")) {
+            return { ok: false, error: { code: "BOARD_BUSY" } };
+          }
+          if (order === "stale") {
+            return { ok: true, data: board(project) };
+          }
+          return { ok: true, data: board(project, submitted) };
+        }
+        return { ok: true, data: {} };
+      },
+      send: ({ board }: { board: { project: string; tasks: typeof task[] } }) => {
+        if (board.project !== "A") {
+          return;
+        }
+        if (board.tasks[0].status === "review") {
+          displayed ||= performance.now();
+        } else if (!busy) {
+          const refreshingTasks = [...subscriptions.get("A").handoffs.keys()];
+          assert.equal(render({ board, refreshingTasks }, task), "");
+        }
+      },
+      isManual, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer, reviewsAcceptanceRepair,
+      quotaPlanSettings: () => ({}), quotaWait: false, quotaPlanPaused: () => quota,
+      dailyShareReview: () => false, reviewQuotaProvider: () => "Codex", boardBudgetFailure: () => false,
+      agentSlots: { remember() {}, entries: () => [manager], available: (_: string, role: string) =>
+        role === "manager" ? 0 : capacity },
+      projectIdentity: (project: string) => project, projectClosing: () => false, executorBusy: () => busy,
+      boardRequests: new Map(), boardWorkRequests: new Map(), backgroundManagerRequests: new Map(),
+      scheduleDraftDiscussionChecks() {}, scheduleLimitChat() {}, scheduleAutoBoard() {}, scheduleDraftDiscussions() {},
+      refreshQuota() {}, publishReviewActivity() {}, notifyTeamMail() {}, observeBoardNotices() {},
+      console: { error: (error: unknown) => errors.push(error) },
+      reserveAgent: () => Object.assign(() => {
+        releases++;
+      }, { run: (fn: () => unknown) => fn() }),
+      reviewSubmission: (watch: { board: { project: string } }) => {
+        assert.equal(watch.board.project, "A");
+        starts.push(performance.now());
+        return done.promise;
+      },
+    });
+    for (const project of ["A", "B"]) {
+      const watch = subscribe(project, board(project));
+      subscriptions.set(project, watch);
+      watch.tabs.add({ board: watch.board, window: { isDestroyed: () => false } });
+      events.get(project)(undefined, [manager, slot]);
+    }
+    await flush();
+    const watch = subscriptions.get("A");
+    const emit = events.get("A");
+    const snapshot = (card: typeof task & { reviewStagePause?: { missingStages: string[] } }) =>
+      emit(JSON.stringify({ ok: true, data: board("A", card) }));
+    const start = performance.now();
+    if (order !== "release") {
+      watch.refreshTask(task.id, submitted.revision);
+      watch.refreshTask(task.id, submitted.revision);
+    } else {
+      busy = false;
+      quota = true;
+      emit(undefined, [manager, reviewer]);
+    }
+    if (overlapping) {
+      assert.equal(reads, 1);
+      busy = false;
+      emit(undefined, [manager]);
+      if (order === "watcher") {
+        snapshot(submitted);
+      }
+      reading.resolve();
+      await flush();
+      if (order === "stale" || order === "locked") {
+        snapshot(task);
+        await flush();
+        assert.equal(watch.handoffs.get(task.id), submitted.revision);
+        assert.equal(starts.length, 0);
+        snapshot(submitted);
+      }
+    }
+    await flush();
+    await flush();
+    assert.deepEqual(errors, []);
+    assert.ok(displayed >= start);
+    assert.equal(watch.board.tasks[0].status, "review");
+    assert.equal(subscriptions.get("B").board.tasks[0].status, "in_progress");
+    const immediatelyEligible = order === "commit" || overlapping;
+    assert.equal(starts.length, immediatelyEligible ? 1 : 0);
+    snapshot(task);
+    await flush();
+    assert.equal(watch.board.tasks[0].status, "review");
+    assert.equal(starts.length, immediatelyEligible ? 1 : 0);
+    if (order === "release") {
+      watch.refreshTask(task.id, submitted.revision);
+      quota = false;
+      snapshot({ ...submitted, reviewStagePause: { missingStages: ["verify"] } });
+      await flush();
+      assert.equal(starts.length, 0);
+      capacity = 0;
+      snapshot(submitted);
+      await flush();
+      assert.equal(starts.length, 0);
+      capacity = 1;
+    }
+    busy = false;
+    const eligible = immediatelyEligible ? displayed : performance.now();
+    emit(undefined, [manager]);
+    await flush();
+    assert.deepEqual(errors, []);
+    assert.equal(starts.length, 1);
+    t.diagnostic(`${order} first: column ${(displayed - start).toFixed(3)} ms, eligible to start ${(starts[0] - eligible).toFixed(3)} ms`);
+    done.resolve();
+    await flush();
+    snapshot(task);
+    snapshot(submitted);
+    emit(undefined, [manager]);
+    await flush();
+    assert.deepEqual(errors, []);
+    assert.equal(starts.length, 1);
+    assert.equal(reads, overlapping && order !== "watcher" ? 2 : 1);
+    assert.equal(releases, 1);
+    assert.equal(watch.reviewerRuns.size, 0);
+    assert.equal(watch.handoffs.size, 0);
+    assert.equal(timers.size, 2);
+    const other = subscriptions.get("B");
+    other.refreshTask(task.id);
+    await flush();
+    assert.equal(other.handoffs.size, 0);
+    assert.equal(other.board.tasks[0].status, "in_progress");
+    other.refreshTask(task.id);
+    for (const active of subscriptions.values()) {
+      active.stop();
+    }
+    await flush();
+    assert.equal(other.handoffs.size, 0);
+    assert.equal(events.size, 0);
+    assert.equal(timers.size, 0);
+  }
+});
+
 test("executor release dispatch latency", { timeout: 60_000 }, async t => {
   const source = stripTypeScriptTypes(main.statements.map(node => node.getText(main)).filter(text =>
     text.startsWith("function reserveAgent(") || text.startsWith("function scheduleRecurringTasks(")).join("\n"));
