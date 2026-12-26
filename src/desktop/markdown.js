@@ -613,10 +613,9 @@ function chatArtifactPath(path, context) {
   return block;
 }
 
-async function openMarkdownPreview(value, context) {
+function previewDialog(label) {
   const focus = document.activeElement;
   const dialog = element("dialog", undefined, "markdown-preview");
-  const label = t("ui.document_preview_9653cffc");
   dialog.setAttribute("aria-label", label);
   const header = element("header", undefined, "sheet-header");
   const title = element("h2", label);
@@ -637,6 +636,11 @@ async function openMarkdownPreview(value, context) {
   });
   document.body.append(dialog);
   dialog.showModal();
+  return { dialog, title, content, status };
+}
+
+async function openMarkdownPreview(value, context) {
+  const { dialog, title, content, status } = previewDialog(t("ui.document_preview_9653cffc"));
   try {
     const result = await api.readMarkdown(context.taskId, value, context.source);
     if (!dialog.open) return;

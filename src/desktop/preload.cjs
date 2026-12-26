@@ -7,6 +7,7 @@ function fileReference(file) {
 }
 
 contextBridge.exposeInMainWorld("taskboard", {
+  taskResult: (id, revision, path) => ipcRenderer.invoke("board:taskResult", id, revision, path),
   openFileLink: link => ipcRenderer.invoke("board:openFileLink", link),
   fileReference,
   filePayload: async file => {

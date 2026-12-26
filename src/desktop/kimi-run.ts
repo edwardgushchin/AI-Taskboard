@@ -1,3 +1,4 @@
+import { previewCheckTool, previewChecks } from "./project-check-runner.ts";
 import { checkSkillEnvironment, skillCommands, skillShell } from "./skill-command.ts";
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -54,7 +55,7 @@ const spaceTool = {
 
 function kimiContextTools(recurring: boolean) {
   const tools = [
-    worklogTool, checkWaitTool, spaceTool, requestTool, executorResultTool, githubReadTool,
+    worklogTool, checkWaitTool, spaceTool, requestTool, executorResultTool, previewCheckTool, githubReadTool,
     milestonesListTool, githubCreateMilestoneTool, githubSetMilestoneDueTool, ...executorExpertTools,
   ];
   if (recurring) tools.push(recurringChildTool);
@@ -92,7 +93,7 @@ function toolStatus(status: string | undefined): RunActivity["status"] {
 // the returned threadId through the board CLI and persists the published activity.
 export async function startKimiRun(client: KimiClient, project: string, cwd: string, task: ExecutorTask,
   onActivity?: (item: RunActivity, currentTurn: boolean) => void, signal?: AbortSignal,
-  beforeTurn?: (threadId: string, created: boolean) => Promise<unknown>): Promise<KimiRun> {
+  beforeTurn?: (threadId: string, created: boolean) => Promise<unknown>, desktopProfile?: string): Promise<KimiRun> {
   signal?.throwIfAborted();
   const apiKey = client.apiKey;
   if (client.authMode === "api" && !apiKey) throw new Error("Add a Kimi API key in AI Taskboard settings.");
@@ -145,6 +146,7 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
   const worklog = boardWorklog(project, "executor", task.id, undefined, onActivity);
   const tools = kimiContextTools(Boolean(task.schedule));
   if (hasSkillCommand) tools.push(skillCommandTool);
+  const checkPreview = desktopProfile && previewChecks(desktopProfile, project, task.id);
   const mcp = await openBoardMcp(tools, async (name, args, requestSignal) => {
     if (name === "expert_stage") return worklog.remind(await stages.report(args));
     if (name === "expert_verify_skills") return worklog.remind(await stages.verify(args));
@@ -174,8 +176,13 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
           ...(name === "expert_list" ? { catalogOnly: true } : {}) }));
     }
     if (name === recurringChildTool.name && task.schedule) return worklog.remind(await callCli(project, ["spawn-child", task.id, "--compact"], args));
+    if (name === previewCheckTool.name && checkPreview) {
+      return checkPreview(args,
+        signal ? AbortSignal.any([signal, requestSignal]) : requestSignal);
+    }
     if (name === executorResultTool.name) {
-      return recordExecutorResult(project, task.id, args, worklog);
+      return recordExecutorResult(project, task.id, args, worklog, desktopProfile,
+        signal ? AbortSignal.any([signal, requestSignal]) : requestSignal);
     }
     if (name === requestTool.name) return worklog.remind(await callCli(project, ["tool-request", task.id, "--compact"], args));
     if (name === checkWaitTool.name) {

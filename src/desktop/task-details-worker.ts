@@ -3,11 +3,16 @@ import { TaskboardError } from "../cli/model.ts";
 import { locateBoard } from "../cli/storage.ts";
 import { readTaskDetails } from "../cli/task-details.ts";
 import type { CliReply } from "./cli.ts";
+import { readTaskResult, resultFiles, type ResultRequest } from "./task-result.ts";
 
-const { project, id } = workerData as { project: string; id: string };
-let reply: CliReply<ReturnType<typeof readTaskDetails>>;
+const { project, id, request } = workerData as { project: string; id: string; request?: ResultRequest };
+let reply: CliReply<unknown>;
 try {
-  reply = { ok: true, data: readTaskDetails(locateBoard(project), id, 1000) };
+  const location = locateBoard(project);
+  const task = readTaskDetails(location, id, 1000);
+  const data = request ? await readTaskResult(location.repository, task, request)
+    : { ...task, resultFiles: resultFiles(location.repository, task) };
+  reply = { ok: true, data };
 } catch (error) {
   reply = {
     ok: false,

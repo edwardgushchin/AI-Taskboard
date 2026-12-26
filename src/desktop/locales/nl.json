@@ -922,6 +922,15 @@
   "settings.windows_login_failed": "De opstartinstelling voor Windows kon niet worden gewijzigd.",
   "settings.system": "Systeem",
   "settings.save_language_error": "Kan de taal niet opslaan.",
+  "result.created": "Gemaakt",
+  "result.modified": "Gewijzigd",
+  "result.deleted": "Verwijderd",
+  "result.binary": "Binair",
+  "result.unknown": "Bestandsgegevens niet beschikbaar.",
+  "result.view": "Wijzigingen bekijken",
+  "result.collapse": "Bestanden inklappen",
+  "result.total": "Gewijzigde bestanden: {count}",
+  "result.more": "Meer bestanden tonen ({count})",
   "tasks.show_more": {
     "one": "Toon nog {count} taak",
     "other": "Toon nog {count} taken"

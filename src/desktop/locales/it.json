@@ -922,6 +922,15 @@
   "settings.windows_login_failed": "Impossibile modificare l’impostazione di avvio di Windows.",
   "settings.system": "Sistema",
   "settings.save_language_error": "Impossibile salvare la lingua.",
+  "result.created": "Creato",
+  "result.modified": "Modificato",
+  "result.deleted": "Eliminato",
+  "result.binary": "Binario",
+  "result.unknown": "Dati dei file non disponibili.",
+  "result.view": "Vedi modifiche",
+  "result.collapse": "Comprimi elenco",
+  "result.total": "File modificati: {count}",
+  "result.more": "Mostra altri file ({count})",
   "tasks.show_more": {
     "one": "Mostra altre {count} attività",
     "other": "Mostra altre {count} attività"

@@ -922,6 +922,15 @@
   "settings.windows_login_failed": "Die Autostarteinstellung konnte nicht geändert werden.",
   "settings.system": "System",
   "settings.save_language_error": "Die Sprache konnte nicht gespeichert werden.",
+  "result.created": "Erstellt",
+  "result.modified": "Geändert",
+  "result.deleted": "Gelöscht",
+  "result.binary": "Binär",
+  "result.unknown": "Keine Dateidaten verfügbar.",
+  "result.view": "Änderungen anzeigen",
+  "result.collapse": "Dateien einklappen",
+  "result.total": "Geänderte Dateien: {count}",
+  "result.more": "Weitere Dateien anzeigen ({count})",
   "tasks.show_more": {
     "one": "Weitere {count} Aufgabe",
     "other": "Weitere {count} Aufgaben"

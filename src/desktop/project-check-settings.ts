@@ -92,7 +92,7 @@ function readSettings(file: string): Settings {
   return { version, rules: rules.map(parseRule) };
 }
 
-function checkSettingsKey(project: string) {
+export function checkSettingsKey(project: string) {
   const root = realpathSync.native(project);
   const stat = statSync(root, { bigint: true });
   if (!stat.isDirectory()) {
@@ -100,6 +100,10 @@ function checkSettingsKey(project: string) {
   }
   // Neither a reused inode nor a replacement directory at the old path is sufficient.
   return createHash("sha256").update([root, stat.dev, stat.ino].join("\0")).digest("hex");
+}
+
+export function readProjectChecks(profile: string, project: string) {
+  return readSettings(join(profile, "project-checks", checkSettingsKey(project) + ".json"));
 }
 
 // Only the main process supplies the active tab, profile and native confirmation.

@@ -23,6 +23,7 @@ import { discoverBudgetBoards } from "./codex-budget-migration.ts";
 import type { ConfirmedTurnUsage, TurnUsageStatus, UsageWriter } from "./codex-token-usage.ts";
 import { CodexTokenUsage, isTerminalUsageStatus } from "./codex-token-usage.ts";
 import localization from "./localization.cjs";
+import { recoverProjectChecks } from "./project-check-runner.ts";
 import { projectChecks } from "./project-check-settings.ts";
 import { BackupService } from "./backup-service.ts";
 import { backgroundWorklogArchive } from "./worklog-background.ts";
@@ -109,7 +110,7 @@ import { dependsOn, hasUntrackedTurnEffects, ownerDialogueUnblocks, ownerUnblock
   type UnblockAttempts } from "./manager-unblock-recovery.ts";
 import { backgroundManagerUnread } from "./manager-unread-background.ts";
 import { backgroundManagerPage, backgroundDialogueHistory, backgroundGoalHistory, backgroundGoalWorkTurn } from "./goal-history-background.ts";
-import { backgroundTaskDetails } from "./task-details-background.ts";
+import { backgroundTaskDetails, backgroundTaskResult } from "./task-details-background.ts";
 import { runGoalAction } from "./goal-actions.ts";
 import { projectRulesAction } from "./project-rules-action.ts";
 import { projectRulesTool, appendRuleTool, goalChatTools, goalWorkTools, managerRequestContext, managerRequestInstructions,
@@ -1095,6 +1096,11 @@ function bind(state: ProjectTab, board: Board): void {
     watch = subscribe(board.project, board);
     subscriptions.set(board.project, watch);
   }
+  if (!watch.tabs.size) {
+    void recoverProjectChecks(app.getPath("userData"), board.project).catch(error => {
+      console.warn("Could not recover interrupted project checks.", error);
+    });
+  }
   watch.tabs.add(state);
   state.board = watch.board;
   observeBoardNotices(watch.board);
@@ -1768,6 +1774,20 @@ ipcMain.handle("board:fileLink", (event, path: unknown) => {
   stateOf(event);
   if (typeof path !== "string") throw new Error("Invalid file path.");
   return captureFileLink(path);
+});
+
+ipcMain.handle("board:taskResult", async (event, id: string, revision: number, path?: string) => {
+  const state = stateOf(event);
+  const project = state.project;
+  if (!project || typeof id !== "string" || !/^T-\d{4,}$/.test(id) ||
+      !Number.isSafeInteger(revision) || (path !== undefined && typeof path !== "string")) {
+    return cliFailure("INVALID_INPUT", t("errors.38d774058da8c2d9"));
+  }
+  const result = await backgroundTaskResult(project, id, { revision, path });
+  if (!result.ok || !result.data.path) return result;
+  if (state.project !== project) return cliFailure("INVALID_INPUT", t("errors.38d774058da8c2d9"));
+  const error = await shell.openPath(result.data.path);
+  return error ? cliFailure("ATTACHMENT_UNAVAILABLE", error) : { ok: true, data: null };
 });
 
 ipcMain.handle("board:openFileLink", async (event, link: unknown) => {
@@ -8359,6 +8379,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
   let invalidReportBinding: { binding: string; reportBinding: string } | undefined;
   const review = boardActions(project, [], [], signal, async () => cliFailure("INVALID_INPUT", t("errors.6c4fab5f39631a35")),
     () => undefined, id => executorBusy(project, id), () => () => {}, async () => false, undefined, () => signal, {
+    profile: app.getPath("userData"),
     resumeStagePause,
     run(settings, context, call, reviewSignal, submissionSequence) {
       const evidence = JSON.parse(context);
@@ -10494,7 +10515,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       };
     };
     const run = kimiClient
-      ? await releaseSlot.run(() => startKimiRun(kimiClient!, project, cwd, task, trackRunActivity, signal, linkRunThread))
+      ? await releaseSlot.run(() => startKimiRun(kimiClient!, project, cwd, task, trackRunActivity, signal, linkRunThread, desktopProfile))
       : await releaseSlot.run(() => startCodexRun(client!, project, cwd, task, trackRunActivity,
         usageWriter(project, report => saveTaskTokenUsage(project, id, role, report)), signal, linkRunThread, desktopProfile, recoveringThreadId,
     fallbackHistory === undefined && Boolean(unsentThreadId || returnTask || restart || earlyThreadId ||

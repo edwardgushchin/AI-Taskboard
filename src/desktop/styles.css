@@ -938,6 +938,25 @@ body:has(.sheet[open])::after { position: fixed; inset: 0; z-index: 4; content: 
   margin: 0 4px 8px; padding: 8px 10px; border-radius: 4px; background: var(--bg);
   font-size: 12px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere;
 }
+.task-result-files { min-width: 0; overflow-wrap: anywhere; }
+.result-summary, .result-actions, .button.task-result-file, .result-counts {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.result-summary, .button.task-result-file {
+  width: 100%;
+  padding: 5px 8px;
+  text-align: left;
+  font-size: 13px;
+}
+.button.task-result-file { white-space: normal; font-weight: normal; }
+.result-path { flex: 1; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.result-counts { margin-left: auto; font-variant-numeric: tabular-nums; }
+.result-added { color: var(--green); }
+.result-removed { color: var(--warn); }
+.result-actions { flex-wrap: wrap; }
+.result-actions .button { color: var(--blue); font-size: 12px; padding: 4px 8px; }
 .task-details { min-width: 0; border: 1px solid var(--border); border-radius: 6px; }
 .task-details-header {
   display: flex; align-items: center;

@@ -1,3 +1,4 @@
+import { previewCheckTool, previewChecks } from "./project-check-runner.ts";
 import { checkSkillEnvironment, skillCommands, skillShell } from "./skill-command.ts";
 import { trackActiveRun, trackProvider } from "./active-runs.ts";
 import { spawn } from "node:child_process";
@@ -108,7 +109,7 @@ const accessTool = {
 };
 export function executorContextTools({ recurring = false, requestAccess = false } = {}) {
   const tools = [
-    worklogTool, checkWaitTool, spaceTool, requestTool, executorResultTool, githubReadTool,
+    worklogTool, checkWaitTool, spaceTool, requestTool, executorResultTool, previewCheckTool, githubReadTool,
     milestonesListTool, githubCreateMilestoneTool, githubSetMilestoneDueTool, ...executorExpertTools,
   ];
   if (recurring) tools.push(recurringChildTool);
@@ -318,6 +319,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   let accessDecision: { reason: string; windowsGui: boolean; result: Promise<CliReply>; reconsidered: boolean } | undefined;
   let accessChange: "approved" | "ready" | "switching" | undefined;
   let guiEvidence: ReturnType<typeof windowsGuiEvidence> | undefined;
+  const checkPreview = desktopProfile && previewChecks(desktopProfile, project, task.id);
   const mcp = await openBoardMcp(tools, async (name, args, requestSignal) => {
     if (name === "expert_stage") return worklog.remind(await stages.report(args));
     if (name === "expert_verify_skills") return worklog.remind(await stages.verify(args));
@@ -336,8 +338,13 @@ export async function startCodexRun(client: Client, project: string, cwd: string
           ...(name === "expert_list" ? { catalogOnly: true } : {}) }));
     }
     if (name === recurringChildTool.name && task.schedule) return worklog.remind(await callCli(project, ["spawn-child", task.id, "--compact"], args));
+    if (name === previewCheckTool.name && checkPreview) {
+      return checkPreview(args,
+        signal ? AbortSignal.any([signal, requestSignal]) : requestSignal);
+    }
     if (name === executorResultTool.name) {
-      return recordExecutorResult(project, task.id, args, worklog);
+      return recordExecutorResult(project, task.id, args, worklog, desktopProfile,
+        signal ? AbortSignal.any([signal, requestSignal]) : requestSignal);
     }
     if (name === accessTool.name && desktopProfile) {
       const input = args as { reason?: unknown; windowsGui?: unknown } | null;

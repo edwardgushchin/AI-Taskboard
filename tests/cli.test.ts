@@ -28,6 +28,7 @@ import { boardToolContent } from "../src/desktop/board-mcp.ts";
 import { boardActions } from "../src/desktop/board-actions.ts";
 import { setReviewModeFromChat, taskChatActions } from "../src/desktop/chat-actions.ts";
 import { skillEvidence } from "../src/desktop/skill-evidence.ts";
+import { resultFiles } from "../src/desktop/task-result.ts";
 import { matchesQueuedExecutor, registerRuntime, rememberExecutor, runtimeEntries, runtimeTransaction } from "../src/desktop/board-runtime.ts";
 
 const entry = fileURLToPath(new URL("../src/cli/main.ts", import.meta.url));
@@ -6170,7 +6171,9 @@ test("an executor can resume its own unfinished rebase in the registered worktre
 test("resubmission verifies the actual Conventional Commit after an external rebase", t => {
   const root = fixture(t, true);
   const { task, worktree } = submitFixture(root, path => writeFileSync(join(path, "result.txt"), "delivered\n"));
-  git(root, "commit", "--allow-empty", "-m", "chore: advance target");
+  writeFileSync(join(root, "unrelated.txt"), "target only\n");
+  git(root, "add", "unrelated.txt");
+  git(root, "commit", "-m", "chore: advance target");
   git(worktree, "rebase", "main");
   const head = git(worktree, "rev-parse", "HEAD");
   assert.notEqual(head, task.git.submission.sha);
@@ -6194,6 +6197,10 @@ test("resubmission verifies the actual Conventional Commit after an external reb
   const submitted = cli(worktree, ["submit", task.id], input);
   assert.equal(submitted.status, "review");
   assert.equal(submitted.git.submission.sha, head);
+  assert.equal(submitted.git.submission.base, git(root, "rev-parse", "main"));
+  assert.deepEqual(resultFiles(locateBoard(root).repository, submitted), [
+    { path: "result.txt", status: "A", added: 1, removed: 0 },
+  ]);
   assert.equal(git(worktree, "rev-parse", "HEAD"), head);
   assert.equal(cli(root, ["accept", task.id], { revision: submitted.revision }).status, "done");
 });
