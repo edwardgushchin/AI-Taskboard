@@ -11676,10 +11676,16 @@ ipcMain.handle("board:projectChecks", async (event, project: unknown, request: u
     return cliFailure("INVALID_INPUT", t("checks.invalid"));
   }
   try {
-    const data = await projectChecks(app.getPath("userData"), () => {
-      if (windowForFrame(event)?.active === state) {
-        return state.project;
+    const profile = app.getPath("userData");
+    const data = await projectChecks(profile, () => {
+      const owner = windowForFrame(event);
+      if (!owner || owner.closing || owner.window.isDestroyed()) {
+        return undefined;
       }
+      if (app.getPath("userData") !== profile) {
+        throw new TaskboardError("STALE_SNAPSHOT", t("checks.stale"));
+      }
+      return owner.active === state ? state.project ?? "" : "";
     }, project, request, async detail => {
       const result = await dialog.showMessageBox(state.window, {
         type: "question",
@@ -11693,6 +11699,12 @@ ipcMain.handle("board:projectChecks", async (event, project: unknown, request: u
     });
     return { ok: true, data };
   } catch (error) {
+    if (state.window.isDestroyed() || event.sender.isDestroyed()) {
+      return cliFailure("WINDOW_CLOSED", "The project window closed.");
+    }
+    if (error instanceof TaskboardError) {
+      return cliFailure(error.code, error.message);
+    }
     return cliFailure("INVALID_INPUT", error instanceof Error ? error.message : t("checks.invalid"));
   }
 });
