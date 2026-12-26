@@ -6357,7 +6357,8 @@ test("independent reviewer reads deslop findings through task_review_artifact", 
   const submittedResult = await submit();
   assert.ok(submittedResult.ok, JSON.stringify(submittedResult));
   let read = false;
-  f.setReviewer(async ({ id, revision, targetHead, submitted, artifacts }, call) => {
+  f.setReviewer(async ({ id, revision, targetHead, submitted, artifacts, deslop }, call) => {
+    assert.deepEqual(deslop, []);
     const [{ source, sha256 }] = artifacts;
     const page = await call("task_review_artifact", { id, revision, source, sha256, format: "text" });
     assert.equal(createHash("sha256").update(page.data.text).digest("hex"), sha256);

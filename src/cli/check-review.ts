@@ -37,8 +37,13 @@ export function beginCheckReview(project: string, data: Binding) {
       offsets.set(page.sha256, page.nextOffset ?? -1);
     },
     complete(evidence: (string | null)[]) {
+      const sources = data.result?.boardChecks?.flatMap(check => check.source ? [check.source] : []) ?? [];
+      const assessments = evidence.map(item => {
+        const text = sources.reduce((remaining, source) => remaining.replaceAll(source, ""), item ?? "");
+        return /[\p{L}\p{N}]/u.test(text);
+      });
       const reads = required.map(({ source, sha256 }) => {
-        const index = evidence.findIndex(item => item?.includes(source!) && item.replaceAll(source!, "").trim());
+        const index = evidence.findIndex((item, i) => assessments[i] && item?.includes(source!));
         if (offsets.get(sha256) !== -1 || index < 0) {
           throw new TaskboardError("REVIEW_REPORT_INVALID",
             "Read all pages with task_review_artifact and assess " + source + " by filename in the relevant criterion.");

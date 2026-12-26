@@ -114,8 +114,13 @@ function reviewFingerprint(identity: string, settings: Settings) {
 }
 
 export function submissionSettings(project: string) {
-  const settings = readProjectChecks(checkProfile(), project);
+  const profile = checkProfile();
+  const settings = readProjectChecks(profile, project);
   const marker = join(project, ".tasks", "review-checks.json");
+  if (!existsSync(marker) && profile !== defaultDesktopProfile()) {
+    // A direct CLI invocation can precede the first desktop launch after upgrade.
+    readProjectChecks(defaultDesktopProfile(), project);
+  }
   if (existsSync(marker)) {
     const identity = checkSettingsKey(project);
     const saved = readJson(marker) as { identity: string; fingerprint: string };
@@ -127,7 +132,23 @@ export function submissionSettings(project: string) {
 }
 
 export function readProjectChecks(profile: string, project: string) {
-  return readSettings(join(profile, "project-checks", checkSettingsKey(project) + ".json"));
+  const identity = checkSettingsKey(project);
+  const dir = join(profile, "project-checks");
+  const file = join(dir, identity + ".json");
+  const settings = readSettings(file);
+  const board = join(project, ".tasks");
+  const marker = join(board, "review-checks.json");
+  if (settings.version && !existsSync(marker) && existsSync(join(board, "board.json"))) {
+    directory(board);
+    return withLock(dir, () => {
+      const current = readSettings(file);
+      if (current.version && !existsSync(marker)) {
+        writeJson(marker, { identity, fingerprint: reviewFingerprint(identity, current) });
+      }
+      return current;
+    }, 0);
+  }
+  return settings;
 }
 
 function rustRules(preset: unknown, cwd: unknown, extra: unknown): Rule[] {
@@ -165,7 +186,7 @@ export async function projectChecks(profile: string, active: () => string | unde
   const identity = checkSettingsKey(project);
   const dir = join(profile, "project-checks");
   const file = join(dir, identity + ".json");
-  const current = readSettings(file);
+  const current = readProjectChecks(profile, project);
   if (request === undefined) {
     return current;
   }

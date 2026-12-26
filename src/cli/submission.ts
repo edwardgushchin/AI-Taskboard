@@ -299,7 +299,7 @@ function verifyChecks(store: BoardStore, task: Task, snapshot: Snapshot, targetH
     }
     const source = "check-" + run.id + ".json";
     const sha256 = createHash("sha256").update(JSON.stringify(report, null, 2) + "\n").digest("hex");
-    checks.push({ name, mode, outcome, source, sha256 });
+    checks.push({ name, mode, outcome, source, sha256, program: rule.program });
     files.set(source, sha256);
     if (!result.boardChecks) {
       writeJson(join(reports(profile, project), source), report);

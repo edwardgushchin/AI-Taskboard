@@ -97,12 +97,12 @@ async function scenario(mode: string) {
     const submit = () => ({ token: current.token, message: "fix: resolve lint", summary: "Исправлены три замечания.",
       checks: ["Executor claims success"] });
     function state(reason: string, review = false) {
-      const task = cli(["show", id]);
-      const transitions = task.history.filter((event: { to: string }) => event.to === "review").length;
+      const task = onBoard(locateBoard(project), store => store.card(id));
+      const transitions = task.history.filter(event => event.to === "review").length;
       assert.equal(transitions, Number(review));
       assert.equal(task.status, review ? "review" : "in_progress");
-      assert.equal(task.git.worktree, worktree);
-      assert.ok(!task.history.some((event: { actor: string }) => event.actor === "reviewer"));
+      assert.equal(task.git?.worktree, worktree);
+      assert.ok(!task.history.some(event => event.actor === "reviewer"));
       if (!review) {
         assert.equal(git("-C", worktree, "rev-parse", "HEAD"), base);
         assert.ok(existsSync(b));
@@ -125,10 +125,17 @@ async function scenario(mode: string) {
     };
     reject("no reports");
     if (mode === "human") {
+      const marker = join(project, ".tasks", "review-checks.json");
+      rmSync(marker);
       process.env.AI_TASKBOARD_CHECK_PROFILE = root;
       const other = preview();
       cli(["submit", id], { ...submit(), token: other.token }, "CHECKS_REQUIRED");
       delete process.env.AI_TASKBOARD_CHECK_PROFILE;
+      assert.ok(existsSync(marker));
+      rmSync(marker);
+      const migrated = await projectChecks(profile, () => project, project, undefined, async () => assert.fail());
+      assert.equal(migrated?.version, version);
+      assert.ok(existsSync(marker));
       state("wrong profile");
       onBoard(locateBoard(project), store => {
         const revision = store.card(id).revision;
@@ -148,25 +155,30 @@ async function scenario(mode: string) {
     reject("changed tree", "STALE_SNAPSHOT");
     current = preview();
     await fixture("Tests");
-    await fixture("Lint", "a.ts:1 warning old");
-    assert.equal(reject("1 warning").reports[0].output, "a.ts:1 warning old");
+    await fixture("Lint", "a.ts:2:0 warning old");
+    assert.equal(reject("1 warning").reports[0].output, "a.ts:2:0 warning old");
     assert.equal(readFileSync(b, "utf8"), "fixed\n");
     writeFileSync(a, "fixed\n");
     current = preview();
-    await fixture("Lint");
+    await fixture("Lint", "0 warnings");
     await fixture("Tests", "failed test", { outcome: "failed", exitCode: 1 });
     reject("test failed");
+    const failures: Record<string, object[]> = {
+      human: [{ pending: true }],
+      manager: [{ truncated: true }, { outcome: "start-error" }, { outcome: "cancelled" }],
+      reviewer: [{ outcome: "timeout" }],
+      "reviewer-human": [{ sha256: "bad" }],
+    };
+    for (const fields of failures[mode]) {
+      await fixture("Tests", "", fields);
+      reject(JSON.stringify(fields));
+    }
     if (mode === "human") {
-      for (const fields of [{ pending: true }, { truncated: true }, { outcome: "start-error" },
-        { outcome: "cancelled" }, { outcome: "timeout" }, { sha256: "bad" }]) {
-        await fixture("Tests", "", fields);
-        reject(JSON.stringify(fields));
-      }
       await fixture("Tests");
       await rule("Tests", "required", ["*.ts"], 1);
       reject("changed settings", "STALE_SNAPSHOT");
       current = preview();
-      await fixture("Lint");
+      await fixture("Lint", "0 warnings");
     }
     const testId = await fixture("Tests", "ok".repeat(9000));
     await fixture("Audit", "", { outcome: "timeout", exitCode: null });
@@ -178,7 +190,8 @@ async function scenario(mode: string) {
       cli(["submit", id], submit());
     }
     const task = state("0 warnings", true);
-    const checks = task.result.boardChecks;
+    const checks = task.result?.boardChecks;
+    assert.ok(checks);
     assert.equal(checks[1].source, "check-" + testId + ".json");
     assert.deepEqual(checks.slice(0, 4).map((item: { outcome: string }) => item.outcome),
       ["passed", "passed", "no-match", "disabled"]);
@@ -188,23 +201,31 @@ async function scenario(mode: string) {
     } else {
       assert.equal(checks[4].outcome, "timeout");
     }
-    lines.push(JSON.stringify(checks), "revision=" + task.revision, "submitted=" + task.git.submission.sha);
-    if (display) writeFileSync(display + ".txt", lines.join("\n"));
-    if (!mode.startsWith("reviewer")) return;
+    lines.push(JSON.stringify(checks), "revision=" + task.revision, "submitted=" + task.git?.submission?.sha);
+    if (display) {
+      writeFileSync(display + ".txt", lines.join("\n"));
+    }
+    if (!mode.startsWith("reviewer")) {
+      return;
+    }
     const revision = task.revision;
     const targetHead = base;
     const evidence = ["Both tools passed " + checks[0].source + " " + checks[1].source];
     const approval = { revision, targetHead, reviewModeVersion, evidence, summary: "Verified" };
     cli(["review-approve", id], approval, "VERIFICATION_REQUIRED");
     let omit = true;
+    let namesOnly = true;
     const act = boardActions(project, [], [], signal, async () => assert.fail("Unexpected launch"),
       () => undefined, () => false, () => () => {}, async () => false, undefined, () => signal,
       async (_settings, _context, call) => {
+        assert.equal(JSON.parse(_context).deslop.mode, "advisory");
         assert.equal((await call("task_check_preview", {})).ok, false);
         for (const { source, sha256 } of checks.slice(0, omit ? 1 : 2)) {
           const args = { id, revision, source, sha256, format: "text" };
-          assert.equal((await call("task_review_artifact", { ...args, revision: revision - 1 })).ok, false);
-          assert.equal((await call("task_review_artifact", { ...args, sha256: "bad" })).ok, false);
+          if (omit) {
+            assert.equal((await call("task_review_artifact", { ...args, revision: revision - 1 })).ok, false);
+            assert.equal((await call("task_review_artifact", { ...args, sha256: "bad" })).ok, false);
+          }
           let offset: number | undefined = 0;
           while (offset !== undefined) {
             const page = await call("task_review_artifact", { ...args, offset });
@@ -212,11 +233,15 @@ async function scenario(mode: string) {
             offset = (page.data as { nextOffset?: number }).nextOffset;
           }
         }
-        return { summary: "Verified", evidence, findings: [], needsHuman: false };
+        const assessment = namesOnly ? [checks[0].source + " " + checks[1].source] : evidence;
+        return { summary: "Verified", evidence: assessment, findings: [], needsHuman: false };
       });
     const partial = await act("task_review", { id });
     assert.ok(!partial.ok && partial.error.code === "REVIEW_REPORT_INVALID", JSON.stringify(partial));
     omit = false;
+    const empty = await act("task_review", { id });
+    assert.ok(!empty.ok && empty.error.code === "REVIEW_REPORT_INVALID", JSON.stringify(empty));
+    namesOnly = false;
     const complete = await act("task_review", { id });
     assert.ok(complete.ok, JSON.stringify(complete));
     cli(["review-approve", id], { ...approval, evidence: [" "] }, "VERIFICATION_REQUIRED");

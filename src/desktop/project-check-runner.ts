@@ -440,8 +440,9 @@ export function passedCheck(result: Result) {
       return false;
     }
   }
-  const diagnostic = /\b(?:[1-9]\d* (?:warnings?|errors?)|(?<!0 )warning\b)|"(?:warningCount|errorCount)"\s*:\s*[1-9]/i;
-  return !diagnostic.test(result.output);
+  const diagnostic = /\b(?:[1-9]\d* (?:warnings?|errors?)|warning\b)|"(?:warningCount|errorCount)"\s*:\s*[1-9]/i;
+  const output = result.output.replace(/\b0[ \t]+warnings\b/gi, "");
+  return !diagnostic.test(output);
 }
 
 export async function runRequiredChecks(profile: string, project: string, source: Snapshot, signal?: AbortSignal) {

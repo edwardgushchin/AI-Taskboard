@@ -937,8 +937,10 @@ export function boardActions(project: string, attachments: { path: string; name:
             return reply;
           };
           const checkReview = beginCheckReview(project, data);
-          const checks = data.result?.boardChecks ? [] : await deslopChecks(project, data, signal,
-            typeof reviewRunner === "object" ? reviewRunner.profile : undefined);
+          const boardChecks = data.result?.boardChecks;
+          const hasDeslop = boardChecks?.some(check => check.program === "deslop-please" && check.source);
+          const profile = !boardChecks && typeof reviewRunner === "object" ? reviewRunner.profile : undefined;
+          const checks = hasDeslop ? [] : await deslopChecks(project, data, signal, profile);
           const reports = checks.filter(check => "artifact" in check);
           const summaries = checks.map(check => {
             if ("artifact" in check) {
