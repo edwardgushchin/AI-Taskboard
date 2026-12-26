@@ -75,6 +75,7 @@ const installDirectory = join(scratch, "Installed client with spaces");
 const profile = join(scratch, "Profile with spaces");
 const control = join(scratch, "control");
 const productExecutable = "AI Taskboard QA " + randomUUID().slice(0, 8);
+const qaAppId = "org.aitaskboard.updateqa." + productExecutable.slice(-8);
 const registryKey = "Software\\AI Taskboard Update QA " + process.pid + "-" + productExecutable.slice(-8);
 const oldVersion = "0.1.0-alpha";
 const newVersion = "0.1.1-alpha";
@@ -1247,7 +1248,9 @@ try {
     }
     record.hashRepresentation = "SHA-256 of raw checked-out source bytes, before QA-only bootstrap instrumentation";
     let source = readFileSync(join(project, "src/desktop/main.ts"), "utf8")
+        .replace('app.setAppUserModelId("org.aitaskboard.desktop")', 'app.setAppUserModelId("' + qaAppId + '")')
         .replace("readTaskRunHistory, replyToBoard, replyToTask", "readTaskRunHistory, replyToTask");
+    assert.ok(source.includes('app.setAppUserModelId("' + qaAppId + '")'));
     assert.ok(!source.includes("readTaskRunHistory, replyToBoard, replyToTask"));
     if (pollScenario) {
         const interval = "setInterval(pollUpdates, 60 * 60_000)";
@@ -1932,12 +1935,13 @@ void (async () => {
         writeJson(join(project, "package.json"), { name: "ai-taskboard-update-qa", version, private: true, type: "module", main: "qa-main.mjs",
             description: "Isolated Windows NSIS update QA", author: "QA", dependencies });
         const buildOptions = { projectDir: project, publish: "never",
-            config: { appId: "org.aitaskboard.updateqa." + productExecutable.slice(-8), productName: "AI Taskboard",
+            config: { appId: qaAppId, productName: "AI Taskboard",
                 executableName: productExecutable, directories: { output }, electronVersion: require("electron/package.json").version,
                 electronDist: dirname(require("electron")), files: ["src/**/*", "qa-main.mjs"], npmRebuild: false,
                 ...(pollScenario || idleScenario || slowScenario ? { compression: "store" } : {}),
                 win: { signExecutable: false }, nsis: { oneClick: false, perMachine: false, allowElevation: false,
-                    createDesktopShortcut: false, createStartMenuShortcut: false, allowToChangeInstallationDirectory: true,
+                    shortcutName: productExecutable, createDesktopShortcut: false, createStartMenuShortcut: false,
+                    allowToChangeInstallationDirectory: true,
                     include: join(project, "installer.nsh") },
                 artifactName: `ai-taskboard-${version}-windows-${process.arch}.exe` } };
         const buildScript = join(scratch, "build-qa.mjs");

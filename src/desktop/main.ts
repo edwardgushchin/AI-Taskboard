@@ -76,7 +76,7 @@ import type { ArchiveLink, BoardAgentSettings, BoardSettings, BoardTag, ReviewMo
 import { boardAgentRoles, boardReviewMode, taskAgentSettings, taskReviewMode, taskReviewModeVersion, codexThreadPattern, defaultBoardAgents, scheduleTimePattern, isAgentProvider, kimiSessionPattern, maxAttachmentBytes, advancedRepairFailure, reviewsAcceptanceRepair, reviewVerifier, taskIdPattern, TaskboardError, threadAgentProvider, usesIndependentReviewer } from "../cli/model.ts";
 import { managerGoalBinding, managerGoalState } from "../cli/manager-goal.ts";
 import { directory as storageDirectory, locateBoard, onBoard, readBoardSettings, readDraftReplayInput, readJson, withProjectRulesLock, writeJson } from "../cli/storage.ts";
-import { appendBoardProjectRule, boardProjectRuleRequestApplied, migrateBoardProjectRules, projectRuleBlockFromMessage,
+import { appendBoardProjectRule, boardProjectRuleRequestApplied, boardProjectRulesPrompt, migrateBoardProjectRules, projectRuleBlockFromMessage,
   readBoardProjectRules, writeBoardProjectRules } from "../cli/board-agents.ts";
 import { applyDesktopAcceptance } from "../cli/acceptance.ts";
 import { missingCodexThread, preflightTimeoutCode, startCodexRun, writeProbeTimeoutCode } from "./codex-run.ts";
@@ -265,6 +265,7 @@ interface BoardWatch {
   openingRuntime?: RuntimeEntry[];
   stop: () => void;
   reviewAttempts: Map<string, AutoReviewAttempt>;
+  reviewAdmissionError?: string;
   managerAutoReviewRunning?: boolean;
   shared?: { runtime: string; context?: string; goalRunning: boolean; activity: string; queue: number; history: number;
     binding: number; iteration: number; unread: number };
@@ -785,6 +786,7 @@ function frame(state: ProjectTab) {
         isManualExecutorRequest(queued) || queued.writeProbeRetry || queued.confirmPreviousTurn ||
         queued.routingRetryAt || queued.writerRetryAt !== undefined || queuePauses[task.id] || settings.autoMode;
     }).map(task => task.id),
+    reviewAdmissionError: watch?.reviewAdmissionError,
     reviewingTasks,
     waitingReviewTasks,
     retryingReviewTasks,
@@ -3122,7 +3124,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
     "busy:" + JSON.stringify([task.id, task.revision, taskReviewModeVersion(task, settings),
       task.reviewSubmissionSequence, task.reviewSubmitted, task.reviewDecision]);
   const canIntegrate = (task: Board["tasks"][number], settings: BoardSettings, paused: boolean) =>
-    task.status === "review" && taskReviewMode(task, settings) === "reviewer" &&
+    !watch.reviewAdmissionError && task.status === "review" && taskReviewMode(task, settings) === "reviewer" &&
     !settings.autoQueue?.held.includes(task.id) && !task.schedule?.paused &&
     !task.expertPlanPending && !task.acceptanceRepair && !task.acceptanceWaitUnchanged && task.reviewApproved &&
     !executorBusy(project, task.id) && !watch.reviewerRuns.has(task.id) &&
@@ -4097,7 +4099,9 @@ function reserveAgent(project: string, role: AgentRole, task?: string, queuedRev
   if (restartQuiescing || applicationUpdates.installing) {
     return;
   }
-  const board = subscriptions.get(project)?.board;
+  const watch = subscriptions.get(project);
+  if (review && watch?.reviewAdmissionError) return;
+  const board = watch?.board;
   const reviewTask = review && board?.tasks.find(task => task.id === review.id);
   const reviewPaused = reviewTask && board ? reviewTaskPaused(project, reviewTask, board.settings) : undefined;
   if (reviewPaused || (quotaWait && role !== "executor" && reviewPaused !== false) ||
@@ -4109,6 +4113,8 @@ function reserveAgent(project: string, role: AgentRole, task?: string, queuedRev
     agentSlots.acquire(projectIdentity(project), role, settings.taskLimits, task, queuedRevision, operation, checkQueued);
   let release;
   try {
+    // Validate the same managed section as the provider before taking a slot or board lock.
+    if (review) boardProjectRulesPrompt(project);
     release = review || checkDeferredQueue
       ? onBoard(location, store => {
         const { settings } = store.index;
@@ -4131,8 +4137,13 @@ function reserveAgent(project: string, role: AgentRole, task?: string, queuedRev
       : acquire(readBoardSettings(location));
   } catch (error) {
     // A later scheduler tick retries from the saved board.
-    if (review && error instanceof TaskboardError && error.code === "BOARD_BUSY") return;
-    throw error;
+    if (!review || !watch) throw error;
+    if (error instanceof TaskboardError && error.code === "BOARD_BUSY") return;
+    const reason = error instanceof TaskboardError ? error.message : String(error);
+    // bind() can schedule a review before the linked tab belongs to its window.
+    watch.reviewAdmissionError = review.id + " · " + reason;
+    publishReviewActivity(project);
+    return;
   }
   if (!release) return;
   return Object.assign((restart: ExecutorRequeueReason = false, budgetPaused = false, turnSettled = false,
@@ -8264,6 +8275,7 @@ function readyReviews(watch: BoardWatch, display?: (task: Board["tasks"][number]
     if (task.status !== "review" || task.expertPlanPending || task.questionAudience === "owner") return false;
     const mode = taskReviewMode(task, settings);
     const independent = usesIndependentReviewer(mode);
+    if (independent && watch.reviewAdmissionError) return false;
     const pending = independent ? watch.reviewReports.get(task.id)?.pendingDecision : undefined;
     let retry = reviewRetryFor(task, settings, entries);
     if (task.reviewStagePause?.continueStages && !retry?.manual && autoQueuePaused(settings, task.id)) {
@@ -9651,6 +9663,12 @@ ipcMain.handle("board:command", async (event, command: unknown, id: unknown, inp
   }
   const fields = input as Record<string, unknown>;
   if (command === "accept" && typeof id === "string" && fields.cancelPending !== true && fields.cancelRepair !== true) {
+    if (fields.recheckRepair === true) {
+      // Only recheck the saved request. Never forward acceptance options here.
+      return callCli(state.project, ["accept", id, "--compact"], {
+        recheckRepair: true, revision: fields.revision, targetHead: fields.targetHead,
+      });
+    }
     return confirmHumanAcceptance(state, state.project, id, fields);
   }
   const selection = state.selection;

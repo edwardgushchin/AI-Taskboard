@@ -241,6 +241,7 @@ export interface TaskEvent {
   reviewApproval?: {
     checkReview?: { attempt: string; reads: { source: string; sha256: string; criterion: number }[] };
     reviewModeVersion?: number; revision: number; targetHead: string | null; evidence: string[] };
+  repairTarget?: { submitted: string; previousHead: string; targetHead: string; result: "waiting" | "checked" | "conflict" };
   reviewEvidence?: { submitted: string; targetHead: string };
   reviewNote?: {
     evidence?: (string | null)[];

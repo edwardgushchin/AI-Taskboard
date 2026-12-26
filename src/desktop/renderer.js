@@ -239,25 +239,30 @@ function notice(message, context) {
 }
 
 function syncBoardNotice(projectChanged) {
-  const { project, error, tabs } = frame;
+  const { project, error, tabs, reviewAdmissionError } = frame;
   const migration = frame.board?.worklogMigrationIssue;
   if (Array.isArray(tabs)) {
     for (const path of dismissedBoardErrors.keys()) {
       if (path !== project && !tabs.some(tab => tab.path === path)) dismissedBoardErrors.delete(path);
     }
   }
-  if (!error && !migration) {
+  if (!error && !reviewAdmissionError && !migration) {
     dismissedBoardErrors.delete(project);
     if (projectChanged || displayedBoardError) windowNotice();
     return;
   }
-  const key = JSON.stringify([project, error ?? migration, frame.localization?.locale]);
+  const key = JSON.stringify([project, error ?? reviewAdmissionError ?? migration, frame.localization?.locale]);
   if (key === displayedBoardError) return;
   if (key === dismissedBoardErrors.get(project)) {
     if (projectChanged || displayedBoardError) windowNotice();
     return;
   }
   dismissedBoardErrors.delete(project);
+  if (!error && reviewAdmissionError) {
+    windowNotice(reviewAdmissionError + " " + t("work.review_admission_failed"),
+      [t("ui.automatic_review_was_interrupted_2fded29c"), projectName()].filter(Boolean).join(" · "), key);
+    return;
+  }
   if (!error) {
     const detail = t("worklog.migration_" + migration.reason, migration);
     const message = migration.reason === "failed" && migration.code ? detail + " (" + migration.code + ")" : detail;
@@ -6262,6 +6267,73 @@ async function showReview(task, messageDraft, acceptanceError) {
     retry.hidden = !frame.routingRetries?.[task.id]?.policyRefusal;
     editor.before(status, retry);
     body.append(button(() => t("ui.work_activity_e01957b7"), () => showTask(task.id)));
+    if (task.acceptanceRepair.phase !== "failed") {
+      return;
+    }
+
+    status.before(element("h3", () => t("ui.previous_repair")));
+    const request = taskSheetRequest;
+    const project = projectGeneration;
+    const current = () => request === taskSheetRequest && project === projectGeneration &&
+      sheet.open && sheetKind === "review" && taskInSheet === task;
+    const loading = element("p", () => t("ui.loading_2ad65fd8"), "muted");
+    editor.before(loading);
+    const result = await api.command("review", task.id).catch(error => ({ ok: false, error }));
+    if (!current()) {
+      return;
+    }
+    loading.remove();
+    const refresh = button(() => t("ui.check_again_8ea75e16"), () => showReview(task));
+    if (!result.ok) {
+      editor.before(element("p", boardError(result.error)), refresh);
+      return;
+    }
+    const { revision, target, targetHead, submitted, stale, merge, canRecheckRepair, expertPlanPending } = result.data;
+    if (revision !== task.revision) {
+      await showTask(task.id);
+      return;
+    }
+    editor.before(element("p", () => t("ui.repair_snapshot", {
+      target, head: targetHead, submitted,
+    })));
+    if (stale || !merge || merge.status === "unchecked") {
+      editor.before(element("p", () => stale
+        ? t("ui.the_task_worktree_changed_submit_it_again_6605626c")
+        : t("ui.repair_unchecked")), refresh);
+      return;
+    }
+    if (merge.status === "conflict") {
+      editor.before(element("p", () => t("ui.repair_conflicts")));
+      const files = element("ul");
+      for (const path of merge.paths) {
+        files.append(element("li", path));
+      }
+      editor.before(files);
+    } else {
+      editor.before(element("p", () => t("ui.repair_clean")));
+    }
+    editor.before(refresh);
+    if (!canRecheckRepair || expertPlanPending) {
+      return;
+    }
+    const resume = button(() => t("ui.continue_06e52fca"), async () => {
+      if (!current() || resume.disabled) {
+        return;
+      }
+      resume.disabled = true;
+      const reply = await api.command("accept", task.id, {
+        recheckRepair: true, revision, targetHead,
+      }).catch(error => ({ ok: false, error }));
+      if (!current()) {
+        return;
+      }
+      if (reply.ok) {
+        await showReview({ ...task, ...reply.data });
+      } else {
+        editor.before(element("p", boardError(reply.error)));
+      }
+    }, "primary");
+    editor.before(resume);
     return;
   }
   const generation = projectGeneration;
@@ -8564,6 +8636,7 @@ function update(next) {
     const current = frame.board?.tasks.find(task => task.id === taskInSheet.id);
     const previous = previousBoard?.tasks.find(task => task.id === current?.id);
     if (current && (current.revision !== taskInSheet.revision || current.expertPlanPending !== previous?.expertPlanPending ||
+        (current.acceptanceRepair?.phase === "failed" && current.reviewTargetHead !== previous?.reviewTargetHead) ||
         current.expertPlanMissing !== previous?.expertPlanMissing ||
         JSON.stringify(current.acceptanceRepair) !== JSON.stringify(taskInSheet.acceptanceRepair))) {
       if (current.acceptanceRepair) void showReview({ ...taskInSheet, ...current });
