@@ -1347,6 +1347,7 @@
     "other": "{count} bestanden"
   },
   "limits.default.setting": "Standaard dagelijks Codex-budget per project in tokens (leeg voor geen standaardlimiet)",
+  "limits.pacing.pause_running": "Lopende beurten pauzeren als het dagquotum van Codex op is",
   "limits.pacing.label": "Verdeel het quotum tot de reset",
   "limits.pacing.balance": "Vandaag nog {remaining} van {allowance} procentpunt",
   "limits.pacing.today_exhausted": "Het quotum voor vandaag is op.",

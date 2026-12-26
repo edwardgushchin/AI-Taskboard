@@ -1566,6 +1566,7 @@
   "limits.common.title": "Общий лимит",
   "limits.common.setting": "Общий суточный лимит Codex в токенах (пустое поле отключает лимит)",
   "limits.default.setting": "Суточный лимит Codex на проект по умолчанию, в токенах (пусто — без лимита)",
+  "limits.pacing.pause_running": "Приостанавливать запущенные ходы при исчерпании дневной доли Codex",
   "limits.pacing.label": "Распределять квоту до сброса",
   "limits.pacing.balance": "На сегодня осталось {remaining} из {allowance} п. п.",
   "limits.pacing.today_exhausted": "На сегодня квота закончилась.",

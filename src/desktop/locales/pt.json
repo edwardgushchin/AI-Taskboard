@@ -1347,6 +1347,7 @@
     "other": "{count} arquivos"
   },
   "limits.default.setting": "Orçamento diário padrão do Codex por projeto em tokens (em branco para nenhum limite padrão)",
+  "limits.pacing.pause_running": "Pausar turnos em andamento quando a cota diária do Codex acabar",
   "limits.pacing.label": "Distribuir a cota até a redefinição",
   "limits.pacing.balance": "Restam hoje {remaining} de {allowance} pontos percentuais",
   "limits.pacing.today_exhausted": "A cota de hoje acabou.",

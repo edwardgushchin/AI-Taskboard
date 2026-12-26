@@ -1347,6 +1347,7 @@
     "other": "{count} ファイル"
   },
   "limits.default.setting": "プロジェクトごとの既定の日次 Codex トークン予算（空欄で既定値なし）",
+  "limits.pacing.pause_running": "Codex の当日分を使い切ったら実行中のターンを一時停止する",
   "limits.pacing.label": "リセットまでクォータを配分",
   "limits.pacing.balance": "本日の残りは {allowance} ポイント中 {remaining} ポイント",
   "limits.pacing.today_exhausted": "本日のクォータを使い切りました。",

@@ -82,6 +82,7 @@ export interface RuntimeEntry {
   kimiRejectedAt?: number;
   quotaPaused?: boolean;
   budgetPaused?: true;
+  dailySharePaused?: true;
   reviewReturn?: true;
   reviewReturnFailure?: { reason: string; condition: string; retryExecutor?: true; providerDiscovery?: unknown };
   newThread?: "user" | "manager" | "missing";
@@ -105,7 +106,7 @@ export type ExecutorFollowUp = Pick<RuntimeEntry, "continuation" | "automaticCon
   binding: { revision: number; restart: NonNullable<RuntimeEntry["restart"]> };
   unconfirmedReason?: string;
 };
-export type ExecutorRequeueReason = boolean | "quota" | "kimi-quota" | "budget" | "reopen";
+export type ExecutorRequeueReason = boolean | "quota" | "kimi-quota" | "budget" | "daily-share" | "reopen";
 
 function alive(pid: number) {
   try { process.kill(pid, 0); return true; }
@@ -166,7 +167,7 @@ function liveEntries(entries: RuntimeEntry[], births?: ReadonlyMap<number, numbe
   return live;
 }
 
-function queueRestart(entries: RuntimeEntry[], slot: RuntimeEntry, reason?: "quota" | "kimi-quota" | "budget" | "reopen",
+function queueRestart(entries: RuntimeEntry[], slot: RuntimeEntry, reason?: "quota" | "kimi-quota" | "budget" | "daily-share" | "reopen",
   budgetPaused = false, turnSettled = false, followUp?: ExecutorFollowUp) {
   const { task, continuation, newThread, automaticContinuation } = slot;
   const revision = followUp?.binding.revision ?? slot.revision;
@@ -194,6 +195,9 @@ function queueRestart(entries: RuntimeEntry[], slot: RuntimeEntry, reason?: "quo
     if (limit === "kimi-quota") {
       queue.kimiRejectedAt = Date.now();
       queue.restart = restart;
+    }
+    if (limit === "daily-share") {
+      queue.dailySharePaused = true;
     }
     if (budgetPaused) queue.budgetPaused = true;
   }

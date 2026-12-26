@@ -1347,6 +1347,7 @@
     "other": "{count} fichiers"
   },
   "limits.default.setting": "Budget quotidien Codex par défaut par projet, en jetons (laisser vide pour désactiver)",
+  "limits.pacing.pause_running": "Suspendre les tours en cours lorsque la part quotidienne de Codex est épuisée",
   "limits.pacing.label": "Répartir le quota jusqu’à la réinitialisation",
   "limits.pacing.balance": "Il reste {remaining} points sur {allowance} aujourd’hui",
   "limits.pacing.today_exhausted": "Le quota du jour est épuisé.",

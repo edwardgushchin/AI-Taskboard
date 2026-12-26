@@ -1347,6 +1347,7 @@
     "other": "{count} file"
   },
   "limits.default.setting": "Budget giornaliero Codex predefinito per progetto in token (vuoto per nessun limite predefinito)",
+  "limits.pacing.pause_running": "Sospendi i turni in corso quando si esaurisce la quota giornaliera di Codex",
   "limits.pacing.label": "Distribuisci la quota fino al ripristino",
   "limits.pacing.balance": "Oggi restano {remaining} di {allowance} punti percentuali",
   "limits.pacing.today_exhausted": "La quota di oggi è esaurita.",
