@@ -49,6 +49,40 @@ const active = new Map<string, Promise<Result>>();
 const oid = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 const limit = 65536;
 
+function runsAffectedTests(rule: Rule) {
+  return rule.program === "node" && rule.cwd === "." && isDeepStrictEqual(rule.args, ["/opt/check/headless.mjs"]);
+}
+
+export function affectedTests(files: string[], changes: string[]) {
+  const tests = files.filter(path => /^tests\/.*\.test\.[cm]?[jt]s$/.test(path));
+  // Only narrow standalone renderer scripts with known consumers. Shared modules,
+  // unknown inputs and deleted paths (including rename sources) need all suites.
+  const components = new Map([
+    ["src/desktop/keyboard-focus.js", ["keyboard-focus"]],
+    ["src/desktop/image-preview.js", ["image-preview", "localization"]],
+    ["src/desktop/markdown.js", ["markdown", "chat-activity", "localization"]],
+  ]);
+  const selected = new Set<string>();
+  for (const path of changes) {
+    if (tests.includes(path)) {
+      selected.add(path);
+      continue;
+    }
+    const suites = components.get(path);
+    if (!suites || !files.includes(path)) {
+      return tests;
+    }
+    for (const suite of suites) {
+      const file = "tests/" + suite + ".test.ts";
+      if (!tests.includes(file)) {
+        return tests;
+      }
+      selected.add(file);
+    }
+  }
+  return selected.size ? [...selected] : tests;
+}
+
 // The board supplies the image. No checkout, attributes, filters or host mounts.
 // The manifest is followed by git cat-file --batch records in the same order.
 const bootstrap = String.raw`
@@ -60,7 +94,8 @@ if {p.parent.name for p in interfaces if int(p.read_text(), 16) & 1} != {"lo"}:
 stream = sys.stdin.buffer
 root = pathlib.Path("/tmp/source")
 root.mkdir()
-for name, oid, mode in json.loads(stream.readline()):
+files, tests = json.loads(stream.readline())
+for name, oid, mode in files:
     header = stream.readline().split()
     if header[:2] != [oid.encode(), b"blob"]:
         sys.exit("Invalid Git blob")
@@ -80,6 +115,23 @@ for name, oid, mode in json.loads(stream.readline()):
 if stream.read(1):
     sys.exit("Unexpected data")
 os.chdir(root / sys.argv[1])
+if sys.argv[2] in ("npm", "node"):
+    deps = pathlib.Path("/opt/check")
+    for name in ("package-lock.json", "package.json"):
+        path = pathlib.Path(name)
+        if not path.is_file() or path.read_bytes().replace(b"\r\n", b"\n") != (deps / name).read_bytes().replace(b"\r\n", b"\n"):
+            print("Rebuild ai-taskboard-node:24 for " + name, file=sys.stderr)
+            sys.exit(127)
+    pathlib.Path("node_modules").symlink_to(deps / "node_modules")
+    os.environ.update(CI="true", npm_config_offline="true", npm_config_update_notifier="false")
+    if sys.argv[2:] == ["npm", "run", "check"]:
+        os.environ["NODE_OPTIONS"] = "--max-old-space-size=768"
+    if tests is not None:
+        if not tests:
+            sys.exit("No matching headless tests in snapshot. Add coverage or explain the omission to the owner.")
+        print("Headless tests:", *tests, flush=True)
+        os.environ["NODE_COMPILE_CACHE"] = "/tmp/node-compile-cache"
+        sys.argv.extend(tests)
 if sys.argv[2] == "cargo":
     import shutil
     if sys.argv[3:4] == ["test"]:
@@ -163,7 +215,8 @@ async function dockerEnvironment(client: Docker, rule: Rule) {
     throw new Error("Linux Docker Engine required");
   }
   const cargo = rule.program === "cargo";
-  const image = cargo ? "ai-taskboard-rust:1.92" : "python:3.12-slim";
+  const node = rule.program === "node" || rule.program === "npm";
+  const image = node ? "ai-taskboard-node:24" : cargo ? "ai-taskboard-rust:1.92" : "python:3.12-slim";
   environment.image = await client.command("image", "inspect", "--format", "{{.Id}}", image);
   if (!/^sha256:[0-9a-f]{64}$/.test(environment.image)) {
     throw new Error("Local check image unavailable");
@@ -233,8 +286,10 @@ async function run(project: string, file: string, report: Result, signal?: Abort
       await runContainer();
     }
   } catch (error) {
-    const failure = error as Error & { stderr?: string };
-    collect(Buffer.from(failure.stderr || failure.message));
+    const failure = error as NodeJS.ErrnoException & { stderr?: string };
+    const detail = failure.stderr || failure.message;
+    const missing = failure.code === "ENOENT" && failure.path === deslopBinary || /No such image/i.test(detail);
+    collect(Buffer.from(missing ? rule.program + " unavailable: " + detail : detail));
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener("abort", cancel);
@@ -265,7 +320,8 @@ async function run(project: string, file: string, report: Result, signal?: Abort
       "--entrypoint=/usr/bin/env", environment.image, "-i", cargo
         ? "PATH=/opt/rust-bin:/usr/local/bin:/usr/bin:/bin"
         : "PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/tmp",
-      cargo ? "python3" : "python", "-I", "-c", bootstrap, rule.cwd, rule.program, ...rule.args);
+      cargo || rule.program === "node" || rule.program === "npm" ? "python3" : "python",
+      "-I", "-c", bootstrap, rule.cwd, rule.program, ...rule.args);
     controller.signal.throwIfAborted();
     const child = client.start(name, controller.signal);
     const blobs = spawn("git", ["--no-replace-objects", "cat-file", "--batch"], {
@@ -283,7 +339,8 @@ async function run(project: string, file: string, report: Result, signal?: Abort
       process.once("close", resolve);
     });
     child.stdin.on("error", () => blobs.kill());
-    child.stdin.write(JSON.stringify(files) + "\n");
+    const tests = runsAffectedTests(rule) ? affectedTests(files.map(([name]) => name), report.snapshot.paths) : null;
+    child.stdin.write(JSON.stringify([files, tests]) + "\n");
     const sent = pipeline(blobs.stdout, child.stdin).catch(() => false);
     blobs.stdin.on("error", () => blobs.kill());
     blobs.stdin.end(files.map(([, hash]) => hash + "\n").join(""));
@@ -410,7 +467,8 @@ export function latestCheck(profile: string, project: string, snapshot: Snapshot
 function cacheBucket(dir: string, snapshot: Snapshot, rule: Rule, version: number) {
   const comparison = rule.program === "deslop-please" ? [snapshot.targetHead, snapshot.base] : null;
   const key = digest(JSON.stringify([
-    dir, snapshot.tree, comparison, version, rule, bootstrap, process.version, process.arch, 1,
+    dir, snapshot.tree, comparison, version, rule, bootstrap, process.version, process.arch,
+    runsAffectedTests(rule) ? snapshot.paths : null,
   ]));
   const folder = join(dir, "merge-" + key[0]);
   directory(folder, true);

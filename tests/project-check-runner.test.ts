@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import { createServer } from "node:net";
 import { runInNewContext } from "node:vm";
@@ -11,7 +11,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { projectChecks, checkSettingsKey } from "../src/desktop/project-check-settings.ts";
 import {
-  localDocker, previewChecks, reviewCheck, readProjectCheck, recoverProjectChecks, runProjectCheck,
+  localDocker, previewChecks, reviewCheck, readProjectCheck, recoverProjectChecks, reports, runProjectCheck,
 } from "../src/desktop/project-check-runner.ts";
 import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
 
@@ -257,10 +257,27 @@ test("board runs immutable preview and merge in a private Linux container", asyn
     const timeout = await run();
     assert.equal(timeout.outcome, "timeout");
     assert.match(timeout.output, /^PREVIEW NEW/);
-    await save("time.sleep(90)");
+    await save("Path('/tmp/ready').touch()\ntime.sleep(90)");
     const abort = new AbortController();
-    const stop = setTimeout(() => abort.abort(), 2500);
-    const cancelled = await run(abort.signal).finally(() => clearTimeout(stop));
+    const pending = run(abort.signal);
+    const folder = reports(profile, project);
+    // Wait for the fixture's flushed output even on a cold Docker Desktop start.
+    const deadline = Date.now() + 15000;
+    while (Date.now() < deadline) {
+      const file = readdirSync(folder).find(name => name.endsWith(".json.pending"));
+      if (file) {
+        const name = "taskboard-" + file.slice(0, -".json.pending".length);
+        try {
+          await docker.command("exec", name, "test", "-f", "/tmp/ready");
+          break;
+        } catch {
+          // The pending report precedes container creation and attach.
+        }
+      }
+      await new Promise(resolve => setTimeout(resolve, 200));
+    }
+    abort.abort();
+    const cancelled = await pending;
     assert.equal(cancelled.outcome, "cancelled");
     assert.match(cancelled.output, /^PREVIEW NEW/);
     assert.equal(containers(), initial);

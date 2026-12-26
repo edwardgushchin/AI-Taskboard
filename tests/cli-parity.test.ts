@@ -460,7 +460,7 @@ function rendererBindings() {
     ["appendProjectRules", "projectRules", "add list.drop form.submit"],
     ["appendRule", "projectRules", "remove"],
     ["list", "projectChecks", "button checks.add"],
-    ["list", "view.template", "rust stellar"],
+    ["list", "view.template", "rust stellar taskboard"],
     ["edit", "projectChecks", "ui.cancel_4c6dcc32 ui.remove_ddae809b"],
     ["boardSettings", "projectChecks", "checks"],
     ["boardSettings", "view.panel experts", "experts.title"],
@@ -1753,7 +1753,7 @@ test("release details open and close without downloading in both welcome and pro
   }
 });
 
-test("Rust and StellarDown templates preview, cancel and save only after confirmation", async t => {
+test("Rust, StellarDown and Taskboard templates preview, cancel and save only after confirmation", async t => {
   const root = mkdtempSync(join(realpathSync(tmpdir()), "taskboard templates "));
   t.after(() => {
     rmSync(root, { recursive: true, maxRetries: 3 });
@@ -1761,11 +1761,11 @@ test("Rust and StellarDown templates preview, cancel and save only after confirm
   });
   const profile = join(root, "owner");
   mkdirSync(profile);
-  for (const preset of ["rust", "stellar"]) {
+  for (const preset of ["rust", "stellar", "taskboard"]) {
     const project = join(root, preset);
     mkdirSync(join(project, "src/generator"), { recursive: true });
-    const cwd = preset === "rust" ? "." : "src/generator";
-    const count = preset === "rust" ? 3 : 4;
+    const cwd = preset === "stellar" ? "src/generator" : ".";
+    const count = preset === "taskboard" ? 2 : preset === "rust" ? 3 : 4;
     let confirmed = false;
     const checks = (path: string, request?: unknown) => dispatchDesktopAction("projectChecks", [path, request],
       (channel, selected, input) => {
@@ -1791,7 +1791,11 @@ test("Rust and StellarDown templates preview, cancel and save only after confirm
       button: () => ({ isConnected: true }),
       element: () => ({}),
       form(_kind: string, _title: unknown, fields: { value: string }[]) {
-        assert.equal(fields[0].value, cwd);
+        if (preset === "taskboard") {
+          assert.equal(fields.length, 0);
+        } else {
+          assert.equal(fields[0].value, cwd);
+        }
         editor = {
           append() {},
           insertBefore() {

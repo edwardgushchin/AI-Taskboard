@@ -151,7 +151,17 @@ export function readProjectChecks(profile: string, project: string) {
   return settings;
 }
 
-function rustRules(preset: unknown, cwd: unknown, extra: unknown): Rule[] {
+function presetRules(preset: unknown, cwd: unknown, extra: unknown): Rule[] {
+  if (preset === "taskboard") {
+    if (cwd !== "." || !Array.isArray(extra) || extra.length) {
+      invalid();
+    }
+    const common = { cwd, patterns: [], mode: "required", stages: ["review", "merge"], seconds: 3600 };
+    return [
+      parseRule({ ...common, name: "npm run check", program: "npm", args: ["run", "check"] }),
+      parseRule({ ...common, name: "Node.js · headless", program: "node", args: ["/opt/check/headless.mjs"] }),
+    ];
+  }
   if ((preset !== "rust" && preset !== "stellar") || !Array.isArray(extra)) {
     invalid();
   }
@@ -194,7 +204,7 @@ export async function projectChecks(profile: string, active: () => string | unde
   let next: Rule[];
   if (request && typeof request === "object" && Object.hasOwn(request, "preset")) {
     fields(request, "cwd extra preset save version");
-    next = rustRules(request.preset, request.cwd, request.extra);
+    next = presetRules(request.preset, request.cwd, request.extra);
     if (request.save === false) {
       return { version: current.version, rules: next };
     }
