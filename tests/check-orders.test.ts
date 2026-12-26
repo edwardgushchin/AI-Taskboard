@@ -53,6 +53,34 @@ test("only the scoped dialogue order can switch a bound snapshot", async t => {
 });
 
 if (process.platform === "win32") {
+  test("a v9 environment block can recover only after the saved order switches both platforms", async t => {
+    const { project, profile, cli, env, id, fulfill, show } = await board(t);
+    const mock = new URL("./fixtures/local-rust.mjs", import.meta.url);
+    Object.assign(env, {
+      NODE_OPTIONS: "--import=" + mock.href,
+      TEST_WSL_DISTRO: "archlinux",
+      TEST_WSL_MISSING: "1",
+      TEST_REAL_ARCHLINUX: "0",
+    });
+    await cli(["settings"], { autoMode: true });
+    const blocked = await cli(["block", id], {
+      reason: "Local toolchain unavailable",
+      condition: "Verify Windows and WSL",
+      recovery: "windows-wsl",
+    });
+    managerCheckOrder(profile, project, "switch", enable);
+    assert.equal((await fulfill()).result, "pending");
+    const waiting = await cli(["retry-checks", id], { revision: blocked.revision });
+    assert.equal(waiting.status, "blocked");
+    assert.equal((await show()).version, 9);
+    Object.assign(env, { TEST_WSL_MISSING: "" });
+    assert.equal((await fulfill()).result, "applied");
+    const ready = await cli(["retry-checks", id], { revision: waiting.revision });
+    assert.equal(ready.status, "ready");
+    assert.equal((await show()).version, 10);
+    assert.equal(existsSync(join(env.TEMP, "docker-called")), false);
+  });
+
   test("v9 survives tool outage and switches once across CLI processes", async t => {
     const { project, profile, show, fulfill, cli, env, worktree, id } = await board(t);
     const real = process.env.TEST_REAL_ARCHLINUX === "1";
