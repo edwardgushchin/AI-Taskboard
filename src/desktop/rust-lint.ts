@@ -1,4 +1,4 @@
-// Appended only to the isolated Cargo bootstrap. The base is data, never executed.
+// Appended to the Cargo bootstrap. The base is data, never executed.
 export const rustLint = String.raw`
 import re, subprocess, tempfile, tomllib, shlex
 from pathlib import Path
@@ -248,10 +248,10 @@ def collect(files, roots, platform, triple, configs, dependencies=None):
         result.extend(items)
         for pos, parents, name, filename, selected in modules:
             directory = folder.joinpath(*parents, name)
-            candidates = [str(directory) + ".rs", str(directory / "mod.rs")]
+            candidates = [directory.as_posix() + ".rs", (directory / "mod.rs").as_posix()]
             if filename:
                 parent = directory.parent if parents else Path(path).parent
-                candidates = [os.path.normpath(parent / filename)]
+                candidates = [Path(os.path.normpath(parent / filename)).as_posix()]
                 directory = Path(candidates[0]).parent
             for child in candidates:
                 if child not in files or not selected:
@@ -329,7 +329,7 @@ def target_platform(files, opts, host):
         if not folder.is_relative_to(root):
             break
         for file in (".cargo/config", ".cargo/config.toml"):
-            config = files.get(str((folder / file).relative_to(root)))
+            config = files.get((folder / file).relative_to(root).as_posix())
             if config is None:
                 continue
             target = tomllib.loads(config).get("build", {}).get("target")
@@ -371,10 +371,10 @@ def baseline_features(opts, triple, same_platform):
                 args.append(opt)
         features = {}
         for line in cargo(args, cwd).splitlines():
-            row = re.fullmatch(r".+ v\S+ \((/.+)\)\|(\S*)(?: \(\*\))?", line)
+            row = re.fullmatch(r".+ v\S+ \((.+)\)\|(\S*)(?: \(\*\))?", line)
             if not row or not Path(row[1]).is_relative_to(folder):
                 continue
-            manifest = str(Path(row[1]).relative_to(folder) / "Cargo.toml")
+            manifest = (Path(row[1]).relative_to(folder) / "Cargo.toml").as_posix()
             features.setdefault(manifest, set()).update(filter(None, row[2].split(",")))
         return features
 
@@ -428,7 +428,7 @@ def audit():
                 code = msg["code"]["code"]
                 spans = [s for s in msg["spans"] if s["is_primary"]]
                 span = spans[0]
-                path = str(Path(span["file_name"]).resolve().relative_to(root))
+                path = Path(span["file_name"]).resolve().relative_to(root).as_posix()
                 if not code or not msg["message"] or not span["line_start"]:
                     raise ValueError("Incomplete lint location")
                 key = str(span["column_start"])
@@ -455,7 +455,7 @@ def audit():
         def include(path, name, inventory=active):
             path = path.resolve()
             if path.is_relative_to(root):
-                names = inventory.setdefault(str(path.relative_to(root)),[])
+                names = inventory.setdefault(path.relative_to(root).as_posix(),[])
                 if name not in names:
                     names.append(name)
         for event in events:
@@ -466,7 +466,7 @@ def audit():
             name = target["name"]+":"+target["kind"][0]+(":test" if test else "")
             common = {"clippy", "test"} if test else {"clippy"}
             configs[name] = platform | common | {'feature="'+f+'"' for f in event["features"]}
-            manifest = str(Path(event["manifest_path"]).relative_to(root))
+            manifest = Path(event["manifest_path"]).relative_to(root).as_posix()
             if previous is None:
                 base_configs[name] = configs[name]
             elif manifest in previous:
@@ -532,7 +532,7 @@ def audit():
                 if not spans or not rule:
                     raise ValueError("Incomplete diagnostic")
                 span = spans[0]
-                path = str(Path(span["file_name"]).resolve().relative_to(root))
+                path = Path(span["file_name"]).resolve().relative_to(root).as_posix()
                 key = (rule,path,span["byte_start"],span["byte_end"],msg["message"])
                 row = found.setdefault(key,dict(rule=rule,file=path,line=span["line_start"],
                     start=span["byte_start"],end=span["byte_end"],message=msg["message"],targets=[]))

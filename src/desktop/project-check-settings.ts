@@ -7,9 +7,12 @@ import { defaultDesktopProfile } from "./agent-limits.ts";
 import { TaskboardError } from "../cli/model.ts";
 import { defaultRustImage, localDocker, localImageId, type RustImage } from "./local-docker.ts";
 import localization from "./localization.cjs";
+import { probeRust } from "./local-rust.ts";
 
 type Stage = "review" | "merge";
 type Rule = {
+  localPlatform?: string;
+  trustedRustWsl?: string;
   name: string;
   mode: "off" | "advisory" | "required";
   stages: Stage[];
@@ -19,7 +22,37 @@ type Rule = {
   seconds: number;
   patterns: string[];
 };
-type Settings = { version: number; rules: Rule[]; rustImage?: RustImage };
+type Settings = { version: number; rules: Rule[]; rustImage?: RustImage; trustedRustWsl?: string };
+
+function distribution(value: unknown) {
+  if (!line(value) || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(value)) {
+    invalid();
+  }
+  return value;
+}
+
+// Keep owner edits indexed by the original rule. Only execution expands the matrix.
+export function executionSettings(settings: Settings): Settings {
+  const distro = settings.trustedRustWsl;
+  if (!distro) {
+    return settings;
+  }
+  const rules = settings.rules.flatMap((rule): Rule[] => {
+    if (rule.program === "deslop-please" || rule.mode === "off") {
+      return [rule];
+    }
+    if (rule.program !== "cargo" && rule.program !== "rust-architecture") {
+      throw new TaskboardError("INVALID_INPUT", "Disable container-only rules before enabling trusted Rust.");
+    }
+    return ["Windows", "WSL " + distro].map(localPlatform => ({
+      ...rule, trustedRustWsl: distro, localPlatform, name: rule.name + " [" + localPlatform + "]",
+    }));
+  });
+  if (new Set(rules.map(rule => rule.name)).size !== rules.length) {
+    invalid();
+  }
+  return { ...settings, rules };
+}
 
 function invalid(key = "checks.invalid"): never {
   throw new TaskboardError("INVALID_INPUT", localization.text(key));
@@ -100,12 +133,17 @@ function readSettings(file: string): Settings {
   }
   const data = readJson(file);
   fields(data, data && typeof data === "object" && Object.hasOwn(data, "rustImage")
-    ? "rules version rustImage" : "rules version");
+    ? "rules version rustImage"
+    : data && typeof data === "object" && Object.hasOwn(data, "trustedRustWsl")
+      ? "rules version trustedRustWsl" : "rules version");
   const { version, rules } = data;
   if (typeof version !== "number" || !Number.isSafeInteger(version) || version < 1 || !Array.isArray(rules)) {
     invalid();
   }
   const settings: Settings = { version, rules: rules.map(parseRule) };
+  if ("trustedRustWsl" in data) {
+    settings.trustedRustWsl = distribution(data.trustedRustWsl);
+  }
   if ("rustImage" in data) {
     fields(data.rustImage, "tag id");
     const { tag, id } = data.rustImage;
@@ -152,7 +190,7 @@ export function submissionSettings(project: string) {
         "Run project-checks with --project and inspect the profile before rebind.");
     }
   }
-  return settings;
+  return executionSettings(settings);
 }
 
 export function readProjectChecks(profile: string, project: string) {
@@ -260,7 +298,8 @@ function diagnostics(project: string, settings: Settings, paths: unknown) {
       return [{ name: rule.name, cwd: rule.cwd, hint: "Check the folder or preview a move with from, to and indices." }];
     }
   });
-  const plan = paths === undefined ? undefined : planProjectChecks(settings.rules, paths.map(path => ({ path })));
+  const { rules } = executionSettings(settings);
+  const plan = paths === undefined ? undefined : planProjectChecks(rules, paths.map(path => ({ path })));
   return { missing, plan };
 }
 
@@ -290,7 +329,7 @@ export async function cliProjectChecks(profile: string, project: string, action:
     status = saved.identity !== identity ? "different-project" : "mismatch";
     hint = "Verify the project, profile and all rules, then preview rebind.";
   }
-  const effectiveRustImage = current.rustImage ?? { tag: defaultRustImage };
+  const effectiveRustImage = current.trustedRustWsl ? null : current.rustImage ?? { tag: defaultRustImage };
   const state = { effectiveRustImage, project, profile, identity, fingerprint, saved, status, ...current };
   if (action === "show") {
     fields(input, Object.hasOwn(input, "paths") ? "paths" : "");
@@ -304,7 +343,20 @@ export async function cliProjectChecks(profile: string, project: string, action:
   }
   const { token, ...request } = input;
   let edit;
-  if (Object.hasOwn(request, "rustImage")) {
+  if (Object.hasOwn(request, "trustedRustWsl")) {
+    fields(request, "trustedRustWsl version");
+    if (request.version !== current.version || !Number.isSafeInteger(current.version + 1)) {
+      throw new TaskboardError("STALE_SNAPSHOT", localization.text("checks.stale"));
+    }
+    const settings: Settings = { version: current.version + 1, rules: current.rules };
+    if (request.trustedRustWsl !== null) {
+      settings.trustedRustWsl = distribution(request.trustedRustWsl);
+    }
+    edit = { settings, changed: [], detail: "" };
+  } else if (Object.hasOwn(request, "rustImage")) {
+    if (current.trustedRustWsl) {
+      throw new TaskboardError("INVALID_INPUT", "Disable trusted Rust before changing the image.");
+    }
     fields(request, "rustImage version");
     if (request.version !== current.version || !Number.isSafeInteger(current.version + 1)) {
       throw new TaskboardError("STALE_SNAPSHOT", localization.text("checks.stale"));
@@ -319,7 +371,13 @@ export async function cliProjectChecks(profile: string, project: string, action:
     edit = prepare(project, current, request, true);
   }
   const after = edit.settings;
-  const preview = { before: state, after, effectiveRustImage: after.rustImage ?? { tag: defaultRustImage },
+  const local = after.trustedRustWsl && Object.hasOwn(request, "trustedRustWsl")
+    ? {
+      warning: "Only trust reviewed projects. All task builds and tests run with your account and network access.",
+      platforms: await probeRust(after.trustedRustWsl),
+    } : undefined;
+  const preview = { before: state, after, ...(local && { local }),
+    effectiveRustImage: after.trustedRustWsl ? null : after.rustImage ?? { tag: defaultRustImage },
     binding: { identity, fingerprint: reviewFingerprint(identity, after) },
     ...diagnostics(project, after, undefined) };
   const previewToken = (snapshot: typeof preview) => createHash("sha256").update(JSON.stringify(snapshot)).digest("hex");
@@ -487,6 +545,7 @@ function commit(profile: string, project: string, identity: string, current: Set
   const board = join(project, ".tasks");
   const marker = join(board, "review-checks.json");
   const { settings } = edit;
+  executionSettings(settings);
   directory(dir, true);
   function save() {
     if (checkSettingsKey(project) !== identity || !isDeepStrictEqual(readSettings(file), current) ||

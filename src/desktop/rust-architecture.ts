@@ -1,4 +1,4 @@
-// Executed only by the isolated Rust image. Profile rows are data, never Python source.
+// Profile rows are data, never Python source.
 export const rustArchitecture = String.raw`
 import graphlib
 import json
@@ -47,13 +47,13 @@ manifest = pathlib.Path.cwd() / "Cargo.toml"
 metadata = subprocess.check_output([
     "cargo", "metadata", "--offline", "--no-deps", "--format-version=1",
     "--manifest-path", manifest
-], cwd="/tmp")
+], cwd=root.parent)
 members = {p["name"]: p for p in json.loads(metadata)["packages"]}
 require(library in members, "missing library package")
 directories = {pathlib.Path(p["manifest_path"]).parent: name for name, p in members.items()}
 package_graph = {}
 for name, package in members.items():
-    location = str(pathlib.Path(package["manifest_path"]).relative_to(root))
+    location = pathlib.Path(package["manifest_path"]).relative_to(root).as_posix()
     if name not in packages:
         errors.append(f"{location}: unknown package {name}")
     package_graph[name] = {}
@@ -82,7 +82,7 @@ if package["features"]:
     tree = subprocess.run([
         "cargo", "tree", "--offline", "--workspace", "--edges", "normal",
         "--prefix", "none", "--format", "{p}|{f}", "--manifest-path", manifest
-    ], cwd="/tmp", stdout=subprocess.PIPE, text=True)
+    ], cwd=root.parent, stdout=subprocess.PIPE, text=True)
     require(tree.returncode == 0, "Cargo could not resolve workspace features")
     identity = '{} v{} ({})'.format(library, package["version"], pathlib.Path(package["manifest_path"]).parent)
     selections = {

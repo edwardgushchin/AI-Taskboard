@@ -6,7 +6,10 @@ import { createHash, createHmac, randomUUID } from "node:crypto";
 import { existsSync, createReadStream } from "node:fs";
 import { defaultRustImage, localDocker, localImageId, type RustImage } from "./local-docker.ts";
 export { localDocker };
-import { readdir } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { probeRust, rustEnvironment, rustTools, startRustPython } from "./local-rust.ts";
+import { stopChildProcess } from "./stop-child-process.ts";
+import { mkdtemp, rm, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { isDeepStrictEqual, promisify, stripVTControlCharacters } from "node:util";
@@ -14,7 +17,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import { TaskboardError } from "../cli/model.ts";
 import { redactSecrets } from "../cli/redact.ts";
 import { directory, readJson, removeFile, withLock, writeJson } from "../cli/storage.ts";
-import { checkSettingsKey, planProjectChecks, readProjectChecks } from "./project-check-settings.ts";
+import { executionSettings, checkSettingsKey, planProjectChecks, readProjectChecks } from "./project-check-settings.ts";
 import { deslopBinary, deslopReview } from "./deslop-please.ts";
 
 export type Snapshot = {
@@ -33,7 +36,7 @@ type Result = {
   snapshot: Snapshot;
   version: number;
   rule: Rule;
-  environment: { host: string; endpoint?: string; image: string; docker: string };
+  environment: { host: string; endpoint?: string; image: string; docker: string; versions?: Record<string, string> };
   started: number;
   durationMs: number;
   outcome: Outcome;
@@ -61,8 +64,11 @@ interfaces = pathlib.Path("/sys/class/net").glob("*/flags")
 if {p.parent.name for p in interfaces if int(p.read_text(), 16) & 1} != {"lo"}:
     print("Expected loopback only", file=sys.stderr)
     sys.exit(127)
-stream = sys.stdin.buffer
 root = pathlib.Path("/tmp/source")
+`;
+
+const unpack = String.raw`
+stream = sys.stdin.buffer
 root.mkdir()
 names = []
 base = {}
@@ -117,15 +123,27 @@ function lintBase(snapshot: Snapshot) {
   return snapshot.base ?? snapshot.targetHead;
 }
 
-function containerScript(rule: Rule) {
-  if (rule.program === "rust-architecture") {
-    return bootstrap + rustArchitecture;
+function checkScript(rule: Rule) {
+  let prefix = bootstrap;
+  if (rule.localPlatform) {
+    prefix = rustTools + String.raw`
+root = pathlib.Path.cwd() / "source"
+expected = json.loads(sys.stdin.buffer.readline())
+`;
   }
-  return bootstrap + (clippy(rule) ? rustLint : launch);
+  const verify = rule.localPlatform ? String.raw`
+if versions() != expected:
+    sys.exit("Rust toolchain changed in the snapshot")
+` : "";
+  const action = rule.program === "rust-architecture" ? rustArchitecture : clippy(rule) ? rustLint : launch;
+  return prefix + unpack + verify + action;
 }
 
 const launch = String.raw`
 try:
+    if os.name == "nt":
+        import subprocess
+        sys.exit(subprocess.call(sys.argv[2:]))
     os.execvp(sys.argv[2], sys.argv[2:])
 except OSError as error:
     print(error, file=sys.stderr)
@@ -209,6 +227,7 @@ async function run(project: string, file: string, report: Result, rustImage: Rus
   }
   let timer: NodeJS.Timeout | undefined;
   let docker: Docker | undefined;
+  let scratch: string | undefined;
   let stopped: "timeout" | "cancelled" | undefined;
   const controller = new AbortController();
   function cancel() {
@@ -248,7 +267,7 @@ async function run(project: string, file: string, report: Result, rustImage: Rus
         report.exitCode = analysis.status === "passed" ? 0 : Math.max(0, ...analysis.exitCodes);
       }
     } else {
-      await runContainer();
+      await runSnapshot();
     }
   } catch (error) {
     const failure = error as Error & { stderr?: string };
@@ -256,14 +275,15 @@ async function run(project: string, file: string, report: Result, rustImage: Rus
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener("abort", cancel);
+    if (scratch) {
+      await rm(scratch, { recursive: true, force: true, maxRetries: 5 });
+    }
     if (docker) {
       await remove(docker, id);
     }
   }
 
-  async function runContainer() {
-    const client = await localDocker();
-    environment.endpoint = client.endpoint;
+  async function runSnapshot() {
     let files = await manifest(project, report.snapshot);
     if (baselineConfig) {
       // Replace the entire set, including nested additions, renames and deletions.
@@ -276,7 +296,7 @@ async function run(project: string, file: string, report: Result, rustImage: Rus
     }, true) : [];
     const records = [...files, ...previous.filter(([path]) =>
       /(?:\.rs|(?:^|\/)(?:Cargo\.toml|\.cargo\/config(?:\.toml)?))$/.test(path)
-    ).map(([path, hash]) => [path, hash, 0])];
+    ).map(([path, hash]) => [path, hash, 0] as const)];
     if (rule.cwd !== "." && (rule.cwd.split("/").some(p => !p || p === "." || p === ".." || p.includes("\\")) ||
         !files.some(([path]) => path.startsWith(rule.cwd + "/")))) {
       throw new Error("Invalid check directory");
@@ -284,6 +304,43 @@ async function run(project: string, file: string, report: Result, rustImage: Rus
     if (rule.seconds > 2147483) {
       throw new Error("Timeout exceeds timer range");
     }
+    if (rule.localPlatform && rule.trustedRustWsl) {
+      if (records.some(([path]) => /[:<>"|?*]|[. ](?:\/|$)|(?:^|\/)(?:con|prn|aux|nul|com\d|lpt\d)(?:[./]|$)/i.test(path))) {
+        throw new Error("Unsafe Windows snapshot path");
+      }
+      const platforms = await probeRust(rule.trustedRustWsl);
+      const selected = platforms.find(item => item.host === rule.localPlatform);
+      if (!selected) {
+        throw new Error("Unknown local Rust platform");
+      }
+      Object.assign(environment, selected);
+      controller.signal.throwIfAborted();
+      scratch = await mkdtemp(join(tmpdir(), "taskboard-rust-"));
+      const script = Buffer.from(checkScript(rule));
+      // Clippy's audit exceeds the Windows command-line limit. Frame it before the manifest.
+      const child = startRustPython(rule.localPlatform, scratch, [
+        "-c", "import sys; exec(sys.stdin.buffer.read(" + script.length + "))",
+        rule.cwd, rule.program, ...rule.args,
+      ]);
+      const stop = stopChildProcess(child);
+      const abort = () => {
+        void stop();
+      };
+      controller.signal.addEventListener("abort", abort, { once: true });
+      try {
+        const code = await transferSnapshot(child, records, script);
+        if (code !== null && code !== 127) {
+          report.exitCode = code;
+          report.outcome = code === 0 ? "passed" : "failed";
+        }
+      } finally {
+        controller.signal.removeEventListener("abort", abort);
+        await stop();
+      }
+      return;
+    }
+    const client = await localDocker();
+    environment.endpoint = client.endpoint;
     const cargo = usesRust(rule);
     const eslint = runsEslint(rule);
     const command = eslint
@@ -301,9 +358,26 @@ async function run(project: string, file: string, report: Result, rustImage: Rus
       "--entrypoint=/usr/bin/env", environment.image, "-i", cargo
         ? "PATH=/opt/rust-bin:/usr/local/bin:/usr/bin:/bin"
         : "PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/tmp",
-      cargo || eslint ? "python3" : "python", "-I", "-c", containerScript(rule), rule.cwd, ...command);
+      cargo || eslint ? "python3" : "python", "-I", "-c", checkScript(rule), rule.cwd, ...command);
     controller.signal.throwIfAborted();
     const child = client.start(name, controller.signal);
+    const code = await transferSnapshot(child, records);
+    if (code !== null) {
+      const state = JSON.parse(await client.command("inspect", "--format", "{{json .State}}", name));
+      if (state.OOMKilled) {
+        report.resourceHint = "Docker reported an out-of-memory kill.";
+      }
+      if (state.Status === "exited" && state.ExitCode === code && !state.Error && !state.OOMKilled) {
+        report.exitCode = code;
+        if (code !== 127) {
+          report.outcome = code === 0 ? "passed" : "failed";
+        }
+      }
+    }
+  }
+
+  async function transferSnapshot(child: ReturnType<typeof startRustPython>,
+    records: readonly (readonly (string | number)[])[], script?: Buffer) {
     const blobs = spawn("git", ["--no-replace-objects", "cat-file", "--batch"], {
       cwd: project, windowsHide: true, signal: controller.signal,
     });
@@ -319,29 +393,22 @@ async function run(project: string, file: string, report: Result, rustImage: Rus
       process.once("close", resolve);
     });
     child.stdin.on("error", () => blobs.kill());
+    if (script) {
+      child.stdin.write(script);
+      child.stdin.write(JSON.stringify(environment.versions) + "\n");
+    }
     child.stdin.write(JSON.stringify(records) + "\n");
     const sent = pipeline(blobs.stdout, child.stdin).catch(() => false);
     blobs.stdin.on("error", () => blobs.kill());
     blobs.stdin.end(records.map(([, hash]) => hash + "\n").join(""));
     const [code, gitCode, transfer] = await Promise.all([closed(child), closed(blobs), sent]);
     clearTimeout(timer);
-    if (!stopped && gitCode === 0 && transfer !== false) {
-      const state = JSON.parse(await client.command("inspect", "--format", "{{json .State}}", name));
-      if (state.OOMKilled) {
-        report.resourceHint = "Docker reported an out-of-memory kill.";
-      }
-      if (state.Status === "exited" && state.ExitCode === code && !state.Error && !state.OOMKilled) {
-        report.exitCode = code;
-        if (code !== 127) {
-          report.outcome = code === 0 ? "passed" : "failed";
-        }
-      }
-    }
+    return !stopped && gitCode === 0 && transfer !== false ? code : null;
   }
   report.outcome = stopped ?? (signal?.aborted ? "cancelled" : report.outcome);
   report.truncated ||= size > limit;
   report.output ||= redactSecrets(stripVTControlCharacters(Buffer.concat(output).toString()).replace(/[^\P{Cc}\n\t]/gu, ""));
-  if (rule.program === "cargo" && report.outcome === "failed" && !report.output.includes("test result: FAILED")) {
+  if (!rule.localPlatform && rule.program === "cargo" && report.outcome === "failed" && !report.output.includes("test result: FAILED")) {
     if (report.output.includes("No space left on device")) {
       report.resourceHint = "Cargo output reports no space left. Check the container tmpfs.";
     } else if (report.output.includes("ld terminated with signal 7")) {
@@ -447,6 +514,9 @@ export async function recoverProjectChecks(profile: string, project: string) {
   if (!existsSync(dir)) {
     return;
   }
+  if (readProjectChecks(profile, project).trustedRustWsl) {
+    return;
+  }
   const current = recoveries.get(dir);
   if (current) {
     return current;
@@ -502,7 +572,7 @@ export function latestCheck(profile: string, project: string, snapshot: Snapshot
 function cacheBucket(dir: string, snapshot: Snapshot, rule: Rule, version: number) {
   const comparison = rule.program === "deslop-please" || clippy(rule) ? lintBase(snapshot) : null;
   const key = digest(JSON.stringify([
-    dir, snapshot.tree, comparison, version, rule, containerScript(rule), process.version, process.arch, 2,
+    dir, snapshot.tree, comparison, version, rule, checkScript(rule), process.version, process.arch, 2,
   ]));
   const folder = join(dir, "merge-" + key[0]);
   directory(folder, true);
@@ -556,6 +626,9 @@ export async function checkEnvironment(rule: Rule, rustImage?: RustImage): Promi
     }
     const image = hash.digest("hex");
     return { host: process.platform, docker: "", image };
+  }
+  if (rule.localPlatform) {
+    return rustEnvironment(rule.localPlatform);
   }
   return dockerEnvironment(await localDocker(), rule, rustImage);
 }
@@ -615,10 +688,15 @@ function newReport(snapshot: Snapshot, rule: Rule, version: number): Result {
 
 export async function integrationCheck(profile: string, project: string, snapshot: Snapshot, rule: Rule, version: number) {
   const dir = reports(profile, project);
+  const settings = executionSettings(readProjectChecks(profile, project));
+  if ((rule.localPlatform || settings.trustedRustWsl) &&
+      (settings.version !== version || !settings.rules.some(item => isDeepStrictEqual(item, rule)))) {
+    throw new TaskboardError("CHECKS_CHANGED", "Integration rule changed.");
+  }
   const report = newReport(snapshot, rule, version);
   running.add(report.id);
   try {
-    return await sharedCheck(dir, project, report, readProjectChecks(profile, project).rustImage);
+    return await sharedCheck(dir, project, report, settings.rustImage);
   } finally {
     running.delete(report.id);
     removeFile(resultFile(dir, report.id));
@@ -628,7 +706,7 @@ export async function integrationCheck(profile: string, project: string, snapsho
 export async function runProjectCheck(profile: string, project: string, source: Snapshot, name: string,
   signal?: AbortSignal) {
   const snapshot = structuredClone(source);
-  const settings = readProjectChecks(profile, project);
+  const settings = executionSettings(readProjectChecks(profile, project));
   const { rustImage } = settings;
   const changes = snapshot.paths.map(path => ({ path }));
   const rule = planProjectChecks(settings.rules, changes).applicable.find(
@@ -684,7 +762,7 @@ export async function runProjectCheck(profile: string, project: string, source: 
 }
 
 export async function runPreviewChecks(profile: string, project: string, snapshot: Snapshot, signal?: AbortSignal) {
-  const { version, rules, rustImage } = readProjectChecks(profile, project);
+  const { version, rules, rustImage } = executionSettings(readProjectChecks(profile, project));
   const plan = planProjectChecks(rules, snapshot.paths.map(path => ({ path })));
   const results = [];
   for (const rule of plan.applicable) {
@@ -742,7 +820,7 @@ export function passedCheck(result: Result) {
 
 export async function runRequiredChecks(profile: string, project: string, source: Snapshot, signal?: AbortSignal) {
   const snapshot = structuredClone(source);
-  const settings = readProjectChecks(profile, project);
+  const settings = executionSettings(readProjectChecks(profile, project));
   const plan = planProjectChecks(settings.rules, snapshot.paths.map(path => ({ path })));
   const required = plan.applicable.filter(rule => rule.mode === "required" && rule.stages.includes(snapshot.stage));
   const results = [];
@@ -803,7 +881,7 @@ export function previewChecks(profile: string, project: string, taskId: string) 
         if (!tree || !targetHead) {
           return cliFailure("INVALID_INPUT", "A Git preview is required.");
         }
-        const settings = readProjectChecks(profile, project);
+        const settings = executionSettings(readProjectChecks(profile, project));
         const plan = planProjectChecks(settings?.rules ?? [], paths.map(path => ({ path })));
         saved = { taskId, tree, head, targetHead, paths, token, stage: "review",
           ...(preview.data.base && { base: preview.data.base }) };
