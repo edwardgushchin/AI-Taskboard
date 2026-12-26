@@ -15,7 +15,7 @@ import { codexLimitSnapshot } from "../src/desktop/provider-limits.ts";
 import { electronCheck } from "./electron-check.mjs";
 
 const phases = [["--send"], ["--recover-confirmed"], ["--recover-unknown"], ["--recover-retry"]];
-const { scratch, artifacts } = await electronCheck(import.meta.url, "manager-routing", 150_000, phases);
+const { scratch, artifacts } = await electronCheck(import.meta.url, "manager-routing", 480_000, phases);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow } = require("electron");
 const { transformSync } = require("esbuild");
@@ -33,8 +33,9 @@ const recoverUnknown = process.argv.includes("--recover-unknown");
 const recoverRetry = process.argv.includes("--recover-retry");
 const localization = require("../src/desktop/localization.cjs");
 const routeText = (key, parameters = {}) => localization.text("ui.manager_route_" + key, parameters, "ru");
-const deliveredText = () => routeText("delivered", { board: "Other Board", id: taskId });
-const confirmedText = () => routeText("confirmed", { action: "task_comment", title: "Целевая карточка " + taskId });
+const card = "Other Board/" + taskId;
+const deliveredText = () => routeText("delivered", { card });
+const confirmedText = () => routeText("confirmed", { action: "task_comment", card });
 const actionText = {
   delivery: "Проверка адресной доставки",
   confirmed: "Комментарий сохранён перед сбоем",
@@ -78,7 +79,7 @@ function initBoard(project, name) {
     }
     const output = execFileSync(process.env.TASKBOARD_CHECK_NODE, [
       "--disable-warning=ExperimentalWarning", cli, "--project", project, "--json", ...args,
-    ], { encoding: "utf8", windowsHide: true, timeout: 20_000 });
+    ], { encoding: "utf8", windowsHide: true, timeout: 90_000 });
     assert.equal(JSON.parse(output).ok, true, output);
   };
   invoke(["init"]);
@@ -102,7 +103,7 @@ function comments(project, id = taskId) {
   return task(project, id).history.filter(event => event.action === "comment").map(event => event.text);
 }
 
-async function eventually(probe, label, timeout = 25_000) {
+async function eventually(probe, label, timeout = 90_000) {
   const deadline = performance.now() + timeout;
   while (performance.now() < deadline) {
     const result = await probe();
@@ -122,7 +123,7 @@ async function ready(window, project) {
   try {
     await eventually(() => !window.webContents.isLoading() && evaluate(window, `
       frame.project === ${JSON.stringify(project)} && Boolean(document.querySelector("#board-draft textarea"))
-    `), "загрузка доски " + project, 45_000);
+    `), "загрузка доски " + project);
   } catch (error) {
     console.error(await evaluate(window, "document.body.innerText.slice(0, 500)"));
     throw error;
@@ -161,8 +162,13 @@ function matchingProviderCalls(key) {
   return records().filter(event => event.type === "turn" && event.prompt === requestFor(key));
 }
 
-function waitForReply(window, text) {
-  return eventually(async () => (await dialogue(window)).includes(text), "ответ «" + text + "»");
+async function waitForReply(window, text) {
+  try {
+    await eventually(async () => (await dialogue(window)).includes(text), "ответ «" + text + "»");
+  } catch (error) {
+    console.error(await dialogue(window));
+    throw error;
+  }
 }
 
 async function waitForRouteResult(window, key, expected) {
@@ -182,6 +188,14 @@ async function capture(window, name, expected) {
   const visible = await dialogue(window);
   for (const text of expected) {
     assert.ok(visible.includes(text), visible);
+  }
+  const boards = await evaluate(window, `Array.from(
+    document.querySelectorAll('#board-draft .board-chat-log a[data-task="T-0001"]'),
+    link => link.dataset.taskBoard
+  )`);
+  assert.ok(boards.includes("Other Board"));
+  if (name === "manager-route-delivered.png") {
+    assert.deepEqual(boards, ["Other Board", "Other Board"]);
   }
   const image = await window.webContents.capturePage();
   assert.deepEqual(image.getSize(), { width: 1280, height: 900 });

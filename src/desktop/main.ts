@@ -5005,7 +5005,9 @@ function syncManagerRoutes(project: string) {
         return "queued" as const;
       }
     }, 0);
-    const delivery = t("ui.manager_route_delivered", { board: route.name, id: route.task });
+    const fence = "`".repeat(Math.max(1, ...Array.from(route.name.matchAll(/`+/gu), match => match[0].length + 1)));
+    const card = fence + "#" + route.name + "/" + route.task + fence;
+    const delivery = t("ui.manager_route_delivered", { card });
     if (result === undefined || result === "queued") {
       const file = managerHistoryFile(route.created, route.id);
       if (!existsSync(join(project, ".tasks", "manager-chat", file))) {
@@ -5017,9 +5019,9 @@ function syncManagerRoutes(project: string) {
       continue;
     }
     const reply = result.result;
-    const details = reply?.ok ? reply.data as { title?: string; status?: string; queued?: boolean } : undefined;
+    const details = reply?.ok ? reply.data as { queued?: boolean } : undefined;
     const confirmed = details?.queued ? t("ui.manager_route_target_queued") :
-      t("ui.manager_route_confirmed", { action: result.attempt?.name ?? "", title: details?.title ?? route.task });
+      t("ui.manager_route_confirmed", { action: result.attempt?.name ?? "", card });
     saveRouteDialogue(project, route, delivery, result.unknown ? t("ui.manager_route_unknown") :
       result.clarification ?? (reply?.ok ? confirmed : reply?.error.message));
     forgetManagerRoute(project, route.id);
