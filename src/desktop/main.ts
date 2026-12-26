@@ -2969,7 +2969,8 @@ enableSharedRuns();
 const agentSlots = createAgentSlots(true, project => subscriptions.get(project)?.runtime);
 type ExecutorContinuation = { afterDisconnect?: boolean; afterMalformedMessage?: boolean; withoutProgress?: boolean };
 type ManagerInbox = NonNullable<Board["managerInbox"]>;
-const managerNoticeKey = ({ id, sequence }: ManagerInbox[number]) => id + ":" + sequence;
+const managerNoticeKey = (message: ManagerInbox[number]) => message.id + ":" + message.sequence +
+  (message.targetChanged && message.targetHead ? ":" + message.targetHead : "");
 const planNoticeKey = (task: Pick<Task, "id" | "revision">) => "expert-plan:" + task.id + ":" + task.revision;
 const expertReassessmentRetryDelay = 15_000;
 const boardBusyReviewDelay = 1000;
@@ -3630,7 +3631,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
       if ((addressed.length || needsPlan.length) && tab && !boardWorkRequests.has(key) &&
           !backgroundManagerRequests.has(key) && agentSlots.available(key, "manager", board.settings.taskLimits)) {
         const reassessments = new Set(needsPlan.filter(task => task.status === "review" && task.expertPlanPending).map(planNoticeKey));
-        const noticeKeys = [...addressed.map(notice => notice.id + ":" + notice.sequence),
+        const noticeKeys = [...addressed.map(managerNoticeKey),
           ...needsPlan.map(planningKey).filter(plan => !reassessments.has(plan))];
         for (const notice of noticeKeys) queue.notices.add(notice);
         for (const plan of reassessments) queue.expertReassessmentRetries.set(plan, { notBefore: Infinity });

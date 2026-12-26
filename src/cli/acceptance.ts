@@ -19,7 +19,7 @@ import { conventionalMessage, noChangesReviewIsStale } from "./submission.ts";
 import { checkProtectedPaths, cleanTaskWorktree, collidingPaths, findWorktree, gitStatus, hasTrackedSubmissionChanges, isolateTaskWorktree, requireNoGitOperation, usableWorktree } from "./worktree.ts";
 import { withoutVerification } from "./tasks.ts";
 import { requireCurrentExpertPlan, requireExpertPlan, requireExpertResults, submissionReviewSkillActionIssue } from "./expert-team.ts";
-import { currentReviewApproval, sendTaskMessage } from "./task-messages.ts";
+import { currentReviewApproval, sendTaskMessage, targetChangeQuestion } from "./task-messages.ts";
 import { readReviewPatch, reviewDiffOptions as diffOptions } from "./review-diff.ts";
 
 interface AcceptIntent {
@@ -1025,8 +1025,15 @@ function executeAcceptance(store: BoardStore, task: Task, input: Record<string, 
       const message = "AI Taskboard integration: " + error.code + "\n" + error.message + "\n" + JSON.stringify(error.details ?? {}).slice(0, 1800);
       const latest = store.card(task.id);
       const submitted = latest.history.findLastIndex(event => event.action === "submit");
-      if (latest.status === "review" && !latest.history.slice(submitted + 1).some(event => event.action === "coordination" && event.text === message)) {
-        store.save(sendTaskMessage(latest, { kind: "question", text: message }, "agent"));
+      const changed = error.code === "TARGET_CHANGED";
+      const duplicate = changed ? targetChangeQuestion(latest) :
+        latest.history.slice(submitted + 1).some(event => event.action === "coordination" && event.text === message);
+      if (latest.status === "review" && !duplicate) {
+        const updated = sendTaskMessage(latest, { kind: "question", text: message }, "agent");
+        if (changed) {
+          updated.history.at(-1)!.targetChanged = true;
+        }
+        store.save(updated);
       }
     }
     throw error;

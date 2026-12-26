@@ -6,7 +6,8 @@ import { approvalRequirements, expertStagesStatus } from "./expert-team.ts";
 import { readBackup, resolveSavedChanges } from "./saved-changes.ts";
 import type { BoardLocation } from "./storage.ts";
 import { onBoard } from "./storage.ts";
-import { taskQuestionState } from "./task-messages.ts";
+import { currentReviewApproval, deliveredReviewHandoff, targetChangeQuestion, taskQuestionState } from "./task-messages.ts";
+import { resolveCommit } from "./git.ts";
 import { taskWithCurrentWorktree } from "./worktree.ts";
 
 export function readTaskDetails(location: BoardLocation, id: string, timeoutMs?: number, view?: "board") {
@@ -14,11 +15,7 @@ export function readTaskDetails(location: BoardLocation, id: string, timeoutMs?:
     const task = readTask(store, id, view);
     const details = {
       artifacts: task.status === "review" ? reviewArtifactFiles(store, task) : allTaskArtifacts(store, task.id),
-      ...taskQuestionState(task),
       ...(task.status === "draft" ? { approvalRequirements: approvalRequirements(task, store.index.settings) } : {}),
-      ...(task.expertTeam ? { expertStageStatus: {
-        work: expertStagesStatus(task, "work"), review: expertStagesStatus(task, "review"),
-      } } : {}),
       ...(task.dependencies?.length ? {
         unfinishedDependencies: unfinishedDependencies(task, dependency => dependencyStatus(store, dependency)),
       } : {}),
@@ -27,10 +24,19 @@ export function readTaskDetails(location: BoardLocation, id: string, timeoutMs?:
   }, timeoutMs);
   // The snapshot is complete. Git can be slow and needs no board lock.
   const current = taskWithCurrentWorktree(store, task);
+  const delivered = deliveredReviewHandoff(task);
+  const target = task.git && location.repository && targetChangeQuestion(task)
+    ? resolveCommit(location.repository.root, task.git.target) : undefined;
+  const handoff = delivered && delivered.targetHead === target ? delivered : undefined;
   const savedChanges = resolveSavedChanges(location.repository?.root, task, backup);
   return {
     ...current,
     ...details,
+    ...(task.expertTeam ? { expertStageStatus: {
+      work: expertStagesStatus(task, "work"), review: expertStagesStatus(task, "review", target),
+    } } : {}),
+    ...taskQuestionState(task, handoff),
+    ...(handoff && currentReviewApproval(task)?.reviewApproval?.targetHead !== target ? { reviewHandoff: handoff } : {}),
     savedChanges,
     ...(task.status === "done" ? {
       acceptedTreeMatchesSubmission: compareAcceptedTree(location.repository, task.git),

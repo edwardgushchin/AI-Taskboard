@@ -1456,7 +1456,7 @@ function cardSignature(task, cover) {
     task.acceptanceWaitUnchanged, task.expertPlanPending, task.expertPlanMissing, task.reviewStagePause, task.reviewStop, Boolean(task.codexThreadId),
     task.reviewModeOverride?.mode ?? frame.board?.settings.reviewMode, task.reviewApproved,
     task.unfinishedDependencies, task.blocked, task.subtasks?.map(entry => entry.done),
-    task.attachments?.length, task.priority, task.dueDate, task.milestone, task.schedule, task.questionAudience,
+    task.attachments?.length, task.priority, task.dueDate, task.milestone, task.schedule, task.questionAudience, task.reviewHandoff,
     !manualBoard() && draftApprovalState(task) === "ready",
     manualColumns().find(c => c.id === task.status)]);
 }
@@ -1535,6 +1535,9 @@ function card(task) {
   const meta = element("span", undefined, "task-meta");
   const id = element("span", task.id, "task-id task-stat");
   meta.append(id);
+  if (task.reviewHandoff) {
+    meta.append(taskStatusBadge("person", "agents.role.reviewer", "task-reviewer"));
+  }
   if (audience) {
     const label = audience === "owner" ? "task_question.needs_answer" : "task_question.waiting_for_manager";
     const question = taskStatusBadge("question", label, "task-question");

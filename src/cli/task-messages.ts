@@ -208,7 +208,45 @@ export function confirmedOwnerRelay(history: TaskEvent[], event: TaskEvent, inde
     acceptedOwnerAnswer(history, question, index + 1) !== undefined);
 }
 
-export function taskQuestionState(task: Task): {
+function isTargetChange(event: TaskEvent) {
+  return event.action === "coordination" && event.actor === "agent" && !event.expertMessage &&
+    event.messageKind === "question" &&
+    (event.targetChanged || event.text?.startsWith("AI Taskboard integration: TARGET_CHANGED\n"));
+}
+
+export function targetChangeQuestion(task: Task) {
+  if (task.status !== "review") {
+    return;
+  }
+  for (let index = task.history.length - 1; index >= 0; index--) {
+    const event = task.history[index];
+    if (event.action === "submit") {
+      break;
+    }
+    if (isTargetChange(event)) {
+      return index + 1;
+    }
+  }
+}
+
+export function deliveredReviewHandoff(task: Task) {
+  const through = task.teamMailNotifiedThrough?.reviewer;
+  if (!through || task.status !== "review") {
+    return;
+  }
+  const question = targetChangeQuestion(task);
+  if (!question) {
+    return;
+  }
+  for (let index = Math.min(through, task.history.length) - 1; index >= question; index--) {
+    const mail = task.history[index]?.expertMessage;
+    if (mail?.from === "manager" && mail.to === "reviewer" && mail.replyTo === question && mail.targetHead) {
+      return { question, sequence: index + 1, targetHead: mail.targetHead, responsible: "reviewer" as const };
+    }
+  }
+}
+
+export function taskQuestionState(task: Task, reviewHandoff?: ReturnType<typeof deliveredReviewHandoff>): {
   draftManagerQuestionText?: string;
   questionAudience?: "owner" | "manager";
   openOwnerQuestionSequences: number[];
@@ -219,6 +257,9 @@ export function taskQuestionState(task: Task): {
   let draftManagerQuestionText: string | undefined;
   let waitingForManager = false;
   const answered = new Set<number>();
+  if (reviewHandoff) {
+    answered.add(reviewHandoff.question);
+  }
   for (let index = task.history.length - 1; index >= 0; index--) {
     const event = task.history[index];
     const mail = event.expertMessage;
@@ -234,6 +275,9 @@ export function taskQuestionState(task: Task): {
     if (!mail && task.status === "draft") continue;
     if (event.messageKind === "question") {
       if (answered.has(index + 1)) continue;
+      if (isTargetChange(event) && index + 1 !== targetChangeQuestion(task)) {
+        continue;
+      }
       if (mail?.to === "owner" && mail.from !== "owner") {
         openOwnerQuestionSequences.push(index + 1);
       }
@@ -878,6 +922,10 @@ export function taskMessages(task: Task, recipient: "manager" | "agent") {
   return task.history.flatMap((event, index) => {
     if (event.expertMessage && (recipient !== "manager" || event.expertMessage.from === "manager" ||
         event.expertMessage.from !== "owner" && !["manager", "owner", "team"].includes(event.expertMessage.to))) return [];
+    const targetChanged = isTargetChange(event);
+    if (targetChanged && index + 1 !== targetChangeQuestion(task)) {
+      return [];
+    }
     if (event.reviewPolicySubmission && (task.status !== "review" || approval ||
         event.reviewPolicySubmission !== latestSubmissionEvent + 1)) return [];
     const notice = stop?.sequence === index + 1 && (stop.kind === "run" || stop.kind === "clarify");
@@ -900,6 +948,7 @@ export function taskMessages(task: Task, recipient: "manager" | "agent") {
     }
     return [{
       id: task.id, title: task.title, sequence: index + 1, at: event.at, status: task.status,
+      ...(targetChanged ? { targetChanged: true as const } : {}),
       ...(event.expertMessage ? { expertMessage: event.expertMessage } : {}),
       ...(question ? { draftQuestion: true as const, draftCommandSkill: draftCommandSkill(task, index + 1),
         releaseTarget: releaseTarget || handoff?.releaseTarget, releaseVersion: handoff?.releaseVersion,
@@ -923,9 +972,14 @@ export function needsManagerAttention(kind: string) {
 
 export function managerInbox(tasks: Task[]) {
   return tasks.flatMap(task => {
+    const targetQuestion = targetChangeQuestion(task);
     const answered = new Set<number>();
     for (const event of task.history) {
       const mail = event.expertMessage;
+      if (targetQuestion && event.actor === "manager" && !mail && event.messageKind !== "question" &&
+          event.replyToMessage === targetQuestion) {
+        answered.add(targetQuestion);
+      }
       if (mail?.from === "manager" && mail.replyTo !== undefined && event.messageKind !== "question" &&
           activeManagerQuestion(task, task.history[mail.replyTo - 1])?.from === mail.to &&
           !deferredDependencyReply(task, mail.replyTo, event)) {
@@ -935,7 +989,7 @@ export function managerInbox(tasks: Task[]) {
     const request = reviewStop(task)?.request;
     return taskMessages(task, "manager").filter(message => {
       if (message.sequence === request) return false;
-      if (activeManagerQuestion(task, task.history[message.sequence - 1])) {
+      if (message.sequence === targetQuestion || activeManagerQuestion(task, task.history[message.sequence - 1])) {
         return !answered.has(message.sequence);
       }
       return message.draftQuestion || message.sequence > (task.managerReadThrough ?? 0);

@@ -58,6 +58,7 @@ export const expertActions = {
         additionalProperties: false,
         description: "Manager only. For an independent run, reply to the review note sequence with both verified commit IDs, to reviewer, kind update and the actual results in text.",
       },
+      targetHead: { type: "string", description: "Manager only. To hand off TARGET_CHANGED, send to reviewer with replyTo set to the integration question sequence and targetHead from a fresh task_review." },
       ownerAnswerSequence: { type: "integer", minimum: 1, description: "Manager only. When relaying a real owner answer from the task Dialogue, pass the saved owner chat sequence, set replyTo to the quoted team question and to its original sender. The saved reply must quote that question unambiguously." },
       expertPlanQuestion: { type: "boolean", description: "Set true only for a draft agent's question to the manager about the card's pending expert plan reassessment." },
     },
