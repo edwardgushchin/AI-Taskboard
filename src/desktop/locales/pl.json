@@ -1363,6 +1363,7 @@
     "many": "{count} plików"
   },
   "limits.default.setting": "Domyślny dzienny budżet Codex na projekt w tokenach (puste pole oznacza brak domyślnego limitu)",
+  "limits.pacing.pause_running": "Wstrzymaj trwające tury po wyczerpaniu dziennego przydziału Codex",
   "limits.pacing.label": "Rozłóż limit do czasu odnowienia",
   "limits.pacing.balance": "Na dziś pozostało {remaining} z {allowance} pkt proc.",
   "limits.pacing.today_exhausted": "Dzisiejszy limit został wyczerpany.",

@@ -6920,6 +6920,34 @@ function settings() {
     }
     save.disabled = false;
   }).catch(error => { if (editor.isConnected) notice(error.message); });
+  const quotaPanel = element("section", undefined, "provider-panel");
+  quotaPanel.append(element("h3", "Codex"));
+  function quotaSwitch(id, label, checked, saveSetting) {
+    const row = element("label", () => t(label));
+    const input = element("input");
+    input.type = "checkbox";
+    input.id = id;
+    input.checked = Boolean(checked);
+    input.addEventListener("change", protect(async () => {
+      input.disabled = true;
+      try {
+        if (!await saveSetting(input.checked)) {
+          throw new Error(t("limits.pacing.save_failed"));
+        }
+      } catch (error) {
+        input.checked = !input.checked;
+        notice(error.message);
+      } finally {
+        input.disabled = false;
+      }
+    }));
+    row.append(input);
+    quotaPanel.append(row);
+  }
+  quotaSwitch("codex-quota-plan", "limits.pacing.label", frame.quotaPlan?.enabled,
+    value => api.setQuotaPlan("Codex", value));
+  quotaSwitch("pause-running-codex", "limits.pacing.pause_running", frame.pauseRunningCodex, api.pauseRunningCodex);
+  body.append(quotaPanel);
   budgetSetting(body, "quota-reset-time", "limits.quota.reset_time", api.quotaResetTime, "time");
   budgetSetting(body, "common-codex-budget", "limits.common.setting", api.codexBudget);
   budgetSetting(body, "default-board-codex-budget", "limits.default.setting", api.defaultBoardBudget);
@@ -8129,6 +8157,14 @@ function update(next) {
   window.renderProviderLimits?.(frame.dailyBudget, frame.project, frame.commonBudget, frame.quotaWait, frame.quotaPlan, frame.kimiQuotaPlan);
   const languageSelect = byId("language-select");
   if (languageSelect) languageSelect.value = next.localization?.preference ?? "system";
+  const plan = byId("codex-quota-plan");
+  if (plan && !plan.disabled) {
+    plan.checked = Boolean(next.quotaPlan?.enabled);
+  }
+  const pause = byId("pause-running-codex");
+  if (pause && !pause.disabled) {
+    pause.checked = Boolean(next.pauseRunningCodex);
+  }
   const trayCheckbox = byId("close-to-tray");
   if (trayCheckbox) trayCheckbox.checked = Boolean(next.closeToTray);
   if (languageChanged) {

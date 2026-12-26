@@ -1347,6 +1347,7 @@
     "other": "{count} Dateien"
   },
   "limits.default.setting": "Tägliches Codex-Standardbudget pro Projekt in Token (leer für kein Standardlimit)",
+  "limits.pacing.pause_running": "Laufende Schritte pausieren, wenn das Codex-Tageskontingent aufgebraucht ist",
   "limits.pacing.label": "Kontingent bis zur Rücksetzung verteilen",
   "limits.pacing.balance": "Heute noch {remaining} von {allowance} Prozentpunkten",
   "limits.pacing.today_exhausted": "Das Tageskontingent ist aufgebraucht.",

@@ -1550,6 +1550,7 @@
   "limits.common.title": "Common limit",
   "limits.common.setting": "Common daily Codex limit in tokens (leave blank to turn off)",
   "limits.default.setting": "Default daily Codex budget per project in tokens (blank for no default)",
+  "limits.pacing.pause_running": "Pause running turns when the daily Codex allowance runs out",
   "limits.pacing.label": "Spread quota until reset",
   "limits.pacing.balance": "{remaining} of {allowance} pp left today",
   "limits.pacing.today_exhausted": "Today's quota is exhausted.",
