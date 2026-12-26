@@ -239,6 +239,8 @@ function completedReserveTurn(project: string, state: IterativeGoalState) {
 
 interface BoardWatch {
   executorReleased?: boolean;
+  handoffs?: Map<string, number>;
+  refreshTask?: (id: string, revision?: number) => void;
   reserveRecovery?: { key: string; completed: boolean };
   goalRecovery?: { key: string; controller: AbortController; retryAt: number };
   dispatchedGoalTurn?: string;
@@ -745,6 +747,7 @@ function frame(state: ProjectTab) {
       sharedRuns.some(entry => entry.budgetPaused && matchesQueuedExecutor(entry, task)) &&
       !sharedRuns.some(entry => entry.kind === "slot" && entry.task === task.id)
     ).map(task => task.id),
+    refreshingTasks: watch?.handoffs?.size ? [...watch.handoffs.keys()] : undefined,
     runningTasks: busyTasks,
     startingTasks,
     replyingTasks: state.board?.tasks.filter(task => (replyingTasks.has(state.project + "\0" + task.id) || sharedRuns.some(entry => entry.kind === "task" && entry.task === task.id))).map(task => task.id),
@@ -966,6 +969,7 @@ function subscribe(project: string, board: Board): BoardWatch {
     reviewReports: readReviewReports(app.getPath("userData"), project), reviewerRuns: new Map(),
     stop: () => {
       stopped = true;
+      watch.handoffs?.clear();
       watch.unreadMigration?.abort();
       watch.goalRecovery?.controller.abort();
       if (noticeRetry) clearTimeout(noticeRetry);
@@ -1015,20 +1019,51 @@ function subscribe(project: string, board: Board): BoardWatch {
     noticesPending = true;
     void syncNotices();
   }
+  // A completed tool call or a disappearing executor can precede the worker's board snapshot.
+  // Use the same compact projection (including review gates) as the watcher.
+  const handoffs = watch.handoffs = new Map<string, number>();
+  watch.refreshTask = (id, revision = 0) => {
+    const current = watch.board.tasks.find(task => task.id === id);
+    if (stopped || !current || (revision ? current.revision >= revision : current.status !== "in_progress") ||
+        (handoffs.get(id) ?? -1) >= revision) {
+      return;
+    }
+    handoffs.set(id, revision);
+    void callCli<Board>(project, ["list", "--compact"]).then(reply => {
+      if (stopped || handoffs.get(id) !== revision) return;
+      handoffs.delete(id);
+      const fresh = reply.ok && reply.data.tasks.find(task => task.id === id && task.createdAt === current.createdAt);
+      const index = watch.board.tasks.findIndex(task => task.id === id && task.createdAt === current.createdAt);
+      if (fresh && index >= 0 && fresh.revision > watch.board.tasks[index].revision) {
+        watch.board = { ...watch.board, tasks: watch.board.tasks.with(index, fresh) };
+        watch.snapshotRevision = (watch.snapshotRevision ?? 0) + 1;
+        for (const listener of watch.listeners) listener(watch.board);
+        scheduleAgentWork();
+      }
+      for (const state of tabs) {
+        state.board = watch.board;
+        send(state);
+      }
+    });
+  };
   const stopWatch = boardWatchProcess.subscribe(project, (snapshot, runtime) => {
     if (stopped) return;
     if (runtime) {
-      const previous = watch.runtime;
+      const first = !watch.runtime;
+      const previous = watch.runtime ?? watch.openingRuntime;
       watch.openingRuntime = undefined;
       watch.runtime = runtime;
+      const slots = new Set(runtime.filter(entry => entry.kind === "slot").map(entry => entry.id));
+      const released = previous?.filter(entry => entry.kind === "slot" && !slots.has(entry.id)) ?? [];
+      for (const entry of released) {
+        if (entry.role === "executor" && entry.task) {
+          watch.executorReleased = true;
+          watch.refreshTask?.(entry.task);
+        }
+      }
       for (const state of tabs) send(state);
-      const executorCount = (entries: RuntimeEntry[]) =>
-        entries.filter(entry => entry.kind === "slot" && entry.role === "executor").length;
-      if (!previous) {
-        scheduleAutoBoard(watch);
-      } else if (executorCount(runtime) < executorCount(previous)) {
-        watch.executorReleased = true;
-        scheduleAutoBoard(watch);
+      if (first || released.length) {
+        scheduleAgentWork();
       }
       return;
     }
@@ -1047,6 +1082,12 @@ function subscribe(project: string, board: Board): BoardWatch {
     let activitySettingsChanged = false;
     let budgetSettingsChanged = false;
     if (result.ok) {
+      // A delayed worker frame must not reset the review attempt for a newer submission.
+      const prior = new Map(watch.board.tasks.map(task => [task.id, task]));
+      result.data.tasks = result.data.tasks.map(task => {
+        const saved = prior.get(task.id);
+        return saved && saved.createdAt === task.createdAt && saved.revision > task.revision ? saved : task;
+      });
       queueNotices(result.data);
       if ((result.data.managerSettingsSequence ?? 0) > (watch.board.managerSettingsSequence ?? 0)) {
         const key = projectIdentity(project);
@@ -4067,6 +4108,7 @@ function reserveAgent(project: string, role: AgentRole, task?: string, queuedRev
     const watch = subscriptions.get(project);
     if (watch && role === "executor") {
       watch.executorReleased = true;
+      if (task) watch.refreshTask?.(task);
     }
     // The worker may still show the old slot when the frame and dispatcher run.
     if (watch && released) {
@@ -10514,8 +10556,9 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         } : undefined,
       };
     };
+    const onSubmitted = (revision: number) => subscriptions.get(project)?.refreshTask?.(id, revision);
     const run = kimiClient
-      ? await releaseSlot.run(() => startKimiRun(kimiClient!, project, cwd, task, trackRunActivity, signal, linkRunThread, desktopProfile))
+      ? await releaseSlot.run(() => startKimiRun(kimiClient!, project, cwd, task, trackRunActivity, signal, linkRunThread, desktopProfile, onSubmitted))
       : await releaseSlot.run(() => startCodexRun(client!, project, cwd, task, trackRunActivity,
         usageWriter(project, report => saveTaskTokenUsage(project, id, role, report)), signal, linkRunThread, desktopProfile, recoveringThreadId,
     fallbackHistory === undefined && Boolean(unsentThreadId || returnTask || restart || earlyThreadId ||
@@ -10536,7 +10579,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         operation.controller.abort(quotaInterruption);
         signal.throwIfAborted();
       }
-    }));
+    }, onSubmitted));
     const { threadId: codexThreadId, completion } = run;
     operation.runningCodexTurn = !kimiClient && role === "executor";
     if (operation.runningCodexTurn) {

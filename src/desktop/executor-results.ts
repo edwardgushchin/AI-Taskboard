@@ -19,7 +19,7 @@ export const executorResultTool = {
 type Preview = { token: string; paths: string[]; tree?: string; targetHead: string | null };
 
 async function checkSubmission(project: string, id: string, input: Record<string, unknown>, profile: string,
-  signal: AbortSignal): Promise<CliReply | undefined> {
+  signal: AbortSignal): Promise<Extract<CliReply, { ok: false }> | undefined> {
   const rules = deslopRules(project, profile).filter(rule =>
     rule.mode === "required" && rule.stages.includes("review"));
   if (!rules.length) {
@@ -49,13 +49,17 @@ async function checkSubmission(project: string, id: string, input: Record<string
 }
 
 export async function recordExecutorResult(project: string, id: string, args: unknown,
-  worklog?: ReturnType<typeof boardWorklog>, profile?: string, signal = new AbortController().signal) {
+  worklog?: ReturnType<typeof boardWorklog>, profile?: string, signal = new AbortController().signal,
+  onSubmitted?: (revision: number) => void) {
   try {
     const value = object(args);
     const action = member(value.action, actions, "action");
     const input = object(value.input);
     const refusal = action === "submit" && profile ? await checkSubmission(project, id, input, profile, signal) : undefined;
-    const reply = refusal ?? await callCli(project, [action, id, "--compact"], input);
+    const reply = refusal ?? await callCli<{ status: string; revision: number }>(project, [action, id, "--compact"], input);
+    if (action === "submit" && reply.ok && reply.data.status === "review") {
+      onSubmitted?.(reply.data.revision);
+    }
     return worklog ? worklog.remind(reply, action) : reply;
   } catch (error) {
     return cliFailure("INVALID_INPUT", (error as Error).message);

@@ -1355,7 +1355,7 @@ function renderAgentRunStatus(target, task, { compactQueue = false, meta } = {})
         }
         status = queueLabel();
       }
-    } else if (task.status === "in_progress" && task.codexThreadId) {
+    } else if (boardTask.status === "in_progress" && task.codexThreadId && !frame.refreshingTasks?.includes(task.id)) {
       status = t("ui.board_run_inactive_2a932a2f");
     } else if (hybridReview) {
       status = t(task.reviewApproved ? "ui.awaiting_human_acceptance" : "ui.awaiting_reviewer_approval");
@@ -1450,7 +1450,7 @@ function cardSignature(task, cover) {
   return JSON.stringify([frame.localization?.locale, task.title, task.description,
     task.tags?.map(name => boardTags.get(tagKey(name)) ?? { name }), cover?.file,
     frame.runningTasks?.includes(task.id) ?? false, frame.startingTasks?.includes(task.id), waitsForExecutor,
-    frame.reviewingTasks?.[task.id], waitsForReview, frame.retryingReviewTasks?.includes(task.id),
+    frame.refreshingTasks?.includes(task.id), frame.reviewingTasks?.[task.id], waitsForReview, frame.retryingReviewTasks?.includes(task.id),
     frame.queuePauses?.[task.id], frame.routingRetries?.[task.id],
     frame.budgetPausedTasks?.includes(task.id), task.status, task.mergeRepair, task.acceptanceRepair,
     task.acceptanceWaitUnchanged, task.expertPlanPending, task.expertPlanMissing, task.reviewStagePause, task.reviewStop, Boolean(task.codexThreadId),
