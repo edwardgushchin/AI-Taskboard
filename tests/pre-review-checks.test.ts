@@ -157,10 +157,16 @@ async function scenario(mode: string) {
     await fixture("Tests");
     await fixture("Lint", "a.ts:2:0 warning old");
     assert.equal(reject("1 warning").reports[0].output, "a.ts:2:0 warning old");
+    const pythonWarning = "a.py:2: SyntaxWarning: invalid escape sequence";
+    await fixture("Lint", pythonWarning);
+    const [diagnostic] = reject("Python SyntaxWarning").reports;
+    assert.equal(diagnostic.exitCode, 0);
+    assert.equal(diagnostic.output, pythonWarning);
     assert.equal(readFileSync(b, "utf8"), "fixed\n");
     writeFileSync(a, "fixed\n");
     current = preview();
-    await fixture("Lint", "0 warnings");
+    const cleanOutput = "Compiling './warning.py'...\n0 warnings";
+    await fixture("Lint", cleanOutput);
     await fixture("Tests", "failed test", { outcome: "failed", exitCode: 1 });
     reject("test failed");
     const failures: Record<string, object[]> = {
@@ -178,7 +184,7 @@ async function scenario(mode: string) {
       await rule("Tests", "required", ["*.ts"], 1);
       reject("changed settings", "STALE_SNAPSHOT");
       current = preview();
-      await fixture("Lint", "0 warnings");
+      await fixture("Lint", cleanOutput);
     }
     const testId = await fixture("Tests", "ok".repeat(9000));
     await fixture("Audit", "", { outcome: "timeout", exitCode: null });

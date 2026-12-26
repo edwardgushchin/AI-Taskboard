@@ -440,9 +440,10 @@ export function passedCheck(result: Result) {
       return false;
     }
   }
-  const diagnostic = /\b(?:[1-9]\d* (?:warnings?|errors?)|warning\b)|"(?:warningCount|errorCount)"\s*:\s*[1-9]/i;
-  const output = result.output.replace(/\b0[ \t]+warnings\b/gi, "");
-  return !diagnostic.test(output);
+  const count = /\b[1-9]\d*[ \t]+(?:warnings?|errors?)\b|"(?:warningCount|errorCount)"\s*:\s*[1-9]/i;
+  // Match a severity at a line or source location, including Python warning categories.
+  const warning = /(?:^|:\d+:?)[ \t]*(?:warning(?=[: \t]|$)|[a-z_]\w*Warning:)/im;
+  return !count.test(result.output) && !warning.test(result.output);
 }
 
 export async function runRequiredChecks(profile: string, project: string, source: Snapshot, signal?: AbortSignal) {
