@@ -1,5 +1,7 @@
 {
   "checks.title": "Vérifications du projet",
+  "checks.timeout": "Délai dépassé",
+  "checks.no-match": "Aucun fichier correspondant",
   "checks.extra": "Motifs supplémentaires, un par ligne",
   "checks.add": "Ajouter une vérification",
   "checks.off": "Désactivée",

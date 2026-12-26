@@ -80,6 +80,7 @@ import { CodexProviderOverload, CodexQuotaExceeded, CodexRpcRejection, codexOver
   isCodexQuotaError, isCodexTransportClosed, ProjectClosed } from "../src/desktop/codex-rpc.ts";
 import { recordExecutorResult } from "../src/desktop/executor-results.ts";
 import { projectChecks } from "../src/desktop/project-check-settings.ts";
+import { beginCheckReview } from "../src/cli/check-review.ts";
 import { deslopBinary, deslopChecks } from "../src/desktop/deslop-please.ts";
 import { CodexRoutingRetry, routingRetryDelayMs } from "../src/desktop/codex-routing-retry.ts";
 import { saveManagerImage } from "../src/desktop/manager-images.ts";
@@ -217,7 +218,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
   const { autoReviewInstructions, autoReviewReadTools, autoReviewTaskTools, boardActions, boardInstructions, boardMcpTools, boardTools,
     manualReviewInstructions, reviewerTools, reviewReportProblem } = runInNewContext(
     boardSource + "\n({ autoReviewInstructions, autoReviewReadTools, autoReviewTaskTools, boardActions, boardInstructions, boardMcpTools, boardTools, manualReviewInstructions, reviewerTools, reviewReportProblem })",
-    { AbortSignal, CodexRoutingRetry, deslopChecks, expertActions, expertCommands, leadInstructions, autoQueueSettings, earliestOpenRelease, releaseWait, isManual, manualContext, locateBoard, readBoardSettings, boardReviewMode, usesIndependentReviewer, callCli, cliFailure, commitFileHashes, defaultBoardAgents, hexTagColor, inspectProjectPath, managerInbox, needsManagerAttention, projectSha256, reviewVerifier, russianWriting, TaskboardError, taskAgentSettings, taskIdPattern,
+    { AbortSignal, CodexRoutingRetry, beginCheckReview, deslopChecks, expertActions, expertCommands, leadInstructions, autoQueueSettings, earliestOpenRelease, releaseWait, isManual, manualContext, locateBoard, readBoardSettings, boardReviewMode, usesIndependentReviewer, callCli, cliFailure, commitFileHashes, defaultBoardAgents, hexTagColor, inspectProjectPath, managerInbox, needsManagerAttention, projectSha256, reviewVerifier, russianWriting, TaskboardError, taskAgentSettings, taskIdPattern,
       DOMException, deleteGitHubMilestone: (_location: unknown, input: Record<string, unknown>, signal: AbortSignal) => milestoneDeletion.run!(input, signal),
       taskFields: { title: {}, description: {}, criteria: {}, tags: {} },
     },
@@ -6568,7 +6569,18 @@ test("independent reviewer reads deslop findings through task_review_artifact", 
   await cli(["approve", task.id]);
   const started = await cli(["start", task.id]);
   await writeFile(join(started.worktree, "new.ts"), "void 0;\n".repeat(2001));
-  await projectChecks(f.folder, () => f.project, f.project, {
+  const original = process.env;
+  t.after(() => {
+    process.env = original;
+  });
+  process.env = { ...original, APPDATA: f.folder, XDG_CONFIG_HOME: f.folder, HOME: f.folder };
+  delete process.env.AI_TASKBOARD_CHECK_PROFILE;
+  delete f.env.AI_TASKBOARD_CHECK_PROFILE;
+  Object.assign(f.env, { APPDATA: f.folder, XDG_CONFIG_HOME: f.folder, HOME: f.folder });
+  const { defaultDesktopProfile } = await import("../src/desktop/agent-limits.ts");
+  const profile = defaultDesktopProfile();
+  mkdirSync(profile, { recursive: true });
+  await projectChecks(profile, () => f.project, f.project, {
     version: 0, index: 0, rule: {
       name: "Lint", mode: "required", stages: ["review"], cwd: ".", program: "deslop-please",
       args: [], seconds: 60, patterns: ["**/*.ts"],
@@ -6578,41 +6590,42 @@ test("independent reviewer reads deslop findings through task_review_artifact", 
     const { token } = await cli(["preview", task.id]);
     return recordExecutorResult(f.project, task.id, {
       action: "submit", input: { token, message: "feat: add script", summary: "Ready", checks: ["Checked"] },
-    }, undefined, f.folder);
+    }, undefined, profile);
   };
   const refused = await submit();
   assert.ok(!refused.ok, JSON.stringify(refused));
-  assert.equal(refused.error.code, "DESLOP_REQUIRED", JSON.stringify(refused));
-  const details = refused.error.details as { reports: { tree: string; total: number; allFindings: { file: string }[] }[] };
-  assert.equal(details.reports[0].total, 2);
-  assert.deepEqual(details.reports[0].allFindings.map(d => d.file).sort(), ["new.ts", "old.ts"]);
+  assert.equal(refused.error.code, "CHECKS_REQUIRED", JSON.stringify(refused));
+  const details = refused.error.details as { reports: { output: string }[] };
+  const initial = JSON.parse(details.reports[0].output);
+  assert.equal(initial.total, 2);
+  assert.deepEqual(initial.allFindings.map((d: { file: string }) => d.file).sort(), ["new.ts", "old.ts"]);
   assert.equal((await cli(["show", task.id])).status, "in_progress");
   await writeFile(join(started.worktree, "new.ts"), "void 0;");
   const previousOnly = await submit();
-  assert.ok(!previousOnly.ok && previousOnly.error.code === "DESLOP_REQUIRED");
-  assert.match(previousOnly.error.message, /remaining: 1/);
+  assert.ok(!previousOnly.ok && previousOnly.error.code === "CHECKS_REQUIRED");
+  const remaining = previousOnly.error.details as typeof details;
+  assert.equal(JSON.parse(remaining.reports[0].output).total, 1);
   await writeFile(join(started.worktree, "old.ts"), "void 0;");
   const submittedResult = await submit();
   assert.ok(submittedResult.ok, JSON.stringify(submittedResult));
   let read = false;
-  f.setReviewer(async ({ id, revision, targetHead, submitted, artifacts }, call) => {
+  f.setReviewer(async ({ id, revision, targetHead, submitted, artifacts, deslop }, call) => {
+    assert.deepEqual(deslop, []);
     const [{ source, sha256 }] = artifacts;
     const page = await call("task_review_artifact", { id, revision, source, sha256, format: "text" });
     assert.equal(createHash("sha256").update(page.data.text).digest("hex"), sha256);
-    const report = JSON.parse(page.data.text);
+    const report = JSON.parse(JSON.parse(page.data.text).output);
     assert.equal(report.targetHead, targetHead);
-    assert.equal(report.submitted, submitted);
-    assert.equal(source, "deslop-please.json");
+    assert.match(source, /^check-.*\.json$/);
     assert.equal(report.tree, git("rev-parse", submitted + "^{tree}").trim());
     assert.equal(report.status, "passed");
     assert.equal(report.total, 0);
     assert.equal(report.version, "0.3.0");
-    assert.equal(report.revision, revision);
-    assert.notEqual(report.tree, details.reports[0].tree);
+    assert.notEqual(report.tree, initial.tree);
     const stale = await call("task_review_artifact", { id, revision: revision + 1, source, sha256, format: "text" });
     assert.equal(stale.ok, false);
     read = true;
-    return { summary: "Reviewed", needsHuman: false, findings: [], evidence: ["Checked"] };
+    return { summary: "Reviewed", needsHuman: false, findings: [], evidence: ["No findings in " + source] };
   });
   const watch = f.schedule(await cli(["list", "--compact"]), async () => ({ text: "Reviewed" }));
   watch.tick();

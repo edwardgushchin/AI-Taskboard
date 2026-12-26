@@ -1,5 +1,7 @@
 {
   "checks.title": "Projectcontroles",
+  "checks.timeout": "Time-out",
+  "checks.no-match": "Geen overeenkomende bestanden",
   "checks.extra": "Extra invoerpatronen, één per regel",
   "checks.add": "Controle toevoegen",
   "checks.off": "Uit",

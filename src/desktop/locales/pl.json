@@ -1,5 +1,7 @@
 {
   "checks.title": "Kontrole projektu",
+  "checks.timeout": "Przekroczono limit czasu",
+  "checks.no-match": "Brak pasujących plików",
   "checks.extra": "Dodatkowe wzorce plików wejściowych, po jednym w wierszu",
   "checks.add": "Dodaj kontrolę",
   "checks.off": "Wyłączona",
