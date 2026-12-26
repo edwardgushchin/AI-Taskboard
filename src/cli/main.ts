@@ -2658,7 +2658,9 @@ async function main() {
             data = await manageRepositoryBranches(location, action, input);
           } else data = onBoard(location, () => action === "refs" ? repositoryRefs(location) : changeRepository(location, action, input));
         } else {
-          const environments = command === "submit" ? await lintEnvironments(location.root) : undefined;
+          const environments = command === "submit" && id && taskIdPattern.test(id)
+            ? await lintEnvironments(location.root, input, () => onBoard(location, store => ({ store, task: store.card(id) })))
+            : undefined;
           data = command === "init" ? initializeBoard(location, store => snapshotBoard(store, values.compact === true), input.boardType,
             input.provider === undefined ? "codex" : member(input.provider, agentProviders, "provider")) :
             onBoard(location, (store, lockWaitMs) => run(store, command, id, extra, input, values, lockWaitMs, environments),
