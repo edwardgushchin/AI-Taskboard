@@ -1460,7 +1460,7 @@ test("draft technical threshold routes agreement to the manager unless reserved 
   for (const route of ["delegated", "mail", "fallback", "owner"]) {
     const delegated = route === "delegated";
     const owner = route === "owner";
-    const context = delegated ? "Владелец получит отчёт. " : "";
+    const context = delegated ? "Владелец получит только отчёт. " : "";
     const description = context + "До пробного замера согласовать предложенный порог задержки 80 мс." +
       (owner ? " Решение принимает только владелец." : "");
     const task = await cli(["create"], plannedDraft({ title: "Замер задержки", description, workingDirectory: f.project }));
@@ -8158,7 +8158,11 @@ test("manager launches multiple tasks through the task start path and reports ea
 test("resume owner question links only the selected answer and dispatches the saved worktree once", async t => {
   const { f, cli, head } = await noChangesReviewFixture(t);
   const criteria = ["Publish and archive"];
-  const { id } = await cli(["create"], plannedDraft({ title: "Publish report", criteria }));
+  const { id } = await cli(["create"], plannedDraft({
+    title: "Publish report",
+    description: "Владелец получит только отчёт.",
+    criteria,
+  }));
   const ready = await cli(["approve", id]);
   const { worktree } = await cli(["start", id], { revision: ready.revision });
   const file = join(worktree, "report.txt");

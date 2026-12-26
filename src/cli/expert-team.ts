@@ -988,16 +988,22 @@ export function finishTeamMailNotification(store: BoardStore, taskId: string, ro
   return null;
 }
 
+// Match the obligation or decision itself. An owner can also be just a report recipient.
+const ownerChoicePatterns = [
+  /(?:обязател\p{L}*|требуется|нужен|нужно) (?:ответ|решение|согласие|подтверждение) (?:от )?владельца/iu,
+  /(?:ответ|решение|согласие|подтверждение) (?:от )?владельца (?:обязател\p{L}*|требуется|нужен|нужно)/iu,
+  /(?:решение|выбор) (?:оста[её]тся )?за владельцем/iu,
+  /(?:решение принимает|принимает решение|решает|выбирает|отвечает|утверждает) (?:(?:только|исключительно|единолично) )?(?:сам )?владелец/iu,
+  /владелец (?:(?:сам|единолично|только|исключительно) )?(?:принимает решение|решает|выбирает|должен (?:ответить|решить|выбрать|подтвердить|утвердить))/iu,
+  /(?:только|исключительно) (?:сам )?владелец(?:[.!?]|$| (?:может |вправе )?(?:ответить|решить|выбрать|принять решение|подтвердить|утвердить))/iu,
+  /\bowner(?: must| can| may)? (?:decides?|answer|choose|approve|confirm|make the decision)\b/iu,
+  /\bowner(?:'s)? (?:answer|decision|approval|confirmation) (?:is )?(?:required|mandatory)\b/iu,
+  /\b(?:reserved for the owner|owner-only|owner only(?=[.!?]|$| (?:decision|choice|approval)))\b/iu,
+];
+
 function reservesOwnerChoice(text: string) {
-  // Keep the restriction and the owner in the same sentence, in either order.
-  return text.split(/[.!?。！？]/u).some(sentence => {
-    if (!/владел(?:ец|ьц\p{L}*)|\bowner\b/iu.test(sentence)) {
-      return false;
-    }
-    return /только|исключительно|единолично|\b(?:only|exclusively|solely|must|reserved)\b/iu.test(sentence) ||
-      /(?:решение|выбор)\s+(?:оста[её]тся\s+)?за\s+владельцем|обязател\p{L}*\s+(?:ответ|решение)\s+владельца/iu.test(sentence) ||
-      /решение\s+принимает\s+владелец|владелец\s+(?:принимает\s+решение|решает|должен)|\bowner\s+decides\b/iu.test(sentence);
-  });
+  const phrase = text.replace(/\s+/gu, " ");
+  return ownerChoicePatterns.some(pattern => pattern.test(phrase));
 }
 
 function resolveOwnerQuestion(store: BoardStore, task: Task, input: Record<string, unknown>, message: string) {
