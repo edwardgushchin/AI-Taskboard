@@ -21,9 +21,9 @@ const skillChecks = { type: "object", additionalProperties: { type: "object", ad
 export const expertActions = {
   expert_list: { description: "Find board-owned expert IDs, names, groups and availability. Start with a profession or domain query. Read candidate instructions and skill lists with expert_context.",
     properties: { query: { type: "string" } }, required: [] },
-  expert_context: { description: "Apply 1–6 distinct expert IDs per call for your current phase. For a larger team, load only the specialists needed in each phase. Returns their system instructions and available board-local skills. Keep your existing manager/executor/reviewer authority. Load relevant skills explicitly; reconsider the selection when the phase changes.",
-    properties: { ids: { ...list, minItems: 1, maxItems: 6, uniqueItems: true } }, required: ["ids"] },
-  expert_skill: { description: "Read and materialize a skill in the expert's board-owned directory, including bundled scripts and references. Use returned absolute paths. This does not install provider plugins, dependencies or grant tool access.",
+  expert_context: { description: "Apply 1–6 distinct expert IDs per call for your current phase. For a larger team, load only the specialists needed in each phase. Returns their system instructions and recommended skills. installedSkills lists local IDs usable with any profile. Set includeLibrary for all bundled IDs. Keep your existing manager/executor/reviewer authority. Load relevant skills explicitly; reconsider the selection when the phase changes.",
+    properties: { ids: { ...list, minItems: 1, maxItems: 6, uniqueItems: true }, includeLibrary: { type: "boolean" } }, required: ["ids"] },
+  expert_skill: { description: "Read a recommended, installed or bundled skill by ID with the current expert. Use returned absolute paths. This does not install provider plugins, dependencies or grant tool access.",
     properties: { expertId: s, skillId: s }, required: ["expertId", "skillId"] },
   expert_plan: { description: "Assign a lead, lead skills and stages, with a rationale for the team. Dependencies reference stable stage keys. For work stages submitted for review, artifactOutputs maps exact output names to png or text so submission requires and saves those files.",
     properties: { ...task, revision: { type: "integer", minimum: 1 }, phase: { type: "string", enum: ["work", "review"] },
@@ -243,7 +243,7 @@ export async function leadSkillInstructions(project: string, taskId: string, exp
 }
 
 export const expertInstructions = "Board experts are internal instruction packages, never Codex/Claude plugins. Apply these instructions when the corresponding expert/team tools are provided. " +
-  "Before working or reviewing as an assigned expert, match the main action in the brief to the skills in the supplied expert package. Choose the most specific match for the requested result, such as writing new copy or editing a supplied draft. Load another skill only when it is needed for a distinct part of the brief. For each selected skill whose instructions you have not received, call expert_skill with that expert's ID and the exact skill ID before doing the work. Follow the returned procedure. " +
+  "Before working or reviewing as an assigned expert, match the main action in the brief to recommended skills or any installed or bundled skill from expert_context. Choose the most specific match for the requested result, such as writing new copy or editing a supplied draft. Load another skill only when it is needed for a distinct part of the brief. For each selected skill whose instructions you have not received, call expert_skill with that expert's ID and the exact skill ID before doing the work. Follow the returned procedure. " +
   "The plan defines the actions that count toward phase completion. Consult additional relevant procedures when needed, including on older plans, and tell the manager if an assigned action no longer fits. If no specialized procedure applies, use the general workflow. " +
   "Each specialization is one shared package, with no expert-specific model or permanent agent identity. " +
   "Use team_inbox/team_message for peer coordination and questions to manager or owner. A question to owner needs a human answer; do not invent it. " +
