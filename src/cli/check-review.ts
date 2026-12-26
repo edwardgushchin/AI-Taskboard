@@ -1,3 +1,4 @@
+import { requireOpenReferences } from "./lint-exceptions.ts";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -15,14 +16,15 @@ function requiredReports(data: Binding) {
 
 function verifyExceptions(data: Binding, evidence: (string | null)[]) {
   for (const check of requiredReports(data)) {
-    if (!check.rustReview) {
+    if (!check.rustReview && !check.lintReview) {
       continue;
     }
-    if (check.outcome !== "passed") {
+    if (check.outcome !== "passed" && !check.lintReview) {
       throw new TaskboardError("REVIEW_REPORT_INVALID", "Incomplete Rust report.");
     }
     const lines = evidence.flatMap(text => text?.split("\n").map(line => line.trim()) ?? []);
-    for (const index of check.rustReview) {
+    const indices = [...check.rustReview ?? [], ...check.lintReview?.map((_, i) => "lint-" + (i + 1)) ?? []];
+    for (const index of indices) {
       const prefix = check.source + "#" + index + " ";
       const decisions = lines.filter(line => line.startsWith(prefix));
       if (decisions.length !== 1 ||
@@ -83,6 +85,9 @@ export function beginCheckReview(project: string, data: Binding) {
 
 export function requireCheckReview(store: BoardStore, task: Task, targetHead: string | null,
   reviewModeVersion: number | undefined, evidence: string[]) {
+  if (task.result?.lintExceptions) {
+    requireOpenReferences(store, task.id, task.result.lintExceptions);
+  }
   const data = { ...task, targetHead, reviewModeVersion };
   const required = requiredReports(data);
   if (!required.length) return;
