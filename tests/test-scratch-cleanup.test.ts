@@ -11,6 +11,17 @@ import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 
 function alive(pid: number) {
+  if (process.platform === "linux") {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      // The command in parentheses can itself contain spaces or parentheses.
+      if (stat.slice(stat.lastIndexOf(")") + 2).startsWith("Z ")) {
+        return false;
+      }
+    } catch (error) {
+      assert.equal((error as NodeJS.ErrnoException).code, "ENOENT");
+    }
+  }
   try {
     process.kill(pid, 0);
     return true;
