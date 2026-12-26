@@ -7302,8 +7302,24 @@ test("ordinary acceptance reports local conflicts before changing the target", t
   assert.equal(cli(root, ["show", task.id]).status, "review");
 });
 
-test("target changed handoff requires confirmed delivery for the current target", { timeout: 180_000 }, t => {
+function handoffFixture(t: TestContext) {
   const root = fixture(t, true);
+  // Keep separate CLI processes for restart coverage without recompiling every module.
+  const childEnv: NodeJS.ProcessEnv = env;
+  const previous = childEnv.NODE_COMPILE_CACHE;
+  childEnv.NODE_COMPILE_CACHE = join(root, ".git", "compile-cache");
+  t.after(() => {
+    if (previous === undefined) {
+      delete childEnv.NODE_COMPILE_CACHE;
+    } else {
+      childEnv.NODE_COMPILE_CACHE = previous;
+    }
+  });
+  return root;
+}
+
+test("target changed handoff requires confirmed delivery for the current target", { timeout: 180_000 }, t => {
+  const root = handoffFixture(t);
   cli(root, ["init"]);
   cli(root, ["settings"], { reviewMode: "reviewer", autoMode: true });
   const draft = cli(root, ["create"], { title: "Review the source", criteria: ["Document the source"] });
@@ -7402,9 +7418,11 @@ test("target changed handoff requires confirmed delivery for the current target"
   assert.equal(questions().length, 0);
   assert.deepEqual(show().reviewHandoff, { ...expected, sequence: returned.sequence });
   git(root, "update-ref", "HEAD", next, targetHead);
+  assert.equal(questions()[0].previousTargetResponse, returned.sequence);
   const failed = send(next);
   assert.ok(failed.sequence > returned.sequence);
   finish(reserve().token, "retry");
+  assert.equal(questions()[0].previousTargetResponse, returned.sequence);
   assert.equal(send(next).sequence, failed.sequence);
   git(root, "update-ref", "HEAD", targetHead, next);
   const waiting = () => {
@@ -7418,6 +7436,7 @@ test("target changed handoff requires confirmed delivery for the current target"
       assert.equal(open.length, 1);
       assert.equal(open[0].sequence, replyTo);
       assert.equal(open[0].targetHead, targetHead);
+      assert.equal(open[0].previousTargetResponse, failed.sequence);
     }
   };
   waiting();
@@ -7449,7 +7468,7 @@ test("target changed handoff requires confirmed delivery for the current target"
 });
 
 test("target changed handoff scopes a direct manager reply to the current commit", { timeout: 120_000 }, t => {
-  const root = fixture(t, true);
+  const root = handoffFixture(t);
   const { task } = submitFixture(root, path => writeFileSync(join(path, "source.txt"), "result\n"));
   const { id, revision } = task;
   cli(root, ["settings"], { reviewMode: "reviewer", autoMode: true });

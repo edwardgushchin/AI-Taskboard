@@ -229,12 +229,12 @@ export function targetChangeQuestion(task: Task) {
   }
 }
 
-export function latestTargetResponse(task: Task, includePending = false) {
+export function latestTargetResponse(task: Task, includePending = false, through = task.history.length) {
   const question = targetChangeQuestion(task);
   if (!question) {
     return;
   }
-  for (let index = task.history.length - 1; index >= question; index--) {
+  for (let index = through - 1; index >= question; index--) {
     const event = task.history[index];
     const mail = event.expertMessage;
     if (event.actor === "manager" && event.replyToMessage === question && event.targetReplyHead) {
@@ -964,7 +964,7 @@ export function taskMessages(task: Task, recipient: "manager" | "agent") {
     }
     return [{
       id: task.id, title: task.title, sequence: index + 1, at: event.at, status: task.status,
-      ...(targetChanged ? { targetChanged: true as const, previousTargetResponse: latestTargetResponse(task)?.sequence } : {}),
+      ...(targetChanged ? { targetChanged: true as const, previousTargetResponse: latestTargetResponse(task, true)?.sequence } : {}),
       ...(event.expertMessage ? { expertMessage: event.expertMessage } : {}),
       ...(question ? { draftQuestion: true as const, draftCommandSkill: draftCommandSkill(task, index + 1),
         releaseTarget: releaseTarget || handoff?.releaseTarget, releaseVersion: handoff?.releaseVersion,

@@ -285,6 +285,7 @@ type CachedCard = {
   target?: string;
   inbox: ReturnType<typeof managerInbox>;
   response?: ReturnType<typeof latestTargetResponse>;
+  pendingHandoff?: { targetHead: string; previous?: number };
   remainingAudience?: ReturnType<typeof taskQuestionAudience>;
 };
 
@@ -316,8 +317,13 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
         legacyMultipleSubmissions: !result?.reviewArtifacts && hasMultipleReviewSubmissions(task),
       } : undefined;
       const response = latestTargetResponse(task);
+      const pending = !response && task.status === "review" ? latestTargetResponse(task, true) : undefined;
       const card: CachedCard = {
         response,
+        pendingHandoff: pending && {
+          targetHead: pending.targetHead,
+          previous: latestTargetResponse(task, true, pending.sequence - 1)?.sequence,
+        },
         remainingAudience: response && taskQuestionState(task, response).questionAudience,
         file: { mtimeMs, ctimeMs, ino, size },
         task: compactTask(task, header.settings),
@@ -338,7 +344,7 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
     const statuses = new Map([...cards.map(card => card.task), ...archived].map(task => [task.id, task.status]));
     const acceptanceWaits = reviews.waits;
     const inbox: ReturnType<typeof managerInbox> = [];
-    const tasks = cards.map(({ task, review, target, approval, note, inbox: messages, response, remainingAudience }) => {
+    const tasks = cards.map(({ task, review, target, approval, note, inbox: messages, response, pendingHandoff, remainingAudience }) => {
       let reviewTargetHead: string | null | undefined;
       const mode = taskReviewMode(task, header.settings);
       const reviewPending = task.status === "review" && exists(store.pendingPath(task.id)) ? true as const : undefined;
@@ -379,7 +385,10 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
       for (const message of messages) {
         if (message.targetChanged) {
           if (!current) {
-            inbox.push({ ...message, targetHead: reviewTargetHead });
+            // Sending mail must not wake the manager again for the same target.
+            const previousTargetResponse = pendingHandoff && pendingHandoff.targetHead === reviewTargetHead
+              ? pendingHandoff.previous : message.previousTargetResponse;
+            inbox.push({ ...message, targetHead: reviewTargetHead, previousTargetResponse });
           }
           continue;
         }
