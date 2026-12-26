@@ -46,27 +46,26 @@ test("Git status separates publication, destination and counts", () => {
   });
   const base = { branch: "main", head: "a".repeat(40), remotes: ["origin"], pushTarget: { remote: "origin", remoteRef: "refs/heads/main" } };
   const cases = [
-    [base, true, false, false],
-    [{ ...base, remotes: [], pushTarget: undefined }, false, true, true],
-    [{ ...base, trackingError: true }, true, false, false],
-    [{ ...base, tracking: { ahead: 0, behind: 0 } }, true, false, false],
-    [{ ...base, tracking: { ahead: 1, behind: 2 } }, true, false, false],
-    [{ ...base, pushTarget: undefined, pushError: "destination" }, true, false, true],
-    [{ ...base, branch: undefined }, true, true, false],
-    [{ branch: "main", remotes: [] }, true, true, true],
-    [{ gitError: true }, true, false, true],
-  ];
-  for (const [info, publishHidden, sendHidden, disabled] of cases) {
+    [base, true, false, "?↓ ?↑"],
+    [{ ...base, remotes: [], pushTarget: undefined }, false, true, null],
+    [{ ...base, trackingError: true }, true, false, "?↓ ?↑"],
+    [{ ...base, tracking: { ahead: 0, behind: 0 } }, true, false, "0↓ 0↑"],
+    [{ ...base, tracking: { ahead: 1, behind: 2 } }, true, false, "2↓ 1↑"],
+    [{ ...base, pushTarget: undefined, pushError: "destination" }, true, true, "?↓ ?↑"],
+    [{ ...base, branch: undefined }, true, false, null],
+    [{ branch: "main", remotes: [] }, true, true, null],
+    [{ loading: true }, true, true, "Loading…"],
+    [{ gitError: true }, true, true, "Git state unavailable"],
+  ] as const;
+  for (const [info, publishHidden, disabled, expectedText] of cases) {
     frame.board.gitInfo = info;
     render(false);
     assert.equal(node("status-publish").hidden, publishHidden);
-    assert.equal(node("status-tracking").hidden, sendHidden);
+    assert.equal(node("status-tracking").hidden, expectedText === null);
     assert.equal(node("status-tracking").disabled, disabled);
     assert.doesNotMatch(node("status-tracking").title, /undefined/);
-    if (!sendHidden) {
-      const tracking = (info as any).tracking;
-      assert.equal(node("status-trackingspan").textContent,
-        tracking ? tracking.behind + "↓ " + tracking.ahead + "↑" : "?↓ ?↑");
+    if (expectedText !== null) {
+      assert.equal(node("status-trackingspan").textContent, expectedText);
       assert.doesNotMatch(node("status-trackingspan").textContent, /Branch|Ветка/);
     }
   }
