@@ -13,6 +13,28 @@ function requiredReports(data: Binding) {
   return data.result?.boardChecks?.filter(check => check.mode === "required" && check.source) ?? [];
 }
 
+function verifyExceptions(data: Binding, evidence: (string | null)[]) {
+  for (const check of requiredReports(data)) {
+    if (!check.rustReview) {
+      continue;
+    }
+    if (check.outcome !== "passed") {
+      throw new TaskboardError("REVIEW_REPORT_INVALID", "Incomplete Rust report.");
+    }
+    const lines = evidence.flatMap(text => text?.split("\n").map(line => line.trim()) ?? []);
+    for (const index of check.rustReview) {
+      const prefix = check.source + "#" + index + " ";
+      const decisions = lines.filter(line => line.startsWith(prefix));
+      if (decisions.length !== 1 ||
+          !/^approve\s+.*\p{L}/u.test(decisions[0].slice(prefix.length)) ||
+          /check-\S+\.json#/.test(decisions[0].slice(prefix.length))) {
+        throw new TaskboardError("REVIEW_REPORT_INVALID",
+          "Assess each new or expanded exception on a separate evidence line: " + prefix + "approve <justification>");
+      }
+    }
+  }
+}
+
 function receipt(project: string, data: Binding) {
   return join(reports(checkProfile(), project), data.id + ".review");
 }
@@ -37,6 +59,7 @@ export function beginCheckReview(project: string, data: Binding) {
       offsets.set(page.sha256, page.nextOffset ?? -1);
     },
     complete(evidence: (string | null)[]) {
+      verifyExceptions(data, evidence);
       const sources = data.result?.boardChecks?.flatMap(check => check.source ? [check.source] : []) ?? [];
       const assessments = evidence.map(item => {
         const text = sources.reduce((remaining, source) => remaining.replaceAll(source, ""), item ?? "");
@@ -79,5 +102,6 @@ export function requireCheckReview(store: BoardStore, task: Task, targetHead: st
   for (const { source, sha256 } of saved.reads) {
     verifySavedArtifact(store, task.id, source, sha256, "text");
   }
+  verifyExceptions(data, evidence);
   return { attempt: saved.attempt, reads: saved.reads };
 }
