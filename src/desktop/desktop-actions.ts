@@ -101,6 +101,7 @@ export const desktopActions = new Map<string, string>([
   ["serverBoards.execution", "serverBoards:execution"],
   ["about.copy", "about:copy"],
   ["about.close", "about:close"],
+  ["view.preview", "view:action"],
   ["view.draft", "view:action"],
   ["view.chat", "view:action"],
   ["view.panel", "view:action"],

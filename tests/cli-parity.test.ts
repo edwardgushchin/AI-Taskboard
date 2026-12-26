@@ -348,9 +348,9 @@ function rendererControls(text: string, server = false) {
   return controls;
 }
 
-test("renderer controls have a registered and documented CLI route", t => {
+function rendererBindings() {
   // Bind local controls to their route even when the UI never calls preload.
-  const bindings = [
+  return [
     ["checkUpdates", "checkUpdates", "retry"],
     ["run", "openLink", "release ui.all_releases_b5b6002c"],
     ["projectStatistics", "view.panel statistics", "retry"],
@@ -400,13 +400,13 @@ test("renderer controls have a registered and documented CLI route", t => {
     ["openBackground", "boardHistory", "older retry"],
     ["renderTaskResults", "view.draft task", "button"],
     ["syncMentions", "view.draft task", "option.click"],
-    ["renderHistoryTurns", "boardRequest", "recover"],
+    ["renderHistoryTurns", "boardQueue recover", "recover"],
     ["renderQueuedAttachmentErrors", "boardQueue", "picker.change replace remove"],
     ["renderQueuedActions", "boardQueue", "ui.retry_553b2066 ui.edit_086d59cf ui.send_now_84358b1c remove"],
     ["editQueuedMessage", "boardQueue", "saveButton cancel edit.input edit.keydown"],
-    ["updateQueuedAttachments", "boardQueue", "thumbnail"],
+    ["updateQueuedAttachments", "view.preview queue", "thumbnail"],
     ["addFiles", "view.draft files", "remove"],
-    ["addFiles", "boardRequest", "view"],
+    ["addFiles", "view.preview draft", "view"],
     ["taskEditor", "command update", "scheduleMode.change month.change"],
     ["reviewAttemptsDetails", "reviewerChat", "ui.retry_loading_d44dbc69"],
     ["reviewAttemptsDetails", "command metrics", "details.toggle"],
@@ -429,8 +429,8 @@ test("renderer controls have a registered and documented CLI route", t => {
     ["expertReassessmentStatus", "retryExpertReassessment", "retry"],
     ["showReview", "retryReview", "retry"],
     ["showReview", "view.task", "ui.work_activity_e01957b7"],
-    ["showReview", "view.review", "ui.retry_loading_d44dbc69"],
-    ["showReview", "command accept", "ui.recover_interrupted_acceptance ui.use_an_existing_acceptance_commit_90cb1c90"],
+    ["showReview", "view.review", "refresh ui.retry_loading_d44dbc69"],
+    ["showReview", "command accept", "resume ui.recover_interrupted_acceptance ui.use_an_existing_acceptance_commit_90cb1c90"],
     ["showReview", "command review", "ui.copy_request_for_agent_867df7ad"],
     ["providerAuthSettings", "setCodexAuth", "mode.change"],
     ["providerAuthSettings", "setKimiAuth", "key.change"],
@@ -499,12 +499,25 @@ test("renderer controls have a registered and documented CLI route", t => {
     ["render", "command manual-columns", "name.input color.input terminal.change move button button button"],
     ["preset", "view.template", "ui.cancel_4c6dcc32"],
   ];
+}
+
+function boundAction(owner: string, control: string) {
+  const matches = rendererBindings().filter(([name, , controls]) =>
+    owner === name && controls.split(" ").includes(control));
+  assert.equal(matches.length, 1, owner + "." + control);
+  return matches[0][1].split(" ");
+}
+
+test("renderer controls have a registered and documented CLI route", t => {
+  const bindings = rendererBindings();
   const documented = new Set([
     ...rows("desktop"),
     ...rows("command").map(action => "command " + action),
     ...rows("view.menu").map(action => "view.menu " + action),
     ...rows("view.panel").map(action => "view.panel " + action),
     ...rows("view.draft").map(action => "view.draft " + action),
+    ...rows("view.preview").map(action => "view.preview " + action),
+    ...rows("boardQueue").map(action => "boardQueue " + action),
   ]);
   const expected: Record<string, string[]> = {};
   for (const [owner, route, controls] of bindings) {
@@ -560,6 +573,65 @@ test("server window controls and card sections have documented routes", t => {
   t.diagnostic(`${Object.values(expected).flat().length} server bindings`);
 });
 
+test("history recovery restores the same queued job through the bound CLI action without sending", async () => {
+  const registration = statements.find(line => line.startsWith('ipcMain.handle("board:queue"'));
+  assert.ok(registration);
+  const project = realpathSync(".");
+  const { handlers, senders, control } = desktopWindows([project]);
+  const notifications: unknown[] = [];
+  Object.assign(senders[0], {
+    send(channel: string, data: unknown) {
+      notifications.push([channel, structuredClone(data)]);
+    },
+  });
+  const jobs = new Map<string, unknown>();
+  const entries: { task: string }[] = [];
+  const updates: string[] = [];
+  const message = { text: "recover me", files: [{ name: "saved.png", url: "data:image/png;base64,AQID" }] };
+  runInNewContext(stripTypeScriptTypes(registration), {
+    ipcMain: { handle: handlers.set.bind(handlers) },
+    stateOf: () => ({ project, board: { project } }),
+    join,
+    existsSync: () => false,
+    storageDirectory() {},
+    runtimeTransaction: (_: string, fn: (entries: unknown[]) => unknown) => fn(entries),
+    listQueuedMessages: () => [...jobs.values()],
+    readManagerRecovery: (board: string, file: string) =>
+      board === project && file === "history.json" ? { message } : undefined,
+    randomUUID: () => "job-" + jobs.size,
+    writeJson: (path: string, job: unknown) => jobs.set(path, structuredClone(job)),
+    broadcastBoardChat: (_: string, topic: string) => updates.push(topic),
+    cliFailure: (code: string) => ({ ok: false, code }),
+    t: (key: string) => key,
+  });
+  const [name, action] = boundAction("renderHistoryTurns", "recover");
+  const recover = async (file: string) =>
+    structuredClone(await control(project, name, [project, action, null, file]));
+  assert.match(renderer, /const recover = button\([^;]+;\s*try\s*\{\s*await queueStorage\("recover", undefined, turn.recovery\)/);
+  await assert.rejects(control(project, name, [join(project, "other"), action, null, "history.json"]),
+    { code: "BOARD_CHANGED" });
+  assert.deepEqual(structuredClone(await control(project, name, [project, "list"])), { ok: true, data: [] });
+  assert.deepEqual(notifications, []);
+  assert.deepEqual(await recover("missing.json"), { ok: true, data: null });
+  notifications.length = 0;
+  assert.equal(jobs.size, 0);
+  entries.push({ task: "manager:dialogue" });
+  assert.deepEqual(await recover("history.json"), { ok: false, code: "BOARD_REQUEST_IN_PROGRESS" });
+  assert.deepEqual(notifications, []);
+  assert.equal(jobs.size, 0);
+  entries.pop();
+  for (let repeat = 0; repeat < 2; repeat++) {
+    assert.deepEqual(await recover("history.json"), { ok: true, data: "job-0" });
+    assert.equal(jobs.size, 1);
+    assert.deepEqual(notifications.splice(0), [["chat:update", { project, type: "orchestrator-queue" }]]);
+    assert.equal(updates.at(-1), "orchestrator-queue");
+    assert.partialDeepStrictEqual(jobs.get(join(project, ".tasks", "manager-queue", "job-0.json")), {
+      recovery: "history.json", draft: message.text, goal: false,
+      files: [{ name: "saved.png", type: "image/png", bytes: "AQID" }],
+    });
+  }
+});
+
 function draftWindow() {
   const project = "board";
   const frame = {
@@ -569,7 +641,28 @@ function draftWindow() {
       archived: [{ id: "T-0416", title: "Review" }],
     },
   };
-  const document: { activeElement?: DraftElement } = {};
+  const gallery = {
+    current: "",
+    close() {
+      this.current = "";
+    },
+  };
+  const document = {
+    activeElement: undefined as DraftElement | undefined,
+    querySelector(selector: string) {
+      assert.equal(selector, "dialog.image-preview[open]");
+      return gallery.current ? gallery : null;
+    },
+  };
+  class FileReader {
+    result = "";
+    onload = () => {};
+    async readAsDataURL(blob: Blob) {
+      const bytes = Buffer.from(await blob.arrayBuffer()).toString("base64");
+      this.result = "data:" + blob.type + ";base64," + bytes;
+      this.onload();
+    }
+  }
   class DraftElement extends EventTarget {
     isConnected = true;
     hidden = false;
@@ -589,6 +682,8 @@ function draftWindow() {
     classList = { add() {} };
     setAttribute() {}
     removeAttribute() {}
+    remove() {}
+    after() {}
     scrollIntoView() {}
     getContext() {}
     append(...children: DraftElement[]) {
@@ -703,15 +798,24 @@ function draftWindow() {
     part("const add = element(", "const send = element("),
     'function byId(id) { return id === "draft-add" ? add : host; }',
     part("function setGoalMode(", "const syncAction ="),
-    part("const previewSource =", "const releaseMessagePreviews ="),
+    part("const previewSource =", "editor.dispose ="),
+    part("function draftImages(", "const chatMessage ="),
+    part("function updateQueuedAttachments(", "function enqueue("),
     part("function addFiles(", 'picker.addEventListener("change"'),
     control + "\n  };",
     'input.addEventListener("input", syncMentions);',
-    "({ desktopView, goalChip, pickGoal, mentions, taskResults, voiceRow, stopVoice, cancelVoice, microphone, menu })",
+    "({ desktopView, goalChip, pickGoal, mentions, taskResults, voiceRow, stopVoice, cancelVoice, microphone, menu,",
+    "queued, updateQueuedAttachments, releaseMessagePreviews, previewUrls, updateDialog })",
   ];
   const runtime = runInNewContext(code.join("\n"), {
     frame, project, input, editor, document, api, files, attachments, pendingPreviews,
     host, Date: { now: () => clock.now },
+    Blob, FileReader, queued: [], previewUrls: [],
+    openImagePreview(_: unknown, images: { url: string }[], index: number, url: string) {
+      assert.equal(gallery.current, "", "Previous preview still open");
+      assert.equal(images[index].url, url);
+      gallery.current = url;
+    },
     ArrayBuffer, File, Event, URL, AudioContext, MediaRecorder, navigator: { mediaDevices },
     goalMode: false, dictation: undefined, savingQueuedMessage: false, localization: { locale: "en" },
     chat: { id: "chat" }, disposed: false, updateDialog: { open: false },
@@ -749,7 +853,7 @@ function draftWindow() {
     };
   }
   return {
-    run, runtime, input, files, attachments, pendingPreviews, frame,
+    run, runtime, input, files, attachments, pendingPreviews, frame, gallery,
     requests, api, recorders, mediaDevices, released, host, clock,
   };
 }
@@ -813,6 +917,82 @@ test("draft attachment replacement validates all bytes before releasing previews
       URL.revokeObjectURL(url);
     }
   }
+});
+
+test("bound draft and queue previews select the same images as their buttons without changing the queue", async t => {
+  const { runtime, run, host, attachments, pendingPreviews, frame, gallery } = draftWindow();
+  const draft = boundAction("addFiles", "view");
+  const queue = boundAction("updateQueuedAttachments", "thumbnail");
+  const close = ["view.preview", "close"];
+  const preview = async ([name, action]: string[], ...args: unknown[]) =>
+    structuredClone(await dispatchDesktopAction(name, [action, ...args], (channel, ...values) => {
+      assert.equal(channel, "view:action");
+      return runtime.desktopView(frame.project, ...values);
+    }));
+  const note = { name: "note.txt", type: "text/plain", bytes: "eA==" };
+  const first = { name: "first.png", type: "image/png", bytes: "AQID" };
+  const second = { name: "second.gif", type: "image/gif", bytes: "BAU=" };
+  const job = {
+    id: "job",
+    preview: { after() {} },
+    row: {},
+    attachmentErrors: ["missing"],
+    messageFiles: [] as { name: string, url?: string }[],
+    attachmentPreview: undefined as EventTarget | undefined,
+    retryAt: 0,
+  };
+  runtime.queued.push(job);
+  t.after(() => {
+    runtime.releaseMessagePreviews(job.messageFiles);
+    for (const url of pendingPreviews.values()) {
+      URL.revokeObjectURL(url);
+    }
+  });
+  await run("files", [first, note, second]);
+  const files = [first, note, second, first].map(file =>
+    ({ ...file, bytes: Buffer.from(file.bytes, "base64") }));
+  runtime.updateQueuedAttachments(job, files);
+  const snapshot = structuredClone(job.messageFiles);
+  attachments.children[2].children[0].dispatchEvent(new Event("click"));
+  const draftUrl = gallery.current;
+  assert.ok(draftUrl);
+  assert.deepEqual(await preview(draft, 1), { ...second, index: 1, count: 2 });
+  assert.equal(gallery.current, draftUrl);
+  assert.deepEqual(await preview(close), { open: false });
+  assert.equal(gallery.current, "");
+  job.attachmentPreview!.dispatchEvent(new Event("click"));
+  assert.equal(gallery.current, job.messageFiles[2].url);
+  assert.deepEqual(await preview(queue, 0, job.id), { ...second, index: 0, count: 2 });
+  assert.equal(gallery.current, job.messageFiles[2].url);
+  assert.deepEqual(await preview(queue, 1, job.id), { ...first, index: 1, count: 2 });
+  assert.equal(gallery.current, job.messageFiles[3].url);
+  assert.deepEqual(structuredClone(job.messageFiles), snapshot);
+  assert.equal(runtime.queued.length, 1);
+  assert.equal(runtime.queued[0], job);
+  for (const invalid of [-1, 2, 0.5, "1", "1x", "1e0", null]) {
+    await assert.rejects(preview(queue, invalid, job.id));
+    await assert.rejects(preview(draft, invalid));
+  }
+  await assert.rejects(preview(queue, 0));
+  await assert.rejects(preview(queue, 0, "missing"));
+  await assert.rejects(preview(draft, 0, job.id));
+  host.hidden = true;
+  await assert.rejects(preview(draft, 0));
+  await preview(close);
+  host.hidden = false;
+  runtime.updateDialog.open = true;
+  await assert.rejects(preview(queue, 0, job.id));
+  runtime.updateDialog.open = false;
+  job.retryAt = 1;
+  await assert.rejects(preview(queue, 0, job.id));
+  job.retryAt = 0;
+  const reading = preview(queue, 0, job.id);
+  runtime.updateQueuedAttachments(job, []);
+  await assert.rejects(reading, /changed/i);
+  assert.equal(runtime.previewUrls.length, 0);
+  await run("files", []);
+  await assert.rejects(preview(draft, 0));
+  assert.equal(gallery.current, "");
 });
 
 test("draft dictation releases the stream, recorder, audio context and timers on stop, cancel and errors", async () => {

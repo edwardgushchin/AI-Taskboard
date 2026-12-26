@@ -174,6 +174,7 @@ ai-taskboard --json desktop view.updateLater
 | `desktop serverBoards.execution` | id, action, task | Серверное исполнение | Сервер | `Ответ serverBoards:execution` |
 | `desktop about.copy` | — | Копирование версии | Окно сведений | `Ответ about:copy` |
 | `desktop about.close` | — | Закрытие сведений | Окно сведений | `Ответ about:close` |
+| `desktop view.preview` | источник, индекс, ID сообщения очереди | Галерея и содержимое изображения | Активная доска | name, type, bytes, index, count или open |
 | `desktop view.draft` | action, значение для правки | Черновик и запись голоса без отправки | Редактор активной доски | text, goal, files, voice, status |
 | `desktop view.chat` | options | Размер, закрепление и цитаты чата | Доступный редактор | Параметры чата |
 | `desktop view.dismiss` | — | Закрытие уведомления | Доска или приветствие | Уведомление скрыто |
@@ -190,6 +191,31 @@ ai-taskboard --json desktop view.updateLater
 | `desktop view.work` | mode | Панель менеджера | Активная доска | Ответ, `view.state` |
 | `desktop view.close` | — | Закрытие панели | Доска или приветствие | Ответ, `view.state` |
 | `desktop view.more` | column | Следующие карточки | Активная доска | Ответ, `view.state` |
+
+### Изображения и восстановление сообщения
+
+Для просмотра сохраните в `args.json` объект `{"args":["draft",0]}` для первого изображения черновика или `{"args":["queue",1,"message-id"]}` для второго изображения сообщения. Замените `message-id` на ID из `boardQueue` с действием `list`.
+
+```sh
+ai-taskboard --project . --json desktop view.preview --input-file args.json
+```
+
+Индекс начинается с нуля и учитывает только доступные в галерее изображения. Передайте целое число JSON. Имена могут совпадать. Ответ содержит имя `name`, MIME-тип `type`, исходные байты в Base64 `bytes`, выбранный индекс `index` и число изображений `count`. Просмотр открывает выбранное изображение в окне, сохраняет черновик и очередь без изменений и ничего не отправляет. Для перехода повторите команду с другим индексом.
+
+| Действие | Аргументы | Условие | Результат и проверка |
+| --- | --- | --- | --- |
+| `view.preview draft` | draft, индекс | Редактор виден, у файла есть миниатюра | Изображение из текущего черновика |
+| `view.preview queue` | queue, индекс, ID | Сообщение в очереди, изображение доступно | Изображение выбранного сообщения |
+| `view.preview close` | close | Активная доска | Галерея закрыта, open равен false |
+| `boardQueue recover` | проект, recover, null, ключ восстановления | Прерванное сообщение, менеджер свободен | ID записи очереди или null, если восстановление уже недоступно |
+
+Для восстановления возьмите значение `recovery` из истории `boardHistory`. Передайте в `args.json` массив аргументов в объекте `{"args":["/project","recover",null,"history-file.json"]}`. Замените первый аргумент на абсолютный путь активного проекта, последний на полученный ключ.
+
+```sh
+ai-taskboard --project . --json desktop boardQueue --input-file args.json
+```
+
+Окно перечитает очередь. Повтор для того же ключа использует существующую запись. Новый запрос через `boardRequest` не нужен. Дальнейшую обработку выполняет обычная очередь.
 
 ### Черновик менеджера
 
@@ -330,7 +356,7 @@ ai-taskboard --json desktop serverBoards.view --input-file args.json
 | `command approve` | `approve` | Пользователь доски | Ответ, `list` или `show` |
 | `command review` | `review` | Пользователь доски | Ответ, `list` или `show` |
 | `command review-queue` | `review-queue` | Пользователь доски | Ответ, `list` или `show` |
-| `command accept` | `accept` | Пользователь доски | Ответ, `list` или `show` |
+| `command accept` | `accept`, ID, поля приёмки | Пользователь доски | Для продолжения после сбоя восстановления обновите `view.review`, проверьте canRecheckRepair в `review` и передайте recheckRepair равным true, revision и targetHead из ответа. Проверьте состояние через `show` |
 | `command return-to-draft` | `return-to-draft` | Пользователь доски | Ответ, `list` или `show` |
 | `command restore-changes` | `restore-changes` | Пользователь доски | Ответ, `list` или `show` |
 | `command attachment-cover` | `attachment cover` | Пользователь доски | Ответ, `list` или `show` |

@@ -800,6 +800,20 @@ async function desktopView(project, action, ...args) {
       }
       break;
     }
+    case "preview": {
+      if (value === "close" && args.length === 1) {
+        document.querySelector("dialog.image-preview[open]")?.close();
+        return { open: false };
+      }
+      const host = byId("board-composer");
+      if (host.hidden || !host.firstChild?.previewImage) {
+        throw new Error("Image preview unavailable.");
+      }
+      if (args.length !== (value === "queue" ? 3 : 2)) {
+        throw new Error("Invalid preview arguments.");
+      }
+      return host.firstChild.previewImage(...args);
+    }
     case "draft": {
       const host = byId("board-composer");
       const editor = host.firstChild;
@@ -4150,6 +4164,50 @@ function draftComposer() {
   field.append(quoteDraft.root, add, inputArea, controls, voiceRow, menu, mentions, picker, hint, goalChip, attachments, voiceStatus, progress);
   field.append(answer);
   editor.append(chat, field);
+  function draftImages() {
+    return files.filter(file => pendingPreviews.has(file)).map(file => ({
+      name: file.name,
+      url: pendingPreviews.get(file),
+      blob: file,
+    }));
+  }
+  function queuedImages(job) {
+    return job.messageFiles.filter(file => file.url);
+  }
+  editor.previewImage = async (source, index, id) => {
+    if (!Number.isSafeInteger(index) || index < 0 ||
+        (source !== "draft" && source !== "queue") ||
+        (source === "queue" && (typeof id !== "string" || !id.trim()))) {
+      throw new Error("Supply an image source, zero-based index and queue ID for queued images.");
+    }
+    const gallery = () => {
+      if (disposed || frame.project !== project || updateDialog.open) {
+        throw new Error("Image preview unavailable.");
+      }
+      if (source === "draft") {
+        return draftImages();
+      }
+      const job = queued.find(item => item.id === id);
+      return job && !job.retryAt ? queuedImages(job) : [];
+    };
+    const image = gallery()[index];
+    if (!image) {
+      throw new Error("Image unavailable.");
+    }
+    const bytes = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result.slice(reader.result.indexOf(",") + 1));
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(image.blob);
+    });
+    const images = gallery();
+    if (images[index]?.url !== image.url) {
+      throw new Error("Image changed.");
+    }
+    document.querySelector("dialog.image-preview[open]")?.close();
+    previewImages(images, images[index]);
+    return { name: image.name, type: image.blob.type, bytes, index, count: images.length };
+  };
   const previewImages = (images, file) => openImagePreview(undefined, images, images.indexOf(file), file.url, {
     preview: image => image.url,
     save: image => {
@@ -5633,14 +5691,15 @@ function draftComposer() {
       if (job.retryAt || job.attachmentErrors[index] || !previewSource({ name, type, link, size })) {
         return { name, size, link };
       }
-      const url = URL.createObjectURL(new Blob([bytes], { type }));
+      const blob = new Blob([bytes], { type });
+      const url = URL.createObjectURL(blob);
       previewUrls.push(url);
-      return { name, url };
+      return { name, url, blob };
     });
     const { row, messageFiles } = job;
     job.attachmentPreview?.remove();
     job.attachmentPreview = undefined;
-    const images = messageFiles.filter(file => file.url);
+    const images = queuedImages(job);
     if (images.length) {
       const thumbnail = button("", () => previewImages(images, images[0]), "quiet board-queued-thumbnail");
       controlLabelForIcon(thumbnail, () => t("ui.view_attachments_8f71404f") + " · " + images.length);
@@ -5712,7 +5771,7 @@ function draftComposer() {
       row.title = file.name;
       if (url) {
         const view = button("", () => {
-          const images = files.filter(file => pendingPreviews.has(file)).map(file => ({ name: file.name, url: pendingPreviews.get(file) }));
+          const images = draftImages();
           previewImages(images, images.find(image => image.url === url));
         }, "quiet board-attachment-preview");
         controlLabelForIcon(view, () => t("ui.view_7aa05de3") + file.name);

@@ -474,7 +474,19 @@ async function controlDesktop(path: string, name: string, args: unknown[]) {
     if (channel === "view:action") return controlView(sender, target, values);
     const handler = ipcMain.handlers.get(channel);
     if (!handler) throw new TaskboardError("INVALID_INPUT", "Unknown desktop action.");
-    return handler(event, ...values);
+    if (channel !== "board:queue") {
+      return handler(event, ...values);
+    }
+    if (values[0] !== target) {
+      throw new TaskboardError("BOARD_CHANGED", "Queue belongs to another project.");
+    }
+    const result = await handler(event, ...values);
+    // UI callers refresh their own queue. CLI calls have no renderer callback.
+    if (values[1] !== "list" && result && typeof result === "object" && "ok" in result &&
+        result.ok === true && !sender.isDestroyed()) {
+      sender.send("chat:update", { project: target, type: "orchestrator-queue" });
+    }
+    return result;
   });
 }
 
