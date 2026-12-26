@@ -713,12 +713,18 @@ export function expertStagesStatus(task: Task, phase: Phase, targetHead?: string
   });
 }
 
+export function missingExpertStages(task: Task, phase: Phase, targetHead?: string | null) {
+  return expertStagesStatus(task, phase, targetHead)
+    .filter(stage => stage.state !== "done")
+    .map(({ key, title }) => ({ key, title }));
+}
+
 export function requireExpertResults(task: Task, phase: Phase, targetHead?: string | null, attempt?: ReviewSkillAttempt) {
   requireSkillProof(task, phase, undefined, targetHead, attempt?.agentId, attempt?.sessionId);
-  const pending = expertStagesStatus(task, phase, targetHead).filter(stage => stage.state !== "done");
+  const pending = missingExpertStages(task, phase, targetHead);
   if (pending.length) throw new TaskboardError("EXPERT_STAGES_INCOMPLETE",
-    "Record the required results for " + pending.map(stage => stage.address).join(", ") + " before finishing this phase.",
-    { missingStages: pending.map(({ key, title }) => ({ key, title })) });
+    "Record the required results for " + pending.map(stage => phase + ":" + stage.key).join(", ") + " before finishing this phase.",
+    { missingStages: pending });
 }
 
 export function reviewSkillBinding(task: Task, settings: BoardSettings) {

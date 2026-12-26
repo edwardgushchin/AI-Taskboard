@@ -246,6 +246,7 @@ export interface TaskEvent {
     targetHead: string | null;
     decision: number;
     missingStages?: { key: string; title: string }[];
+    continueStages?: true;
   };
   replyToMessage?: number;
   attachment?: string;
