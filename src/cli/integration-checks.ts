@@ -1,3 +1,4 @@
+import { lintCandidates, requireOpenReferences } from "./lint-exceptions.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { isDeepStrictEqual } from "node:util";
 import { checkEnvironment, integrationCheck, passedCheck, type Snapshot } from "../desktop/project-check-runner.ts";
@@ -19,6 +20,7 @@ type Plan = {
   rules: Report["rule"][];
   snapshot: Snapshot;
   automatic: boolean;
+  exemptions: string[];
 };
 type Decision = { plan: Plan; failure?: Report; mergeOnly?: boolean };
 const checked = new AsyncLocalStorage<Decision>();
@@ -43,6 +45,10 @@ async function evaluate(plan: Plan): Promise<Decision> {
     };
     const failure = await check(snapshot.tree);
     if (passedCheck(failure)) continue;
+    const candidates = plan.exemptions.length ? lintCandidates({ ...failure, snapshot }) : [];
+    if (candidates.length && candidates.every(item => plan.exemptions.includes(item.id))) {
+      continue;
+    }
     let mergeOnly = false;
     if (plan.automatic && failure.outcome === "failed" && !failure.truncated) {
       const trees = [snapshot.head, snapshot.targetHead].map(sha =>
@@ -93,6 +99,17 @@ export function requireIntegrationChecks(store: BoardStore, task: Task, targetHe
   if (automatic && (autoQueuePaused(store.index.settings, task.id) || task.schedule?.paused)) {
     throw new TaskboardError("AUTO_QUEUE_PAUSED", "The automatic queue or task is paused.");
   }
+  const exceptions = task.result?.lintExceptions;
+  if (exceptions) {
+    const approval = currentReviewApproval(task, store.index.settings)?.reviewApproval;
+    if (!approval?.checkReview || approval.targetHead !== approvalHead) {
+      throw new TaskboardError("REVIEW_REQUIRED", "Review every lint exception before integration.");
+    }
+    requireOpenReferences(store, task.id, exceptions);
+    if (git(store.location.root, ["rev-parse", task.git!.submission!.sha + "^{tree}"]).trim() !== tree) {
+      throw new TaskboardError("CHECKS_REQUIRED", "Resubmit lint exceptions for the integrated tree.");
+    }
+  }
   if (mode === "reviewer" &&
       currentReviewApproval(task, store.index.settings)?.reviewApproval?.targetHead !== approvalHead) {
     throw new TaskboardError("REVIEW_REQUIRED", "Review the current target and submission before integration.");
@@ -109,6 +126,7 @@ export function requireIntegrationChecks(store: BoardStore, task: Task, targetHe
     rule => rule.mode === "required" && rule.stages.includes("merge"));
   const plan: Plan = {
     project, identity: checkSettingsKey(project), revision: task.revision, version: settings.version,
+    exemptions: exceptions?.map(item => item.id) ?? [],
     mode, modeVersion: taskReviewModeVersion(task, store.index.settings),
     snapshot: { taskId: task.id, stage: "merge", head, targetHead, tree, paths }, rules, automatic,
   };
