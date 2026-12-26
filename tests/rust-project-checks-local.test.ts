@@ -1,14 +1,24 @@
 import assert from "node:assert/strict";
-import { type ChildProcess, spawnSync } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { type ChildProcess, execFileSync, spawnSync } from "node:child_process";
+import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { test } from "node:test";
+import { before, test } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { fixture } from "./fixtures/integration.ts";
 import { cliProjectChecks, projectChecks, readProjectChecks } from "../src/desktop/project-check-settings.ts";
 import { reviewCheck } from "../src/desktop/project-check-runner.ts";
 import { rustLint } from "../src/desktop/rust-lint.ts";
 import { rustEnvironment } from "../src/desktop/local-rust.ts";
+
+// Avoid starting the Git for Windows launcher for every snapshot command.
+before(() => {
+  if (process.platform === "win32") {
+    const core = execFileSync("git", ["--exec-path"], { encoding: "utf8", windowsHide: true }).trim();
+    if (existsSync(join(core, "git.exe"))) {
+      process.env.PATH = core + ";" + process.env.PATH;
+    }
+  }
+});
 
 test("Clippy counts only snapshot targets even with a registry dependency", t => {
   const { project } = fixture(t);
@@ -62,6 +72,73 @@ test("trusted Rust needs explicit consent and a distribution name", async t => {
       async () => assert.fail()), /require Windows/);
   }
   assert.equal(readProjectChecks(profile, project).version, 0);
+});
+
+test("submit probes only Rust rules selected by the current review snapshot", async t => {
+  const { project, env, setup, cli } = fixture(t);
+  writeFileSync(join(project, "old.rs"), "fn old() {}");
+  const { id, worktree } = await setup(false);
+  const profile = env.AI_TASKBOARD_CHECK_PROFILE;
+  const mock = new URL("./fixtures/submission-probes.mjs", import.meta.url);
+  Object.assign(env, { NODE_OPTIONS: "--import=" + mock.href });
+  const log = join(env.TEMP, "probes");
+  writeFileSync(log, "");
+  const rule = {
+    name: "tests", program: "cargo", args: ["test"], cwd: ".", patterns: ["**/*.rs"],
+    stages: ["review"], mode: "required", seconds: 30,
+  };
+  const save = (version: number, patterns: string[]) => projectChecks(profile, () => project, project,
+    { version, index: 0, rule: { ...rule, patterns } }, async () => true);
+  await save(0, rule.patterns);
+  const edit = { version: 1, rustImage: "repo:1" };
+  const inspect = async () => "sha256:" + "1".repeat(64);
+  const image = await cliProjectChecks(profile, project, "preview", edit, async () => false, inspect);
+  assert.ok(image && "token" in image);
+  await projectChecks(profile, () => project, project, { ...edit, token: image.token }, async () => true, inspect);
+  const preview = async (matches: boolean) => {
+    const snapshot = await cli(["preview", id, "--compact"]);
+    const state = await cli(["project-checks", "show"], { paths: snapshot.paths });
+    assert.equal(state.plan.applicable.length, Number(matches));
+    if (!matches) {
+      assert.equal(state.plan.skipped[0].reason, "no-match");
+    }
+    return snapshot.token;
+  };
+  const submit = (token: string, failure?: string) => cli(["submit", id], {
+    token, message: "docs: update notes", summary: "Updated", checks: ["Checked"], paths: ["notes.md"],
+  }, failure);
+  const notes = join(worktree, "notes.md");
+  for (const content of ["first", "second"]) {
+    writeFileSync(notes, content);
+    const result = await submit(await preview(false));
+    assert.equal(result.status, "review");
+    assert.equal(readFileSync(log, "utf8"), "");
+    await cli(["request-changes", id], { actor: "user", revision: result.revision, reason: "More notes" });
+  }
+  const blocked = async () => {
+    const error = await submit(await preview(true), "CHECKS_REQUIRED");
+    assert.match(error.message, /Cannot inspect local check image/);
+    assert.equal(readFileSync(log, "utf8"), "docker context\ndocker version\ndocker image\n");
+    writeFileSync(log, "");
+  };
+  writeFileSync(notes, "third");
+  const stale = await preview(false);
+  const source = join(worktree, "old.rs");
+  writeFileSync(source, "fn changed() {}");
+  await submit(stale, "STALE_SNAPSHOT");
+  assert.equal(readFileSync(log, "utf8"), "");
+  await blocked();
+  writeFileSync(source, "fn old() {}");
+  renameSync(source, join(worktree, "renamed.md"));
+  await blocked();
+  unlinkSync(join(worktree, "renamed.md"));
+  await blocked();
+  writeFileSync(source, "fn old() {}");
+  const before = await preview(false);
+  await save(2, ["**/*.md"]);
+  await submit(before, "STALE_SNAPSHOT");
+  assert.equal(readFileSync(log, "utf8"), "");
+  await blocked();
 });
 
 if (process.platform === "win32") {
