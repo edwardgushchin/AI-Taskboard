@@ -946,7 +946,7 @@ export function boardActions(project: string, attachments: { path: string; name:
             return check;
           });
           const context = { ...data, previousReview: previous, deslop: summaries.length === 1 ? summaries[0] : summaries,
-            ...(data.reviewStagePause?.continueStages ? {
+            ...(data.reviewStagePause?.continueStages && data.reviewStagePause.missingStages.length ? {
               stageContinuation: "Complete the missing stages " +
                 data.reviewStagePause.missingStages.map(stage => "review:" + stage.key).join(", ") +
                 " with expert_stage for the current target and reviewTeam requirements. Verify evidence for this attempt before deciding.",

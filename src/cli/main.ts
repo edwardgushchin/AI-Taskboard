@@ -54,7 +54,7 @@ import packageInfo from "../../package.json" with { type: "json" };
 import { grantTaskTool, requestTaskTool } from "./task-tools.ts";
 import { recoverTestData } from "./test-recovery.ts";
 import { assignedExpertSkills, expertContext, expertSkill, expertSkillReadEvent, listExperts, migrateExperts, readExpert, saveExpert } from "./experts.ts";
-import { approvalRequirements, correctedDraftCommand, resumeDraftCommand, finishTeamMailNotification, claimTeamMailNotification, createExpertPlan, expertStagesStatus, planNewTask, reassessExpertPlan, requireApprovalPlan, requireCurrentExpertPlan, requireExpertPlan, requireExpertResults, requireIndependentReviewResults, requireReviewSkillActions, reviewDecisionSequence, reviewSkillActionIssue, sendTeamMessage, submissionReviewSkillActionIssue, taskExpertPhase, teamInbox, updateExpertStage } from "./expert-team.ts";
+import { approvalRequirements, correctedDraftCommand, resumeDraftCommand, finishTeamMailNotification, claimTeamMailNotification, createExpertPlan, expertStagesStatus, missingExpertStages, planNewTask, reassessExpertPlan, requireApprovalPlan, requireCurrentExpertPlan, requireExpertPlan, requireExpertResults, requireIndependentReviewResults, requireReviewSkillActions, reviewDecisionSequence, reviewSkillActionIssue, sendTeamMessage, submissionReviewSkillActionIssue, taskExpertPhase, teamInbox, updateExpertStage } from "./expert-team.ts";
 import { syncTaskStatusNotices } from "../desktop/manager-history.ts";
 import { reconcileSettingsDefaults, syncSettingsNotices } from "../desktop/settings-notices.ts";
 import { cachedTaskLimits, createAgentSlots, defaultDesktopProfile, readProfileTaskLimits, savedDefaults } from "../desktop/agent-limits.ts";
@@ -249,9 +249,16 @@ function reviewWithSettings(store: BoardStore, task: Task, review: ReturnType<ty
   const details = { ...review,
     ...(currentNote?.stop ? { reviewStop: currentNote.stop } : {}),
     ...(evidence ? { reviewEvidence: { ...evidence.reviewEvidence, text: evidence.text } } : {}),
-    ...(currentNote?.missingStages
-    ? { reviewStagePause: { targetHead: currentNote.targetHead, missingStages: currentNote.missingStages,
-        continueStages: currentNote.continueStages } } : {}) };
+    ...(currentNote?.missingStages ? {
+      reviewStagePause: {
+        targetHead: currentNote.targetHead,
+        missingStages: currentNote.continueStages
+          ? missingExpertStages(task, "review", review.targetHead)
+          : currentNote.missingStages,
+        continueStages: currentNote.continueStages,
+      },
+    } : {}),
+  };
   if (input.includeReviewerSettings !== true) return details;
   return { ...details, questionAudience: taskQuestionAudience(task), ...(currentNote && !currentNote.missingStages ? { reviewNoted: true } : {}), reviewTeam: task.expertTeam?.review,
     reviewDecision: reviewDecision || undefined, settings: {

@@ -5097,10 +5097,11 @@ test("a manual independent review keeps its saved turn across automatic reconcil
 test("independent review reconciles the accepted turn after its transport closes", { timeout: 300_000 }, t =>
   verifyIndependentReviewReconciliation(t, true));
 
-for (const [outcome, repeat, findings] of [
-  ["accepts once and releases the dependency", false, false],
-  ["preserves findings", true, true],
-  ["stops after identical approval", true, false],
+for (const { outcome, repeat, findings, advance } of [
+  { outcome: "rechecks prerequisites on a new HEAD and accepts once", repeat: false, findings: false, advance: true },
+  { outcome: "keeps completed prerequisites on the same HEAD", repeat: false, findings: false, advance: false },
+  { outcome: "preserves findings", repeat: true, findings: true, advance: true },
+  { outcome: "stops after identical approval", repeat: true, findings: false, advance: false },
 ] as const) {
   test("missing stage continuation " + outcome, { timeout: 300_000 }, async t => {
     const { f, cli, git, tick } = await noChangesReviewFixture(t);
@@ -5112,8 +5113,11 @@ for (const [outcome, repeat, findings] of [
         review: {
           lead: "independent-reviewer", reason: "Verify links",
           stages: [{
+            key: "sources", expertId: "independent-reviewer", title: "Collect sources",
+            criteria: ["List sources"], inputs: [], outputs: ["sources"], dependsOn: [],
+          }, {
             key: "documentation", expertId: "independent-reviewer", title: "Check links",
-            criteria: ["Open links"], inputs: [], outputs: ["links"], dependsOn: [],
+            criteria: ["Open links"], inputs: [], outputs: ["links"], dependsOn: ["sources"],
           }],
         },
       },
@@ -5141,19 +5145,32 @@ for (const [outcome, repeat, findings] of [
     f.setReviewer(async context => {
       const { revision, targetHead } = context;
       heads.push(targetHead);
+      const stage = { revision, targetHead, phase: "review", actor: "reviewer" };
+      const collect = async () => {
+        await cli(["expert-stage", id], { ...stage, key: "sources", state: "running" });
+        await cli(["expert-stage", id], {
+          ...stage, key: "sources", state: "done", result: "Sources collected", outputs: { sources: "links.txt" },
+        });
+      };
+      if (heads.length === 1) {
+        await collect();
+      }
       if (heads.length === 2) {
-        assert.match(context.stageContinuation, /review:documentation/);
-        assert.deepEqual(context.reviewTeam.stages[0].criteria, ["Open links"]);
+        const expected = heads[0] === targetHead ? ["documentation"] : ["sources", "documentation"];
+        assert.deepEqual(context.stageContinuation.match(/review:\w+/g), expected.map(key => "review:" + key));
+        assert.deepEqual(context.reviewTeam.stages[1].criteria, ["Open links"]);
         if (findings) {
           return { summary: "Rechecked", findings: ["Broken link"], needsHuman: false, evidence: [null] };
         }
         if (repeat) {
           return { summary: "Approved", findings: [], needsHuman: false, evidence: ["Links opened"] };
         }
-        const stage = { revision, targetHead, key: "documentation", phase: "review", actor: "reviewer" };
-        await cli(["expert-stage", id], { ...stage, state: "running" });
+        if (heads[0] !== targetHead) {
+          await collect();
+        }
+        await cli(["expert-stage", id], { ...stage, key: "documentation", state: "running" });
         await cli(["expert-stage", id], {
-          ...stage, state: "done", result: "Links checked", outputs: { links: "All opened" },
+          ...stage, key: "documentation", state: "done", result: "Links checked", outputs: { links: "All opened" },
         });
       }
       return { summary: "Approved", findings: [], needsHuman: false, evidence: ["Links opened"] };
@@ -5163,11 +5180,16 @@ for (const [outcome, repeat, findings] of [
     const initial = await cli(["review", id, "--compact"]);
     assert.equal(initial.reviewerApproval, undefined);
     assert.equal(initial.reviewStagePause.continueStages, true);
+    assert.deepEqual(initial.reviewStagePause.missingStages, [{ key: "documentation", title: "Check links" }]);
     assert.deepEqual(await waiting(), [id]);
+    if (advance) {
+      git("commit", "--allow-empty", "-m", "Invalidate the source check");
+      const current = await cli(["review", id, "--compact"]);
+      assert.notEqual(current.targetHead, initial.targetHead);
+      assert.deepEqual(current.reviewStagePause.missingStages.map(({ key }: { key: string }) => key),
+        ["sources", "documentation"]);
+    }
     if (repeat) {
-      if (findings) {
-        git("commit", "--allow-empty", "-m", "Advance before continuation");
-      }
       await run(await schedule());
       assert.equal(heads[1], git("rev-parse", "HEAD"));
       git("commit", "--allow-empty", "-m", "Advance after continuation");
