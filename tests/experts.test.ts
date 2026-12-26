@@ -1433,7 +1433,7 @@ test("a resumed native specialist must complete in the current lead run", async 
   const items = new Map<string, RunActivity>();
   let commandAt = 0;
   let historyAvailable = true;
-  let additionalHistory: { item: Record<string, unknown>; startedAtMs?: number; completedAtMs?: number }[] = [];
+  const additionalHistory: { item: Record<string, unknown>; startedAtMs?: number; completedAtMs?: number }[] = [];
   const pages = new Set<number>();
   reporter.bind(async <T>(method: string, params: object) => {
     assert.equal(method, "thread/items/list");
@@ -1476,6 +1476,8 @@ test("a resumed native specialist must complete in the current lead run", async 
   assert.equal(items.size, beforeCommentary);
   observe(child, { ...commentary, text: "" }, "item/started");
   observe(child, commentary);
+  // The next provider poll includes the completed live event in reverse chronological order.
+  additionalHistory.unshift({ item: commentary });
   assert.equal(items.size, beforeCommentary + 1);
   assert.equal(items.get(child + ":" + commentary.id)?.text, commentary.text);
   for (let wait = 0; !items.has(child + ":" + command.id) && wait < 40; wait++) {
@@ -1492,7 +1494,7 @@ test("a resumed native specialist must complete in the current lead run", async 
   observe(child, command);
   assert.equal(items.get(child + ":" + command.id)?.at, firstCommandAt);
   assert.equal(items.get(child + ":" + command.id)?.text, "\nExit code: 0");
-  additionalHistory = [{ item: late, completedAtMs: Date.now() }];
+  additionalHistory.unshift({ item: late, completedAtMs: Date.now() });
   historyAvailable = true;
   const longOutput = "result line\n".repeat(3000);
   const observedAt = Date.now();

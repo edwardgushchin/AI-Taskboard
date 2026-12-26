@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readProjectChecks } from "../src/desktop/project-check-settings.ts";
-import { args, files, lib, manifest, workspace } from "./fixtures/rust-architecture.ts";
+import { args, files, lib, manifest, skip, workspace } from "./fixtures/rust-architecture.ts";
 
-test("resolved paths, cycles, exports, packages and incomplete inputs", async t => {
+test("resolved paths, cycles, exports, packages and incomplete inputs", { skip }, async t => {
   const { run, configure, profile, env, submit } = await workspace(t);
   assert.deepEqual(readProjectChecks(profile, env.TEMP).rules, []);
   const clean = await run({});

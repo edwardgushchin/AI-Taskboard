@@ -41,7 +41,7 @@ const code = parsed.statements.filter(node => ts.isFunctionDeclaration(node) &&
   .map(node => node.getText(parsed)).join("\n");
 
 const quotaCode = parsed.statements.filter(node => ts.isFunctionDeclaration(node) &&
-  ["quotaPlanPaused", "refreshQuota", "updateQuota", "updateQuotaPlan", "publishQuotaPlan"].includes(node.name?.text ?? ""))
+  ["quotaPlanPaused", "refreshQuota", "updateQuota", "updateQuotaPlan", "publishQuotaPlan", "applyRunningTurnPolicy"].includes(node.name?.text ?? ""))
   .map(node => node.getText(parsed)).join("\n");
 
 function fixture(mode = "human", readVersion?: () => Promise<string | undefined>, quota?: {
@@ -118,7 +118,7 @@ function fixture(mode = "human", readVersion?: () => Promise<string | undefined>
   };
   const runtime = runInNewContext(stripTypeScriptTypes(code + (quota ? "\n" + quotaCode : "")) +
     "\n({scheduleAutoBoard, scheduleAgentWork, scheduleRecurringTasks, resumeWaitingBoardGoal, autoBoards, pauseQuota: () => { quotaWait = true; }, " +
-    "beginRestart: () => { restartQuiescing = true; }})", {
+    "quotaPaused: () => Boolean(quotaWait), beginRestart: () => { restartQuiescing = true; }})", {
     Date: FixtureDate,
     quitPending: false,
     boardGoalClears: new Map(),
@@ -157,7 +157,7 @@ function fixture(mode = "human", readVersion?: () => Promise<string | undefined>
     refreshQuota: async () => {},
     scheduleDraftDiscussionChecks: () => {},
     scheduleLimitChat: () => assert.fail("limit chat dispatch while quota is paused"),
-    reviewTaskPaused: () => true,
+    reviewTaskPaused: () => Boolean(budgetFailure || quotaPlanWaiting === true || exhausted || runtime.quotaPaused()),
     scheduleAutoReview: () => assert.fail("automatic review dispatch while quota is paused"),
     scheduleDraftDiscussions: () => assert.fail("draft discussion dispatch while quota is paused"),
     restoreMissingExecutorContinuations: () => {},
@@ -1364,7 +1364,8 @@ test("launch errors notify the manager once and independent work keeps moving", 
   const f = fixture(); f.add("T-0001"); f.add("T-0002"); f.failLaunch("CODEX_UNAVAILABLE");
   await f.tick(); await f.tick();
   assert.equal(f.board.tasks[0].status, "blocked"); assert.deepEqual(f.launches, ["T-0002"]);
-  assert.equal(f.notices.length, 1); assert.equal(f.notices[0].at(-1), true);
+  assert.equal(f.notices.length, 1);
+  assert.deepEqual(structuredClone(f.notices[0].at(-1)), { reason: "automation", tasks: ["T-0001"] });
   assert.match(f.notices[0][2], /CODEX_UNAVAILABLE/);
 });
 

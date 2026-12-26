@@ -56,6 +56,40 @@ const active = new Map<string, Promise<Result>>();
 const oid = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 const limit = 65536;
 
+function runsAffectedTests(rule: Rule) {
+  return rule.program === "node" && rule.cwd === "." && isDeepStrictEqual(rule.args, ["/opt/check/headless.mjs"]);
+}
+
+export function affectedTests(files: string[], changes: string[]) {
+  const tests = files.filter(path => /^tests\/.*\.test\.[cm]?[jt]s$/.test(path));
+  // Only narrow standalone renderer scripts with known consumers. Shared modules,
+  // unknown inputs and deleted paths (including rename sources) need all suites.
+  const components = new Map([
+    ["src/desktop/keyboard-focus.js", ["keyboard-focus"]],
+    ["src/desktop/image-preview.js", ["image-preview", "localization"]],
+    ["src/desktop/markdown.js", ["markdown", "chat-activity", "localization"]],
+  ]);
+  const selected = new Set<string>();
+  for (const path of changes) {
+    if (tests.includes(path)) {
+      selected.add(path);
+      continue;
+    }
+    const suites = components.get(path);
+    if (!suites || !files.includes(path)) {
+      return tests;
+    }
+    for (const suite of suites) {
+      const file = "tests/" + suite + ".test.ts";
+      if (!tests.includes(file)) {
+        return tests;
+      }
+      selected.add(file);
+    }
+  }
+  return selected.size ? [...selected] : tests;
+}
+
 // The board supplies the image. No checkout, attributes, filters or host mounts.
 // The manifest is followed by git cat-file --batch records in the same order.
 const bootstrap = String.raw`
@@ -72,7 +106,8 @@ stream = sys.stdin.buffer
 root.mkdir()
 names = []
 base = {}
-for name, oid, mode in json.loads(stream.readline()):
+records, tests = json.loads(stream.readline())
+for name, oid, mode in records:
     header = stream.readline().split()
     if header[:2] != [oid.encode(), b"blob"]:
         sys.exit("Invalid Git blob")
@@ -98,6 +133,23 @@ for name, oid, mode in json.loads(stream.readline()):
 if stream.read(1):
     sys.exit("Unexpected data")
 os.chdir(root / sys.argv[1])
+if sys.argv[2] in ("npm", "node"):
+    deps = pathlib.Path("/opt/check")
+    for name in ("package-lock.json", "package.json"):
+        path = pathlib.Path(name)
+        if not path.is_file() or path.read_bytes().replace(b"\r\n", b"\n") != (deps / name).read_bytes().replace(b"\r\n", b"\n"):
+            print("Rebuild ai-taskboard-node:24 for " + name, file=sys.stderr)
+            sys.exit(127)
+    pathlib.Path("node_modules").symlink_to(deps / "node_modules")
+    os.environ.update(CI="true", npm_config_offline="true", npm_config_update_notifier="false")
+    if sys.argv[2:] == ["npm", "run", "check"]:
+        os.environ["NODE_OPTIONS"] = "--max-old-space-size=768"
+    if tests is not None:
+        if not tests:
+            sys.exit("No matching headless tests in snapshot. Add coverage or explain the omission to the owner.")
+        print("Headless tests:", *tests, flush=True)
+        os.environ["NODE_COMPILE_CACHE"] = "/tmp/node-compile-cache"
+        sys.argv.extend(tests)
 if sys.argv[2] == "cargo":
     import shutil
     if sys.argv[3:4] == ["test"]:
@@ -123,7 +175,7 @@ function lintBase(snapshot: Snapshot) {
   return snapshot.base ?? snapshot.targetHead;
 }
 
-function checkScript(rule: Rule) {
+function containerScript(rule: Rule) {
   let prefix = bootstrap;
   if (rule.localPlatform) {
     prefix = rustTools + String.raw`
@@ -193,7 +245,10 @@ async function dockerEnvironment(client: Docker, rule: Rule, rustImage?: RustIma
   }
   const cargo = usesRust(rule);
   const pin = cargo ? rustImage : undefined;
-  const image = runsEslint(rule) ? "ai-taskboard-eslint:9" : cargo ? defaultRustImage : "python:3.12-slim";
+  const node = rule.program === "node" || rule.program === "npm";
+  const image = runsEslint(rule) ? "ai-taskboard-eslint:9"
+    : node ? "ai-taskboard-node:24"
+    : cargo ? defaultRustImage : "python:3.12-slim";
   environment.image = await localImageId(client, pin?.tag ?? image, pin?.id);
   return environment;
 }
@@ -270,8 +325,10 @@ async function run(project: string, file: string, report: Result, rustImage: Rus
       await runSnapshot();
     }
   } catch (error) {
-    const failure = error as Error & { stderr?: string };
-    collect(Buffer.from(failure.stderr || failure.message));
+    const failure = error as NodeJS.ErrnoException & { stderr?: string };
+    const detail = failure.stderr || failure.message;
+    const missing = failure.code === "ENOENT" && failure.path === deslopBinary || /No such image/i.test(detail);
+    collect(Buffer.from(missing ? rule.program + " unavailable: " + detail : detail));
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener("abort", cancel);
@@ -316,7 +373,7 @@ async function run(project: string, file: string, report: Result, rustImage: Rus
       Object.assign(environment, selected);
       controller.signal.throwIfAborted();
       scratch = await mkdtemp(join(tmpdir(), "taskboard-rust-"));
-      const script = Buffer.from(checkScript(rule));
+      const script = Buffer.from(containerScript(rule));
       // Clippy's audit exceeds the Windows command-line limit. Frame it before the manifest.
       const child = startRustPython(rule.localPlatform, scratch, [
         "-c", "import sys; exec(sys.stdin.buffer.read(" + script.length + "))",
@@ -352,13 +409,17 @@ async function run(project: string, file: string, report: Result, rustImage: Rus
     controller.signal.throwIfAborted();
     writeJson(file + ".pending", report);
     docker = client;
+    // Git workers can outlive their parents. Reap them without raising the PID limit.
+    const init = runsAffectedTests(rule) ? ["--init"] : [];
     await client.command("create", "-i", "--name", name, "--pull=never", "--network=none", "--read-only",
+      ...init,
       "--cap-drop=ALL", "--security-opt=no-new-privileges", "--user=65534:65534", "--log-driver=none",
       "--pids-limit=128", "--memory=1g", "--cpus=2", "--tmpfs=/tmp:rw,exec,nosuid,nodev,size=512m",
       "--entrypoint=/usr/bin/env", environment.image, "-i", cargo
         ? "PATH=/opt/rust-bin:/usr/local/bin:/usr/bin:/bin"
         : "PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/tmp",
-      cargo || eslint ? "python3" : "python", "-I", "-c", checkScript(rule), rule.cwd, ...command);
+      cargo || eslint || rule.program === "node" || rule.program === "npm" ? "python3" : "python",
+      "-I", "-c", containerScript(rule), rule.cwd, ...command);
     controller.signal.throwIfAborted();
     const child = client.start(name, controller.signal);
     const code = await transferSnapshot(child, records);
@@ -397,7 +458,8 @@ async function run(project: string, file: string, report: Result, rustImage: Rus
       child.stdin.write(script);
       child.stdin.write(JSON.stringify(environment.versions) + "\n");
     }
-    child.stdin.write(JSON.stringify(records) + "\n");
+    const tests = runsAffectedTests(rule) ? affectedTests(records.map(([name]) => String(name)), report.snapshot.paths) : null;
+    child.stdin.write(JSON.stringify([records, tests]) + "\n");
     const sent = pipeline(blobs.stdout, child.stdin).catch(() => false);
     blobs.stdin.on("error", () => blobs.kill());
     blobs.stdin.end(records.map(([, hash]) => hash + "\n").join(""));
@@ -572,7 +634,8 @@ export function latestCheck(profile: string, project: string, snapshot: Snapshot
 function cacheBucket(dir: string, snapshot: Snapshot, rule: Rule, version: number) {
   const comparison = rule.program === "deslop-please" || clippy(rule) ? lintBase(snapshot) : null;
   const key = digest(JSON.stringify([
-    dir, snapshot.tree, comparison, version, rule, checkScript(rule), process.version, process.arch, 2,
+    dir, snapshot.tree, comparison, version, rule, containerScript(rule), process.version, process.arch, 2,
+    runsAffectedTests(rule) ? snapshot.paths : null,
   ]));
   const folder = join(dir, "merge-" + key[0]);
   directory(folder, true);

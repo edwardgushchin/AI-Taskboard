@@ -36,6 +36,7 @@ ai-taskboard --project . --json project-checks show --input-file paths.json
 
 - Для восстановления привязки без изменения правил и версии используйте `{"version":4,"rebind":true}`. Если вы уже применили перенос, он обновил привязку.
 - Чтобы добавить шаблон, укажите `{"version":0,"preset":"stellar","cwd":"libs/stellardawn","extra":[]}`. Вариант `rust` добавляет три команды Cargo, `stellar` добавляет к ним `deslop-please`.
+- Для [проверок AI Taskboard в Node.js](../how-to/development.md#включить-проверки-nodejs) передайте `{"version":0,"preset":"taskboard","cwd":".","extra":[]}`. Замените `0` текущей версией настроек. Шаблон работает только в корне снимка и не принимает дополнительные пути.
 - Индексы начинаются с нуля. Для добавления укажите длину списка, для замены — индекс существующего правила. Пример полного запроса приведён ниже. Для удаления передайте `{"version":1,"index":0,"rule":null}`.
 
 ```json
@@ -354,7 +355,7 @@ ai-taskboard --json desktop view.updateLater
 | `desktop view.chat` | options | Размер, закрепление и цитаты чата | Доступный редактор | Параметры чата |
 | `desktop view.dismiss` | — | Закрытие уведомления | Доска или приветствие | Уведомление скрыто |
 | `desktop view.panel` | name, open для всплывающей панели | Открытие раздела или управление панелью | См. таблицу панелей | sheet или panel и open |
-| `desktop view.template` | rust, stellar или cancel | Открыть шаблон Rust или Rust · StellarDown, отменить редактирование | Доска, для отмены нужен открытый редактор шаблона | Форма или список проверок в project-checks |
+| `desktop view.template` | rust, stellar, taskboard или cancel | Открыть шаблон Rust, Rust · StellarDown или Node.js · AI Taskboard, отменить редактирование | Доска, для отмены нужен открытый редактор шаблона | Форма или список проверок в project-checks |
 | `desktop view.updateDetails` | — | Показать описание версии без загрузки | Доска или приветствие, есть обновление | updateOpen равно true и указан номер version |
 | `desktop view.updateLater` | — | Отложить обновление, закрыв его диалог | Доска или приветствие | updateOpen равно false |
 | `desktop view.menu` | action | Пункт меню | Окно, для archive-view и board-settings нужна доска | Ответ, `view.state` |
@@ -443,7 +444,7 @@ ai-taskboard --project . --json desktop view.panel --input-file args.json
 
 ### Шаблоны проверок
 
-Передайте в `desktop view.template` объект `{"args":["rust"]}` или `{"args":["stellar"]}`. Редактор покажет команды шаблона. Аргумент `cancel` возвращает список без записи.
+Передайте в `desktop view.template` объект `{"args":["rust"]}`, `{"args":["stellar"]}` или `{"args":["taskboard"]}`. Редактор покажет команды шаблона. Аргумент `cancel` возвращает список без записи. Для [Node.js · AI Taskboard](../how-to/development.md#включить-проверки-nodejs) используйте `preset` со значением `taskboard`, `cwd` со значением `.` и пустой массив `extra`.
 
 Для работы с данными вызовите `desktop projectChecks` с единственным аргументом — абсолютным путём активного проекта. Возьмите из ответа числовую версию `version`. Для предварительного просмотра добавьте вторым аргументом объект запроса. Пример файла `args.json` для проекта без сохранённых проверок в Linux.
 

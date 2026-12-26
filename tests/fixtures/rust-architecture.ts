@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { type TestContext } from "node:test";
 import { runProjectCheck } from "../../src/desktop/project-check-runner.ts";
 import { projectChecks, readProjectChecks } from "../../src/desktop/project-check-settings.ts";
 import { fixture } from "./integration.ts";
+
+const docker = spawnSync("docker", ["--version"], { windowsHide: true });
+export const skip = (docker.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT" &&
+  "Requires Docker CLI and the local Rust check image on the host";
 
 export const args = [
   "library library", "package client library", "package library", "public search",

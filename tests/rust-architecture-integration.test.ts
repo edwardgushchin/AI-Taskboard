@@ -3,9 +3,9 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { boardActions } from "../src/desktop/board-actions.ts";
-import { files, lib, workspace } from "./fixtures/rust-architecture.ts";
+import { files, lib, skip, workspace } from "./fixtures/rust-architecture.ts";
 
-test("five required reports bind review and a single merge to the corrected tree", async t => {
+test("five required reports bind review and a single merge to the corrected tree", { skip }, async t => {
   const { project, profile, run, submit, git, cli, id, saved } = await workspace(t, true);
   const previous = process.env.AI_TASKBOARD_CHECK_PROFILE;
   process.env.AI_TASKBOARD_CHECK_PROFILE = profile;
