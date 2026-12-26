@@ -356,7 +356,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
     boardReviewModeTool, reviewModeConfirmation, reviewModeQuestion, reviewModeReceipt,
     reviewModeReply, setReviewModeFromChat,
     reviewsAcceptanceRepair, usesIndependentReviewer, defaultBoardAgents, reviewVerifier, reviewReportProblem, reviewSkillActionIssue,
-    taskIdPattern, reviewDecisionSequence,
+    taskIdPattern, reviewDecisionSequence, autoQueuePaused,
     existsSync, storageDirectory, readdirSync, rmSync, hash, randomUUID, readJson, writeJson, saveReviewReports, withReviewerChat, reviewerActivity,
     backgroundDialogueHistory, backgroundGoalHistory, completedManagerAnswer, goalActivityItems, goalMessages, hasGoalHistory, hasManagerMessage, managerChatItems, managerHistoryFile, managerUnread, managerUnreadSnapshot,
     managerWorkItems, readDialogueReference, readManagerHistory, readManagerProviderHistory, readManagerRecovery, readManagerView,
@@ -2562,6 +2562,7 @@ async function noChangesReviewFixture(t: TestContext) {
     launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
     agentSlots: f.agentSlots, projectIdentity: (key: string) => key,
     currentActiveGoal: () => undefined, executorBusy: () => false,
+    launchTask: (_project: string, id: string) => f.cli(["start", id]),
     boardRequests: new Map(), boardWorkRequests: new Map(),
     broadcastBoardChat: (_project: string, _event: string, { error }: { error: string }) => errors.push(error),
     callCli: (_project: string, args: string[], input: unknown) => f.cli(args, input),
@@ -5095,6 +5096,143 @@ test("a manual independent review keeps its saved turn across automatic reconcil
 
 test("independent review reconciles the accepted turn after its transport closes", { timeout: 300_000 }, t =>
   verifyIndependentReviewReconciliation(t, true));
+
+for (const { outcome, repeat, findings, advance } of [
+  { outcome: "rechecks prerequisites on a new HEAD and accepts once", repeat: false, findings: false, advance: true },
+  { outcome: "keeps completed prerequisites on the same HEAD", repeat: false, findings: false, advance: false },
+  { outcome: "preserves findings", repeat: true, findings: true, advance: true },
+  { outcome: "stops after identical approval", repeat: true, findings: false, advance: false },
+] as const) {
+  test("missing stage continuation " + outcome, { timeout: 300_000 }, async t => {
+    const { f, cli, git, tick } = await noChangesReviewFixture(t);
+    const draft = plannedDraft({ title: "Check links", criteria: ["Links resolve"] });
+    const { id } = await cli(["create"], {
+      ...draft,
+      expertTeam: {
+        ...draft.expertTeam,
+        review: {
+          lead: "independent-reviewer", reason: "Verify links",
+          stages: [{
+            key: "sources", expertId: "independent-reviewer", title: "Collect sources",
+            criteria: ["List sources"], inputs: [], outputs: ["sources"], dependsOn: [],
+          }, {
+            key: "documentation", expertId: "independent-reviewer", title: "Check links",
+            criteria: ["Open links"], inputs: [], outputs: ["links"], dependsOn: ["sources"],
+          }],
+        },
+      },
+    });
+    await cli(["approve", id]);
+    const { worktree } = await cli(["start", id]);
+    await writeFile(join(worktree, "links.txt"), "Links\n");
+    const { token } = await cli(["preview", id]);
+    await cli(["submit", id], { token, message: "test: add links", summary: "Links", checks: ["Opened links"] });
+    const dependent = await cli(["create"], plannedDraft({ title: "Publish links", dependencies: [id] }));
+    await cli(["approve", dependent.id]);
+    const board = () => cli(["list", "--compact"]);
+    const waiting = async () => (await board()).tasks.find((item: Task) => item.id === dependent.id).unfinishedDependencies;
+    const schedule = async () => {
+      const watch = f.schedule(await board(), async () => assert.fail("Unexpected manager review"));
+      watch.reloadReviewReports();
+      return watch;
+    };
+    const run = async (watch: Awaited<ReturnType<typeof schedule>>) => {
+      watch.tick();
+      watch.tick();
+      await watch.done();
+    };
+    const heads: string[] = [];
+    f.setReviewer(async context => {
+      const { revision, targetHead } = context;
+      heads.push(targetHead);
+      const stage = { revision, targetHead, phase: "review", actor: "reviewer" };
+      const collect = async () => {
+        await cli(["expert-stage", id], { ...stage, key: "sources", state: "running" });
+        await cli(["expert-stage", id], {
+          ...stage, key: "sources", state: "done", result: "Sources collected", outputs: { sources: "links.txt" },
+        });
+      };
+      if (heads.length === 1) {
+        await collect();
+      }
+      if (heads.length === 2) {
+        const expected = heads[0] === targetHead ? ["documentation"] : ["sources", "documentation"];
+        assert.deepEqual(context.stageContinuation.match(/review:\w+/g), expected.map(key => "review:" + key));
+        assert.deepEqual(context.reviewTeam.stages[1].criteria, ["Open links"]);
+        if (findings) {
+          return { summary: "Rechecked", findings: ["Broken link"], needsHuman: false, evidence: [null] };
+        }
+        if (repeat) {
+          return { summary: "Approved", findings: [], needsHuman: false, evidence: ["Links opened"] };
+        }
+        if (heads[0] !== targetHead) {
+          await collect();
+        }
+        await cli(["expert-stage", id], { ...stage, key: "documentation", state: "running" });
+        await cli(["expert-stage", id], {
+          ...stage, key: "documentation", state: "done", result: "Links checked", outputs: { links: "All opened" },
+        });
+      }
+      return { summary: "Approved", findings: [], needsHuman: false, evidence: ["Links opened"] };
+    });
+    const first = await schedule();
+    await run(first);
+    const initial = await cli(["review", id, "--compact"]);
+    assert.equal(initial.reviewerApproval, undefined);
+    assert.equal(initial.reviewStagePause.continueStages, true);
+    assert.deepEqual(initial.reviewStagePause.missingStages, [{ key: "documentation", title: "Check links" }]);
+    assert.deepEqual(await waiting(), [id]);
+    if (advance) {
+      git("commit", "--allow-empty", "-m", "Invalidate the source check");
+      const current = await cli(["review", id, "--compact"]);
+      assert.notEqual(current.targetHead, initial.targetHead);
+      assert.deepEqual(current.reviewStagePause.missingStages.map(({ key }: { key: string }) => key),
+        ["sources", "documentation"]);
+    }
+    if (repeat) {
+      await run(await schedule());
+      assert.equal(heads[1], git("rev-parse", "HEAD"));
+      git("commit", "--allow-empty", "-m", "Advance after continuation");
+      await run(await schedule());
+      const inbox = (await board()).managerInbox.filter((item: { id: string; expertMessage?: { from: string; to: string } }) =>
+        item.id === id && item.expertMessage?.from === "reviewer" && item.expertMessage.to === "manager");
+      assert.equal(inbox.length, 1);
+      assert.match(inbox[0].text, /review:documentation/);
+      assert.match(inbox[0].text, findings ? /Broken link/ : /Approved/);
+      assert.equal((await cli(["show", id])).status, "review");
+      assert.deepEqual(await waiting(), [id]);
+    } else {
+      const controls = await cli(["auto-queue"]);
+      const paused = await cli(["auto-queue"], { revision: controls.revision, paused: true });
+      await first.refresh();
+      await run(first);
+      assert.equal(heads.length, 1);
+      await cli(["auto-queue"], { revision: paused.revision, paused: false });
+      await first.refresh();
+      const now = Date.now();
+      f.setClock(now);
+      const quota = (remaining: number) => f.setProviderLimits([{
+        provider: "Codex", state: "ready", observedAt: now,
+        windows: [{ name: "Weekly", remaining, resetsAt: now + 120_000 }],
+      }], { enabled: true, allowance: 6, remaining: 2, observedAt: now, nextAt: now + 60_000 });
+      quota(0);
+      await run(first);
+      assert.equal(heads.length, 1);
+      quota(7);
+      await run(first);
+      await tick();
+      await tick();
+      const card = await cli(["show", id]);
+      assert.equal(card.status, "done", JSON.stringify(f.reviewNotices));
+      for (const action of ["review-approve", "accept"]) {
+        assert.equal(card.history.filter((event: { action: string }) => event.action === action).length, 1);
+      }
+      assert.deepEqual(await waiting(), []);
+      assert.equal((await cli(["show", dependent.id])).status, "in_progress");
+    }
+    assert.equal(heads.length, 2, JSON.stringify(f.reviewNotices));
+  });
+}
 
 // This scenario starts a separate CLI process for each persisted board operation.
 test("T-0416: an unfinished review stays paused across two target updates and a restart", { timeout: 600_000 }, async t => {
