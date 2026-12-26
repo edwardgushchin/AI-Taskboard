@@ -1,7 +1,10 @@
 import { spawnSync } from "node:child_process";
 import type { SpawnSyncOptionsWithStringEncoding } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { closeSync, constants, copyFileSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, writeFileSync } from "node:fs";
+import {
+  closeSync, constants, copyFileSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync,
+  statSync, utimesSync, writeFileSync,
+} from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { hostname } from "node:os";
 import { isSea } from "node:sea";
@@ -383,8 +386,13 @@ export async function runSubmissionIndexWorker(project: string, input: Record<st
       throw new TaskboardError("GIT_FAILED", "The task branch has no commit.");
     }
     const index = git(path, ["rev-parse", "--path-format=absolute", "--git-path", "index"]).trimEnd();
-    if (exists(index)) {
+    const original = statSync(index, { bigint: true, throwIfNoEntry: false });
+    if (original) {
       copyFileSync(index, temporary, constants.COPYFILE_EXCL);
+      // Git rechecks same-size files dated at or after the index. Round down
+      // so copying the index never moves that cutoff past a concurrent edit.
+      const cutoff = Number(original.mtimeMs) / 1000;
+      utimesSync(temporary, cutoff, cutoff);
     } else {
       indexGit(["read-tree", head]);
     }
