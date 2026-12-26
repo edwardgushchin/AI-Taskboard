@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test, type TestContext } from "node:test";
 import { beginCheckReview } from "../src/cli/check-review.ts";
-import { latestCheck, passedCheck, readProjectCheck, runProjectCheck } from "../src/desktop/project-check-runner.ts";
+import { integrationCheck, latestCheck, passedCheck, readProjectCheck, runProjectCheck } from "../src/desktop/project-check-runner.ts";
 import { projectChecks } from "../src/desktop/project-check-settings.ts";
 
 const options = { windowsHide: true, encoding: "utf8" } as const;
@@ -89,6 +89,33 @@ describe("isolated Clippy reports", {
   concurrency: 3,
   skip: hasImage ? false : "Requires Linux Docker and ai-taskboard-rust:1.92",
 }, () => {
+  test("shared Clippy reports follow the comparison base in both directions", async t => {
+    const { tree, clean, profile, project, snapshot, lib } = await fixture(t);
+    const submitted = tree(attr + funcs);
+    const previous = tree(attr + funcs + "// previous version\n");
+    const review = (targetHead: string, base?: string) => runProjectCheck(profile, project, {
+      ...snapshot(submitted, targetHead), base,
+    }, lib.name);
+    const merge = (targetHead: string, base?: string) => integrationCheck(profile, project, {
+      ...snapshot(submitted, targetHead), stage: "merge", base,
+    }, lib, 1);
+    function status(report: Awaited<ReturnType<typeof review>>) {
+      assert.equal(passedCheck(report), true, report.output);
+      return JSON.parse(report.output).exceptions[0].status;
+    }
+    const existing = await review(previous);
+    assert.equal(status(existing), "existing");
+    const added = await review(clean);
+    assert.equal(status(added), "new");
+    assert.equal(status(await review(previous)), "existing");
+    assert.equal((await merge(clean, previous)).id, existing.id);
+    assert.equal((await merge(previous, clean)).id, added.id);
+    assert.equal(status(await review(clean, previous)), "existing");
+    assert.equal(status(await review(previous, clean)), "new");
+    assert.equal(status(await merge(previous)), "existing");
+    assert.equal(status(await merge(clean)), "new");
+  });
+
   test("counts diagnostics, reuses only fresh reports and requires removal", async t => {
     const { check, clean, tree, profile, project, snapshot, lib, rule, save } = await fixture(t);
     const empty = await check(clean, true);
