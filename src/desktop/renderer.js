@@ -239,25 +239,30 @@ function notice(message, context) {
 }
 
 function syncBoardNotice(projectChanged) {
-  const { project, error, tabs } = frame;
+  const { project, error, tabs, reviewAdmissionError } = frame;
   const migration = frame.board?.worklogMigrationIssue;
   if (Array.isArray(tabs)) {
     for (const path of dismissedBoardErrors.keys()) {
       if (path !== project && !tabs.some(tab => tab.path === path)) dismissedBoardErrors.delete(path);
     }
   }
-  if (!error && !migration) {
+  if (!error && !reviewAdmissionError && !migration) {
     dismissedBoardErrors.delete(project);
     if (projectChanged || displayedBoardError) windowNotice();
     return;
   }
-  const key = JSON.stringify([project, error ?? migration, frame.localization?.locale]);
+  const key = JSON.stringify([project, error ?? reviewAdmissionError ?? migration, frame.localization?.locale]);
   if (key === displayedBoardError) return;
   if (key === dismissedBoardErrors.get(project)) {
     if (projectChanged || displayedBoardError) windowNotice();
     return;
   }
   dismissedBoardErrors.delete(project);
+  if (!error && reviewAdmissionError) {
+    windowNotice(reviewAdmissionError + " " + t("work.review_admission_failed"),
+      [t("ui.automatic_review_was_interrupted_2fded29c"), projectName()].filter(Boolean).join(" · "), key);
+    return;
+  }
   if (!error) {
     const detail = t("worklog.migration_" + migration.reason, migration);
     const message = migration.reason === "failed" && migration.code ? detail + " (" + migration.code + ")" : detail;
@@ -672,6 +677,187 @@ function openSettingsMenu(last = false) {
   (last ? (check.hidden ? update : check) : app).focus();
 }
 
+let runDesktopMenu;
+
+async function openDesktopPanel(name, open = true) {
+  if (typeof name !== "string" || typeof open !== "boolean") {
+    throw new Error("Supply a panel name and an optional boolean.");
+  }
+  const triggers = {
+    "draft-add": "draft-add",
+    branches: "status-branch",
+    automation: "status-auto-mode",
+    limits: "status-limits",
+    agents: "status-agents",
+    notifications: "status-notifications",
+    "settings-menu": "app-settings",
+  };
+  if (Object.hasOwn(triggers, name)) {
+    const trigger = byId(triggers[name]);
+    const panel = name === "settings-menu" ? byId(name) : trigger?.popoverTargetElement;
+    if (!trigger || !panel || (open && (trigger.disabled || trigger.closest("[hidden], [inert]") || updateDialog.open))) {
+      throw new Error("Panel unavailable.");
+    }
+    if (panel.matches(":popover-open") !== open) {
+      if (!open) {
+        panel.hidePopover();
+      } else if (name === "settings-menu") {
+        openSettingsMenu();
+      } else {
+        panel.showPopover({ source: trigger });
+      }
+    }
+    if (panel.matches(":popover-open") !== open) {
+      throw new Error("Panel unavailable.");
+    }
+    return { panel: name, open };
+  }
+  if (!open) {
+    throw new Error("Use view.close to close a sheet.");
+  }
+  switch (name) {
+    case "experts":
+      await expertSettings();
+      break;
+    case "backups":
+      await backupSettings();
+      break;
+    case "settings":
+      settings();
+      break;
+    case "statistics":
+      await projectStatistics();
+      break;
+    case "updates":
+      await checkUpdates();
+      break;
+    default:
+      throw new Error("Unknown settings panel.");
+  }
+}
+
+async function desktopView(project, action, ...args) {
+  if (project !== frame.project || (!frame.board && project !== undefined)) {
+    throw new Error("Board changed.");
+  }
+  const [value, options] = args;
+  if (!frame.board && !["state", "close", "updateLater", "updateDetails", "dismiss", "menu"].includes(action)
+      && !(action === "panel" && ["backups", "settings", "statistics", "updates", "settings-menu", "limits", "notifications"].includes(value))) {
+    throw new Error("Board changed.");
+  }
+  const cards = frame.board ? [...frame.board.tasks, ...frame.board.archived] : [];
+  switch (action) {
+    case "search": {
+      if (typeof value !== "string") throw new Error("Supply search text.");
+      const query = value.toLocaleLowerCase();
+      return cards.filter(task => [task.id, task.title, ...(task.tags ?? [])]
+        .some(text => text.toLocaleLowerCase().includes(query)))
+        .map(({ id, title, status }) => ({ id, title, status }));
+    }
+    case "updateDetails":
+      if (!appUpdate?.candidate) {
+        throw new Error("No update available.");
+      }
+      openUpdateDialog();
+      return { project, updateOpen: updateDialog.open, version: appUpdate.candidate.version };
+    case "updateLater":
+      closeUpdateDialog();
+      return { project, updateOpen: updateDialog.open };
+    case "template":
+      if (value === "cancel") {
+        const cancel = templateCancel.get(body.querySelector("form"));
+        if (!sheet.open || !cancel) {
+          throw new Error("No template editor open.");
+        }
+        cancel();
+      } else if (value === "rust" || value === "stellar") {
+        await openProjectChecks(project, undefined, value);
+      } else {
+        throw new Error("Choose rust, stellar or cancel.");
+      }
+      break;
+    case "menu":
+      await runDesktopMenu(value);
+      break;
+    case "filter":
+    case "more": {
+      const tools = boardLanes.get(value)?.tools;
+      if (!tools || archiveView) throw new Error("Column unavailable.");
+      return action === "filter" ? tools.configure(options) : tools.more();
+    }
+    case "task":
+    case "review": {
+      if (action === "task" && options !== undefined && typeof options !== "boolean") {
+        throw new Error("Supply a boolean dialogue flag.");
+      }
+      const task = cards.find(card => card.id === value);
+      if (!task || (action === "review" && task.status !== "review")) throw new Error("Task unavailable.");
+      if (action === "task") await showTask(value, options === true);
+      else {
+        const current = await command("show", value);
+        if (!current || current.status !== "review" || frame.project !== project) throw new Error("Review changed.");
+        await showReview(current);
+      }
+      break;
+    }
+    case "preview": {
+      if (value === "close" && args.length === 1) {
+        document.querySelector("dialog.image-preview[open]")?.close();
+        return { open: false };
+      }
+      const host = byId("board-composer");
+      if (host.hidden || !host.firstChild?.previewImage) {
+        throw new Error("Image preview unavailable.");
+      }
+      if (args.length !== (value === "queue" ? 3 : 2)) {
+        throw new Error("Invalid preview arguments.");
+      }
+      return host.firstChild.previewImage(...args);
+    }
+    case "draft": {
+      const host = byId("board-composer");
+      const editor = host.firstChild;
+      if (!editor?.controlDraft || (host.hidden && !["state", "stop", "cancel"].includes(value))) {
+        throw new Error("Draft unavailable.");
+      }
+      return editor.controlDraft(...args);
+    }
+    case "chat": {
+      const editor = byId("board-composer").firstChild;
+      if (!editor?.configureChat) throw new Error("Chat unavailable.");
+      return editor.configureChat(value);
+    }
+    case "panel": {
+      if (args.length > 2) {
+        throw new Error("Unexpected panel arguments.");
+      }
+      const result = await openDesktopPanel(value, options);
+      if (result) {
+        return result;
+      }
+      break;
+    }
+    case "dismiss":
+      dismissNotice();
+      break;
+    case "work": {
+      const composer = byId("board-composer").firstChild;
+      if (!composer || !["dialogue", "work", "background"].includes(value)) throw new Error("Invalid work view.");
+      composer.showWork(value === "work", value === "background");
+      break;
+    }
+    case "close":
+      if (sheet.open) sheet.close();
+      break;
+    case "state":
+      break;
+    default:
+      throw new Error("Unknown view operation.");
+  }
+  if (project !== frame.project) return { project: frame.project };
+  return { project, archiveView, lanePreferences, sheet: sheet.open ? sheetKind : null, task: taskInSheet?.id };
+}
+
 function mountAppMenu() {
   const bar = byId("app-menu");
   bindLocalized(bar, "aria-label", () => t("ui.application_menu_8ee321c8"), true);
@@ -727,8 +913,13 @@ function mountAppMenu() {
     menu.items.at(index).focus();
   }
 
-  const run = protect(action => {
+  runDesktopMenu = action => {
+    if (!groups.some(([, items]) => items.some(([name]) => name === action))) throw new Error("Unknown menu action.");
     if (action === "open-recent") {
+      const parent = menus.find(menu => menu.items.includes(recentMenu.trigger));
+      if (active !== parent) {
+        open(parent);
+      }
       const popup = recentMenu.popup;
       popup.replaceChildren();
       for (const recent of frame.recentBoards ?? []) {
@@ -771,7 +962,8 @@ function mountAppMenu() {
     if (action === "board-settings") return boardSettings();
     if (action === "create-project") return createBoard();
     return api.menuAction(action);
-  });
+  };
+  const run = protect(runDesktopMenu);
 
   const menus = groups.map(([labelKey, commands], index) => {
     const group = element("div", undefined, "app-menu-group");
@@ -1948,14 +2140,16 @@ function laneTools(state, title, tasks, total, count, content) {
   let visibleLimit = 4;
   let manualLimit = 0;
   let fitted;
-  const more = button("", () => {
+  function showMore() {
     const firstNew = visibleLimit;
     manualLimit = visibleLimit + 4;
     visibleLimit = manualLimit;
     renderBatch();
     // Leave focus at the start of the new batch, rather than on the button moving below it.
     content.children[firstNew]?.focus({ preventScroll: true });
-  }, "quiet lane-more");
+    return matching.slice(0, visibleLimit).map(task => task.id);
+  }
+  const more = button("", showMore, "quiet lane-more");
   function updateCards() {
     matching = tasks.filter(task => (!needsAnswer || task.questionAudience === "owner") &&
       (!priority.value || task.priority === priority.value) &&
@@ -2060,7 +2254,28 @@ function laneTools(state, title, tasks, total, count, content) {
   updateCollapse();
   options.append(toggle);
   toolbar.append(filter);
-  return { toolbar, fit, update(nextTasks, nextTotal) {
+  function configure(values) {
+    if (!values || typeof values !== "object" || Array.isArray(values) ||
+        Object.keys(values).some(key => !["tags", "priority", "needsAnswer", "collapsed"].includes(key)) ||
+        ("priority" in values && values.priority !== "" && !priorities.includes(values.priority)) ||
+        ("tags" in values && (!Array.isArray(values.tags) ||
+          values.tags.some(name => typeof name !== "string" || !boardTags.has(tagKey(name))))) ||
+        ("needsAnswer" in values && typeof values.needsAnswer !== "boolean") ||
+        ("collapsed" in values && typeof values.collapsed !== "boolean")) {
+      throw new Error("Invalid column preferences.");
+    }
+    priority.value = values.priority ?? "";
+    needsAnswer = values.needsAnswer ?? false;
+    collapsed = values.collapsed ?? false;
+    selected.clear();
+    for (const name of values.tags ?? []) selected.add(tagKey(name));
+    for (const checkbox of options.querySelectorAll("input")) checkbox.checked = selected.has(checkbox.value);
+    persist();
+    updateCards();
+    updateCollapse();
+    return { ...lanePreferences[state], matching: matching.map(task => task.id) };
+  }
+  return { toolbar, fit, configure, more: showMore, update(nextTasks, nextTotal) {
     tasks = nextTasks;
     total = nextTotal;
     updateCards();
@@ -2629,13 +2844,14 @@ function draftComposer() {
   const persist = () => {
     try { localStorage.setItem(preferencesKey, JSON.stringify({ pinned, height })); } catch {}
   };
-  const pin = button("", () => {
-    pinned = !pinned;
+  const setPinned = value => {
+    pinned = value;
     editor.setAttribute("data-open", "");
     updatePin();
     syncPrompt();
     persist();
-  }, "quiet board-chat-pin");
+  };
+  const pin = button("", () => setPinned(!pinned), "quiet board-chat-pin");
   const updatePin = () => {
     editor.toggleAttribute("data-pinned", pinned);
     pin.setAttribute("aria-pressed", String(pinned));
@@ -3364,6 +3580,7 @@ function draftComposer() {
   add.append(icon("add"));
   const menu = element("div", undefined, "draft-add-menu");
   menu.popover = "auto";
+  add.id = "draft-add";
   add.popoverTargetElement = menu;
   const menuHeading = element("div", undefined, "draft-menu-heading muted");
   const menuActions = element("div", undefined, "draft-menu-actions");
@@ -3382,13 +3599,14 @@ function draftComposer() {
     menu.hidePopover();
     picker.click();
   });
-  const pickTasks = menuItem("tasklist", () => {
+  function showDraftTasks(query) {
     menuActions.hidden = true;
     taskPicker.hidden = false;
-    taskSearch.value = "";
+    taskSearch.value = query;
     renderTaskResults();
     taskSearch.focus();
-  });
+  }
+  const pickTasks = menuItem("tasklist", () => showDraftTasks(""));
   const pickGoal = menuItem("target", () => {
     menu.hidePopover();
     setGoalMode(!goalMode);
@@ -3512,6 +3730,8 @@ function draftComposer() {
   function releaseMicrophone(recording) {
     clearTimeout(recording.timeout);
     cancelAnimationFrame(recording.animation);
+    recording.timeout = undefined;
+    recording.animation = undefined;
     recording.stream?.getTracks().forEach(track => track.stop());
     recording.stream = undefined;
     if (recording.audio?.state !== "closed") void recording.audio?.close().catch(() => {});
@@ -3536,6 +3756,7 @@ function draftComposer() {
     if (recording.windowsSpeech) recording.windowsText = api.windowsSpeech("stop").catch(() => undefined);
     if (document.activeElement === stopVoice) cancelVoice.focus({ preventScroll: true });
     recording.recorder.stop();
+    releaseMicrophone(recording);
     voiceMessage(t("ui.transcribing_b8676524"));
   }
   function drawWaveform(recording, analyser) {
@@ -3610,7 +3831,7 @@ function draftComposer() {
       endDictation(recording, failed, true);
     }
   }
-  async function startDictation() {
+  async function startDictation(deadline) {
     if (dictation) return;
     if (!["en", "ru"].includes(localization.locale)) { message(t("speech.unsupported")); return; }
     const recording = { language: localization.locale };
@@ -3623,8 +3844,17 @@ function draftComposer() {
     voiceMessage(t("ui.opening_microphone_fc24ba14"));
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1 } });
-      if (dictation !== recording) return stream.getTracks().forEach(track => track.stop());
+      if (dictation !== recording) {
+        for (const track of stream.getTracks()) {
+          track.stop();
+        }
+        return;
+      }
       recording.stream = stream;
+      if (typeof deadline === "number" && Date.now() >= deadline) {
+        endDictation(recording, t("ui.could_not_access_the_microphone_check_your_devic_60f388b4"));
+        return;
+      }
       const recorder = recording.recorder = new MediaRecorder(stream);
       const audio = recording.audio = new AudioContext();
       void audio.resume().catch(() => {});
@@ -3645,6 +3875,7 @@ function draftComposer() {
       voiceMessage(t("ui.recording_c802bab3"));
       drawWaveform(recording, analyser);
       recording.timeout = setTimeout(() => stopDictation(recording), 120_000);
+      return recording;
     } catch {
       endDictation(recording, t("ui.could_not_access_the_microphone_check_your_devic_60f388b4"), true);
     }
@@ -3767,6 +3998,137 @@ function draftComposer() {
     if (question && !questionDialog?.open) questionDialog = managerQuestionDialog(question, answer);
   };
   const answer = button("", openQuestion, "quiet manager-question-trigger");
+  editor.controlDraft = async (action, ...args) => {
+    const [value] = args;
+    const needsValue = ["text", "tasks", "task", "goal", "files"].includes(action);
+    if (args.length !== (needsValue ? 1 : 0)) {
+      throw new Error("Invalid draft arguments.");
+    }
+    if (disposed || project !== frame.project) {
+      throw new Error("Draft changed.");
+    }
+    if ((needsValue || action === "start") && (savingQueuedMessage || dictation || updateDialog.open)) {
+      throw new Error("Draft busy.");
+    }
+    switch (action) {
+      case "state":
+        break;
+      case "text":
+        if (typeof value !== "string") {
+          throw new Error("Supply draft text.");
+        }
+        input.value = value;
+        input.focus();
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        break;
+      case "tasks":
+        if (typeof value !== "string") {
+          throw new Error("Supply a task query.");
+        }
+        await openDesktopPanel("draft-add");
+        showDraftTasks(value);
+        break;
+      case "task": {
+        const task = frame.board.tasks.find(item => item.id === value)
+          ?? frame.board.archived.find(item => item.id === value);
+        if (!task) {
+          throw new Error("Unknown draft task.");
+        }
+        if (menu.matches(":popover-open")) {
+          menu.hidePopover();
+        }
+        const range = mention;
+        closeMentions();
+        insertDraftText(task.id, range);
+        break;
+      }
+      case "goal":
+        if (typeof value !== "boolean") {
+          throw new Error("Supply a boolean goal mode.");
+        }
+        if (menu.matches(":popover-open")) {
+          menu.hidePopover();
+        }
+        setGoalMode(value);
+        input.focus();
+        break;
+      case "files": {
+        if (!Array.isArray(value) || value.some(file => typeof file?.name !== "string" ||
+            !file.name.trim() || typeof file.type !== "string" || file.link !== undefined ||
+            !(file.bytes instanceof ArrayBuffer) || file.bytes.byteLength > 64 * 1024 * 1024)) {
+          throw new Error("Invalid draft attachment.");
+        }
+        const next = value.map(file => new File([file.bytes], file.name, { type: file.type }));
+        for (const file of files.splice(0)) {
+          releasePreview(file);
+        }
+        attachments.replaceChildren();
+        addFiles(next);
+        break;
+      }
+      case "start": {
+        // Do not start capturing after the 30-second controlView request expires.
+        const recording = await startDictation(Date.now() + 25_000);
+        if (!recording || recording !== dictation) {
+          throw new Error(voiceStatus.textContent || "Microphone unavailable.");
+        }
+        break;
+      }
+      case "stop":
+        if (dictation?.recorder?.state !== "recording") {
+          throw new Error("No active recording.");
+        }
+        stopDictation(dictation);
+        break;
+      case "cancel":
+        endDictation(dictation, "", true);
+        break;
+      default:
+        throw new Error("Unknown draft action.");
+    }
+    let voice = "idle";
+    if (dictation) {
+      voice = "opening";
+      if (dictation.recorder) {
+        voice = dictation.recorder.state === "recording" ? "recording" : "transcribing";
+      }
+    }
+    return {
+      text: input.value,
+      goal: goalMode,
+      files: files.map(file => file.name),
+      voice,
+      status: voiceStatus.textContent,
+    };
+  };
+  editor.configureChat = (values = {}) => {
+    if (!values || typeof values !== "object" || Array.isArray(values) ||
+        Object.keys(values).some(key => !["pinned", "height", "open", "quotes"].includes(key)) ||
+        ("pinned" in values && typeof values.pinned !== "boolean") ||
+        ("open" in values && typeof values.open !== "boolean") ||
+        ("height" in values && (!Number.isSafeInteger(values.height) || values.height < 1)) ||
+        ("quotes" in values && (savingQueuedMessage || !Array.isArray(values.quotes) ||
+          values.quotes.some(item => typeof item?.source !== "string" || !item.source.trim() ||
+            typeof item.comment !== "string")))) {
+      throw new Error("Invalid chat preferences or busy draft.");
+    }
+    if ("pinned" in values) setPinned(values.pinned);
+    if ("height" in values) {
+      resizeChat(values.height);
+      persist();
+    }
+    if ("quotes" in values) {
+      quoteDraft.close();
+      quotes.length = 0;
+      for (const { source, comment } of values.quotes) quotes.push({ source, comment });
+      quoteDraft.render();
+      syncAction();
+    }
+    if (values.open) openChat();
+    else if (values.open === false) editor.closeChat();
+    return { pinned, height, open: editor.hasAttribute("data-open"), quotes };
+  };
+  editor.showWork = showWork;
   editor.closeQuestion = () => { if (questionDialog?.open) questionDialog.close(); };
   editor.updateQuestion = next => {
     if (question?.id !== next?.id) editor.closeQuestion();
@@ -3802,6 +4164,50 @@ function draftComposer() {
   field.append(quoteDraft.root, add, inputArea, controls, voiceRow, menu, mentions, picker, hint, goalChip, attachments, voiceStatus, progress);
   field.append(answer);
   editor.append(chat, field);
+  function draftImages() {
+    return files.filter(file => pendingPreviews.has(file)).map(file => ({
+      name: file.name,
+      url: pendingPreviews.get(file),
+      blob: file,
+    }));
+  }
+  function queuedImages(job) {
+    return job.messageFiles.filter(file => file.url);
+  }
+  editor.previewImage = async (source, index, id) => {
+    if (!Number.isSafeInteger(index) || index < 0 ||
+        (source !== "draft" && source !== "queue") ||
+        (source === "queue" && (typeof id !== "string" || !id.trim()))) {
+      throw new Error("Supply an image source, zero-based index and queue ID for queued images.");
+    }
+    const gallery = () => {
+      if (disposed || frame.project !== project || updateDialog.open) {
+        throw new Error("Image preview unavailable.");
+      }
+      if (source === "draft") {
+        return draftImages();
+      }
+      const job = queued.find(item => item.id === id);
+      return job && !job.retryAt ? queuedImages(job) : [];
+    };
+    const image = gallery()[index];
+    if (!image) {
+      throw new Error("Image unavailable.");
+    }
+    const bytes = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result.slice(reader.result.indexOf(",") + 1));
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(image.blob);
+    });
+    const images = gallery();
+    if (images[index]?.url !== image.url) {
+      throw new Error("Image changed.");
+    }
+    document.querySelector("dialog.image-preview[open]")?.close();
+    previewImages(images, images[index]);
+    return { name: image.name, type: image.blob.type, bytes, index, count: images.length };
+  };
   const previewImages = (images, file) => openImagePreview(undefined, images, images.indexOf(file), file.url, {
     preview: image => image.url,
     save: image => {
@@ -5285,14 +5691,15 @@ function draftComposer() {
       if (job.retryAt || job.attachmentErrors[index] || !previewSource({ name, type, link, size })) {
         return { name, size, link };
       }
-      const url = URL.createObjectURL(new Blob([bytes], { type }));
+      const blob = new Blob([bytes], { type });
+      const url = URL.createObjectURL(blob);
       previewUrls.push(url);
-      return { name, url };
+      return { name, url, blob };
     });
     const { row, messageFiles } = job;
     job.attachmentPreview?.remove();
     job.attachmentPreview = undefined;
-    const images = messageFiles.filter(file => file.url);
+    const images = queuedImages(job);
     if (images.length) {
       const thumbnail = button("", () => previewImages(images, images[0]), "quiet board-queued-thumbnail");
       controlLabelForIcon(thumbnail, () => t("ui.view_attachments_8f71404f") + " · " + images.length);
@@ -5364,7 +5771,7 @@ function draftComposer() {
       row.title = file.name;
       if (url) {
         const view = button("", () => {
-          const images = files.filter(file => pendingPreviews.has(file)).map(file => ({ name: file.name, url: pendingPreviews.get(file) }));
+          const images = draftImages();
           previewImages(images, images.find(image => image.url === url));
         }, "quiet board-attachment-preview");
         controlLabelForIcon(view, () => t("ui.view_7aa05de3") + file.name);
@@ -6262,6 +6669,73 @@ async function showReview(task, messageDraft, acceptanceError) {
     retry.hidden = !frame.routingRetries?.[task.id]?.policyRefusal;
     editor.before(status, retry);
     body.append(button(() => t("ui.work_activity_e01957b7"), () => showTask(task.id)));
+    if (task.acceptanceRepair.phase !== "failed") {
+      return;
+    }
+
+    status.before(element("h3", () => t("ui.previous_repair")));
+    const request = taskSheetRequest;
+    const project = projectGeneration;
+    const current = () => request === taskSheetRequest && project === projectGeneration &&
+      sheet.open && sheetKind === "review" && taskInSheet === task;
+    const loading = element("p", () => t("ui.loading_2ad65fd8"), "muted");
+    editor.before(loading);
+    const result = await api.command("review", task.id).catch(error => ({ ok: false, error }));
+    if (!current()) {
+      return;
+    }
+    loading.remove();
+    const refresh = button(() => t("ui.check_again_8ea75e16"), () => showReview(task));
+    if (!result.ok) {
+      editor.before(element("p", boardError(result.error)), refresh);
+      return;
+    }
+    const { revision, target, targetHead, submitted, stale, merge, canRecheckRepair, expertPlanPending } = result.data;
+    if (revision !== task.revision) {
+      await showTask(task.id);
+      return;
+    }
+    editor.before(element("p", () => t("ui.repair_snapshot", {
+      target, head: targetHead, submitted,
+    })));
+    if (stale || !merge || merge.status === "unchecked") {
+      editor.before(element("p", () => stale
+        ? t("ui.the_task_worktree_changed_submit_it_again_6605626c")
+        : t("ui.repair_unchecked")), refresh);
+      return;
+    }
+    if (merge.status === "conflict") {
+      editor.before(element("p", () => t("ui.repair_conflicts")));
+      const files = element("ul");
+      for (const path of merge.paths) {
+        files.append(element("li", path));
+      }
+      editor.before(files);
+    } else {
+      editor.before(element("p", () => t("ui.repair_clean")));
+    }
+    editor.before(refresh);
+    if (!canRecheckRepair || expertPlanPending) {
+      return;
+    }
+    const resume = button(() => t("ui.continue_06e52fca"), async () => {
+      if (!current() || resume.disabled) {
+        return;
+      }
+      resume.disabled = true;
+      const reply = await api.command("accept", task.id, {
+        recheckRepair: true, revision, targetHead,
+      }).catch(error => ({ ok: false, error }));
+      if (!current()) {
+        return;
+      }
+      if (reply.ok) {
+        await showReview({ ...task, ...reply.data });
+      } else {
+        editor.before(element("p", boardError(reply.error)));
+      }
+    }, "primary");
+    editor.before(resume);
     return;
   }
   const generation = projectGeneration;
@@ -7459,9 +7933,14 @@ function appendProjectRules(project, before) {
   return form;
 }
 
-async function openProjectChecks(project, trigger) {
+const templateCancel = new WeakMap();
+
+async function openProjectChecks(project, trigger, template) {
   const result = await api.projectChecks(project);
-  if (!trigger.isConnected || !sheet.open || frame.project !== project) {
+  if (template && (frame.project !== project || !result.ok)) {
+    throw new Error(result.ok ? "Board changed." : boardError(result.error));
+  }
+  if (trigger && (!trigger.isConnected || !sheet.open || frame.project !== project)) {
     return;
   }
   if (!result.ok) {
@@ -7475,7 +7954,7 @@ async function openProjectChecks(project, trigger) {
     return [label, t("checks." + rule.mode), stages].join(" · ");
   }
 
-  function list({ version, rules }) {
+  function list({ version, rules }, initial) {
     openSheet("project-checks", title);
     rules.forEach((rule, index) => {
       body.append(button(() => rule.cwd + " · " + summary(rule), () => edit(index), "project-rule"));
@@ -7484,10 +7963,17 @@ async function openProjectChecks(project, trigger) {
     const stellar = button("Rust · StellarDown", () => preset("stellar", stellar));
     body.append(rust, stellar, button(() => t("checks.add"), () => edit(rules.length), "primary"));
 
+    if (initial) {
+      return preset(initial, initial === "rust" ? rust : stellar);
+    }
+
     async function preset(name, source) {
       const cwd = name === "stellar" ? "src/generator" : ".";
       const request = { version, preset: name, cwd, extra: [], save: false };
       const preview = await api.projectChecks(project, request);
+      if (initial && (!source.isConnected || !sheet.open || frame.project !== project || !preview.ok)) {
+        throw new Error(preview.ok ? "Board changed." : boardError(preview.error));
+      }
       if (!source.isConnected || !sheet.open || frame.project !== project) {
         return;
       }
@@ -7513,7 +7999,9 @@ async function openProjectChecks(project, trigger) {
       for (const rule of preview.data.rules) {
         editor.insertBefore(element("div", () => summary(rule)), editor.lastElementChild);
       }
-      editor.append(button(() => t("ui.cancel_4c6dcc32"), () => list({ version, rules })));
+      const cancel = () => list({ version, rules });
+      templateCancel.set(editor, cancel);
+      editor.append(button(() => t("ui.cancel_4c6dcc32"), cancel));
     }
 
     function edit(index) {
@@ -7576,7 +8064,7 @@ async function openProjectChecks(project, trigger) {
       }
     }
   }
-  list(result.data);
+  return list(result.data, template);
 }
 
 function boardSettings() {
@@ -8564,6 +9052,7 @@ function update(next) {
     const current = frame.board?.tasks.find(task => task.id === taskInSheet.id);
     const previous = previousBoard?.tasks.find(task => task.id === current?.id);
     if (current && (current.revision !== taskInSheet.revision || current.expertPlanPending !== previous?.expertPlanPending ||
+        (current.acceptanceRepair?.phase === "failed" && current.reviewTargetHead !== previous?.reviewTargetHead) ||
         current.expertPlanMissing !== previous?.expertPlanMissing ||
         JSON.stringify(current.acceptanceRepair) !== JSON.stringify(taskInSheet.acceptanceRepair))) {
       if (current.acceptanceRepair) void showReview({ ...taskInSheet, ...current });
@@ -8834,10 +9323,11 @@ byId("notifications").addEventListener("toggle", event => {
 byId("welcome-open").addEventListener("click", protect(() => api.open()));
 byId("welcome-server").addEventListener("click", protect(() => api.openServerBoards()));
 byId("welcome-restore").addEventListener("click", protect(backupSettings));
-byId("notice-close").addEventListener("click", () => {
+function dismissNotice() {
   if (displayedBoardError) dismissedBoardErrors.set(frame.project, displayedBoardError);
   windowNotice();
-});
+}
+byId("notice-close").addEventListener("click", dismissNotice);
 byId("close-sheet").addEventListener("click", () => sheet.close());
 byId("lanes").addEventListener("click", () => byId("board-composer").firstChild?.closeChat(), { capture: true });
 document.addEventListener("pointerdown", event => {
@@ -8886,6 +9376,7 @@ function loadBoardFrames() {
     // Keep the IPC snapshot intact when Git commands update the displayed gitInfo.
     update(board ? { ...next, board: { ...board } } : next);
   }
+  api.onDesktopView?.(desktopView);
   api.subscribe(receive);
   return api.bootstrap().then(initial => {
     if (!frame.localization && pending) {
@@ -8926,7 +9417,7 @@ byId("update-release").addEventListener("click", event => {
   void api.openLink(event.currentTarget.href);
 });
 function closeUpdateDialog(event) {
-  event.preventDefault();
+  event?.preventDefault();
   updateDialog.close();
 }
 byId("update-later").addEventListener("click", closeUpdateDialog);

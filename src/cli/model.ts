@@ -241,6 +241,7 @@ export interface TaskEvent {
   reviewApproval?: {
     checkReview?: { attempt: string; reads: { source: string; sha256: string; criterion: number }[] };
     reviewModeVersion?: number; revision: number; targetHead: string | null; evidence: string[] };
+  repairTarget?: { submitted: string; previousHead: string; targetHead: string; result: "waiting" | "checked" | "conflict" };
   reviewEvidence?: { submitted: string; targetHead: string };
   reviewNote?: {
     evidence?: (string | null)[];
@@ -400,6 +401,7 @@ export interface Task {
   expertStage?: { parentId: string; key: string; inputs: string[]; outputs: string[] };
   expertStages?: { key: string; taskId: string; expertId: string; title: string; inputs: string[]; outputs: string[]; dependsOn: string[] }[];
   acceptanceRepair?: {
+    autoMode?: true;
     phase: "queued" | "running" | "checking" | "failed";
     actor?: "user" | "manager";
     reviewModeVersion?: number;

@@ -492,6 +492,17 @@ test("a busy board snapshot defers dispatch without reporting a review failure",
   assert.deepEqual(f.errors, []);
 });
 
+test("incompatible review data prevents repeated integration reads for an approved submission", async () => {
+  const f = fixture("reviewer");
+  f.add("T-0001", { status: "review", reviewApproved: true, approvalTarget: "old-target" });
+  f.watch.reviewAdmissionError = "Invalid token usage for T-0001.";
+  await f.tick();
+  await f.tick();
+  assert.equal(f.calls.some(([command]) => command === "review"), false);
+  assert.deepEqual(f.reviews, []);
+  assert.deepEqual(f.accepted, []);
+});
+
 test("a busy board snapshot defers automatic re-review until a fresh pass", async () => {
   const f = fixture("reviewer");
   f.add("T-0001", { status: "review", reviewApproved: true, approvalTarget: "old-target" });
@@ -1442,16 +1453,21 @@ test("a stale dispatch revision retries the changed queue without blocking a tas
   assert.deepEqual(f.launches, ["T-0002"]);
 });
 
-test("queue pause preserves reviewer-mode integration while preventing fresh dispatch", async () => {
+test("queue pause and holds defer reviewer-mode integration until release", async () => {
   const f = fixture("reviewer");
   f.board.settings.autoQueue = { revision: 1, paused: true, order: [], held: [] };
   f.add("T-0001", { status: "review", reviewApproved: true });
   f.add("T-0002");
   await f.tick();
-  assert.deepEqual(f.accepted, ["T-0001"]);
+  assert.deepEqual(f.accepted, []);
   assert.deepEqual(f.launches, []);
   f.board.settings.autoQueue.paused = false;
+  f.board.settings.autoQueue.held = ["T-0001"];
   await f.tick();
+  assert.deepEqual(f.accepted, []);
+  f.board.settings.autoQueue.held = [];
+  await f.tick();
+  assert.deepEqual(f.accepted, ["T-0001"]);
   assert.deepEqual(f.launches, ["T-0002"]);
 });
 

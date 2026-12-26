@@ -18,7 +18,7 @@ import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import { changeTask, createTask } from "../src/cli/tasks.ts";
 import {
-  kimiSessionPattern, reviewsAcceptanceRepair, TaskboardError, taskAgentSettings, taskIdPattern, taskReviewMode,
+  advancedRepairFailure, kimiSessionPattern, reviewsAcceptanceRepair, TaskboardError, taskAgentSettings, taskIdPattern, taskReviewMode,
   taskReviewModeVersion, threadAgentProvider, usesIndependentReviewer,
 } from "../src/cli/model.ts";
 import { universalSessionHistory } from "../src/desktop/universal-session.ts";
@@ -47,7 +47,7 @@ const names = new Set(["launchTask", "launchManagerTask", "recordRunFailure", "p
   "projectOperations", "closingProjects", "projectClosing", "restartQuiescing", "launchingTasks", "runningTasks", "runActivityByTask",
   "activeAgents", "chatRuns", "windowStates", "executorBusy", "reserveAgent", "scheduleAgentWork", "scheduleRecurringTasks",
   "releaseMaintenance", "scheduleReleaseMaintenance",
-  "queuedRecoveryDelay", "schedulingAgentWork", "taskRunLimit", "acceptanceWork", "continueAcceptance",
+  "queuedRecoveryDelay", "schedulingAgentWork", "taskRunLimit", "acceptanceWork", "continueAcceptance", "applyRunningTurnPolicy",
   "managerQuotaPaused", "scheduleAutoBoard", "autoBoards", "autoBoardState", "planNoticeKey", "expertReassessmentRetryDelay",
   "quotaPlanStatus", "deferredExecutorGate", "taskQuotaProvider", "nextDeferredExecutor", "restoreMissingExecutorContinuations", "launchDeferredExecutor", "stopChat",
   "discussionActivityByTask", "managerNoticeKey", "publishDiscussionActivity",
@@ -385,7 +385,7 @@ function fixture(outcome: "busy" | "missing-rollout" | "failed" | "started" | "r
     scheduleDraftDiscussionChecks: () => {},
     scheduleLimitChat: () => {},
     autoQueuePaused, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
-    reviewsAcceptanceRepair, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer,
+    advancedRepairFailure, reviewsAcceptanceRepair, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer,
     taskAgentSettings, currentActiveGoal: () => undefined, backgroundManagerRequests: new Map(),
     boardGoalResumes: new Map(), replyingTasks: new Set(), rememberTaskCodexThread: () => {},
     projectIdentity: (project: string) => project, isManualExecutorRequest, matchesQueuedExecutor, taskWriterId,
@@ -717,10 +717,27 @@ test("acceptance repair uses executor capacity while the reviewer pool is full",
   const reviewer = f.slots.acquire("project", "reviewer", taskLimits)!;
   const repair = () => f.runtime.launchTask("project", f.task.id, undefined, false, f.task.revision, undefined, false, true);
   assert.equal((await repair()).error.code, "EXECUTOR_LIMIT");
+  const starts = () => f.calls.filter(call => call.args[0] === "start");
+  f.subscriptions.get("project")!.tabs = new Set([tab(), tab()]);
+  const pollTwice = async () => {
+    f.runtime.scheduleRecurringTasks();
+    f.runtime.scheduleRecurringTasks();
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  await pollTwice();
   assert.equal(f.task.status, "review");
-  assert.equal(f.calls.some(call => call.args[0] === "start"), false);
+  assert.equal(f.task.acceptanceRepair.phase, "queued");
+  assert.equal(starts().length, 0);
+  assert.equal(f.launched.length, 0);
   executor();
-  assert.equal((await repair()).ok, true);
+  await pollTwice();
+  await waitFor(() => f.launched.length > 0, "queued repair launched after executor release");
+  await pollTwice();
+  assert.equal(starts().length, 1);
+  assert.equal(starts()[0].input.resolveConflicts, true);
+  assert.equal(f.launched.length, 1);
+  assert.equal(f.launched[0].id, f.task.id);
+  assert.equal(f.launched[0].acceptanceRepair.phase, "running");
   const slot = f.slots.entries("project").find(entry => entry.kind === "slot" && entry.role === "executor");
   assert.equal(slot?.operation, "acceptanceRepair");
   assert.equal(f.task.status, "review");

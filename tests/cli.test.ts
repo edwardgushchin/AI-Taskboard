@@ -18,6 +18,7 @@ import { locateBoard, onBoard, writeAtomic } from "../src/cli/storage.ts";
 import { writeBoardProjectRules } from "../src/cli/board-agents.ts";
 import { applyDesktopAcceptance } from "../src/cli/acceptance.ts";
 import { isMergeRepair } from "../src/cli/submission.ts";
+import { currentReviewApproval } from "../src/cli/task-messages.ts";
 import { createTask } from "../src/cli/tasks.ts";
 import { restoreChangesOnStart, saveLocalChanges, inspectLocalChanges } from "../src/cli/saved-changes.ts";
 import { readWorklogBlocks } from "../src/cli/worklog-sqlite.ts";
@@ -2207,6 +2208,7 @@ test("manager assigns matching cards by tag without changing the others", async 
 test("dependencies prevent worktree creation until every dependency is completed", t => {
   const root = fixture(t, true);
   cli(root, ["init"]);
+  cli(root, ["settings"], { reviewMode: "human" });
   const fields = { criteria: ["Verified"] };
   const first = cli(root, ["create"], { ...fields, title: "First" });
   const second = cli(root, ["create"], { ...fields, title: "Second" });
@@ -2355,6 +2357,121 @@ test("automatic settings and task deadlines survive CLI restarts and guard start
   assert.equal(cli(root, ["accept", task.id], input).status, "done");
 });
 
+for (const scenario of ["approved", "advanced", "conflict"] as const) {
+  test("repair target recheck keeps only matching approval: " + scenario, async t => {
+    const root = fixture(t, true);
+    const { task, worktree } = submitFixture(root, path => writeFileSync(join(path, "source.txt"), "task\n"));
+    const { id } = task;
+    const dependent = cli(root, ["create"], { title: "After merge", criteria: ["Ready"], dependencies: [id] });
+    approveFixture(root, ["approve", dependent.id]);
+    const { reviewModeVersion } = cli(root, ["settings"], { reviewMode: "reviewer", autoMode: true });
+    writeFileSync(join(root, "source.txt"), "A\n");
+    git(root, "commit", "-am", "fix: update source");
+    const a = git(root, "rev-parse", "HEAD");
+    // Resume the persisted queue with one attempt already spent on A.
+    const queued = onBoard(locateBoard(root), store => store.save(record({
+      ...store.card(id),
+      acceptanceRepair: { actor: "manager", phase: "queued", attempts: 1, targetHead: a, message: "fix: integrate" },
+    }, "acceptance-requested", "manager")));
+    cli(root, ["start", id], { revision: queued.revision, resolveConflicts: true });
+    assert.throws(() => git(worktree, "merge", "--no-edit", a));
+    writeFileSync(join(worktree, "source.txt"), "combined\n");
+    git(worktree, "add", "source.txt");
+    git(worktree, "commit", "-m", "fix: combine versions\n\nTask: " + id);
+    const preview = cli(worktree, ["preview", id]);
+    const repaired = cli(worktree, ["submit", id], {
+      token: preview.token, message: preview.commitMessage, summary: "Combined", checks: ["Checked source"],
+    });
+    assert.equal(repaired.acceptanceRepair.attempts, 2);
+    const submitted = repaired.git.submission.sha;
+    const advance = (label: string) => {
+      const file = scenario === "conflict" ? "source.txt" : "notes.md";
+      writeFileSync(join(root, file), label + "\n");
+      git(root, "add", file);
+      git(root, "commit", "-m", "fix: advance to " + label);
+      return git(root, "rev-parse", "HEAD");
+    };
+    const b = advance("B");
+    const approval = {
+      revision: repaired.revision, targetHead: b, reviewModeVersion, summary: "Verified", evidence: ["Checked B"],
+    };
+    cli(root, ["review-approve", id], approval);
+    const accept = (revision: number, targetHead: string, recheck = false) => cli(root, ["accept", id], {
+      revision, targetHead, recheckRepair: recheck, continueRepair: !recheck,
+    });
+    const waiting = accept(repaired.revision, b);
+    assert.equal(waiting.acceptanceRepair.waitingTarget.head, b);
+    assert.deepEqual(waiting.history.at(-1).repairTarget, {
+      submitted, previousHead: a, targetHead: b, result: "waiting",
+    });
+    assert.equal(currentReviewApproval(waiting)?.reviewApproval?.targetHead, b);
+    assert.equal(accept(waiting.revision, b, true).revision, waiting.revision);
+    const finishWait = (revision: number, head: string) => {
+      onBoard(locateBoard(root), store => {
+        const saved = store.card(id);
+        saved.acceptanceRepair!.waitingTarget!.notBefore = 0;
+        store.save(saved);
+      });
+      return accept(revision, head, true);
+    };
+    const checked = finishWait(waiting.revision, b);
+    assert.deepEqual(checked.history.at(-1).repairTarget, {
+      submitted, previousHead: b, targetHead: b, result: scenario === "conflict" ? "conflict" : "checked",
+    });
+    assert.equal(checked.acceptanceRepair.targetHead, b);
+    assert.equal(checked.acceptanceRepair.attempts, 0);
+    if (scenario === "conflict") {
+      assert.equal(currentReviewApproval(checked), undefined);
+      assert.equal(checked.acceptanceRepair.phase, "queued");
+      const run = cli(root, ["start", id], { revision: checked.revision, resolveConflicts: true });
+      assert.equal(run.task.acceptanceRepair.phase, "running");
+      return;
+    }
+    assert.equal(checked.acceptanceRepair.phase, "checking");
+    const review = cli(root, ["review", id, "--compact"]);
+    assert.equal(review.reviewerApproval?.targetHead, b);
+    assert.equal(review.submitted, submitted);
+    assert.equal(cli(root, ["list", "--compact"]).tasks.find((item: Task) => item.id === id).reviewApproved, true);
+    if (scenario === "advanced") {
+      const c = advance("C");
+      const next = accept(checked.revision, c, true);
+      const stale = finishWait(next.revision, c);
+      cli(root, ["accept", id], { revision: stale.revision, targetHead: c, continueRepair: true }, "REVIEW_REQUIRED");
+      assert.equal(git(root, "rev-parse", "HEAD"), c);
+      return;
+    }
+    const older = structuredClone(checked);
+    older.history.find((event: TaskEvent) => event.reviewApproval).reviewApproval.targetHead = a;
+    assert.equal(currentReviewApproval(older), undefined);
+    const changed = structuredClone(checked);
+    changed.git.submission.sha = task.git.submission.sha;
+    assert.equal(currentReviewApproval(changed), undefined);
+    assert.equal(currentReviewApproval(record({ ...checked, criteria: ["New requirement"] }, "update", "user")), undefined);
+    assert.equal(currentReviewApproval(checked, { reviewModeVersion: (reviewModeVersion ?? 0) + 1 }), undefined);
+    cli(root, ["review-approve", id], { ...approval, revision: checked.revision });
+    assert.deepEqual(cli(root, ["show", dependent.id]).unfinishedDependencies, [id]);
+    const race = async () => {
+      const input = { revision: checked.revision, targetHead: b, continueRepair: true };
+      const child = spawn(process.execPath, commandArgs(root, ["accept", id], input), { env, windowsHide: true });
+      let output = "";
+      child.stdout.on("data", chunk => {
+        output += chunk;
+      });
+      child.stdin.end(JSON.stringify(input));
+      await once(child, "close");
+      return JSON.parse(output);
+    };
+    const results = await Promise.all([race(), race()]);
+    assert.ok(results.some(result => result.data?.status === "done"), JSON.stringify(results));
+    const done = cli(root, ["show", id]);
+    for (const action of ["review-approve", "resolve-conflicts", "acceptance-target-checked", "accept"]) {
+      assert.equal(done.history.filter((event: TaskEvent) => event.action === action).length, 1, action);
+    }
+    assert.equal(git(root, "rev-list", "--count", "--first-parent", b + "..HEAD"), "1");
+    assert.deepEqual(cli(root, ["show", dependent.id]).unfinishedDependencies, []);
+  });
+}
+
 test("acceptance conflicts queue one executor repair and preserve its original actor", t => {
   for (const { reviewMode, autoMode } of [
     { reviewMode: "human", autoMode: false },
@@ -2379,6 +2496,7 @@ test("acceptance conflicts queue one executor repair and preserve its original a
     assert.equal(queued.status, "review");
     assert.equal(queued.acceptanceRepair.phase, "queued");
     assert.equal(queued.acceptanceRepair.actor, reviewMode === "reviewer" ? "manager" : "user");
+    assert.equal(queued.acceptanceRepair.autoMode, autoMode || undefined);
     assert.equal(queued.acceptanceRepair.message, accept.message ?? task.git.submission.message);
     const repeated = cli(root, ["accept", task.id], { ...accept, revision: queued.revision });
     assert.equal(repeated.revision, queued.revision);
@@ -2623,6 +2741,7 @@ test("normal commands enforce task state, criteria, and revisions", t => {
 test("return to draft preserves the card and invalidates queued and late lifecycle operations", async t => {
   const root = fixture(t);
   cli(root, ["init"]);
+  cli(root, ["settings"], { reviewMode: "human" });
   const restore = (task: Task) => {
     const draft = cli(root, ["return-to-draft", task.id], { revision: task.revision });
     assert.equal(draft.status, "draft");
@@ -2730,6 +2849,7 @@ test("return to draft preserves the card and invalidates queued and late lifecyc
 test("task chat records a clarification once, with its sources and lifecycle intact", async t => {
   const root = fixture(t);
   cli(root, ["init"]);
+  cli(root, ["settings"], { reviewMode: "human" });
   const draft: Task = cli(root, ["create"], {
     title: "Границы колонок", description: "Проверить раскладку доски.", criteria: ["Колонки помещаются в окно."],
     questions: ["На какой ширине?"],
@@ -5370,6 +5490,7 @@ test("cleanup preserves unregistered QA, queues dependency repair and closes its
 
 function submitFixture(root: string, edit: (worktree: string) => void, target?: string, artifacts?: string[]) {
   cli(root, ["init"]);
+  cli(root, ["settings"], { reviewMode: "human" });
   const task = cli(root, ["create"], { title: "Deliver result", criteria: ["Result is delivered."] });
   approveFixture(root, ["approve", task.id]);
   const { worktree } = cli(root, ["start", task.id], target ? { target } : undefined);
@@ -5380,6 +5501,27 @@ function submitFixture(root: string, edit: (worktree: string) => void, target?: 
   });
   return { task: reviewed, worktree };
 }
+
+test("retry-review rejects malformed or stale requests without changing either project", t => {
+  const roots = [fixture(t, true), fixture(t, true)];
+  const [first, other] = roots.map(root => {
+    const { task } = submitFixture(root, folder => writeFileSync(join(folder, "file.txt"), "text"));
+    cli(root, ["settings"], { reviewMode: "reviewer" });
+    return task;
+  });
+  assert.equal(first.id, other.id);
+  const args = ["retry-review", first.id];
+  const { revision, submission } = cli(roots[0], args);
+  for (const invalid of ["12x", "1e2", "0x10", false, 1.5, null]) {
+    cli(roots[0], args, { revision, submission: invalid }, "INVALID_INPUT");
+  }
+  cli(roots[0], args, { revision: revision + 1, submission }, "REVISION_CONFLICT");
+  cli(roots[0], args, { revision, submission: submission + 1 }, "REVISION_CONFLICT");
+  cli(roots[0], args, { revision, submission }, "INVALID_STATE");
+  for (const root of roots) {
+    assert.equal(cli(root, args).state, "idle");
+  }
+});
 
 test("build output cleanup isolates sequential and parallel acceptance cycles", { timeout: 240_000 }, async t => {
   const root = fixture(t, true);
@@ -5745,6 +5887,7 @@ test("an existing working directory supports start, resume, review and acceptanc
   const cwd = fixture(t);
   const head = git(root, "rev-parse", "HEAD");
   cli(root, ["init"]);
+  cli(root, ["settings"], { reviewMode: "human" });
   cli(root, ["create"], { title: "Invalid path", workingDirectory: "relative" }, "INVALID_INPUT");
   const executor = { provider: "codex", model: "board-executor", effort: "low" };
   cli(root, ["settings"], { executor });
@@ -6274,6 +6417,7 @@ test("review and cleanup discount only the verified Worklog deletion in a submit
     "",
   ].join("\n");
   cli(root, ["init"]);
+  cli(root, ["settings"], { reviewMode: "human" });
   const draft = cli(root, ["create"], { title: "Deliver result with a historical journal" });
   approveFixture(root, ["approve", draft.id]);
   const { worktree } = cli(root, ["start", draft.id]);
@@ -6584,6 +6728,7 @@ test("accepted task cleanup removes legacy attachments, keeps unknown QA and ref
 test("required stage artifacts are pinned to the submitted snapshot and available in review", { timeout: 90_000 }, t => {
   const root = fixture(t, true);
   cli(root, ["init"]);
+  cli(root, ["settings"], { reviewMode: "human" });
   const stage = {
     key: "verify", expertId: "qa-engineer", title: "Verify the visible result",
     criteria: ["Inspect the screen and exercise the action."], outputs: ["Screen", "Scenario"],
@@ -6651,7 +6796,7 @@ test("required stage artifacts are pinned to the submitted snapshot and availabl
 test("registered QA waits for a successful submission and the active writer, then remains readable in review", t => {
   const root = fixture(t, true);
   cli(root, ["init"]);
-  cli(root, ["settings"], { autoMode: false });
+  cli(root, ["settings"], { reviewMode: "human", autoMode: false });
   const task = cli(root, ["create"], { title: "Check transient QA" });
   approveFixture(root, ["approve", task.id]);
   const { worktree } = cli(root, ["start", task.id]);
@@ -6910,6 +7055,7 @@ test("confirmed findings can be reused from another card after archiving the sou
 test("artifact retention is bounded until cleanup and changed or unknown originals stay put", t => {
   const root = fixture(t, true);
   cli(root, ["init"]);
+  cli(root, ["settings"], { reviewMode: "human" });
   const draft = cli(root, ["create"], { title: "Preserve reports", criteria: ["Report is saved."] });
   approveFixture(root, ["approve", draft.id]);
   const started = cli(root, ["start", draft.id]);
