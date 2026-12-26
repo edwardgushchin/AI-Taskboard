@@ -7383,7 +7383,24 @@ test("target changed handoff requires confirmed delivery for the current target"
   assert.equal(board().tasks[0].reviewHandoff, undefined);
   const next = git(root, "rev-parse", "HEAD");
   assert.equal(questions()[0].targetHead, next);
-  send(next);
+  const second = send(next);
+  finish(reserve().token, "confirmed");
+  assert.equal(show().reviewHandoff.targetHead, next);
+  // Both commits are empty and belong to this disposable repository.
+  git(root, "update-ref", "HEAD", targetHead, next);
+  assert.equal(questions()[0].previousTargetResponse, second.sequence);
+  const returned = send(targetHead);
+  assert.ok(returned.sequence > second.sequence);
+  assert.equal(send(targetHead).sequence, returned.sequence);
+  assert.equal(board().tasks[0].questionAudience, "manager");
+  const delivery = reserve();
+  assert.equal(delivery.sequence, returned.sequence);
+  finish(delivery.token, "confirmed");
+  assert.equal(reserve().sequence, null);
+  assert.equal(questions().length, 0);
+  assert.deepEqual(show().reviewHandoff, { ...expected, sequence: returned.sequence });
+  git(root, "update-ref", "HEAD", next, targetHead);
+  assert.ok(send(next).sequence > returned.sequence);
   cli(root, ["message", id], { kind: "question", text: "Separate question" });
   finish(reserve().token, "confirmed");
   assert.equal(show().reviewHandoff.targetHead, next);
@@ -7398,6 +7415,42 @@ test("target changed handoff requires confirmed delivery for the current target"
   cli(root, ["review-approve", id], { ...decision, targetHead: next });
   assert.equal(board().tasks[0].reviewApproved, true);
   assert.equal(show().reviewHandoff, undefined);
+});
+
+test("target changed handoff scopes a direct manager reply to the current commit", { timeout: 120_000 }, t => {
+  const root = fixture(t, true);
+  const { task } = submitFixture(root, path => writeFileSync(join(path, "source.txt"), "result\n"));
+  const { id, revision } = task;
+  cli(root, ["settings"], { reviewMode: "reviewer", autoMode: true });
+  const advance = () => {
+    const targetHead = git(root, "rev-parse", "HEAD");
+    cli(root, ["review-approve", id], { revision, targetHead, summary: "Verified", evidence: ["Read source"] });
+    git(root, "commit", "--allow-empty", "-m", "advance target");
+    cli(root, ["accept", id], { actor: "manager", revision, targetHead, autoMode: true }, "TARGET_CHANGED");
+  };
+  const check = (open: boolean) => {
+    const board = cli(root, ["list", "--compact"]);
+    const inbox = cli(root, ["manager-inbox"]);
+    for (const messages of [board.managerInbox, inbox]) {
+      assert.equal(messages.filter((item: { targetChanged?: boolean }) => item.targetChanged).length, open ? 1 : 0);
+    }
+    for (const card of [board.tasks[0], cli(root, ["show", id, "--compact"]), cli(root, ["review", id, "--compact"])]) {
+      assert.equal(card.questionAudience, open ? "manager" : undefined);
+      assert.equal(card.reviewHandoff, undefined);
+    }
+    return inbox.find((item: { targetChanged?: boolean }) => item.targetChanged);
+  };
+  advance();
+  const question = check(true);
+  const answer = { replyTo: question.sequence, text: "Handled this target" };
+  cli(root, ["manager-message", id], answer);
+  check(false);
+  advance();
+  const reopened = check(true);
+  assert.equal(reopened.sequence, question.sequence);
+  assert.notEqual(reopened.targetHead, question.targetHead);
+  cli(root, ["manager-message", id], answer);
+  check(false);
 });
 
 test("reviewer acceptance waits without changing the target or invalidating approval", t => {

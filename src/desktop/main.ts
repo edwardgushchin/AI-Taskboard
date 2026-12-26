@@ -2970,7 +2970,7 @@ const agentSlots = createAgentSlots(true, project => subscriptions.get(project)?
 type ExecutorContinuation = { afterDisconnect?: boolean; afterMalformedMessage?: boolean; withoutProgress?: boolean };
 type ManagerInbox = NonNullable<Board["managerInbox"]>;
 const managerNoticeKey = (message: ManagerInbox[number]) => message.id + ":" + message.sequence +
-  (message.targetChanged && message.targetHead ? ":" + message.targetHead : "");
+  (message.targetChanged && message.targetHead ? ":" + message.targetHead + ":" + (message.previousTargetResponse ?? 0) : "");
 const planNoticeKey = (task: Pick<Task, "id" | "revision">) => "expert-plan:" + task.id + ":" + task.revision;
 const expertReassessmentRetryDelay = 15_000;
 const boardBusyReviewDelay = 1000;

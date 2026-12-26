@@ -1,5 +1,5 @@
 import { verifyReviewDecision } from "./acceptance.ts";
-import { targetChangeQuestion } from "./task-messages.ts";
+import { latestTargetResponse, targetChangeQuestion } from "./task-messages.ts";
 import { recordDelivery } from "./timeline.ts";
 import { alive } from "./maintenance-state.ts";
 import { randomUUID } from "node:crypto";
@@ -1011,10 +1011,9 @@ export function sendTeamMessage(store: BoardStore, taskId: string, sender: strin
     }
     verifyReviewDecision(store, parent, input.targetHead);
     targetHead = input.targetHead;
-    const existing = parent.history.findIndex(event => event.expertMessage?.from === "manager" &&
-      event.expertMessage.to === to && event.expertMessage.replyTo === replyTo && event.expertMessage.targetHead === targetHead);
-    if (existing >= 0) {
-      return { parentId: parent.id, sequence: existing + 1, at: parent.history[existing].at };
+    const existing = latestTargetResponse(parent, true);
+    if (existing?.responsible === "reviewer" && existing.targetHead === targetHead) {
+      return { parentId: parent.id, sequence: existing.sequence, at: parent.history[existing.sequence - 1].at };
     }
   }
   if (!targetHead && !reviewEvidence && replyTo !== undefined && !(sender === "owner" || sender === "manager"

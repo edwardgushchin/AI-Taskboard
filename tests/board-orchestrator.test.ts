@@ -3752,6 +3752,7 @@ test("target changed handoff deduplicates manager notices per target", () => {
   const notice = { id: "T-0001", sequence: 59, targetChanged: true, targetHead: "first" };
   assert.equal(key(notice), key({ ...notice }));
   assert.notEqual(key(notice), key({ ...notice, targetHead: "second" }));
+  assert.notEqual(key(notice), key({ ...notice, previousTargetResponse: 65 }));
   assert.equal(key({ ...notice, targetChanged: false }), "T-0001:59");
 });
 
@@ -3787,6 +3788,9 @@ test("target changed handoff refreshes the reviewer badge and keeps the paused s
   labels.length = 0;
   append({ ...transferred, questionAudience: "manager" });
   assert.deepEqual(labels, ["agents.role.reviewer", "task_question.waiting_for_manager"]);
+  labels.length = 0;
+  append({ ...task, questionAudience: "manager" });
+  assert.deepEqual(labels, ["task_question.waiting_for_manager"]);
 });
 
 test("a board snapshot with auto-review on wakes the manager once per submitted revision", async t => {

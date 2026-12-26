@@ -229,24 +229,27 @@ export function targetChangeQuestion(task: Task) {
   }
 }
 
-export function deliveredReviewHandoff(task: Task) {
-  const through = task.teamMailNotifiedThrough?.reviewer;
-  if (!through || task.status !== "review") {
-    return;
-  }
+export function latestTargetResponse(task: Task, includePending = false) {
   const question = targetChangeQuestion(task);
   if (!question) {
     return;
   }
-  for (let index = Math.min(through, task.history.length) - 1; index >= question; index--) {
-    const mail = task.history[index]?.expertMessage;
+  for (let index = task.history.length - 1; index >= question; index--) {
+    const event = task.history[index];
+    const mail = event.expertMessage;
+    if (event.actor === "manager" && event.replyToMessage === question && event.targetReplyHead) {
+      return { question, sequence: index + 1, targetHead: event.targetReplyHead };
+    }
     if (mail?.from === "manager" && mail.to === "reviewer" && mail.replyTo === question && mail.targetHead) {
+      if (!includePending && index + 1 > (task.teamMailNotifiedThrough?.reviewer ?? 0)) {
+        continue;
+      }
       return { question, sequence: index + 1, targetHead: mail.targetHead, responsible: "reviewer" as const };
     }
   }
 }
 
-export function taskQuestionState(task: Task, reviewHandoff?: ReturnType<typeof deliveredReviewHandoff>): {
+export function taskQuestionState(task: Task, targetResponse?: ReturnType<typeof latestTargetResponse>): {
   draftManagerQuestionText?: string;
   questionAudience?: "owner" | "manager";
   openOwnerQuestionSequences: number[];
@@ -257,8 +260,8 @@ export function taskQuestionState(task: Task, reviewHandoff?: ReturnType<typeof 
   let draftManagerQuestionText: string | undefined;
   let waitingForManager = false;
   const answered = new Set<number>();
-  if (reviewHandoff) {
-    answered.add(reviewHandoff.question);
+  if (targetResponse) {
+    answered.add(targetResponse.question);
   }
   for (let index = task.history.length - 1; index >= 0; index--) {
     const event = task.history[index];
@@ -287,7 +290,10 @@ export function taskQuestionState(task: Task, reviewHandoff?: ReturnType<typeof 
         if (task.status === "draft") draftManagerQuestionText ??= event.text;
       }
     } else if (event.actor === "manager" && !mail && event.replyToMessage !== undefined) {
-      if (!task.history[event.replyToMessage - 1]?.expertMessage) answered.add(event.replyToMessage);
+      const source = task.history[event.replyToMessage - 1];
+      if (source && !source.expertMessage && !isTargetChange(source)) {
+        answered.add(event.replyToMessage);
+      }
     } else if (mail?.replyTo !== undefined) {
       const question = task.history[mail.replyTo - 1]?.expertMessage;
       if (question?.from === mail.to && question.to === mail.from &&
@@ -948,7 +954,7 @@ export function taskMessages(task: Task, recipient: "manager" | "agent") {
     }
     return [{
       id: task.id, title: task.title, sequence: index + 1, at: event.at, status: task.status,
-      ...(targetChanged ? { targetChanged: true as const } : {}),
+      ...(targetChanged ? { targetChanged: true as const, previousTargetResponse: latestTargetResponse(task)?.sequence } : {}),
       ...(event.expertMessage ? { expertMessage: event.expertMessage } : {}),
       ...(question ? { draftQuestion: true as const, draftCommandSkill: draftCommandSkill(task, index + 1),
         releaseTarget: releaseTarget || handoff?.releaseTarget, releaseVersion: handoff?.releaseVersion,
@@ -976,10 +982,6 @@ export function managerInbox(tasks: Task[]) {
     const answered = new Set<number>();
     for (const event of task.history) {
       const mail = event.expertMessage;
-      if (targetQuestion && event.actor === "manager" && !mail && event.messageKind !== "question" &&
-          event.replyToMessage === targetQuestion) {
-        answered.add(targetQuestion);
-      }
       if (mail?.from === "manager" && mail.replyTo !== undefined && event.messageKind !== "question" &&
           activeManagerQuestion(task, task.history[mail.replyTo - 1])?.from === mail.to &&
           !deferredDependencyReply(task, mail.replyTo, event)) {
