@@ -3749,6 +3749,54 @@ test("CLI expert directory recovery", async t => {
   }
 });
 
+test("target changed handoff deduplicates manager notices per target", () => {
+  const declaration = main.statements.find(node => node.getText(main).startsWith("const managerNoticeKey ="));
+  assert.ok(declaration);
+  const key = runInNewContext(stripTypeScriptTypes(declaration.getText(main)) + "\nmanagerNoticeKey");
+  const notice = { id: "T-0001", sequence: 59, targetChanged: true, targetHead: "first" };
+  assert.equal(key(notice), key({ ...notice }));
+  assert.notEqual(key(notice), key({ ...notice, targetHead: "second" }));
+  assert.notEqual(key(notice), key({ ...notice, previousTargetResponse: 65 }));
+  assert.equal(key({ ...notice, targetChanged: false }), "T-0001:59");
+});
+
+test("target changed handoff refreshes the reviewer badge and keeps the paused stage visible", () => {
+  const renderer = source("renderer.js");
+  const status = renderer.slice(renderer.indexOf("function showQueueHourglass("), renderer.indexOf("function taskIndicator("));
+  const signature = renderer.slice(renderer.indexOf("function cardSignature("), renderer.indexOf("function card(task)"));
+  const badges = renderer.slice(renderer.indexOf("  if (task.reviewHandoff)"), renderer.indexOf("  if (task.milestone) {", renderer.indexOf("function card(task)")));
+  const labels: string[] = [];
+  const task = {
+    id: "T-0001", status: "review", reviewStagePause: { missingStages: [{ title: "Documentation" }] },
+  };
+  const { render, key, append } = runInNewContext(status + signature +
+    "\n({ render: renderAgentRunStatus, key: cardSignature, append(task) { const audience = task.questionAudience; " +
+    badges + " } })", {
+    frame: { board: { tasks: [task], settings: { reviewMode: "reviewer" } } },
+    manualBoard: () => false,
+    manualColumns: () => [],
+    draftApprovalState: () => undefined,
+    t: (key: string, args?: { stages: string }) => args?.stages ?? key,
+    taskStatusBadge: (_icon: string, label: string) => label,
+    bindLocalized() {},
+    meta: { append: (label: string) => labels.push(label) },
+  });
+  const transferred = { ...task, reviewHandoff: { responsible: "reviewer" } };
+  assert.notEqual(key(task), key(transferred));
+  append(transferred);
+  assert.deepEqual(labels, ["agents.role.reviewer"]);
+  const target = { textContent: "", childNodes: [{}], hidden: true };
+  render(target, transferred, { compactQueue: true });
+  assert.equal(target.textContent, "Documentation");
+  assert.equal(target.hidden, false);
+  labels.length = 0;
+  append({ ...transferred, questionAudience: "manager" });
+  assert.deepEqual(labels, ["agents.role.reviewer", "task_question.waiting_for_manager"]);
+  labels.length = 0;
+  append({ ...task, questionAudience: "manager" });
+  assert.deepEqual(labels, ["task_question.waiting_for_manager"]);
+});
+
 test("a board snapshot with auto-review on wakes the manager once per submitted revision", async t => {
   const f = fixture(t);
   f.agentSlots.entries = runtimeEntries;
