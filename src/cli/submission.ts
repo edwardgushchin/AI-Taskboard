@@ -1,6 +1,7 @@
+import { isDeepStrictEqual } from "node:util";
 import { join } from "node:path";
 import { checkProfile, planProjectChecks, readProjectChecks, submissionSettings } from "../desktop/project-check-settings.ts";
-import { latestCheck, passedCheck, reports } from "../desktop/project-check-runner.ts";
+import { checkEnvironment, latestCheck, passedCheck, reports } from "../desktop/project-check-runner.ts";
 import { redactSecrets } from "./redact.ts";
 import { createHash } from "node:crypto";
 import { git, isAncestor, mergeTree, requireRepository, resolveCommit, skipAutoMaintenance, type Worktree } from "./git.ts";
@@ -178,6 +179,14 @@ export function previewTask(store: BoardStore, id: string, revision?: number): T
   return task;
 }
 
+function comparisonBase(path: string, head: string, targetHead: string) {
+  if (head === targetHead) {
+    return {};
+  }
+  const base = git(path, ["merge-base", head, targetHead]).trim();
+  return base === targetHead ? {} : { base };
+}
+
 export function previewSubmission(store: BoardStore, task: Task, compact: boolean, input: Record<string, unknown>) {
   if (task.workingDirectory && !task.git) {
     if (input.paths !== undefined) throw new TaskboardError("INVALID_INPUT", "This task has no Git diff.");
@@ -189,7 +198,10 @@ export function previewSubmission(store: BoardStore, task: Task, compact: boolea
   const reuse = reusableQaArtifacts(store, task, path, input);
   const { base, ...snapshot } = capture(store, task, path, !compact && !page, undefined, reuse);
   requireCleanIndex(path, snapshot.head);
-  if (!page) return { ...snapshot, target: context.target, targetHead: checkSubmissionMerge(path, context, snapshot) };
+  if (!page) {
+    const targetHead = checkSubmissionMerge(path, context, snapshot);
+    return { ...snapshot, target: context.target, targetHead, ...comparisonBase(path, snapshot.head, targetHead) };
+  }
   if (snapshot.token !== text(input.token, "token", true)) {
     throw new TaskboardError("STALE_SNAPSHOT", "The worktree changed. Prepare a new submission.", { paths: snapshot.paths });
   }
@@ -263,8 +275,27 @@ function directorySubmissionSnapshot(task: Task) {
   return { path, artifactEvidence, token: createHash("sha256").update(JSON.stringify(identity)).digest("hex") };
 }
 
+type Environments = Map<string, Awaited<ReturnType<typeof checkEnvironment>>>;
+
+// Probe installed tools outside the board lock, including for direct CLI submissions.
+export async function lintEnvironments(project: string) {
+  const environments: Environments = new Map();
+  for (const rule of submissionSettings(project).rules) {
+    if (rule.mode === "off" || !rule.stages.includes("review") || environments.has(rule.program) ||
+        !(rule.program === "deslop-please" || rule.program === "cargo" && rule.args[0] === "clippy")) {
+      continue;
+    }
+    try {
+      environments.set(rule.program, await checkEnvironment(rule));
+    } catch {
+      // A missing environment cannot validate a prior success.
+    }
+  }
+  return environments;
+}
+
 function verifyChecks(store: BoardStore, task: Task, snapshot: Snapshot, targetHead: string,
-  result: SubmitIntent["result"]) {
+  result: SubmitIntent["result"], environments?: Environments) {
   const profile = checkProfile();
   const project = store.location.root;
   const { version, rules } = submissionSettings(project);
@@ -275,7 +306,8 @@ function verifyChecks(store: BoardStore, task: Task, snapshot: Snapshot, targetH
   const failures = [];
   const files = new Map<string, string>();
   const { tree, head, paths, token } = snapshot;
-  const preview = { stage: "review" as const, taskId: task.id, tree, head, targetHead, paths, token };
+  const preview = { stage: "review" as const, taskId: task.id, tree, head, targetHead, paths, token,
+    ...comparisonBase(project, head, targetHead) };
   for (const rule of rules) {
     const { name, mode } = rule;
     const skip = !rule.stages.includes("review") ? "merge" : plan.skipped.find(item => item.name === name)?.reason;
@@ -284,11 +316,12 @@ function verifyChecks(store: BoardStore, task: Task, snapshot: Snapshot, targetH
       continue;
     }
     const run = latestCheck(profile, project, preview, rule, version);
-    const passed = run && passedCheck(run);
+    const lint = rule.program === "deslop-please" || rule.program === "cargo" && rule.args[0] === "clippy";
+    const passed = run && passedCheck(run) && (!lint || isDeepStrictEqual(run.environment, environments?.get(rule.program)));
     const outcome = !run ? "missing" : run.truncated ? "incomplete" :
       run.outcome === "passed" && !passed ? "findings" : run.outcome;
     const report = { name, mode, outcome, cwd: rule.cwd, command: [rule.program, ...rule.args.map(redactSecrets)],
-      expected: "Complete report, exit 0 and no diagnostics", runId: run?.id, output: run?.output,
+      expected: "Complete successful check with no new or worsened diagnostics", runId: run?.id, output: run?.output,
       exitCode: run?.exitCode, version, preview };
     if (!passed && mode === "required") {
       failures.push(report);
@@ -328,7 +361,7 @@ function verifyChecks(store: BoardStore, task: Task, snapshot: Snapshot, targetH
   result.boardChecks = checks;
 }
 
-export function submitTask(store: BoardStore, task: Task, input: Record<string, unknown>): Task {
+export function submitTask(store: BoardStore, task: Task, input: Record<string, unknown>, environments?: Environments): Task {
   if (task.schedule) throw new TaskboardError("INVALID_TRANSITION", "Record the recurring task result with progress instead of submitting it for review.");
   requireCurrentExpertPlan(task, true);
   if (!task.acceptanceRepair) requireExpertResults(task, "work");
@@ -384,7 +417,7 @@ export function submitTask(store: BoardStore, task: Task, input: Record<string, 
       throw new TaskboardError("STALE_SNAPSHOT", "The worktree changed. Prepare a new submission.", { paths: snapshot.paths });
     }
     const targetHead = checkSubmissionMerge(path, context, snapshot);
-    verifyChecks(store, task, snapshot, targetHead, result);
+    verifyChecks(store, task, snapshot, targetHead, result, environments);
     if (message === null) {
       if (!result.checks.length) {
         throw new TaskboardError("CHECKS_REQUIRED", "Report how you verified the result outside Git.");
@@ -419,7 +452,7 @@ export function submitTask(store: BoardStore, task: Task, input: Record<string, 
     try {
       const targetHead = resolveCommit(path, context.target);
       if (!targetHead) throw new TaskboardError("TARGET_UNAVAILABLE", "Restore the target branch.");
-      verifyChecks(store, task, intent!.snapshot, targetHead, intent!.result);
+      verifyChecks(store, task, intent!.snapshot, targetHead, intent!.result, environments);
     } catch (error) {
       if (head === intent!.snapshot.head && indexTree(path) === intent!.snapshot.tree) {
         git(path, ["reset", "--mixed", "--quiet", head]);

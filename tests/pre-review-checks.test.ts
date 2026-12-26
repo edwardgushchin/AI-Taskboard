@@ -38,6 +38,14 @@ async function scenario(mode: string) {
   const signal = new AbortController().signal;
   try {
     Object.assign(process.env, { HOME: root, APPDATA: root, XDG_CONFIG_HOME: root, NODE_COMPILE_CACHE: join(root, "cache") });
+    // Repeated CLI snapshots otherwise start the Git for Windows launcher for every Git call.
+    if (process.platform === "win32") {
+      const core = execFileSync("git", ["--exec-path"], options).trim();
+      if (existsSync(join(core, "git.exe"))) {
+        const path = Object.keys(process.env).find(key => key.toUpperCase() === "PATH") ?? "Path";
+        process.env[path] = core + ";" + process.env[path];
+      }
+    }
     delete process.env.AI_TASKBOARD_CHECK_PROFILE;
     const profile = defaultDesktopProfile();
     assert.ok(profile.startsWith(root));
