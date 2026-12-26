@@ -298,6 +298,15 @@ body:has(> .project-tabs:not([hidden]))::before {
   transition: background-color var(--hover-time) ease, color var(--hover-time) ease,
     box-shadow var(--hover-time) ease, transform var(--hover-time) ease;
 }
+
+.button.project-rule {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  min-width: 0;
+  height: auto;
+  text-align: left;
+}
+
 .button:hover:not(:disabled) { background-color: color-mix(in srgb, var(--text) 8%, var(--panel)); }
 .button:disabled { opacity: .5; cursor: default; }
 .button.primary { color: var(--accent-text); background: var(--accent); border-color: var(--accent); }

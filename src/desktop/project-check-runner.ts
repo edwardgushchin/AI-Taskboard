@@ -8,7 +8,8 @@ import { pipeline } from "node:stream/promises";
 import { promisify, stripVTControlCharacters } from "node:util";
 import { redactSecrets } from "../cli/redact.ts";
 import { directory, readJson, removeFile, writeJson } from "../cli/storage.ts";
-import { checkSettingsKey, planProjectChecks, projectChecks } from "./project-check-settings.ts";
+import { checkSettingsKey, planProjectChecks, projectChecks, readProjectChecks } from "./project-check-settings.ts";
+import { deslopReview } from "./deslop-please.ts";
 import { callCli, cliFailure } from "./cli.ts";
 
 type Snapshot = {
@@ -77,6 +78,13 @@ for name, oid, mode in json.loads(stream.readline()):
 if stream.read(1):
     sys.exit("Unexpected data")
 os.chdir(root / sys.argv[1])
+if sys.argv[2] == "cargo":
+    import shutil
+    components = {"fmt": ["cargo-fmt", "rustfmt"], "clippy": ["cargo-clippy", "clippy-driver"]}
+    for tool in components.get(sys.argv[3] if len(sys.argv) > 3 else "", []):
+        if not shutil.which(tool):
+            print("Missing Rust component: " + tool, file=sys.stderr)
+            sys.exit(127)
 try:
     os.execvp(sys.argv[2], sys.argv[2:])
 except OSError as error:
@@ -176,6 +184,38 @@ async function run(project: string, file: string, report: Result, signal?: Abort
   signal?.addEventListener("abort", cancel, { once: true });
   try {
     signal?.throwIfAborted();
+    if (rule.program === "deslop-please") {
+      const snapshot = report.snapshot;
+      const analysis = await deslopReview(project, {
+        id: snapshot.taskId, targetHead: snapshot.targetHead, tree: snapshot.tree,
+        paths: snapshot.paths, stage: snapshot.stage, rule,
+      }, controller.signal);
+      collect(Buffer.from("text" in analysis ? analysis.text : JSON.stringify(analysis)));
+      if (analysis.status === "passed" || analysis.status === "informational") {
+        report.outcome = "passed";
+      } else if (analysis.status === "findings") {
+        report.outcome = "failed";
+      } else if (analysis.status === "timeout") {
+        report.outcome = "timeout";
+      }
+      if ("exitCodes" in analysis && analysis.exitCodes.length) {
+        report.exitCode = Math.max(...analysis.exitCodes);
+      }
+    } else {
+      await runContainer();
+    }
+  } catch (error) {
+    const failure = error as Error & { stderr?: string };
+    collect(Buffer.from(failure.stderr || failure.message));
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", cancel);
+    if (docker) {
+      await remove(docker, id);
+    }
+  }
+
+  async function runContainer() {
     const client = await localDocker();
     environment.endpoint = client.endpoint;
     const files = await manifest(project, report.snapshot);
@@ -190,7 +230,9 @@ async function run(project: string, file: string, report: Result, signal?: Abort
     if (!environment.docker.startsWith("linux/")) {
       throw new Error("Linux Docker Engine required");
     }
-    environment.image = await client.command("image", "inspect", "--format", "{{.Id}}", "python:3.12-slim");
+    const cargo = rule.program === "cargo";
+    const image = cargo ? "ai-taskboard-rust:1.92" : "python:3.12-slim";
+    environment.image = await client.command("image", "inspect", "--format", "{{.Id}}", image);
     if (!/^sha256:[0-9a-f]{64}$/.test(environment.image)) {
       throw new Error("Local check image unavailable");
     }
@@ -200,8 +242,10 @@ async function run(project: string, file: string, report: Result, signal?: Abort
     await client.command("create", "-i", "--name", name, "--pull=never", "--network=none", "--read-only",
       "--cap-drop=ALL", "--security-opt=no-new-privileges", "--user=65534:65534", "--log-driver=none",
       "--pids-limit=128", "--memory=1g", "--cpus=2", "--tmpfs=/tmp:rw,exec,nosuid,nodev,size=512m",
-      "--entrypoint=/usr/bin/env", environment.image, "-i", "PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/tmp",
-      "python", "-I", "-c", bootstrap, rule.cwd, rule.program, ...rule.args);
+      "--entrypoint=/usr/bin/env", environment.image, "-i", cargo
+        ? "PATH=/opt/rust-bin:/usr/local/bin:/usr/bin:/bin"
+        : "PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/tmp",
+      cargo ? "python3" : "python", "-I", "-c", bootstrap, rule.cwd, rule.program, ...rule.args);
     controller.signal.throwIfAborted();
     const child = client.start(name, controller.signal);
     const blobs = spawn("git", ["--no-replace-objects", "cat-file", "--batch"], {
@@ -233,15 +277,6 @@ async function run(project: string, file: string, report: Result, signal?: Abort
           report.outcome = code === 0 ? "passed" : "failed";
         }
       }
-    }
-  } catch (error) {
-    const failure = error as Error & { stderr?: string };
-    collect(Buffer.from(failure.stderr || failure.message));
-  } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener("abort", cancel);
-    if (docker) {
-      await remove(docker, id);
     }
   }
   report.outcome = stopped ?? (signal?.aborted ? "cancelled" : report.outcome);
@@ -349,6 +384,20 @@ export async function runProjectCheck(profile: string, project: string, source: 
   });
   active.set(key, result);
   return result;
+}
+
+export async function runRequiredChecks(profile: string, project: string, source: Snapshot, signal?: AbortSignal) {
+  const snapshot = structuredClone(source);
+  const settings = readProjectChecks(profile, project);
+  const plan = planProjectChecks(settings.rules, snapshot.paths.map(path => ({ path })));
+  const required = plan.applicable.filter(rule => rule.mode === "required" && rule.stages.includes(snapshot.stage));
+  const results = [];
+  for (const rule of required) {
+    results.push(await runProjectCheck(profile, project, snapshot, rule.name, signal));
+  }
+  const allowed = readProjectChecks(profile, project).version === settings.version &&
+    results.every(result => result.version === settings.version && result.outcome === "passed" && result.exitCode === 0);
+  return { allowed, results };
 }
 
 export const previewCheckTool = {

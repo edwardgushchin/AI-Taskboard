@@ -114,14 +114,17 @@ async function materialize(project: string, root: string, files: Blob[], signal:
   }
 }
 
-async function lint(executable: string, cwd: string, language: Language, signal: AbortSignal) {
+async function lint(executable: string, cwd: string, language: Language, signal: AbortSignal, codes?: number[]) {
+  let code = 0;
   const options = { cwd, windowsHide: true, signal, maxBuffer: 8 * 1024 * 1024 };
   const { stdout } = await run(executable, ["--lang", language, "--json"], options).catch(error => {
     if (error.code !== 1) {
       throw error;
     }
+    code = error.code;
     return error;
   });
+  codes?.push(code);
   return stdout;
 }
 
@@ -211,6 +214,8 @@ export async function deslopReview(project: string, review: Review, parent: Abor
     const resolved = await run("git", ["rev-parse", "--verify", "--end-of-options", snapshot + "^{tree}"],
       { cwd: project, windowsHide: true, signal });
     const treeId = resolved.stdout.trim();
+    const exitCodes: number[] = [];
+    const capture: typeof lint = (bin, cwd, lang, abort) => scan(bin, cwd, lang, abort, exitCodes);
     const root = await mkdtemp(join(tmpdir(), "deslop-"));
     try {
       const prefix = rule && rule.cwd !== "." ? rule.cwd + "/" : "";
@@ -226,13 +231,14 @@ export async function deslopReview(project: string, review: Review, parent: Abor
       let withoutLocation = 0;
       let completed = 0;
       for (const language of languages) {
-        const analyze = (files: Blob[]) => analyzeTree(project, root, files, language, executable, signal, scan);
+        const analyze = (files: Blob[], scanner: typeof lint) =>
+          analyzeTree(project, root, files, language, executable, signal, scanner);
         try {
           signal.throwIfAborted();
           const key = (d: Diagnostic) => JSON.stringify([d.lint, d.key, d.file]);
-          const baseline = new Set((await analyze(target)).map(key));
+          const baseline = new Set((await analyze(target, scan)).map(key));
           const seen = new Set<string>();
-          for (const d of await analyze(submission)) {
+          for (const d of await analyze(submission, capture)) {
             const fingerprint = key(d);
             if (seen.has(fingerprint)) {
               continue;
@@ -267,7 +273,7 @@ export async function deslopReview(project: string, review: Review, parent: Abor
       } else if (required) {
         status = total ? "findings" : "passed";
       }
-      const summary = { ...identity, tree: treeId, status, complete, blocking, total, newCount, failures };
+      const summary = { ...identity, tree: treeId, status, exitCodes, complete, blocking, total, newCount, failures };
       if (!completed && !complete) {
         return summary;
       }

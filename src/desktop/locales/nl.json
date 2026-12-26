@@ -1,6 +1,6 @@
 {
   "checks.title": "Projectcontroles",
-  "checks.hint": "Opdrachten worden nog niet uitgevoerd. Regels hebben geen invloed op acceptatie.",
+  "checks.extra": "Extra invoerpatronen, één per regel",
   "checks.add": "Controle toevoegen",
   "checks.off": "Uit",
   "checks.advisory": "Aanbevolen",
@@ -148,6 +148,7 @@
   "draft_discussion.ready": "De taak is klaar voor goedkeuring.",
   "draft_discussion.interrupted": "De vorige conceptbeoordeling is onderbroken.",
   "draft_discussion.stopped": "Codex heeft bevestigd dat de beurt is gestopt.",
+  "ui.waiting_repair_target": "Wachten tot de doelbranch stabiel is",
   "ui.resolving_acceptance_conflict": "De uitvoerder lost het conflict op",
   "ui.dismiss_notification_9a17797e": "Melding afwijzen",
   "ui.board_refresh_4c949d36": "Bord vernieuwen",

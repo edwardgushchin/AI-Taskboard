@@ -1203,6 +1203,7 @@ function acceptanceRepairStatus(task) {
   const { id, acceptanceRepair: repair } = task;
   const retry = frame.routingRetries?.[id];
   if (retry?.policyRefusal) return retry.reason;
+  if (repair.waitingTarget) return t("ui.waiting_repair_target");
   if (repair.reason) return repair.reason;
   if (repair.phase === "queued") {
     const budgetPaused = frame.budgetPausedTasks?.includes(id);
@@ -1280,7 +1281,8 @@ function renderAgentRunStatus(target, task, { compactQueue = false, meta } = {})
     const pauseLabel = pauseText();
     const reviewerSlotLabel = "ui.waiting_for_a_reviewer_slot_8918dd95";
     let status = "";
-    const pendingReview = repair?.phase === "checking" && (waitsForReview || (hybridReview && !task.reviewApproved));
+    const pendingReview = repair?.phase === "checking" && !repair.waitingTarget &&
+      (waitsForReview || (hybridReview && !task.reviewApproved));
     if (repair && !stagePause && !pendingReview && !routingRetry?.policyRefusal) {
       const repairLabel = () => acceptanceRepairStatus(boardTask);
       if (compactQueue && (repair.phase === "queued" || (repair.phase === "running" && starting))) {
@@ -7446,15 +7448,53 @@ async function openProjectChecks(project, trigger) {
     return notice(boardError(result.error));
   }
   const title = () => t("checks.title") + " · " + projectName();
-  const hint = () => element("p", () => t("checks.hint"), "muted");
+  function summary(rule) {
+    const stages = rule.stages.map(stage => t("checks." + stage)).join(", ");
+    const command = [rule.program, ...rule.args].join(" ");
+    const label = command === rule.name ? command : rule.name + " · " + command;
+    return [label, t("checks." + rule.mode), stages].join(" · ");
+  }
 
   function list({ version, rules }) {
     openSheet("project-checks", title);
-    body.append(hint());
     rules.forEach((rule, index) => {
-      body.append(button(() => rule.name + " · " + t("checks." + rule.mode), () => edit(index)));
+      body.append(button(() => rule.cwd + " · " + summary(rule), () => edit(index), "project-rule"));
     });
-    body.append(button(() => t("checks.add"), () => edit(rules.length), "primary"));
+    const rust = button("Rust", () => preset("rust", rust));
+    const stellar = button("Rust · StellarDown", () => preset("stellar", stellar));
+    body.append(rust, stellar, button(() => t("checks.add"), () => edit(rules.length), "primary"));
+
+    async function preset(name, source) {
+      const cwd = name === "stellar" ? "src/generator" : ".";
+      const request = { version, preset: name, cwd, extra: [], save: false };
+      const preview = await api.projectChecks(project, request);
+      if (!source.isConnected || !sheet.open || frame.project !== project) {
+        return;
+      }
+      if (!preview.ok) {
+        return notice(boardError(preview.error));
+      }
+      const editor = form("project-checks", title, [
+        { name: "cwd", label: () => t("ui.working_directory_b37ab351"), value: cwd, required: true },
+        { name: "extra", label: () => t("checks.extra"), type: "area" },
+      ], () => t("ui.save_7eea8139"), async values => {
+        const extra = values.extra.split("\n").filter(Boolean);
+        const saved = await api.projectChecks(project, { ...request, cwd: values.cwd, extra, save: true });
+        if (!editor.isConnected || !sheet.open || frame.project !== project) {
+          return;
+        }
+        if (!saved.ok) {
+          return notice(boardError(saved.error));
+        }
+        if (saved.data) {
+          list(saved.data);
+        }
+      });
+      for (const rule of preview.data.rules) {
+        editor.insertBefore(element("div", () => summary(rule)), editor.lastElementChild);
+      }
+      editor.append(button(() => t("ui.cancel_4c6dcc32"), () => list({ version, rules })));
+    }
 
     function edit(index) {
       const rule = rules[index];
@@ -7494,7 +7534,6 @@ async function openProjectChecks(project, trigger) {
           patterns: values.patterns.split("\n").map(p => p.trim()).filter(Boolean),
         });
       });
-      body.prepend(hint());
       const actions = element("div", undefined, "sheet-actions");
       actions.append(editor.lastElementChild, button(() => t("ui.cancel_4c6dcc32"), () => list({ version, rules })));
       if (rule) {

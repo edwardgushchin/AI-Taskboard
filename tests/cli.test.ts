@@ -7376,9 +7376,7 @@ test("target changed handoff requires confirmed delivery for the current target"
   for (const paused of [board().tasks[0], cli(root, ["review", id, "--compact"], { includeReviewerSettings: true })]) {
     assert.equal(paused.reviewStagePause.targetHead, targetHead);
     assert.deepEqual(paused.reviewStagePause.missingStages, [{ key: "docs", title: "Documentation" }]);
-    if ("continueStages" in paused.reviewStagePause) {
-      assert.equal(paused.reviewStagePause.continueStages, true);
-    }
+    assert.equal(paused.reviewStagePause.continueStages, true);
     assert.deepEqual(paused.reviewHandoff, expected);
     assert.equal(paused.questionAudience, undefined);
   }
@@ -8334,19 +8332,26 @@ test("user acceptance repairs remain review and continue only after checked subm
       cli(root, ["accept", task.id], { actor: "user", revision: cancelled.revision, continueRepair: true, targetHead: head }, "REPAIR_CANCELLED");
       assert.equal(cli(root, ["show", task.id]).status, "review");
     } else if (outcome === "advance") {
-      writeFileSync(join(root, "other.txt"), "new target\n"); git(root, "add", "other.txt"); git(root, "commit", "-m", "fix: advance target");
-      const next = cli(root, ["accept", task.id], { actor: "user", revision: checked.revision, continueRepair: true, targetHead: git(root, "rev-parse", "HEAD") });
-      assert.equal(next.status, "review"); assert.equal(next.acceptanceRepair.phase, "queued");
-      const second = cli(root, ["start", task.id], { revision: next.revision, resolveConflicts: true });
-      assert.equal(second.worktree, worktree); assert.equal(second.task.acceptanceRepair.attempts, 2);
-      git(worktree, "merge", "--no-commit", "--no-ff", git(root, "rev-parse", "HEAD"));
-      git(worktree, "commit", "-m", "fix: check advanced target\n\nTask: " + task.id);
-      const fresh = cli(root, ["preview", task.id]);
-      const again = cli(root, ["submit", task.id], { ...submit, token: fresh.token, message: fresh.commitMessage });
-      writeFileSync(join(root, "third.txt"), "changed again\n"); git(root, "add", "third.txt"); git(root, "commit", "-m", "fix: advance again");
-      const stopped = cli(root, ["accept", task.id], { actor: "user", revision: again.revision, continueRepair: true, targetHead: git(root, "rev-parse", "HEAD") });
-      assert.equal(stopped.status, "review"); assert.equal(stopped.acceptanceRepair.phase, "failed");
-      assert.ok(cli(root, ["manager-inbox"]).some((item: any) => item.kind === "question"));
+      writeFileSync(join(root, "other.txt"), "new target\n");
+      git(root, "add", "other.txt");
+      git(root, "commit", "-m", "fix: advance target");
+      const targetHead = git(root, "rev-parse", "HEAD");
+      const continuation = { actor: "user", continueRepair: true, targetHead };
+      const waiting = cli(root, ["accept", task.id], { ...continuation, revision: checked.revision });
+      assert.equal(waiting.status, "review");
+      assert.equal(waiting.acceptanceRepair.waitingTarget.head, targetHead);
+      onBoard(locateBoard(root), store => {
+        const saved = store.card(task.id);
+        saved.acceptanceRepair!.waitingTarget!.notBefore = 0;
+        store.save(saved);
+      });
+      const next = cli(root, ["accept", task.id], { ...continuation, revision: waiting.revision });
+      assert.equal(next.status, "review");
+      assert.equal(next.acceptanceRepair.phase, "checking");
+      assert.equal(next.acceptanceRepair.targetHead, targetHead);
+      assert.equal(next.acceptanceRepair.attempts, 0);
+      const accepted = cli(root, ["accept", task.id], { ...continuation, revision: next.revision });
+      assert.equal(accepted.status, "done");
     } else {
       const accepted = cli(root, ["accept", task.id], { actor: "user", revision: checked.revision, continueRepair: true, targetHead: head });
       assert.equal(accepted.status, "done"); assert.equal(accepted.acceptanceRepair, undefined);

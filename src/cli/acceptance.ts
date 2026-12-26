@@ -10,7 +10,7 @@ import { taskCodexThreads } from "./codex-service-threads.ts";
 import { reconcileTaskArtifacts } from "./artifact-lifecycle.ts";
 import { isolatedWorktreesDirectory, excludeBoard, git, inspectMergeTree, isAncestor, localBranch, mergeTree, requireRepository, resolveCommit, scheduleGitMaintenance, skipAutoMaintenance, worktrees } from "./git.ts";
 import type { Repository, Worktree } from "./git.ts";
-import { taskReviewMode, taskReviewModeVersion, member, number, object, record, requireRevision, requireState, TaskboardError, text } from "./model.ts";
+import { advancedRepairFailure, taskReviewMode, taskReviewModeVersion, member, number, object, record, requireRevision, requireState, TaskboardError, text } from "./model.ts";
 import type { IntegrationMode, Task, TaskGit } from "./model.ts";
 import { checkPreserveChanges, describeSavedChanges, inspectLocalChanges, restoreSavedChanges, saveLocalChanges } from "./saved-changes.ts";
 import { directory, exists, onBoard, readJson, removeFile, writeJson } from "./storage.ts";
@@ -405,6 +405,9 @@ export function reopenConflictingReview(store: BoardStore, task: Task, input: Re
   const repo = requireRepository(store.location.repository);
   const target = localBranch(repo, context.target);
   const head = targetHead(repo, target);
+  if (task.acceptanceRepair && task.acceptanceRepair.targetHead !== head) {
+    throw new TaskboardError("TARGET_CHANGED", "Check the new repair target before starting.");
+  }
   const currentPath = usableWorktree(findWorktree(repo, context.branch));
   try {
     mergeTree(repo.root, head, context.submission.sha);
@@ -930,6 +933,18 @@ export async function applyDesktopAcceptance(location: BoardLocation, id: string
   return data;
 }
 
+function stopRepair(store: BoardStore, task: Task) {
+  const reason = "Merge conflict after two repairs. Which changes should take precedence?";
+  const stopped = record({ ...task, acceptanceRepair: {
+    ...task.acceptanceRepair!, phase: "failed", reason, waitingTarget: undefined,
+  } }, "acceptance-failed", "agent");
+  stopped.history.push({
+    at: new Date().toISOString(), action: "coordination", actor: "agent", messageKind: "question",
+    text: reason, expertMessage: { from: task.id, to: "owner" },
+  });
+  return store.save(stopped);
+}
+
 function executeAcceptance(store: BoardStore, task: Task, input: Record<string, unknown>, userAcceptance = false) {
   if (input.cancelPending === true || (input.cancelRepair === true && exists(store.pendingPath(task.id)))) {
     requireRevision(task, input.revision, true);
@@ -973,26 +988,59 @@ function executeAcceptance(store: BoardStore, task: Task, input: Record<string, 
 
   if (task.acceptanceRepair) {
     requireRevision(task, input.revision, true);
-    if (input.continueRepair !== true) return task;
+    if (input.continueRepair !== true && input.recheckRepair !== true) return task;
+    if (mode === "human" && task.acceptanceRepair.actor === "manager") {
+      throw new TaskboardError("REVIEW_MODE_CHANGED", "Manual acceptance requires a user request.");
+    }
     const repairVersion = task.acceptanceRepair.reviewModeVersion;
     const hybrid = taskReviewMode(task, store.index.settings) === "reviewer-human";
     if ((hybrid || repairVersion !== undefined) && (!hybrid || repairVersion !== taskReviewModeVersion(task, store.index.settings))) {
       throw new TaskboardError("REVIEW_MODE_CHANGED", "Cancel acceptance and review the submission under the current mode.");
     }
-    if (task.acceptanceRepair.phase !== "checking") throw new TaskboardError("REPAIR_UNFINISHED", "Conflict repair has not passed its checks.");
+    const repair = task.acceptanceRepair;
     const recovering = exists(store.pendingPath(task.id));
+    const legacy = advancedRepairFailure(repair);
+    if (repair.phase !== "checking" && !legacy && !(repair.phase === "queued" && input.recheckRepair === true)) {
+      throw new TaskboardError("REPAIR_UNFINISHED", "Conflict repair has not passed its checks.");
+    }
+    if (!recovering && (legacy || repair.waitingTarget || input.targetHead !== repair.targetHead)) {
+      const head = verifyReviewDecision(store, task, input.targetHead);
+      if (!head) throw new TaskboardError("TARGET_CHANGED", "A repair needs a Git target.");
+      const waiting = repair.waitingTarget;
+      if (waiting?.head !== head) {
+        return store.save(record({ ...task, acceptanceRepair: {
+          ...repair, phase: "checking", reason: undefined, waitingTarget: { head, notBefore: Date.now() + 5000 },
+        } }, "acceptance-target-changed", "agent"));
+      }
+      if (Date.now() < waiting.notBefore) {
+        return task;
+      }
+      const review = inspectReview(store, task, reviewDetails(store, task, true), true);
+      if (review.targetHead !== head || review.stale) {
+        throw new TaskboardError("TARGET_CHANGED", "Review the current submission and target again.");
+      }
+      const conflict = review.merge?.status === "conflict";
+      const attempts = repair.targetHead === head ? repair.attempts : 0;
+      if (conflict && attempts >= 2) return stopRepair(store, task);
+      return store.save(record({ ...task, acceptanceRepair: {
+        ...repair, phase: conflict ? "queued" : "checking", attempts, targetHead: head, waitingTarget: undefined,
+      } }, "acceptance-target-checked", "agent"));
+    }
+    if (input.recheckRepair === true) return task;
+    if (repair.phase !== "checking" || repair.waitingTarget) {
+      throw new TaskboardError("REPAIR_UNFINISHED", "Conflict repair has not passed its checks.");
+    }
     if (hybrid && !recovering) verifyReviewDecision(store, task, input.targetHead);
-    if (!recovering && input.targetHead !== task.acceptanceRepair.targetHead) {
-      const reason = "The target advanced after repair checks. Verify the new target before accepting.";
-      if (task.acceptanceRepair.attempts < 2) return store.save(record({ ...task, acceptanceRepair: {
-        ...task.acceptanceRepair, phase: "queued" } }, "acceptance-target-changed", "agent"));
-      return store.save(sendTaskMessage(record({ ...task, acceptanceRepair: { ...task.acceptanceRepair, phase: "failed", reason } },
-        "acceptance-failed", "agent"), { kind: "question", text: reason }, "agent"));
+    if (!recovering && mode === "reviewer" &&
+        currentReviewApproval(task, store.index.settings)?.reviewApproval?.targetHead !== input.targetHead) {
+      throw new TaskboardError("REVIEW_REQUIRED", "Review the current repair before accepting.");
     }
     userAcceptance = task.acceptanceRepair.actor !== "manager";
     input = { actor: userAcceptance ? "user" : "manager", revision: task.revision, targetHead: input.targetHead,
       reviewModeVersion: repairVersion, message: task.acceptanceRepair.message };
-  } else if (input.continueRepair === true) throw new TaskboardError("REPAIR_CANCELLED", "Acceptance was cancelled.");
+  } else if (input.continueRepair === true || input.recheckRepair === true) {
+    throw new TaskboardError("REPAIR_CANCELLED", "Acceptance was cancelled.");
+  }
   if (input.autoMode === true && (!store.index.settings.autoMode || taskReviewMode(task, store.index.settings) !== "reviewer")) {
     throw new TaskboardError("AUTO_MODE_DISABLED", "Automatic integration is disabled.");
   }
@@ -1006,17 +1054,17 @@ function executeAcceptance(store: BoardStore, task: Task, input: Record<string, 
         error instanceof TaskboardError && error.code === "MERGE_CONFLICT") {
       const review = inspectReview(store, task, reviewDetails(store, task, true), true);
       const previous = task.acceptanceRepair;
-      const exhausted = previous && previous.attempts >= 2;
+      const attempts = previous && previous.targetHead === review.targetHead ? previous.attempts : 0;
+      if (attempts >= 2) return stopRepair(store, task);
       const actor: "user" | "manager" = input.actor;
       const requested = record({ ...task, acceptanceRepair: {
         actor,
-        phase: exhausted ? "failed" as const : "queued" as const, attempts: previous?.attempts ?? 0,
+        phase: "queued", attempts,
         reviewModeVersion: taskReviewMode(task, store.index.settings) === "reviewer-human" ? taskReviewModeVersion(task, store.index.settings) : undefined,
         targetHead: review.targetHead!,
         message: text(input.message ?? reviewed(task).submission.message, "message", true),
-        ...(exhausted ? { reason: "Merge conflict after two repairs. Which changes should take precedence?" } : {}),
       } }, "acceptance-requested", actor);
-      return store.save(exhausted ? sendTaskMessage(requested, { kind: "question", text: requested.acceptanceRepair!.reason }, "agent") : requested);
+      return store.save(requested);
     }
     // The dispatcher reports a stale worktree and retries. A coordination event would invalidate approval.
     if (store.index.settings.autoMode && error instanceof TaskboardError &&
