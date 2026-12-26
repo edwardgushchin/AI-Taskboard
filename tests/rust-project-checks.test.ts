@@ -182,6 +182,7 @@ suite("isolated Cargo workspace and full deslop gate", {
     const old = await check("old", { [lib]: "// line\n".repeat(2001) + clean[lib] }, [3]);
     assert.equal(JSON.parse(old[3]).allFindings[0].isNew, false);
 
+    await check("installed", {}, []);
     const { stdout } = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", `
       import { runRequiredChecks } from "./src/desktop/project-check-runner.ts";
       const result = await runRequiredChecks(...JSON.parse(process.argv[1]));
@@ -195,5 +196,6 @@ suite("isolated Cargo workspace and full deslop gate", {
     assert.equal(allowed, false);
     assert.deepEqual(results.map(r => r.outcome), ["passed", "passed", "passed", "start-error"]);
     assert.match(results[3].output, /unavailable/);
+    await check("restored", {}, []);
   });
 });
