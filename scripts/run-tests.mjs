@@ -5,6 +5,7 @@ import {
 } from "node:fs";
 import { constants, tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const base = tmpdir();
 const prefix = "ai-taskboard-test-";
@@ -70,8 +71,11 @@ function mirror() {
 
 try {
   fd = openSync(log, "wx+", 0o600);
+  const preload = process.platform === "win32"
+    ? ["--require", fileURLToPath(new URL("./test-windows.cjs", import.meta.url))]
+    : [];
   const child = spawn(process.execPath, [
-    "--import", new URL("./test-process.mjs", import.meta.url).href, "--test", ...args
+    ...preload, "--import", new URL("./test-process.mjs", import.meta.url).href, "--test", ...args
   ], {
     // Keep libuv's Windows job from killing the test when only the owner crashes.
     detached: process.platform === "win32",
