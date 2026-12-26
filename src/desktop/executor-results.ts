@@ -17,7 +17,7 @@ export const executorResultTool = {
   }, required: ["action", "input"], additionalProperties: false },
 };
 
-type Preview = { token: string; paths: string[]; head: string; tree?: string; targetHead: string | null };
+type Preview = { base?: string; token: string; paths: string[]; head: string; tree?: string; targetHead: string | null };
 
 async function checkSubmission(project: string, id: string, input: Record<string, unknown>, profile: string,
   signal: AbortSignal): Promise<Extract<CliReply, { ok: false }> | undefined> {
@@ -37,7 +37,8 @@ async function checkSubmission(project: string, id: string, input: Record<string
     return cliFailure("STALE_SNAPSHOT", "The worktree changed. Prepare a new submission.");
   }
   if (tree && targetHead) {
-    await runPreviewChecks(profile, project, { taskId: id, head, token, paths, tree, targetHead, stage: "review" }, signal);
+    await runPreviewChecks(profile, project, { taskId: id, head, token, paths, tree, targetHead, stage: "review",
+      ...(preview.data.base && { base: preview.data.base }) }, signal);
     signal.throwIfAborted();
   }
 }

@@ -11,7 +11,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { projectChecks, checkSettingsKey } from "../src/desktop/project-check-settings.ts";
 import {
-  localDocker, previewChecks, reviewCheck, readProjectCheck, recoverProjectChecks, reports, runProjectCheck,
+  localDocker, previewChecks, reviewCheck, readProjectCheck, recoverProjectChecks, runProjectCheck,
 } from "../src/desktop/project-check-runner.ts";
 import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
 
@@ -243,6 +243,7 @@ test("board runs immutable preview and merge in a private Linux container", asyn
     "--filter", "ancestor=" + first.environment.image, "--format", "{{.Names}}",
   ], options);
   const initial = containers();
+  const reportDir = join(profile, "check-results", checkSettingsKey(project));
   const resources = () => process.getActiveResourcesInfo().filter(type => /Process|Timeout|PipeWrap/.test(type)).sort();
   await new Promise(resolve => setTimeout(resolve, 50));
   const baseline = resources();
@@ -257,27 +258,24 @@ test("board runs immutable preview and merge in a private Linux container", asyn
     const timeout = await run();
     assert.equal(timeout.outcome, "timeout");
     assert.match(timeout.output, /^PREVIEW NEW/);
-    await save("Path('/tmp/ready').touch()\ntime.sleep(90)");
+    await save('Path("/tmp/ready").touch()\ntime.sleep(90)');
     const abort = new AbortController();
-    const pending = run(abort.signal);
-    const folder = reports(profile, project);
-    // Wait for the fixture's flushed output even on a cold Docker Desktop start.
+    const running = run(abort.signal);
+    // Docker startup can take longer than the old delay. Cancel after the fixture flushed its output.
     const deadline = Date.now() + 15000;
     while (Date.now() < deadline) {
-      const file = readdirSync(folder).find(name => name.endsWith(".json.pending"));
-      if (file) {
-        const name = "taskboard-" + file.slice(0, -".json.pending".length);
-        try {
-          await docker.command("exec", name, "test", "-f", "/tmp/ready");
+      await new Promise(resolve => setTimeout(resolve, 250));
+      const marker = readdirSync(reportDir).find(name => name.endsWith(".json.pending"));
+      if (marker) {
+        const name = "taskboard-" + marker.split(".")[0];
+        const ready = await docker.command("exec", name, "test", "-f", "/tmp/ready").then(() => true, () => false);
+        if (ready) {
           break;
-        } catch {
-          // The pending report precedes container creation and attach.
         }
       }
-      await new Promise(resolve => setTimeout(resolve, 200));
     }
     abort.abort();
-    const cancelled = await pending;
+    const cancelled = await running;
     assert.equal(cancelled.outcome, "cancelled");
     assert.match(cancelled.output, /^PREVIEW NEW/);
     assert.equal(containers(), initial);
@@ -299,7 +297,7 @@ test("board runs immutable preview and merge in a private Linux container", asyn
   assert.deepEqual(reviewCheck(profile, project, id, { runId }), reply);
   t.diagnostic("submitted preview tree matches, reviewer read the same report");
 
-  const file = join(profile, "check-results", checkSettingsKey(project), first.id + ".json");
+  const file = join(reportDir, first.id + ".json");
   writeFileSync(file + ".pending", JSON.stringify({ ...first, pending: true, outcome: "start-error" }));
   const stale = "taskboard-" + first.id;
   execFileSync("docker", ["--host", docker.endpoint, "run", "-d", "--network=none", "--pull=never", "--name", stale,

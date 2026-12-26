@@ -6734,11 +6734,7 @@ test("independent reviewer reads deslop findings through task_review_artifact", 
   assert.deepEqual(initial.allFindings.map((d: { file: string }) => d.file).sort(), ["new.ts", "old.ts"]);
   assert.equal((await cli(["show", task.id])).status, "in_progress");
   await writeFile(join(started.worktree, "new.ts"), "void 0;");
-  const previousOnly = await submit();
-  assert.ok(!previousOnly.ok && previousOnly.error.code === "CHECKS_REQUIRED");
-  const remaining = previousOnly.error.details as typeof details;
-  assert.equal(JSON.parse(remaining.reports[0].output).total, 1);
-  await writeFile(join(started.worktree, "old.ts"), "void 0;");
+  assert.deepEqual([initial.technicalDebt, initial.newCount], [1, 1]);
   const submittedResult = await submit();
   assert.ok(submittedResult.ok, JSON.stringify(submittedResult));
   let read = false;
@@ -6752,7 +6748,7 @@ test("independent reviewer reads deslop findings through task_review_artifact", 
     assert.match(source, /^check-.*\.json$/);
     assert.equal(report.tree, git("rev-parse", submitted + "^{tree}").trim());
     assert.equal(report.status, "passed");
-    assert.equal(report.total, 0);
+    assert.deepEqual([report.total, report.technicalDebt, report.newCount], [1, 1, 0]);
     assert.equal(report.version, "0.3.0");
     assert.notEqual(report.tree, initial.tree);
     const stale = await call("task_review_artifact", { id, revision: revision + 1, source, sha256, format: "text" });

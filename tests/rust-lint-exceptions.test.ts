@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test, type TestContext } from "node:test";
 import { beginCheckReview } from "../src/cli/check-review.ts";
-import { integrationCheck, latestCheck, passedCheck, readProjectCheck, runProjectCheck } from "../src/desktop/project-check-runner.ts";
+import { setTimeout as wait } from "node:timers/promises";
+import { localDocker, reports, integrationCheck, latestCheck, passedCheck, readProjectCheck, runProjectCheck } from "../src/desktop/project-check-runner.ts";
 import { projectChecks } from "../src/desktop/project-check-settings.ts";
 
 const options = { windowsHide: true, encoding: "utf8" } as const;
@@ -114,6 +115,104 @@ describe("isolated Clippy reports", {
     assert.equal(status(await review(previous, clean)), "new");
     assert.equal(status(await merge(previous)), "existing");
     assert.equal(status(await merge(clean)), "new");
+  });
+
+  test("strict Clippy separates debt from a regression and never waives compilation errors", async t => {
+    const { tree, clean, check, profile, project, snapshot, lib } = await fixture(t);
+    const old = tree(funcs);
+    const shifted = tree("// comment\n" + funcs);
+    const debt = await check(shifted, true, old);
+    assert.deepEqual([debt.strictExit, debt.technicalDebt, debt.newCount], [101, 2, 0]);
+    const merge = (targetHead: string) => integrationCheck(profile, project, {
+      ...snapshot(shifted, targetHead), stage: "merge",
+    }, lib, 1);
+    assert.ok(passedCheck(await merge(old)));
+    assert.ok(!passedCheck(await merge(clean)));
+    assert.equal((await check(shifted, false, clean)).newCount, 2);
+    const broken = tree("pub fn broken() { missing(); }");
+    assert.equal((await check(broken, false, broken)).complete, false);
+  });
+
+  test("Clippy uses the candidate thresholds on both sides and measures improvement and growth", async t => {
+    const { tree, check, project, git } = await fixture(t);
+    const args = (count: number) => Array.from({ length: count }, (_, i) => "    _a" + i + ": usize,").join("\n");
+    const source = (count: number) => "pub fn example(\n" + args(count) + "\n) {}\n";
+    const nine = tree(source(9));
+    const ten = tree(source(10));
+    const improved = await check(nine, true, ten);
+    assert.deepEqual([improved.technicalDebt, improved.newCount], [1, 0]);
+    assert.match(improved.visible[0].message, /\(9\/7\)/);
+    const worse = await check(ten, false, nine);
+    assert.deepEqual([worse.technicalDebt, worse.newCount], [0, 1]);
+
+    const compact = (count: number) => tree(source(count).replaceAll("\n", " "));
+    const shorter = await check(compact(9), true, compact(10));
+    assert.equal(shorter.technicalDebt, 1);
+
+    function threshold(name: string, value: number) {
+      writeFileSync(join(project, name), "too-many-arguments-threshold = " + value + "\n");
+      git("add", name);
+      return tree(source(9));
+    }
+    const relaxed = threshold("clippy.toml", 10);
+    assert.equal((await check(relaxed, true, nine)).visible.length, 0);
+    assert.equal((await check(nine, true, relaxed)).technicalDebt, 1);
+    const changed = threshold("clippy.toml", 8);
+    assert.equal((await check(changed, true, relaxed)).technicalDebt, 1);
+    git("rm", "-f", "clippy.toml");
+    const hidden = threshold(".clippy.toml", 6);
+    const renamed = await check(hidden, true, changed);
+    assert.equal(renamed.technicalDebt, 1);
+    assert.match(renamed.visible[0].message, /\(9\/6\)/);
+  });
+
+  test("aborting the baseline releases its container and cannot seed a cached success", async t => {
+    const { project, profile, tree, snapshot, lib, git } = await fixture(t);
+    const current = tree(funcs);
+    writeFileSync(join(project, "build.rs"), "fn main(){std::thread::sleep(std::time::Duration::from_secs(4));}");
+    git("add", "build.rs");
+    const base = tree(funcs);
+    const source = snapshot(current, base);
+    const dir = reports(profile, project);
+    const docker = await localDocker();
+    const abort = new AbortController();
+    const pending = runProjectCheck(profile, project, source, lib.name, abort.signal);
+    let name = "";
+    try {
+      const deadline = Date.now() + 60000;
+      while (!name && Date.now() < deadline) {
+        for (const file of readdirSync(dir).filter(path => path.endsWith(".json.pending"))) {
+          let report;
+          try {
+            report = JSON.parse(readFileSync(join(dir, file), "utf8"));
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+              continue;
+            }
+            throw error;
+          }
+          if (report.snapshot.tree === base) {
+            const container = "taskboard-" + report.id;
+            if (await docker.command("ps", "--filter", "name=" + container, "--format", "{{.Names}}") === container) {
+              name = container;
+            }
+          }
+        }
+        await wait(100);
+      }
+    } finally {
+      abort.abort();
+    }
+    const stopped = await pending;
+    assert.ok(name);
+    assert.equal(stopped.outcome, "cancelled");
+    assert.equal(passedCheck(stopped), false);
+    assert.equal(await docker.command("ps", "-a", "--filter", "name=" + name, "--format", "{{.Names}}"), "");
+    assert.ok(!readdirSync(dir).some(path => path.endsWith(".pending")));
+    const retry = await runProjectCheck(profile, project, source, lib.name);
+    assert.notEqual(retry.id, stopped.id);
+    assert.ok(passedCheck(retry), retry.output);
+    assert.equal((await runProjectCheck(profile, project, source, lib.name)).id, retry.id);
   });
 
   test("counts diagnostics, reuses only fresh reports and requires removal", async t => {
