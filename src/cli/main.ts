@@ -333,7 +333,7 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
         }
         waitUnchanged = acceptanceWaits.get(key);
       }
-      if (task.status === "review" && usesIndependentReviewer(mode)) {
+      if (task.status === "review" && (usesIndependentReviewer(mode) || task.acceptanceRepair)) {
         const repo = store.location.repository;
         if (!target) {
           reviewTargetHead = null;

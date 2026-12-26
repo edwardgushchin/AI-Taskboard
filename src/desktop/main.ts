@@ -73,7 +73,7 @@ import type { CliReply } from "./cli.ts";
 import { executionModels } from "./codex-models.ts";
 import { availableRoleModel, managerModelChain, roleModelChain, setManagerModelChain, setRoleModelChain } from "./agent-settings.ts";
 import type { ArchiveLink, BoardAgentSettings, BoardSettings, BoardTag, ReviewMode, ReviewSkillAttempt, RunActivity, Task } from "../cli/model.ts";
-import { boardAgentRoles, boardReviewMode, taskAgentSettings, taskReviewMode, taskReviewModeVersion, codexThreadPattern, defaultBoardAgents, scheduleTimePattern, isAgentProvider, kimiSessionPattern, maxAttachmentBytes, reviewsAcceptanceRepair, reviewVerifier, taskIdPattern, TaskboardError, threadAgentProvider, usesIndependentReviewer } from "../cli/model.ts";
+import { boardAgentRoles, boardReviewMode, taskAgentSettings, taskReviewMode, taskReviewModeVersion, codexThreadPattern, defaultBoardAgents, scheduleTimePattern, isAgentProvider, kimiSessionPattern, maxAttachmentBytes, advancedRepairFailure, reviewsAcceptanceRepair, reviewVerifier, taskIdPattern, TaskboardError, threadAgentProvider, usesIndependentReviewer } from "../cli/model.ts";
 import { managerGoalBinding, managerGoalState } from "../cli/manager-goal.ts";
 import { directory as storageDirectory, locateBoard, onBoard, readBoardSettings, readDraftReplayInput, readJson, withProjectRulesLock, writeJson } from "../cli/storage.ts";
 import { appendBoardProjectRule, boardProjectRuleRequestApplied, migrateBoardProjectRules, projectRuleBlockFromMessage,
@@ -4084,13 +4084,22 @@ function taskRunLimit(role: "executor" | "reviewer") {
 }
 
 const acceptanceWork = new Set<string>();
-async function continueAcceptance(project: string, task: Task) {
+async function continueAcceptance(project: string, task: Board["tasks"][number]) {
   const key = project + "\0" + task.id;
   if (returningDrafts.has(key) || acceptanceWork.has(key) || executorBusy(project, task.id)) return;
   acceptanceWork.add(key);
   try {
     let result: CliReply<unknown>;
-    if (task.acceptanceRepair?.phase === "queued") {
+    const repair = task.acceptanceRepair;
+    const head = task.reviewTargetHead;
+    if (repair && head && !task.reviewPending && (advancedRepairFailure(repair) ||
+        (repair.phase !== "running" && (repair.waitingTarget || repair.targetHead !== head)))) {
+      if (repair.waitingTarget?.head === head && Date.now() < repair.waitingTarget.notBefore) return;
+      result = await callCli(project, ["accept", task.id, "--compact"], {
+        recheckRepair: true, revision: task.revision, targetHead: head,
+      });
+      if (result.ok) broadcastBoardChat(project, "orchestrator-review-error", { id: task.id });
+    } else if (task.acceptanceRepair?.phase === "queued") {
       result = await launchTask(project, task.id, undefined, false, task.revision, undefined, false, true);
       if (result.ok) broadcastBoardChat(project, "orchestrator-review-error", { id: task.id });
     } else if (task.acceptanceRepair?.phase === "checking") {
@@ -4099,7 +4108,11 @@ async function continueAcceptance(project: string, task: Task) {
       if (!review.ok) result = review;
       else if (review.data.pending && review.data.reviewModeVersion !== task.acceptanceRepair.reviewModeVersion &&
           (review.data.reviewMode === "reviewer-human" || task.acceptanceRepair.reviewModeVersion !== undefined)) return;
-      else if (review.data.reviewMode === "reviewer-human" && !review.data.pending && !review.data.awaitingHumanAcceptance &&
+      else if (!review.data.pending && review.data.targetHead !== task.acceptanceRepair.targetHead) {
+        result = await callCli(project, ["accept", task.id, "--compact"], {
+          recheckRepair: true, revision: task.revision, targetHead: review.data.targetHead,
+        });
+      } else if (review.data.reviewMode === "reviewer-human" && !review.data.pending && !review.data.awaitingHumanAcceptance &&
           review.data.targetHead === task.acceptanceRepair.targetHead) return;
       else if (review.data.reviewMode === "reviewer" && !review.data.pending &&
           review.data.reviewerApproval?.targetHead !== review.data.targetHead) return;
@@ -4166,7 +4179,11 @@ function scheduleRecurringTasks(now = Date.now()) {
       void scheduleMaintenance(project, watch).catch(error => console.error("Private maintenance deferred", error));
     }
     for (const task of watch.board.tasks) {
-      if (task.status === "review" && ["queued", "checking", "running"].includes(task.acceptanceRepair?.phase ?? "")) void continueAcceptance(project, task).catch(error => console.error("Could not continue acceptance", task.id, error));
+      if (task.status === "review" && task.acceptanceRepair &&
+          (task.acceptanceRepair.phase !== "failed" || advancedRepairFailure(task.acceptanceRepair)) &&
+          !autoQueuePaused(watch.board.settings, task.id) && !quotaPlanPaused(now)) {
+        void continueAcceptance(project, task).catch(error => console.error("Could not continue acceptance", task.id, error));
+      }
     }
     scheduleAutoBoard(watch, now);
   }
@@ -8214,7 +8231,9 @@ function readyReviews(watch: BoardWatch, display?: (task: Board["tasks"][number]
     }
     return (settings.autoMode || independent) && mode !== "human" && (!task.reviewPending || pending) &&
       !task.acceptanceWaitUnchanged &&
-      (!task.acceptanceRepair || reviewsAcceptanceRepair(task, settings)) && !watch.reviewerRuns.has(task.id) &&
+      (!task.acceptanceRepair || (reviewsAcceptanceRepair(task, settings) &&
+        task.acceptanceRepair.targetHead === task.reviewTargetHead && !autoQueuePaused(settings, task.id))) &&
+      !watch.reviewerRuns.has(task.id) &&
       task.expertReviewPlanned && (!independent ||
         (!task.reviewApproved && !task.reviewNoted && !task.reviewSkillActionIssue)) &&
       (!task.reviewStagePause || retry?.pauseRevision === task.revision ||
@@ -8378,6 +8397,10 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
     resumeStagePause,
     run(settings, context, call, reviewSignal, submissionSequence) {
       const evidence = JSON.parse(context);
+      if (task.acceptanceRepair && (task.acceptanceRepair.targetHead !== evidence.targetHead ||
+          task.revision !== evidence.revision || task.reviewSubmitted !== evidence.submitted)) {
+        throw new TaskboardError("REVIEW_MODE_CHANGED", "The repair changed before the reviewer started.");
+      }
       if (evidence.reviewMode !== expectedMode) throw new TaskboardError("REVIEW_MODE_CHANGED", "The review mode changed before the reviewer started.");
       if (retry && (submissionSequence !== task.reviewSubmissionSequence ||
           (evidence.reviewDecision ?? 0) !== (task.reviewDecision ?? 0) ||

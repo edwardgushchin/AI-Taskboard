@@ -1203,6 +1203,7 @@ function acceptanceRepairStatus(task) {
   const { id, acceptanceRepair: repair } = task;
   const retry = frame.routingRetries?.[id];
   if (retry?.policyRefusal) return retry.reason;
+  if (repair.waitingTarget) return t("ui.waiting_repair_target");
   if (repair.reason) return repair.reason;
   if (repair.phase === "queued") {
     const budgetPaused = frame.budgetPausedTasks?.includes(id);
@@ -1280,7 +1281,8 @@ function renderAgentRunStatus(target, task, { compactQueue = false, meta } = {})
     const pauseLabel = pauseText();
     const reviewerSlotLabel = "ui.waiting_for_a_reviewer_slot_8918dd95";
     let status = "";
-    const pendingReview = repair?.phase === "checking" && (waitsForReview || (hybridReview && !task.reviewApproved));
+    const pendingReview = repair?.phase === "checking" && !repair.waitingTarget &&
+      (waitsForReview || (hybridReview && !task.reviewApproved));
     if (repair && !stagePause && !pendingReview && !routingRetry?.policyRefusal) {
       const repairLabel = () => acceptanceRepairStatus(boardTask);
       if (compactQueue && (repair.phase === "queued" || (repair.phase === "running" && starting))) {
