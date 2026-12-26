@@ -74,6 +74,42 @@ def item_end(code, start):
                 return i + 1
     return len(code)
 
+def toml_positions(lines):
+    # Parse whole statements so quoted keys, dotted keys and multiline values
+    # have the same meaning here as in the manifest. Never search value text.
+    positions = {}
+    table = ()
+    pending = []
+    for number, line in enumerate(lines, 1):
+        if not pending:
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            start = number
+        pending.append(line)
+        try:
+            statement = tomllib.loads("\n".join(pending))
+        except tomllib.TOMLDecodeError:
+            # The complete document has already passed tomllib validation.
+            continue
+        header = pending[0].lstrip().startswith("[")
+        pending.clear()
+        if header:
+            table = ()
+            while isinstance(statement, dict) and statement:
+                key, statement = next(iter(statement.items()))
+                table += (key,)
+            positions[table] = start
+        else:
+            stack = [(table, statement)]
+            while stack:
+                prefix, fields = stack.pop()
+                for key, value in fields.items():
+                    path = prefix + (key,)
+                    positions[path] = start
+                    if isinstance(value, dict):
+                        stack.append((path, value))
+    return positions
+
 def scan(path, source, targets, modules, platform, triple):
     lines = source.splitlines()
     def entry(rule, kind, scope, line, condition="", reason=""):
@@ -140,8 +176,7 @@ def scan(path, source, targets, modules, platform, triple):
                 yield dict(item, targets=selected, start=len(source[:start].encode()), end=len(source[:stop].encode()))
         return
     data = tomllib.loads(source)
-    def location(key):
-        return next((i for i,s in enumerate(lines,1) if key in s and "=" in s and not s.lstrip().startswith("#")), 1)
+    positions = toml_positions(lines)
     if path.endswith("Cargo.toml"):
         for section, table in [("package", data), ("workspace", data.get("workspace", {}))]:
             for group, rules in table.get("lints", {}).items():
@@ -151,7 +186,9 @@ def scan(path, source, targets, modules, platform, triple):
                     level = value.get("level") if isinstance(value, dict) else value
                     if level == "allow":
                         rule = key if group == "rust" else group+"::"+key
-                        yield entry(rule, "allow", section, location(key))
+                        prefix = ("workspace",) if section == "workspace" else ()
+                        line = positions[prefix + ("lints", group, key)]
+                        yield entry(rule, "allow", section, line)
         return
     sections = []
     for section, table in data.get("target", {}).items():
@@ -161,15 +198,6 @@ def scan(path, source, targets, modules, platform, triple):
     if not any("rustflags" in table for _, table in sections):
         sections.append(("build", data.get("build", {})))
     sections.append(("env", data.get("env", {})))
-    # Match the key in its own table, including quoted target selectors.
-    positions = {}
-    section_name = ""
-    for number, line in enumerate(lines, 1):
-        if line.lstrip().startswith("["):
-            header = tomllib.loads(line)
-            section_name = next(iter(header.get("target", header)), "")
-        elif "=" in line:
-            positions[section_name, line.split("=", 1)[0].strip().strip("'\"")] = number
     for section, table in sections:
         for key, value in table.items():
             if key.lower() not in ("rustflags","cargo_encoded_rustflags","cargo_build_rustflags","rustdocflags"):
@@ -178,7 +206,8 @@ def scan(path, source, targets, modules, platform, triple):
                 value = value["value"]
             flags = shlex.split(value.replace("\x1f", " ")) if isinstance(value,str) else value
             for m in re.finditer(r"(?:^|\s)(-A|--allow|--cap-lints)[ =]*([^\s]+)", " ".join(flags)):
-                yield entry(m[2], m[1], section+"."+key, positions.get((section, key), location(key)))
+                prefix = () if section in ("build", "env") else ("target",)
+                yield entry(m[2], m[1], section+"."+key, positions[prefix + (section, key)])
 
 def enabled(expr, cfg):
     expr = expr.strip()
@@ -229,8 +258,27 @@ def collect(files, roots, platform, triple, dependencies=None):
                 break
     return result
 
-def covers(item, diagnostic):
-    if item["rule"] != diagnostic["rule"] or not set(item["targets"]).intersection(diagnostic["targets"]):
+def lint_groups():
+    groups = {}
+    in_groups = False
+    for line in cargo(["clippy-driver", "-W", "help"]).splitlines():
+        if line.startswith("Lint groups "):
+            in_groups = True
+        elif line.startswith("Lint checks "):
+            in_groups = False
+        elif in_groups:
+            row = re.fullmatch(r"\s*([\w:-]+)\s+([\w:-]+(?:,\s*[\w:-]+)*)\s*", line)
+            if row:
+                name = row[1].replace("-", "_")
+                groups[name] = {member.strip().replace("-", "_") for member in row[2].split(",")}
+    if "dead_code" not in groups.get("unused", ()):
+        raise ValueError("Cannot read lint groups from clippy-driver")
+    return groups
+
+def covers(item, diagnostic, groups):
+    if item["rule"] != diagnostic["rule"] and diagnostic["rule"] not in groups.get(item["rule"], ()):
+        return False
+    if not set(item["targets"]).intersection(diagnostic["targets"]):
         return False
     if "start" not in item:
         return True
@@ -381,6 +429,7 @@ def audit():
                 if name not in row["targets"]:
                     row["targets"].append(name)
         report.update(suppressed=len(found),diagnostics=list(found.values()),count=len(current))
+        groups = None
         for item in current:
             why = item["reason"]
             missing = report["missing"]
@@ -390,7 +439,9 @@ def audit():
             if re.search("temporary|временн|remove when",why,re.I):
                 if not re.search(r"remove when:\s*\w",why,re.I):
                     missing.append(where+" remove when: condition required")
-                if not any(covers(item, d) for d in found.values()):
+                if groups is None and found:
+                    groups = lint_groups()
+                if not any(covers(item, d, groups) for d in found.values()):
                     missing.append(where+" remove obsolete temporary exception")
         report.update(complete=True)
     except Exception as error:
