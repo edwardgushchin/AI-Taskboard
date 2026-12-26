@@ -223,7 +223,12 @@ function loadDesktop() {
     const readManagerTurn = (...args) => globalThis.routingInspection(...args);
     ${source}
     globalThis.routingFixture = {
-      open: project => createWindow([project]).window,
+      async open(project) {
+        const state = createWindow();
+        await state.ready;
+        await openProject(state.active, project);
+        return state.window;
+      },
       repeat: project => broadcastBoardChat(project, "orchestrator-queue"),
       close: window => window.destroy(),
       tabs: project => subscriptions.get(project)?.tabs.size ?? 0,
@@ -290,7 +295,7 @@ function installProvider() {
 }
 
 async function openWindow(project) {
-  const window = globalThis.routingFixture.open(project);
+  const window = await globalThis.routingFixture.open(project);
   await ready(window, project);
   window.setContentSize(1280, 900);
   return window;
