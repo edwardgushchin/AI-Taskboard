@@ -1460,7 +1460,8 @@ test("draft technical threshold routes agreement to the manager unless reserved 
   for (const route of ["delegated", "mail", "fallback", "owner"]) {
     const delegated = route === "delegated";
     const owner = route === "owner";
-    const description = "До пробного замера согласовать предложенный порог задержки 80 мс." +
+    const context = delegated ? "Владелец получит отчёт. " : "";
+    const description = context + "До пробного замера согласовать предложенный порог задержки 80 мс." +
       (owner ? " Решение принимает только владелец." : "");
     const task = await cli(["create"], plannedDraft({ title: "Замер задержки", description, workingDirectory: f.project }));
     const { id } = task;

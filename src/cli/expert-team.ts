@@ -988,6 +988,18 @@ export function finishTeamMailNotification(store: BoardStore, taskId: string, ro
   return null;
 }
 
+function reservesOwnerChoice(text: string) {
+  // Keep the restriction and the owner in the same sentence, in either order.
+  return text.split(/[.!?。！？]/u).some(sentence => {
+    if (!/владел(?:ец|ьц\p{L}*)|\bowner\b/iu.test(sentence)) {
+      return false;
+    }
+    return /только|исключительно|единолично|\b(?:only|exclusively|solely|must|reserved)\b/iu.test(sentence) ||
+      /(?:решение|выбор)\s+(?:оста[её]тся\s+)?за\s+владельцем|обязател\p{L}*\s+(?:ответ|решение)\s+владельца/iu.test(sentence) ||
+      /решение\s+принимает\s+владелец|владелец\s+(?:принимает\s+решение|решает|должен)|\bowner\s+decides\b/iu.test(sentence);
+  });
+}
+
 function resolveOwnerQuestion(store: BoardStore, task: Task, input: Record<string, unknown>, message: string) {
   requireRevision(task, input.revision, true);
   const question = number(input.replyTo, "replyTo");
@@ -1006,10 +1018,8 @@ function resolveOwnerQuestion(store: BoardStore, task: Task, input: Record<strin
     throw new TaskboardError("INVALID_INPUT", "Select an unanswered executor question on the current card.");
   }
 
-  const reserved = /только (?:сам )?владел|(?:решение|выбор) за владельцем|обязател\p{L}* (?:ответ|решение) владельца|owner[- ]only|only the owner|owner must|reserved for the owner/iu;
   const requiresChoice = draft && task.history[(task.draftManagerReplyThrough ?? 0) - 1]?.draftDependencyRequiresChoice;
-  if (requiresChoice || [task.title, task.description, ...task.criteria, ...task.questions, source.text]
-    .some(line => reserved.test(line))) {
+  if (requiresChoice || [task.title, task.description, ...task.criteria, ...task.questions, source.text].some(reservesOwnerChoice)) {
     throw new TaskboardError("INVALID_INPUT", "This choice is reserved for the owner.");
   }
   if (method === "delegated") {

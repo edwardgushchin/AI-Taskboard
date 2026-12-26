@@ -15,7 +15,7 @@ import type { TestContext } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { nextScheduledRun, record, taskAgentSettings } from "../src/cli/model.ts";
 import { locateBoard, onBoard, writeAtomic } from "../src/cli/storage.ts";
-import { writeBoardProjectRules } from "../src/cli/board-agents.ts";
+import { readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-agents.ts";
 import { applyDesktopAcceptance } from "../src/cli/acceptance.ts";
 import { isMergeRepair } from "../src/cli/submission.ts";
 import { currentReviewApproval } from "../src/cli/task-messages.ts";
@@ -829,6 +829,38 @@ test("manual boards move tasks without draft discussion", t => {
   const moved = cli(root, ["manual-move", card.id], { actor: "user", revision: card.revision, to: second.id });
   assert.equal(moved.status, second.id);
   assert.equal(moved.draftDiscussion, undefined);
+});
+
+test("owner question reserved exclusively for the owner rejects both manager resolutions", t => {
+  const root = fixture(t);
+  cli(root, ["init"], { git: false });
+  const criterion = "Проверить оба режима.";
+  const question = "Ослабить критерий 1?";
+  const rule = "Менеджер решает: " + question;
+  writeBoardProjectRules(root, { revision: readBoardProjectRules(root).revision, text: rule });
+  const { id } = cli(root, ["create"], {
+    title: "Проверка режимов",
+    description: "Решение принимает исключительно владелец.",
+    criteria: [criterion],
+    workingDirectory: root,
+  });
+  approveFixture(root, ["approve", id]);
+  cli(root, ["start", id]);
+  const { sequence } = cli(root, ["expert-message", id], {
+    actor: "agent", to: "owner", kind: "question", text: question,
+  });
+  const before = cli(root, ["show", id]);
+  for (const [resolution, basis] of [["withdraw", criterion], ["delegated", rule]]) {
+    const error = cli(root, ["expert-message", id], {
+      actor: "manager", to: id, kind: "decision", revision: before.revision,
+      replyTo: sequence, resolution, basis, text: "Сохраняем оба режима.",
+    }, "INVALID_INPUT");
+    assert.match(error.message, /reserved for the owner/);
+    const saved = cli(root, ["show", id]);
+    assert.deepEqual(saved.history, before.history);
+    assert.equal(saved.questionAudience, "owner");
+    assert.deepEqual(saved.openOwnerQuestionSequences, [sequence]);
+  }
 });
 
 test("owner answer and proposal withdrawal serialize across CLI processes", async t => {
