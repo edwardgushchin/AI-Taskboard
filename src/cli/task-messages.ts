@@ -7,6 +7,7 @@ export type TaskNotice = { kind: "done" | "taskQuestion"; sequence: number };
 export function taskNoticeHistory(task: Pick<Task, "history">): TaskNotice[] {
   const closed = new Set<number>();
   for (const event of task.history) {
+    if (event.deferredQuestion) closed.add(event.deferredQuestion);
     if (event.managerResolution) closed.add(event.managerResolution.question);
   }
   return task.history.flatMap((event, index): TaskNotice[] => {
@@ -133,7 +134,7 @@ export function activeManagerQuestion(task: Task, event: TaskEvent | undefined) 
 }
 
 export function linkedDraftManagerReply(task: Task, event: TaskEvent | undefined) {
-  if (!event || event.action !== "coordination" || event.messageKind === "question") return;
+  if (!event || event.action !== "coordination" || event.messageKind === "question" || event.reopenedQuestion) return;
   const mail = event.expertMessage;
   if (task.status === "draft" && event.managerResolution && mail?.from === "manager" &&
       mail.replyTo === event.managerResolution.question && mail.to === task.id) {
@@ -168,6 +169,12 @@ export function ownerRelayQuestion(history: TaskEvent[], replyTo: number | undef
   if (ownerTeamQuestion(question) && question?.expertMessage?.from === recipient) return replyTo;
 }
 
+// The dialogue stores selected text and its optional comment in separate fenced blocks.
+export function dialogueQuotes(text: string) {
+  const blocks = /^Quote [1-9]\d*:\n(`{3,})\n([\s\S]*?)\n\1$(?:\nUser comment:\n(`{3,})\n([\s\S]*?)\n\3$)?/gm;
+  return Array.from(text.matchAll(blocks));
+}
+
 export function matchesOwnerAnswer(history: TaskEvent[], question: number, source: number, delivery: number) {
   if (!Number.isSafeInteger(source) || source <= question || source >= delivery) return false;
   const answer = history[source - 1];
@@ -178,10 +185,8 @@ export function matchesOwnerAnswer(history: TaskEvent[], question: number, sourc
       answer.expertMessage.to === history[question - 1]?.expertMessage?.from;
   }
 
-  // The dialogue stores selected text and its optional comment in separate fenced blocks.
   const text = answer.text.replaceAll("\r\n", "\n");
-  const blocks = /^Quote [1-9]\d*:\n(`{3,})\n([\s\S]*?)\n\1$(?:\nUser comment:\n(`{3,})\n([\s\S]*?)\n\3$)?/gm;
-  const quotes = Array.from(text.matchAll(blocks));
+  const quotes = dialogueQuotes(text);
   if (!quotes.length) return false;
   const hasReply = Boolean(text.slice(0, quotes[0].index).trim());
 

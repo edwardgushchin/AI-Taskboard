@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { incompleteDraftReply, legacyDraftTurn, recoveringLegacyDraftTurn, resumeLegacyDraft } from "./legacy-draft-discussion.ts";
-import { draftOwnerAnswers, markOwnerDecision } from "./draft-owner-answer.ts";
+import { deferOwnerQuestion, draftOwnerAnswers, markOwnerDecision } from "./draft-owner-answer.ts";
 import { foreignUsageFailure } from "./legacy-draft-discussion.ts";
 import { beginBoardOperation } from "../desktop/board-worklog.ts";
 import { recoverStageJournal } from "../desktop/stage-run-recovery.ts";
@@ -82,6 +82,7 @@ const help = [
   "  --project PATH rules list | rules add/update/delete --stdin (manager session, revision, authorization, 1-based index for update/delete)",
   "Commands: init, list, show, timeline [TASK-ID] [--stdin], create, update, comment, approve, return-to-draft, start, progress,",
   "          pause, block, resume, unblock, build, preview, submit, review, accept, restore-changes, request-changes, cancel, cleanup, cleanup-status, settings, watch, doctor",
+  "          defer-owner-question TASK-ID --stdin (actor manager, revision, question, reason; requires --project)",
   "          auto-queue (read controls), auto-queue --stdin (revision, paused, order, hold, release, replaceHold)",
   "          project-checks [show|preview|request|apply] --project PATH [--profile ABSOLUTE_PATH]",
   "            request --stdin asks the active desktop to confirm a Rust image preview (version, rustImage, token)",
@@ -227,6 +228,7 @@ function compactTask(task: Task, settings: BoardSettings) {
     codexArchiveRetry: task.codexArchiveRetry, codexArchiveReconciled: task.codexArchiveReconciled,
     dependencies, milestone, dueDate: task.dueDate, workingDirectory, schedule, origin, launchRequested, discussionReturn: task.discussionReturn,
     awaitingAnswer: task.awaitingAnswer, draftConfirmed: task.draftConfirmed, reviewReturn: task.reviewReturn,
+    deferredOwnerQuestions: task.deferredOwnerQuestions,
     draftBriefRevision: task.draftBriefRevision,
     managerCanApproveDraft: managerCanApproveDraft(task, settings),
     approvalRequirements: status === "draft" ? approvalRequirements(task, settings) : undefined,
@@ -1087,6 +1089,7 @@ function run(
     member(input.outcome, ["confirmed", "retry"], "outcome"));
   if (command === "expert-notify") return claimTeamMailNotification(store, text(id, "task ID", true),
     member(input.actor, ["agent", "reviewer"], "actor"), number(input.afterSequence, "afterSequence", 0), input.includeMailbox === true, input.reserve === true);
+  if (command === "defer-owner-question") return deferOwnerQuestion(store, text(id, "task ID", true), input);
   if (command === "expert-message") return sendTeamMessage(store, text(id, "task ID", true),
     typeof input.stage === "string" && (input.actor === "agent" && input.stage.startsWith("work:") ||
       ["reviewer", "manager"].includes(String(input.actor)) && input.stage.startsWith("review:")) ? input.stage :
@@ -1710,6 +1713,9 @@ function run(
       );
     }
     requireRevision(task, input.revision, true);
+    if (input.phase === "running" && task.deferredOwnerQuestions?.length) {
+      throw new TaskboardError("CHAT_CHANGED", "Review deferred questions before continuing.");
+    }
     if (input.phase === "queued" && input.correctedCommandQuestion !== undefined) {
       const question = correctedDraftCommand(task, store.index.settings);
       if (!question || question !== input.correctedCommandQuestion) {
@@ -2340,6 +2346,9 @@ async function main() {
       const { readTimeline } = await import("./read-timeline.ts");
       send({ ok: true, data: readTimeline(locateBoard(values.project ?? process.cwd()), id, input) });
       return;
+    }
+    if (command === "defer-owner-question" && !values.project?.trim()) {
+      throw new TaskboardError("INVALID_PROJECT", "Specify --project for the held draft.");
     }
     const location = locateBoard(values.project ?? process.cwd(), command === "init", command === "init" && input.git === true && input.boardType !== "manual", command === "init" && input.boardType === "manual");
     if (command !== "init") guardManual(readBoardSettings(location), command, input);
