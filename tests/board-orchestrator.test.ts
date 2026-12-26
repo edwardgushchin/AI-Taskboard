@@ -11329,7 +11329,7 @@ test("manager reopens a conflicting approved submission and integrates its revie
   git(f.project, "config", "core.autocrlf", "false");
   git(f.project, "config", "user.name", "Taskboard");
   git(f.project, "config", "user.email", "taskboard@example.invalid");
-  await writeFile(join(f.project, "source.txt"), "base\n");
+  await writeFile(join(f.project, "source.txt"), "initial\n");
   git(f.project, "add", ".");
   git(f.project, "commit", "-m", "Initial");
   await f.cli(["init"]);
@@ -11613,7 +11613,7 @@ async function checkAcceptanceConflict(t: TestContext, autoMode: boolean, refusa
   git("config", "maintenance.auto", "false");
   git("config", "user.name", "Test");
   git("config", "user.email", "test@example.invalid");
-  await writeFile(join(f.project, "source.txt"), "base\n");
+  await writeFile(join(f.project, "source.txt"), "initial\n");
   const local = join(f.project, "local.txt");
   await writeFile(local, "original\n");
   git("add", ".");
