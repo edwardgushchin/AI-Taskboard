@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 import { directory, readJson, removeFile, withLock, writeJson } from "../cli/storage.ts";
 import { defaultDesktopProfile } from "./agent-limits.ts";
 import { TaskboardError } from "../cli/model.ts";
+import { defaultRustImage, localDocker, localImageId, type RustImage } from "./local-docker.ts";
 import localization from "./localization.cjs";
 
 type Stage = "review" | "merge";
@@ -18,7 +19,7 @@ type Rule = {
   seconds: number;
   patterns: string[];
 };
-type Settings = { version: number; rules: Rule[] };
+type Settings = { version: number; rules: Rule[]; rustImage?: RustImage };
 
 function invalid(key = "checks.invalid"): never {
   throw new TaskboardError("INVALID_INPUT", localization.text(key));
@@ -83,6 +84,13 @@ function parseRule(input: unknown): Rule {
   };
 }
 
+function imageTag(value: unknown) {
+  if (!line(value) || value.length > 255 || !/^[a-z0-9]+(?:[._/-][a-z0-9]+)*:[\w][\w.-]{0,127}$/.test(value)) {
+    throw new TaskboardError("INVALID_INPUT", "Expected a local Rust image name:tag.");
+  }
+  return value;
+}
+
 function readSettings(file: string): Settings {
   if (existsSync(dirname(file))) {
     directory(dirname(file));
@@ -91,12 +99,22 @@ function readSettings(file: string): Settings {
     return { version: 0, rules: [] };
   }
   const data = readJson(file);
-  fields(data, "rules version");
+  fields(data, data && typeof data === "object" && Object.hasOwn(data, "rustImage")
+    ? "rules version rustImage" : "rules version");
   const { version, rules } = data;
   if (typeof version !== "number" || !Number.isSafeInteger(version) || version < 1 || !Array.isArray(rules)) {
     invalid();
   }
-  return { version, rules: rules.map(parseRule) };
+  const settings: Settings = { version, rules: rules.map(parseRule) };
+  if ("rustImage" in data) {
+    fields(data.rustImage, "tag id");
+    const { tag, id } = data.rustImage;
+    if (!line(id) || !/^sha256:[0-9a-f]{64}$/.test(id)) {
+      invalid();
+    }
+    settings.rustImage = { tag: imageTag(tag), id };
+  }
+  return settings;
 }
 
 export function checkSettingsKey(project: string) {
@@ -278,7 +296,8 @@ export async function cliProjectChecks(profile: string, project: string, action:
     status = saved.identity !== identity ? "different-project" : "mismatch";
     hint = "Verify the project, profile and all rules, then preview rebind.";
   }
-  const state = { project, profile, identity, fingerprint, saved, status, ...current };
+  const effectiveRustImage = current.rustImage ?? { tag: defaultRustImage };
+  const state = { effectiveRustImage, project, profile, identity, fingerprint, saved, status, ...current };
   if (action === "show") {
     fields(input, Object.hasOwn(input, "paths") ? "paths" : "");
     return { ...state, ...diagnostics(project, current, input.paths), hint };
@@ -290,9 +309,24 @@ export async function cliProjectChecks(profile: string, project: string, action:
     throw new TaskboardError("CHECKS_REQUIRED", "Select the original desktop --profile.");
   }
   const { token, ...request } = input;
-  const edit = prepare(project, current, request, true);
+  let edit;
+  if (Object.hasOwn(request, "rustImage")) {
+    fields(request, "rustImage version");
+    if (request.version !== current.version || !Number.isSafeInteger(current.version + 1)) {
+      invalid("checks.stale");
+    }
+    const settings: Settings = { version: current.version + 1, rules: current.rules };
+    if (request.rustImage !== null) {
+      const tag = imageTag(request.rustImage);
+      settings.rustImage = { tag, id: await localImageId(await localDocker(), tag) };
+    }
+    edit = { settings, changed: [], detail: "" };
+  } else {
+    edit = prepare(project, current, request, true);
+  }
   const after = edit.settings;
-  const preview = { before: state, after, binding: { identity, fingerprint: reviewFingerprint(identity, after) },
+  const preview = { before: state, after, effectiveRustImage: after.rustImage ?? { tag: defaultRustImage },
+    binding: { identity, fingerprint: reviewFingerprint(identity, after) },
     ...diagnostics(project, after, undefined) };
   const expected = createHash("sha256").update(JSON.stringify(preview)).digest("hex");
   if (action === "preview") {
@@ -303,6 +337,9 @@ export async function cliProjectChecks(profile: string, project: string, action:
   }
   if (!await confirm(JSON.stringify(preview, null, 2))) {
     return null;
+  }
+  if (after.rustImage) {
+    await localImageId(await localDocker(), after.rustImage.tag, after.rustImage.id);
   }
   if (!existsSync(join(project, ".tasks", "board.json"))) {
     invalid("checks.stale");
@@ -357,7 +394,7 @@ function prepare(project: string, current: Settings, request: unknown, cli: bool
       for (const rule of changed) {
         validateFolder(project, rule.cwd);
       }
-      return { settings: { version: current.version + 1, rules }, changed, detail: "" };
+      return { settings: { ...current, version: current.version + 1, rules }, changed, detail: "" };
     }
   }
   let index: number;
@@ -402,7 +439,7 @@ function prepare(project: string, current: Settings, request: unknown, cli: bool
   const detail = JSON.stringify({ project, before: previous ?? null, after }, null, next.length > 1 ? 0 : 2);
   const rules = current.rules.slice();
   rules.splice(index, 1, ...next);
-  return { settings: { version: version + 1, rules }, changed: next, detail };
+  return { settings: { ...current, version: version + 1, rules }, changed: next, detail };
 }
 
 function commit(profile: string, project: string, identity: string, current: Settings,

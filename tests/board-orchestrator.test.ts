@@ -108,6 +108,7 @@ const dispatcherSource = stripTypeScriptTypes(main.statements.map(node => node.g
   text.startsWith("const boardBusyReviewDelay =") ||
   text.startsWith("function autoBoardState(") ||
   text.startsWith("function managerQuotaPaused(") ||
+  text.startsWith("function reviewTaskPaused(") || text.startsWith("function reviewQuotaProvider(") ||
   text.startsWith("const queuedRecoveryDelay =") || text.startsWith("function nextDeferredExecutor(") ||
   text.startsWith("function deferredExecutorGate(") || text.startsWith("function restoreMissingExecutorContinuations(") ||
   text.startsWith("async function launchDeferredExecutor(") ||
@@ -115,7 +116,7 @@ const dispatcherSource = stripTypeScriptTypes(main.statements.map(node => node.g
   text.startsWith("function scheduleAutoBoard(")).join("\n"));
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII=", "base64");
 const dispatcherRecovery = { onBoard, runtimeLocation, queueMissingExecutorContinuations, taskWriterId, TaskboardError,
-  autoQueuePaused, isManualExecutorRequest,
+  autoQueuePaused,
   quotaPlanSettings: () => ({ enabled: false }),
   readAutoBoardVersion: async () => undefined,
   availableRoleModel, roleModelChain, taskAgentSettings, taskQuotaProvider: () => "Codex",
@@ -2350,7 +2351,7 @@ test("executor release dispatch latency", { timeout: 60_000 }, async t => {
       const project = f?.project ?? "release-latency";
       const settings = {
         autoMode: true, reviewMode: "reviewer", taskLimits: { executor: 2 },
-        autoQueue: { paused: scenario === "pause", held: [], order: [], revision: 1 },
+        autoQueue: { paused: false, held: [], order: [], revision: 1 },
       };
       const plan = { revision: 1, expertWorkPlanned: true, expertReviewPlanned: true };
       const review = { ...plan, id: "T-0010", status: "review", reviewApproved: true };
@@ -2379,7 +2380,6 @@ test("executor release dispatch latency", { timeout: 60_000 }, async t => {
       const errors: string[] = [];
       const launches: string[] = [];
       const times: number[] = [];
-      const expectedReads = scenario === "pause" ? 0 : 1;
       let reads = 0;
       let releaseNext: (() => void) | undefined;
       const runtime = runInNewContext(dispatcherSource + "\n" + source +
@@ -2388,7 +2388,7 @@ test("executor release dispatch latency", { timeout: 60_000 }, async t => {
         applicationUpdates: { installing: false }, closingProjects: new Set(), subscriptions,
         quotaWait: undefined, quotaPlanPaused: () => scenario === "quota", boardBudgetFailure: () => undefined,
         isManual, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer, matchesQueuedExecutor,
-        isManualExecutorRequest, autoQueuePaused, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
+        isManualExecutorRequest, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
         agentSlots: { ...slots, entries: () => queue }, projectIdentity: (key: string) => key,
         currentActiveGoal: () => undefined, executorBusy: () => false, runtimeLocation: () => project,
         readBoardSettings: () => settings,
@@ -2440,8 +2440,10 @@ test("executor release dispatch latency", { timeout: 60_000 }, async t => {
         runtime.scheduleAutoBoard(watch);
         await new Promise(resolve => setImmediate(resolve));
         assert.deepEqual(errors, []);
-        assert.equal(reads, expectedReads);
+        assert.equal(reads, 1);
       }
+      // Pause while the review is in flight, before the executor slot opens.
+      settings.autoQueue.paused = scenario === "pause";
       const released = performance.now();
       if (scenario === "missed") {
         second();
@@ -2458,7 +2460,7 @@ test("executor release dispatch latency", { timeout: 60_000 }, async t => {
         await wait(1);
       }
       assert.deepEqual(errors, []);
-      assert.equal(reads, expectedReads);
+      assert.equal(reads, 1);
       const expected = ["pause", "quota", "dependencies"].includes(scenario) ? [] :
         [scenario === "continuation" ? resume.id : ready[0].id];
       if (f) {
@@ -3002,7 +3004,8 @@ for (const modeChange of [false, true]) {
       id: "T-0001", status: "review", revision: 3, expertReviewPlanned: true, reviewApproved: true,
       reviewApprovalTargetHead: "approved", reviewTargetHead: modeChange ? "approved" : "advanced",
     };
-    const board = { project, tasks: [task], settings: { reviewMode: "reviewer", autoMode: true } };
+    const autoQueue = { paused: true, held: [] as string[], order: [], revision: 1 };
+    const board = { project, tasks: [task], settings: { reviewMode: "reviewer", autoMode: true, autoQueue } };
     const watch = { board, runtime: [], tabs: new Set(), reviewerRuns: new Map<string, Promise<void>>() };
     const errors: string[] = [];
     const providerHeads: string[] = [];
@@ -3016,7 +3019,6 @@ for (const modeChange of [false, true]) {
       ...dispatcherRecovery,
       Date: class extends Date { static now() { return now; } },
       applicationUpdates: { installing: false }, quotaWait: undefined, quotaPlanPaused: () => false,
-      reviewTaskPaused: () => false,
       boardBudgetFailure: () => undefined,
       closingProjects: new Set(), subscriptions: new Map([[project, watch]]),
       isManual, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer, reviewSkillActionIssue,
@@ -3024,6 +3026,7 @@ for (const modeChange of [false, true]) {
       agentSlots: createAgentSlots(), projectIdentity: (key: string) => key,
       currentActiveGoal: () => undefined, executorBusy: () => false,
       boardRequests: new Map(), boardWorkRequests: new Map(), publishReviewActivity: () => {},
+      dailyShareReview: () => false,
       broadcastBoardChat: (_project: string, _event: string, { error }: { error: string }) => errors.push(error),
       reserveAgent: () => Object.assign(() => { releases++; }, { run: (run: () => unknown) => run() }),
       callCli: async (_project: string, [command, id]: string[]) => {
@@ -3060,6 +3063,13 @@ for (const modeChange of [false, true]) {
       while (runtime.autoBoards.get(watch)?.running) await wait(1);
       await Promise.all(watch.reviewerRuns.values());
     };
+    await tick();
+    assert.deepEqual(reads, []);
+    autoQueue.paused = false;
+    autoQueue.held.push(task.id);
+    await tick();
+    assert.deepEqual(reads, []);
+    autoQueue.held = [];
     await tick();
     if (modeChange) {
       assert.deepEqual(errors, []);
@@ -3375,7 +3385,7 @@ test("executor access requeue exposes the committed restart and admits it once a
   const slots = createAgentSlots(true, () => snapshot);
   let paused = true;
   const runtime = runInNewContext(dispatcherSource + "\nnextDeferredExecutor", {
-    ...dispatcherRecovery, agentSlots: slots, matchesQueuedExecutor, isManualExecutorRequest, autoQueuePaused,
+    ...dispatcherRecovery, agentSlots: slots, matchesQueuedExecutor, isManualExecutorRequest,
     quotaWait: undefined, quotaPlanPaused: () => paused, executorBusy: () => false,
   });
   const pick = (executor: number) => runtime(board, {}, { executor, reviewer: 0 }, new Map()).candidate;
@@ -8217,7 +8227,7 @@ test("resume owner question links only the selected answer and dispatches the sa
     const board = await cli(["list", "--compact"]);
     const agentSlots = createAgentSlots(true);
     const runtime = runInNewContext(dispatcherSource + "\n({ nextDeferredExecutor, launchDeferredExecutor })", {
-      ...dispatcherRecovery, agentSlots, matchesQueuedExecutor, isManualExecutorRequest, autoQueuePaused,
+      ...dispatcherRecovery, agentSlots, matchesQueuedExecutor, isManualExecutorRequest,
       quotaWait: paused, quotaPlanPaused: () => false, executorBusy: () => false,
       launchTask: async (project: string, key: string) => {
         const entry = runtimeEntries(project).find(item => item.task === key && item.kind === "queue");

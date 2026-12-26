@@ -70,6 +70,48 @@ ai-taskboard --project . --json project-checks apply --input-file edit.json
 
 Проверьте показанные команды и введите `APPLY`. Пустая строка отменяет запись. Подтвердить через канал ввода нельзя. Если проект, профиль, версия или правка изменились, заново запросите настройки и предварительный результат. После сохранения повторите `show` и получите новый предпросмотр сдачи карточки.
 
+### Локальный образ Rust
+
+Запустите команды из корня проекта в терминале владельца. Пример для PowerShell 7 предполагает, что доверенный образ уже есть в локальном Linux Engine. Сверьте полный ID с известным вам ID образа. Проверьте, что инструменты доступны через `/opt/rust-bin` при очищенном окружении.
+
+```powershell
+docker image inspect --format '{{.Id}}' stellardawn-checks:1.100.1-board
+ai-taskboard --project . --json project-checks show
+```
+
+Для назначения и отката используйте одну функцию. Она запрашивает текущую версию и показывает результат до записи.
+
+```powershell
+function Set-ProjectRustImage($tag) {
+    $state = (ai-taskboard --project . --json project-checks show | ConvertFrom-Json).data
+    $edit = @{ version = $state.version; rustImage = $tag }
+    $file = New-TemporaryFile
+    try {
+        $edit | ConvertTo-Json | Set-Content $file -Encoding utf8
+        $plan = ai-taskboard --project . --json project-checks preview --input-file $file | ConvertFrom-Json
+        if (!$plan.ok) {
+            throw $plan.error.message
+        }
+        $plan.data.effectiveRustImage
+        $edit.token = $plan.data.token
+        $edit | ConvertTo-Json | Set-Content $file -Encoding utf8
+        ai-taskboard --project . --json project-checks apply --input-file $file
+    } finally {
+        Remove-Item -LiteralPath $file
+    }
+}
+Set-ProjectRustImage 'stellardawn-checks:1.100.1-board'
+```
+
+Сверьте `effectiveRustImage.tag` и `id`, затем введите `APPLY`. Повторите `show` и сравните ID с `environment.image` нового отчёта. Если образ пропал или ID изменился, восстановите проверенный образ либо подтвердите другой. Доска не скачивает образы. Выбор действует для Cargo и rust-architecture во всех карточках проекта. Команды и обязательность правил сохраняются.
+
+Чтобы вернуть штатный тег `ai-taskboard-rust:1.92`, передайте JSON-значение `null` и снова подтвердите правку. В этом режиме `show` показывает тег без закреплённого ID.
+
+```powershell
+Set-ProjectRustImage $null
+ai-taskboard --project . --json project-checks show
+```
+
 ## Повтор ревью
 
 Для независимого ревью и режима с последующей приёмкой человеком прочитайте состояние. Окно приложения можно закрыть.
