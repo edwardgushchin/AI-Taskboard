@@ -23,6 +23,7 @@ import { discoverBudgetBoards } from "./codex-budget-migration.ts";
 import type { ConfirmedTurnUsage, TurnUsageStatus, UsageWriter } from "./codex-token-usage.ts";
 import { CodexTokenUsage, isTerminalUsageStatus } from "./codex-token-usage.ts";
 import localization from "./localization.cjs";
+import { recoverProjectChecks } from "./project-check-runner.ts";
 import { projectChecks } from "./project-check-settings.ts";
 import { BackupService } from "./backup-service.ts";
 import { backgroundWorklogArchive } from "./worklog-background.ts";
@@ -1094,6 +1095,11 @@ function bind(state: ProjectTab, board: Board): void {
   if (!watch) {
     watch = subscribe(board.project, board);
     subscriptions.set(board.project, watch);
+  }
+  if (!watch.tabs.size) {
+    void recoverProjectChecks(app.getPath("userData"), board.project).catch(error => {
+      console.warn("Could not recover interrupted project checks.", error);
+    });
   }
   watch.tabs.add(state);
   state.board = watch.board;
