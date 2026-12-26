@@ -75,7 +75,25 @@ ai-taskboard --project . --json project-checks apply --input-file edit.json
 
 В Windows нужны `python.exe` и `wsl.exe`, в дистрибутиве WSL нужен `python3`. В обеих средах установите Python 3.11 или новее, Rust, Cargo, rustfmt и Clippy. Для правила `rust-architecture` нужен rustc 1.92.x. Используйте одну версию инструментов в каждой среде для запуска из временной папки и из проекта.
 
-Сохраните правила Cargo или набор StellarDown. Отключите другие контейнерные правила. В файле `edit.json` укажите текущую версию из `show` и зарегистрированное имя дистрибутива, например для Arch Linux.
+Сохраните правила Cargo или набор StellarDown. Отключите другие контейнерные правила.
+
+Для перехода на Windows и WSL `archlinux` отправьте в диалог менеджера выбранного проекта одно сообщение без цитат и вложений «Переключи проверки на Windows и WSL archlinux». Можно добавить «после готовности обеих сред». Доска сохраняет поручение в профиле приложения. Чтобы отозвать его до применения, отправьте «Отмени переключение проверок на Windows и WSL archlinux». Отзыв не меняет уже применённый режим.
+
+Менеджер может проверить и выполнить сохранённое поручение без активной вкладки. Пример для PowerShell 7 использует текущую версию профиля и пропускает предпросмотр, если режим уже включён.
+
+```powershell
+$state = (ai-taskboard --project . --json project-checks show | ConvertFrom-Json).data
+if ($state.trustedRustWsl -cne 'archlinux') {
+  @{version = $state.version; trustedRustWsl = 'archlinux'} |
+    ConvertTo-Json | ai-taskboard --project . --json project-checks preview --stdin
+}
+ai-taskboard --project . --json project-checks fulfill
+ai-taskboard --project . --json project-checks show
+```
+
+Команда `fulfill` сама повторяет предпросмотр и сверяет токен. Она не принимает текст поручения, имя среды или правки правил. Если инструмент недоступен, результат `pending` содержит причину. Приложение повторяет проверку после запуска и в фоне. При результате `applied` проверьте в `show` значение `trustedRustWsl` и состав `rules`. Внешний Codex может проверить ранее сохранённое поручение. Создавать его через внешний Codex пока нельзя.
+
+Для ручной настройки в файле `edit.json` укажите текущую версию из `show` и зарегистрированное имя дистрибутива, например для Arch Linux.
 
 ```json
 {"version": 1, "trustedRustWsl": "Arch"}

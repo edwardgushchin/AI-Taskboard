@@ -15,13 +15,13 @@ ChildProcess.prototype.spawn = function (options) {
     appendFileSync(join(tmpdir(), "docker-called"), file);
     throw new Error("Docker is forbidden");
   }
-  if (file !== "python.exe" && file !== "wsl.exe") {
+  if (process.env.TEST_REAL_ARCHLINUX === "1" || (file !== "python.exe" && file !== "wsl.exe")) {
     return original.call(this, options);
   }
   assert.equal(windowsHide, true);
   const linux = file === "wsl.exe";
   if (linux) {
-    assert.deepEqual(args.slice(1, 7), ["--distribution", "Arch", "--cd", cwd, "--exec", "python3"]);
+    assert.deepEqual(args.slice(1, 7), ["--distribution", process.env.TEST_WSL_DISTRO || "Arch", "--cd", cwd, "--exec", "python3"]);
   }
   if (args.at(-1).includes("json.dumps(versions())")) {
     const host = linux ? "x86_64-unknown-linux-gnu" : "x86_64-pc-windows-msvc";

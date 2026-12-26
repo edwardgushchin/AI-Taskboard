@@ -59,6 +59,7 @@ import { approvalRequirements, correctedDraftCommand, resumeDraftCommand, finish
 import { syncTaskStatusNotices } from "../desktop/manager-history.ts";
 import { reconcileSettingsDefaults, syncSettingsNotices } from "../desktop/settings-notices.ts";
 import { requireCheckReview } from "./check-review.ts";
+import { fulfillCheckOrder } from "../desktop/check-orders.ts";
 import { checkProfile, cliProjectChecks } from "../desktop/project-check-settings.ts";
 import { createInterface } from "node:readline/promises";
 import { withIntegrationChecks } from "./integration-checks.ts";
@@ -83,7 +84,7 @@ const help = [
   "Commands: init, list, show, timeline [TASK-ID] [--stdin], create, update, comment, approve, return-to-draft, start, progress,",
   "          pause, block, resume, unblock, build, preview, submit, review, accept, restore-changes, request-changes, cancel, cleanup, cleanup-status, settings, watch, doctor",
   "          auto-queue (read controls), auto-queue --stdin (revision, paused, order, hold, release, replaceHold)",
-  "          project-checks [show|preview|request|apply] --project PATH [--profile ABSOLUTE_PATH]",
+  "          project-checks [show|preview|request|apply|fulfill] --project PATH [--profile ABSOLUTE_PATH]",
   "            request --stdin asks the active desktop to confirm a Rust image preview (version, rustImage, token)",
   "            show [--stdin] accepts {paths}. Preview {version,index,rule}, {version,preset,cwd,extra},",
   "            {version,trustedRustWsl: \"Arch\"} (trusted Windows + WSL) or null to restore Docker,",
@@ -2242,6 +2243,13 @@ async function main() {
         if (!result.ok) {
           process.exitCode = 1;
         }
+        return;
+      }
+      if (id === "fulfill") {
+        if (Object.keys(input).length) {
+          throw new TaskboardError("INVALID_INPUT", "fulfill takes no input.");
+        }
+        send({ ok: true, data: await fulfillCheckOrder(profile, location.root) });
         return;
       }
       const data = await cliProjectChecks(profile, location.root, id ?? "show", input, confirmChecks);
