@@ -1,5 +1,5 @@
 import localization from "../desktop/localization.cjs";
-import { member, number, requireState, taskIdPattern, taskReviewModeVersion, TaskboardError, text } from "./model.ts";
+import { advancedRepairReason, member, number, requireState, taskIdPattern, taskReviewModeVersion, TaskboardError, text } from "./model.ts";
 import type { BoardSettings, Task, TaskEvent } from "./model.ts";
 
 export type TaskNotice = { kind: "done" | "taskQuestion"; sequence: number };
@@ -208,6 +208,13 @@ export function confirmedOwnerRelay(history: TaskEvent[], event: TaskEvent, inde
     acceptedOwnerAnswer(history, question, index + 1) !== undefined);
 }
 
+function obsoleteRepairQuestion(task: Task, index: number) {
+  const event = task.history[index];
+  return event?.text === advancedRepairReason && event.actor === "agent" && event.messageKind === "question" &&
+    task.history[index - 1]?.action === "acceptance-failed" &&
+    task.history.findLastIndex(item => item.action === "acceptance-target-changed") > index;
+}
+
 export function taskQuestionState(task: Task): {
   draftManagerQuestionText?: string;
   questionAudience?: "owner" | "manager";
@@ -233,7 +240,7 @@ export function taskQuestionState(task: Task): {
     // Executor messages cannot be answered through the task inbox while the card is a draft.
     if (!mail && task.status === "draft") continue;
     if (event.messageKind === "question") {
-      if (answered.has(index + 1)) continue;
+      if (answered.has(index + 1) || obsoleteRepairQuestion(task, index)) continue;
       if (mail?.to === "owner" && mail.from !== "owner") {
         openOwnerQuestionSequences.push(index + 1);
       }
@@ -934,7 +941,7 @@ export function managerInbox(tasks: Task[]) {
     }
     const request = reviewStop(task)?.request;
     return taskMessages(task, "manager").filter(message => {
-      if (message.sequence === request) return false;
+      if (message.sequence === request || obsoleteRepairQuestion(task, message.sequence - 1)) return false;
       if (activeManagerQuestion(task, task.history[message.sequence - 1])) {
         return !answered.has(message.sequence);
       }

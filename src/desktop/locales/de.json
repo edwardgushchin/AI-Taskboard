@@ -148,6 +148,7 @@
   "draft_discussion.ready": "Die Aufgabe ist bereit zur Freigabe.",
   "draft_discussion.interrupted": "Die vorherige Entwurfsprüfung wurde unterbrochen.",
   "draft_discussion.stopped": "Codex hat bestätigt, dass der Schritt gestoppt wurde.",
+  "ui.waiting_repair_target": "Warten auf einen stabilen Zielbranch",
   "ui.resolving_acceptance_conflict": "Der Ausführungsagent löst den Konflikt",
   "ui.dismiss_notification_9a17797e": "Benachrichtigung verwerfen",
   "ui.board_refresh_4c949d36": "Board-Aktualisierung",

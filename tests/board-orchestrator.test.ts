@@ -31,7 +31,7 @@ import MarkdownIt from "markdown-it";
 import { kimiFiveHourMessage, KimiQuotaRejection, KimiRpcRejection } from "../src/desktop/kimi-acp.ts";
 import { waitingForKimi } from "../src/desktop/kimi-limits.ts";
 import { missingCodexThread } from "../src/desktop/codex-queued-turn.ts";
-import { boardReviewMode, taskReviewMode, taskReviewModeVersion, codexThreadPattern, defaultBoardAgents, hexTagColor, isAgentProvider, kimiSessionPattern, maxAttachmentBytes, reviewVerifier, TaskboardError, taskAgentSettings, taskIdPattern, threadAgentProvider, reviewsAcceptanceRepair, usesIndependentReviewer } from "../src/cli/model.ts";
+import { boardReviewMode, taskReviewMode, taskReviewModeVersion, codexThreadPattern, defaultBoardAgents, hexTagColor, isAgentProvider, kimiSessionPattern, maxAttachmentBytes, reviewVerifier, TaskboardError, taskAgentSettings, taskIdPattern, threadAgentProvider, advancedRepairFailure, reviewsAcceptanceRepair, usesIndependentReviewer } from "../src/cli/model.ts";
 import { availableRoleModel, managerModelChain, roleModelChain } from "../src/desktop/agent-settings.ts";
 import { universalConversationHistory, universalSessionHistory } from "../src/desktop/universal-session.ts";
 import { managerInbox, matchesDraftDependency, needsManagerAttention } from "../src/cli/task-messages.ts";
@@ -355,7 +355,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
     autoReviewInstructions, autoReviewReadTools, autoReviewTaskTools, manualReviewInstructions, boardReviewMode, taskReviewMode, taskReviewModeVersion,
     boardReviewModeTool, reviewModeConfirmation, reviewModeQuestion, reviewModeReceipt,
     reviewModeReply, setReviewModeFromChat,
-    reviewsAcceptanceRepair, usesIndependentReviewer, defaultBoardAgents, reviewVerifier, reviewReportProblem, reviewSkillActionIssue,
+    advancedRepairFailure, reviewsAcceptanceRepair, usesIndependentReviewer, defaultBoardAgents, reviewVerifier, reviewReportProblem, reviewSkillActionIssue,
     taskIdPattern, reviewDecisionSequence, autoQueuePaused,
     existsSync, storageDirectory, readdirSync, rmSync, hash, randomUUID, readJson, writeJson, saveReviewReports, withReviewerChat, reviewerActivity,
     backgroundDialogueHistory, backgroundGoalHistory, completedManagerAnswer, goalActivityItems, goalMessages, hasGoalHistory, hasManagerMessage, managerChatItems, managerHistoryFile, managerUnread, managerUnreadSnapshot,
@@ -3071,6 +3071,9 @@ test("ready executor indicator follows confirmed starts and bound turns in eithe
   f.setRunning(task.id, true);
   check("ui.resolving_acceptance_conflict");
   repair.phase = "checking";
+  Object.assign(repair, { waitingTarget: { head: "a".repeat(40), notBefore: Date.now() + 5000 } });
+  check("ui.waiting_repair_target");
+  Object.assign(repair, { waitingTarget: undefined });
   check("ui.accepting_task_39473c27");
   f.setRunning(task.id, false);
   task.status = "done";
@@ -11182,7 +11185,12 @@ for (const autoMode of [false, true]) {
 test("review policy refusal after acceptance conflict stops until manual retry",
   { timeout: 180_000 }, t => checkAcceptanceConflict(t, true, true));
 
-async function checkAcceptanceConflict(t: TestContext, autoMode: boolean, refusal = false) {
+for (const advance of ["clean", "conflict"] as const) {
+  test("advanced repair target after approval and restart: " + advance,
+    { timeout: 180_000 }, t => checkAcceptanceConflict(t, true, false, advance));
+}
+
+async function checkAcceptanceConflict(t: TestContext, autoMode: boolean, refusal = false, advance?: "clean" | "conflict") {
   const f = fixture(t);
   f.agentSlots.configure({ ...f.agentSlots.limits, executor: 1, reviewer: 1 });
   const git = (...args: string[]) => {
@@ -11244,7 +11252,7 @@ async function checkAcceptanceConflict(t: TestContext, autoMode: boolean, refusa
   const startsBeforeRepair = f.cliCalls.filter(args => args[0] === "start" && args[1] === card.id).length;
 
   f.restartReviewRuntime();
-  const scheduler = f.schedule((await f.cli(["list", "--compact"])).data, noManagerTurn);
+  let scheduler = f.schedule((await f.cli(["list", "--compact"])).data, noManagerTurn);
   scheduler.acceptanceTick();
   scheduler.acceptanceTick();
   await scheduler.done();
@@ -11325,11 +11333,146 @@ async function checkAcceptanceConflict(t: TestContext, autoMode: boolean, refusa
   }
   const approved = await f.cli(["review", card.id, "--compact"]);
   assert.equal(approved.data.reviewerApproval.targetHead, head);
-  assert.equal((await f.cli(["show", card.id])).data.status, "review");
+  const show = async () => (await f.cli(["show", card.id])).data;
+  assert.equal((await show()).status, "review");
+  let dependent: string | undefined;
+  if (advance) {
+    const draft = await f.cli(["create"], plannedDraft({
+      title: "Dependent", criteria: ["Ready"], dependencies: [card.id],
+    }));
+    dependent = draft.data.id;
+    await f.cli(["approve", draft.data.id]);
+    const list = async () => (await f.cli(["list", "--compact"])).data;
+    assert.deepEqual((await list()).tasks.find((item: Task) => item.id === dependent).unfinishedDependencies, [card.id]);
+    const id = card.id;
+    const board = await list();
+    const previous = board.tasks.find((item: Task) => item.id === id);
+    assert.notEqual(previous.reviewSubmitted, submitted.git.submission.sha);
+    const binding = JSON.stringify([previous.reviewSubmissionSequence, previous.reviewDecision, "reviewer",
+      taskReviewModeVersion(previous, board.settings)]);
+    runtimeTransaction(f.project, entries => {
+      entries.push({
+        id: "review-retry:" + id, task: "review-retry:" + id, kind: "review-retry", owner: 0,
+        reviewRetry: {
+          binding, reason: "Old submission", notBefore: 0, exhausted: true, policyRefusal: true,
+          reportBinding: JSON.stringify([submitted.revision, head, submitted.git.submission.sha]),
+        },
+      });
+    });
+    onBoard(locateBoard(f.project), store => {
+      const task = store.card(id);
+      const repair = task.acceptanceRepair!;
+      repair.attempts = 2;
+      if (advance === "clean") {
+        repair.phase = "failed";
+        repair.reason = "The target advanced after repair checks. Verify the new target before accepting.";
+        const at = new Date().toISOString();
+        task.history.push(
+          { at, action: "acceptance-failed", actor: "agent" },
+          { at, action: "coordination", actor: "agent", messageKind: "question", text: repair.reason },
+        );
+      }
+      store.save(task);
+    });
+    let calls = 0;
+    f.setReviewer(async context => {
+      calls++;
+      return { summary: "Verified", evidence: context.criteria.map(() => "Checked"), findings: [], needsHuman: false };
+    });
+    const tick = async () => {
+      await scheduler.refresh();
+      scheduler.tick();
+      scheduler.acceptanceTick();
+      scheduler.acceptanceTick();
+      await scheduler.done();
+    };
+    git("commit", "--allow-empty", "-m", "fix: first advance");
+    await tick();
+    const first = await show();
+    assert.equal(first.acceptanceRepair.waitingTarget?.head, git("rev-parse", "HEAD"), JSON.stringify(first.acceptanceRepair));
+    assert.equal(first.acceptanceRepair.reason, undefined);
+    if (advance === "conflict") {
+      await writeFile(join(f.project, "source.txt"), "replacement\n");
+      git("add", "source.txt");
+    }
+    git("commit", "--allow-empty", "-m", "fix: second advance");
+    const target = git("rev-parse", "HEAD");
+    await tick();
+    const waiting = await show();
+    assert.equal(waiting.acceptanceRepair.waitingTarget.head, target);
+    f.restartReviewRuntime();
+    scheduler = f.schedule(await list(), noManagerTurn);
+    await tick();
+    assert.equal((await show()).revision, waiting.revision);
+    assert.equal(calls, 0);
+    f.waitForPlan(true);
+    await new Promise(resolve => setTimeout(resolve, waiting.acceptanceRepair.waitingTarget.notBefore - Date.now() + 10));
+    await tick();
+    assert.equal((await show()).revision, waiting.revision);
+    f.waitForPlan(false);
+    await tick();
+    const checked = await show();
+    assert.equal(checked.acceptanceRepair.targetHead, target, JSON.stringify(checked.acceptanceRepair));
+    assert.equal(checked.acceptanceRepair.attempts, 0);
+    assert.equal(checked.acceptanceRepair.waitingTarget, undefined);
+    assert.equal(checked.status, "review");
+    if (advance === "conflict") {
+      assert.equal(checked.acceptanceRepair.phase, "queued");
+      await tick();
+      const next = await show();
+      assert.equal(next.acceptanceRepair.phase, "running");
+      assert.equal(next.acceptanceRepair.attempts, 1);
+      assert.equal(calls, 0);
+      // Reproduce a persistent conflict at acceptance with the same submitted tree.
+      for (const attempts of [1, 2]) {
+        f.setRunning(id, false);
+        const current = onBoard(locateBoard(f.project), store => {
+          const task = store.card(id);
+          task.acceptanceRepair!.phase = "checking";
+          return store.save(task);
+        });
+        const decision = { revision: current.revision, targetHead: target };
+        const approval = await f.cli(["review-approve", id], {
+          ...decision, summary: "Verified", evidence: ["Checked"],
+        });
+        assert.ok(approval.ok, JSON.stringify(approval));
+        await tick();
+        const result = await show();
+        assert.equal(result.acceptanceRepair.attempts, attempts);
+        if (attempts === 1) {
+          assert.equal(result.acceptanceRepair.phase, "queued");
+          await tick();
+          assert.equal((await show()).acceptanceRepair.phase, "running");
+        } else {
+          assert.equal(result.acceptanceRepair.phase, "failed");
+          assert.equal(result.history.at(-1).expertMessage.to, "owner");
+          await tick();
+          assert.equal((await show()).revision, result.revision);
+        }
+      }
+      return;
+    }
+    await scheduler.refresh();
+    scheduler.tick();
+    scheduler.tick();
+    await scheduler.done();
+    assert.equal(calls, 1);
+    const fresh = await f.cli(["review", id, "--compact"]);
+    assert.equal(fresh.data.reviewerApproval?.targetHead, target, JSON.stringify(f.reviewNotices));
+    await scheduler.refresh();
+  }
   scheduler.acceptanceTick();
   await scheduler.done();
   const accepted = (await f.cli(["show", card.id])).data;
   assert.equal(accepted.status, "done");
+  if (dependent) {
+    await scheduler.refresh();
+    scheduler.acceptanceTick();
+    await scheduler.done();
+    assert.equal((await show()).history.filter((event: any) => event.action === "accept").length, 1);
+    const board = (await f.cli(["list", "--compact"])).data;
+    assert.deepEqual(board.tasks.find((item: Task) => item.id === dependent).unfinishedDependencies ?? [], []);
+  }
   assert.equal(accepted.history.findLast((event: any) => event.action === "accept").actor, "manager");
   assert.equal(git("log", "-1", "--format=%s"), "fix: task");
   assert.equal(readFileSync(local, "utf8"), "unsaved local changes\n");
