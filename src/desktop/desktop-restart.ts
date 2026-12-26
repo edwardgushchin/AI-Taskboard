@@ -35,7 +35,8 @@ type RestartResult = { pid: number } | { code: string; message: string };
 type RestartFailure = Extract<RestartResult, { code: string }>;
 
 function reply(response: ServerResponse, status: number, value: unknown) {
-  response.writeHead(status, { "Content-Type": "application/json", Connection: "close" }).end(JSON.stringify(value));
+  response.writeHead(status, { "Content-Type": "application/json", Connection: "close" }).end(JSON.stringify(value, (_key, item) =>
+    item instanceof ArrayBuffer ? Buffer.from(item).toString("base64") : item));
 }
 
 function listen(server: Server, port = 0): Promise<void> {
@@ -131,6 +132,7 @@ export async function publishRestoreFailure(profile: string, attempt: Handoff, r
 }
 
 export type DesktopControlAction =
+  | { action: "desktop"; project: string; name: string; args: unknown[] }
   | { action: "launchTask"; project: string; id: string; options?: { retryRecovery?: string } }
   | { action: "retryReview"; project: string; id: string }
   | { action: "quotaPlan"; provider: "Codex" | "Kimi"; enabled: boolean };
@@ -171,7 +173,7 @@ export async function serveDesktopRestart(profile: string, restart: (attempt: At
         request.setEncoding("utf8");
         for await (const chunk of request) {
           body += chunk;
-          if (body.length > 16_384) {
+          if (body.length > 96 * 1024 * 1024) {
             reply(response, 413, { code: "INVALID_INPUT", message: "The desktop control request is too large." });
             return;
           }
@@ -179,7 +181,7 @@ export async function serveDesktopRestart(profile: string, restart: (attempt: At
         try {
           const action = JSON.parse(body) as DesktopControlAction;
           const result = await execute(action);
-          reply(response, 200, result);
+          reply(response, 200, result ?? null);
         } catch (error) {
           reply(response, 500, { code: error instanceof TaskboardError ? error.code : "DESKTOP_CONTROL_FAILED",
             message: (error as Error).message });
@@ -348,7 +350,7 @@ export async function requestDesktopControl(profile: string, action: DesktopCont
   response.setEncoding("utf8");
   for await (const chunk of response) {
     body += chunk;
-    if (body.length > 1024 * 1024) throw new Error("Invalid desktop control response.");
+    if (body.length > 128 * 1024 * 1024) throw new Error("Invalid desktop control response.");
   }
   const result = body ? JSON.parse(body) : undefined;
   if (response.statusCode !== 200) {

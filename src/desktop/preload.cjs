@@ -16,6 +16,18 @@ contextBridge.exposeInMainWorld("taskboard", {
     if (file.size > 64 * 1024 * 1024) throw new Error("This file has no local path. Save it locally and attach it again.");
     return { name: file.name, type: file.type, bytes: await file.arrayBuffer() };
   },
+  onDesktopView: listener => {
+    ipcRenderer.on("desktop:view", async (event, { project, args }) => {
+      const [port] = event.ports;
+      try {
+        port.postMessage({ result: await listener(project, ...args) });
+      } catch (error) {
+        port.postMessage({ error: error.message });
+      } finally {
+        port.close();
+      }
+    });
+  },
   bootstrap: () => ipcRenderer.invoke("board:bootstrap"),
   backupStatus: () => ipcRenderer.invoke("backups:status"),
   backupAutomatic: enabled => ipcRenderer.invoke("backups:automatic", enabled),

@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, safeStorage } from "electron";
+import { app, BrowserWindow, ipcMain as nativeIpc, safeStorage } from "electron";
 import type { IpcMainInvokeEvent } from "electron";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -248,6 +248,21 @@ async function renewExecutions(
   } finally {
     renewing = false;
   }
+}
+
+const handlers = new Map<string, Parameters<typeof nativeIpc.handle>[1]>();
+const ipcMain: Pick<typeof nativeIpc, "handle"> = {
+  handle(channel, handler) {
+    handlers.set(channel, handler);
+    nativeIpc.handle(channel, handler);
+  },
+};
+
+export function controlServerBoards(channel: string, args: unknown[]) {
+  const sender = currentWindow?.webContents;
+  const handler = handlers.get(channel);
+  if (!sender || !handler) throw new Error("Open server boards first.");
+  return handler({ sender, senderFrame: sender.mainFrame } as IpcMainInvokeEvent, ...args);
 }
 
 ipcMain.handle("serverBoards:bootstrap", event => {

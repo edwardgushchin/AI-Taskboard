@@ -672,6 +672,86 @@ function openSettingsMenu(last = false) {
   (last ? (check.hidden ? update : check) : app).focus();
 }
 
+let runDesktopMenu;
+
+async function openDesktopPanel(name) {
+  switch (name) {
+    case "experts": return expertSettings();
+    case "backups": return backupSettings();
+    case "settings": return settings();
+    case "statistics": return projectStatistics();
+    case "updates": return checkUpdates();
+    case "branches": return openGitBranches();
+    default:
+      throw new Error("Unknown settings panel.");
+  }
+}
+
+async function desktopView(project, action, ...args) {
+  if (project !== frame.project || !frame.board) throw new Error("Board changed.");
+  const [value, options] = args;
+  const cards = [...frame.board.tasks, ...frame.board.archived];
+  switch (action) {
+    case "search": {
+      if (typeof value !== "string") throw new Error("Supply search text.");
+      const query = value.toLocaleLowerCase();
+      return cards.filter(task => [task.id, task.title, ...(task.tags ?? [])]
+        .some(text => text.toLocaleLowerCase().includes(query)))
+        .map(({ id, title, status }) => ({ id, title, status }));
+    }
+    case "menu":
+      await runDesktopMenu(value);
+      break;
+    case "filter":
+    case "more": {
+      const tools = boardLanes.get(value)?.tools;
+      if (!tools || archiveView) throw new Error("Column unavailable.");
+      return action === "filter" ? tools.configure(options) : tools.more();
+    }
+    case "task":
+    case "review": {
+      if (action === "task" && options !== undefined && typeof options !== "boolean") {
+        throw new Error("Supply a boolean dialogue flag.");
+      }
+      const task = cards.find(card => card.id === value);
+      if (!task || (action === "review" && task.status !== "review")) throw new Error("Task unavailable.");
+      if (action === "task") await showTask(value, options === true);
+      else {
+        const current = await command("show", value);
+        if (!current || current.status !== "review" || frame.project !== project) throw new Error("Review changed.");
+        await showReview(current);
+      }
+      break;
+    }
+    case "chat": {
+      const editor = byId("board-composer").firstChild;
+      if (!editor?.configureChat) throw new Error("Chat unavailable.");
+      return editor.configureChat(value);
+    }
+    case "panel":
+      await openDesktopPanel(value);
+      break;
+    case "dismiss":
+      dismissNotice();
+      break;
+    case "work": {
+      const composer = byId("board-composer").firstChild;
+      if (!composer || !["dialogue", "work", "background"].includes(value)) throw new Error("Invalid work view.");
+      composer.showWork(value === "work", value === "background");
+      break;
+    }
+    case "close":
+      if (sheet.open) sheet.close();
+      break;
+    case "state":
+      break;
+    default:
+      throw new Error("Unknown view operation.");
+  }
+  if (project !== frame.project) return { project: frame.project };
+  return { project, archiveView, lanePreferences, sheet: sheet.open ? sheetKind : null, task: taskInSheet?.id };
+}
+
 function mountAppMenu() {
   const bar = byId("app-menu");
   bindLocalized(bar, "aria-label", () => t("ui.application_menu_8ee321c8"), true);
@@ -727,7 +807,8 @@ function mountAppMenu() {
     menu.items.at(index).focus();
   }
 
-  const run = protect(action => {
+  runDesktopMenu = action => {
+    if (!groups.some(([, items]) => items.some(([name]) => name === action))) throw new Error("Unknown menu action.");
     if (action === "open-recent") {
       const popup = recentMenu.popup;
       popup.replaceChildren();
@@ -771,7 +852,8 @@ function mountAppMenu() {
     if (action === "board-settings") return boardSettings();
     if (action === "create-project") return createBoard();
     return api.menuAction(action);
-  });
+  };
+  const run = protect(runDesktopMenu);
 
   const menus = groups.map(([labelKey, commands], index) => {
     const group = element("div", undefined, "app-menu-group");
@@ -1923,14 +2005,16 @@ function laneTools(state, title, tasks, total, count, content) {
   let visibleLimit = 4;
   let manualLimit = 0;
   let fitted;
-  const more = button("", () => {
+  function showMore() {
     const firstNew = visibleLimit;
     manualLimit = visibleLimit + 4;
     visibleLimit = manualLimit;
     renderBatch();
     // Leave focus at the start of the new batch, rather than on the button moving below it.
     content.children[firstNew]?.focus({ preventScroll: true });
-  }, "quiet lane-more");
+    return matching.slice(0, visibleLimit).map(task => task.id);
+  }
+  const more = button("", showMore, "quiet lane-more");
   function updateCards() {
     matching = tasks.filter(task => (!needsAnswer || task.questionAudience === "owner") &&
       (!priority.value || task.priority === priority.value) &&
@@ -2035,7 +2119,28 @@ function laneTools(state, title, tasks, total, count, content) {
   updateCollapse();
   options.append(toggle);
   toolbar.append(filter);
-  return { toolbar, fit, update(nextTasks, nextTotal) {
+  function configure(values) {
+    if (!values || typeof values !== "object" || Array.isArray(values) ||
+        Object.keys(values).some(key => !["tags", "priority", "needsAnswer", "collapsed"].includes(key)) ||
+        ("priority" in values && values.priority !== "" && !priorities.includes(values.priority)) ||
+        ("tags" in values && (!Array.isArray(values.tags) ||
+          values.tags.some(name => typeof name !== "string" || !boardTags.has(tagKey(name))))) ||
+        ("needsAnswer" in values && typeof values.needsAnswer !== "boolean") ||
+        ("collapsed" in values && typeof values.collapsed !== "boolean")) {
+      throw new Error("Invalid column preferences.");
+    }
+    priority.value = values.priority ?? "";
+    needsAnswer = values.needsAnswer ?? false;
+    collapsed = values.collapsed ?? false;
+    selected.clear();
+    for (const name of values.tags ?? []) selected.add(tagKey(name));
+    for (const checkbox of options.querySelectorAll("input")) checkbox.checked = selected.has(checkbox.value);
+    persist();
+    updateCards();
+    updateCollapse();
+    return { ...lanePreferences[state], matching: matching.map(task => task.id) };
+  }
+  return { toolbar, fit, configure, more: showMore, update(nextTasks, nextTotal) {
     tasks = nextTasks;
     total = nextTotal;
     updateCards();
@@ -2604,13 +2709,14 @@ function draftComposer() {
   const persist = () => {
     try { localStorage.setItem(preferencesKey, JSON.stringify({ pinned, height })); } catch {}
   };
-  const pin = button("", () => {
-    pinned = !pinned;
+  const setPinned = value => {
+    pinned = value;
     editor.setAttribute("data-open", "");
     updatePin();
     syncPrompt();
     persist();
-  }, "quiet board-chat-pin");
+  };
+  const pin = button("", () => setPinned(!pinned), "quiet board-chat-pin");
   const updatePin = () => {
     editor.toggleAttribute("data-pinned", pinned);
     pin.setAttribute("aria-pressed", String(pinned));
@@ -3742,6 +3848,34 @@ function draftComposer() {
     if (question && !questionDialog?.open) questionDialog = managerQuestionDialog(question, answer);
   };
   const answer = button("", openQuestion, "quiet manager-question-trigger");
+  editor.configureChat = (values = {}) => {
+    if (!values || typeof values !== "object" || Array.isArray(values) ||
+        Object.keys(values).some(key => !["pinned", "height", "open", "quotes"].includes(key)) ||
+        ("pinned" in values && typeof values.pinned !== "boolean") ||
+        ("open" in values && typeof values.open !== "boolean") ||
+        ("height" in values && (!Number.isSafeInteger(values.height) || values.height < 1)) ||
+        ("quotes" in values && (savingQueuedMessage || !Array.isArray(values.quotes) ||
+          values.quotes.some(item => typeof item?.source !== "string" || !item.source.trim() ||
+            typeof item.comment !== "string")))) {
+      throw new Error("Invalid chat preferences or busy draft.");
+    }
+    if ("pinned" in values) setPinned(values.pinned);
+    if ("height" in values) {
+      resizeChat(values.height);
+      persist();
+    }
+    if ("quotes" in values) {
+      quoteDraft.close();
+      quotes.length = 0;
+      for (const { source, comment } of values.quotes) quotes.push({ source, comment });
+      quoteDraft.render();
+      syncAction();
+    }
+    if (values.open) openChat();
+    else if (values.open === false) editor.closeChat();
+    return { pinned, height, open: editor.hasAttribute("data-open"), quotes };
+  };
+  editor.showWork = showWork;
   editor.closeQuestion = () => { if (questionDialog?.open) questionDialog.close(); };
   editor.updateQuestion = next => {
     if (question?.id !== next?.id) editor.closeQuestion();
@@ -8772,10 +8906,11 @@ byId("notifications").addEventListener("toggle", event => {
 byId("welcome-open").addEventListener("click", protect(() => api.open()));
 byId("welcome-server").addEventListener("click", protect(() => api.openServerBoards()));
 byId("welcome-restore").addEventListener("click", protect(backupSettings));
-byId("notice-close").addEventListener("click", () => {
+function dismissNotice() {
   if (displayedBoardError) dismissedBoardErrors.set(frame.project, displayedBoardError);
   windowNotice();
-});
+}
+byId("notice-close").addEventListener("click", dismissNotice);
 byId("close-sheet").addEventListener("click", () => sheet.close());
 byId("lanes").addEventListener("click", () => byId("board-composer").firstChild?.closeChat(), { capture: true });
 document.addEventListener("pointerdown", event => {
@@ -8824,6 +8959,7 @@ function loadBoardFrames() {
     // Keep the IPC snapshot intact when Git commands update the displayed gitInfo.
     update(board ? { ...next, board: { ...board } } : next);
   }
+  api.onDesktopView?.(desktopView);
   api.subscribe(receive);
   return api.bootstrap().then(initial => {
     if (!frame.localization && pending) {

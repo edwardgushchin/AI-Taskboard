@@ -1,9 +1,11 @@
+import { retryReview } from "../cli/retry-review.ts";
 import MarkdownIt from "markdown-it";
 import { hasPendingMaintenance } from "../cli/maintenance-state.ts";
 import type { MaintenanceJob } from "../cli/maintenance-state.ts";
 import type { WorklogMigrationIssue } from "../cli/worklog-migration.ts";
 import { isManual } from "../cli/manual-board.ts";
-import { showAbout } from "./about.ts";
+import { dispatchDesktopAction } from "./desktop-actions.ts";
+import { controlAbout, showAbout } from "./about.ts";
 import { checkWebPreferences, checkWindowOptions, hiddenCheckWindows } from "./check-window-mode.ts";
 import { captureFileLink, isFileLink, verifyFileLink } from "../cli/attachment-links.ts";
 import type { FileLink } from "../cli/attachment-links.ts";
@@ -36,17 +38,17 @@ import { beginTurnRecovery, bindRecoveredExecutorTurn, exhaustExecutorRoutingRet
 import { recordBoardChange, recordProvider } from "../cli/timeline.ts";
 import type { ExecutorFollowUp, ExecutorRequeueReason, RuntimeEntry } from "./board-runtime.ts";
 import { queuedRequestMissing, type RolloutEvidence, type TurnReference } from "./codex-queued-turn.ts";
-import { app, BrowserWindow, dialog, ipcMain as electronIpc, Menu, nativeImage, nativeTheme, Notification, protocol, session, shell, Tray } from "electron";
+import { app, BrowserWindow, dialog, MessageChannelMain, ipcMain as electronIpc, Menu, nativeImage, nativeTheme, Notification, protocol, session, shell, Tray } from "electron";
 import { recordDesktopExits } from "./exit-diagnostics.ts";
 import type { IpcMainInvokeEvent, MessageBoxOptions } from "electron";
-import { showServerBoards } from "./server-boards.ts";
+import { controlServerBoards, showServerBoards } from "./server-boards.ts";
 import { hash, randomUUID } from "node:crypto";
 import { serialize } from "node:v8";
 import { isDeepStrictEqual } from "node:util";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { lstat, writeFile } from "node:fs/promises";
 import { createAttachmentScratch, recoverAttachmentScratch, removeAttachmentScratch } from "./attachment-scratch.ts";
-import { basename, dirname, extname, join } from "node:path";
+import { basename, dirname, extname, isAbsolute, join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
@@ -269,15 +271,20 @@ interface BoardWatch {
   reviewerRuns: Map<string, Promise<void>>;
 }
 
-const ipcMain: Pick<typeof electronIpc, "handle"> = {
+const ipcMain: Pick<typeof electronIpc, "handle"> & {
+  handlers: Map<string, Parameters<typeof electronIpc.handle>[1]>;
+} = {
+  handlers: new Map(),
   handle(channel, handler) {
-    electronIpc.handle(channel, (event, ...args) => {
+    const invoke: Parameters<typeof electronIpc.handle>[1] = (event, ...args) => {
       const origin = windowStates.get(event.sender.id)?.active;
       return withBoardRequest(
         project => canRetryBoardRequest(event.sender, origin, project),
         () => handler(event, ...args),
       );
-    });
+    };
+    this.handlers.set(channel, invoke);
+    electronIpc.handle(channel, invoke);
   },
 };
 
@@ -409,6 +416,72 @@ function loadTheme(): void {
     // A missing or unreadable preference falls back to the system setting.
   }
   nativeTheme.themeSource = themes[theme][1];
+}
+
+async function controlDesktop(path: string, name: string, args: unknown[]) {
+  if (typeof path !== "string" || !isAbsolute(path) || path.includes("\0")) {
+    throw new TaskboardError("INVALID_INPUT", "Supply an absolute project path.");
+  }
+  const project = projectPath(path);
+  const windows = [...windowStates.values()].filter(owner => !owner.closing && !owner.window.isDestroyed());
+  return dispatchDesktopAction(name, args, async (channel, ...values) => {
+    if (channel.startsWith("serverBoards:")) return controlServerBoards(channel, values);
+    const owner = windows.find(item => item.active.project === project);
+    if (channel === "board:open" || channel === "board:create") {
+      const host = owner ?? windows.find(item => item.tabs.some(tab => tab.project === project)) ?? windows[0];
+      if (!host) throw new TaskboardError("DESKTOP_CONTROL_UNAVAILABLE", "Open an application window first.");
+      const type = channel === "board:create" ? values[0] : false;
+      if (type !== false && type !== "manual" && type !== "agent") {
+        throw new TaskboardError("INVALID_INPUT", "Choose manual or agent.");
+      }
+      await openProject(host.active, project, type);
+      if (!host.active.board || host.active.project !== project) {
+        throw new TaskboardError("BOARD_CHANGED", "The requested board did not open.");
+      }
+      return { project };
+    }
+    if (!owner) throw new TaskboardError("BOARD_CHANGED", "Activate this project using desktop open.");
+    const sender = owner.window.webContents;
+    const event = { sender, senderFrame: sender.mainFrame } as IpcMainInvokeEvent;
+    if (stateOf(event).project !== project) throw new TaskboardError("BOARD_CHANGED", "The active board changed.");
+    if (channel.startsWith("about:")) return controlAbout(owner.window, channel);
+    if (channel === "view:action") return controlView(sender, project, values);
+    const handler = ipcMain.handlers.get(channel);
+    if (!handler) throw new TaskboardError("INVALID_INPUT", "Unknown desktop action.");
+    return handler(event, ...values);
+  });
+}
+
+function controlView(sender: IpcMainInvokeEvent["sender"], project: string, args: unknown[]) {
+  const { port1, port2 } = new MessageChannelMain();
+  return new Promise<unknown>((resolve, reject) => {
+    const unavailable = () => {
+      release();
+      reject(new TaskboardError("BOARD_CHANGED", "View closed or timed out."));
+    };
+    const timer = setTimeout(unavailable, 30_000);
+    function release() {
+      clearTimeout(timer);
+      sender.removeListener("destroyed", unavailable);
+      port1.removeAllListeners();
+      port1.close();
+    }
+    sender.once("destroyed", unavailable);
+    port1.once("close", unavailable);
+    port1.once("message", ({ data }) => {
+      if (data.error) reject(new TaskboardError("INVALID_INPUT", data.error));
+      else resolve(data.result);
+      release();
+    });
+    port1.start();
+    try {
+      sender.postMessage("desktop:view", { project, args }, [port2]);
+    } catch (error) {
+      port2.close();
+      release();
+      reject(error);
+    }
+  });
 }
 
 function windowForFrame(event: IpcMainInvokeEvent): WindowState | undefined {
@@ -1021,6 +1094,11 @@ function subscribe(project: string, board: Board): BoardWatch {
       watch.openingRuntime = undefined;
       watch.runtime = runtime;
       for (const state of tabs) send(state);
+      if (runtime.some(entry => entry.kind === "review-retry" && entry.reviewRetry?.manual &&
+          !entry.reviewRetry.exhausted && entry.reviewRetry.notBefore === 0 &&
+          !previous?.some(old => old.task === entry.task && isDeepStrictEqual(old.reviewRetry, entry.reviewRetry)))) {
+        scheduleAgentWork();
+      }
       const executorCount = (entries: RuntimeEntry[]) =>
         entries.filter(entry => entry.kind === "slot" && entry.role === "executor").length;
       if (!previous) {
@@ -8974,42 +9052,18 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
   }
 }
 function retryBoardReview(project: string, id: string) {
-  const board = subscriptions.get(project)?.board;
-  const visibleTask = board?.tasks.find(task => task.id === id);
-  onBoard(runtimeLocation(project), store => {
-    const task = store.card(id);
-    const settings = store.index.settings;
-    if (task.status !== "review" || !usesIndependentReviewer(taskReviewMode(task, settings))) return;
-    const submission = task.history.findLastIndex(item => item.action === "submit" && item.to === "review") + 1;
-    const binding = reviewRetryBinding({ ...task, reviewSubmissionSequence: submission,
-      reviewDecision: reviewDecisionSequence(task) }, settings);
-    runtimeTransaction(project, entries => {
-      const entry = entries.find(item => item.kind === "review-retry" && item.task === "review-retry:" + id);
-      const retry = entry?.reviewRetry;
-      if (retry && (retry.policyRefusal ?? reviewPolicyRefusal(retry.reason))) {
-        if (!visibleTask || !reviewRetryFor(visibleTask, settings, entries)?.exhausted ||
-            retry.binding !== binding || visibleTask.revision !== task.revision ||
-            visibleTask.reviewSubmissionSequence !== submission || visibleTask.reviewSubmitted !== task.git?.submission?.sha ||
-            visibleTask.reviewApproved || visibleTask.reviewNoted) return;
-        retry.manual = true;
-        retry.policyRefusal = true;
-        retry.exhausted = undefined;
-        retry.notBefore = 0;
-        retry.reportBinding = JSON.stringify([task.revision, visibleTask.reviewTargetHead, visibleTask.reviewSubmitted]);
-        return;
-      }
-      if (visibleTask?.reviewStagePause && visibleTask.revision === task.revision) {
-        const next = { binding, reason: "", notBefore: 0, manual: true as const, pauseRevision: task.revision };
-        if (entry) entry.reviewRetry = next;
-        else entries.push({ id: "review-retry:" + id, task: "review-retry:" + id, kind: "review-retry", owner: 0, reviewRetry: next });
-        return;
-      }
-      if (entry?.reviewRetry?.binding !== binding || !entry.reviewRetry.exhausted) return;
-      if (entry.reviewRetry.reportBinding && entry.reviewRetry.reportBinding !==
-          JSON.stringify([task.revision, visibleTask?.reviewTargetHead, visibleTask?.reviewSubmitted])) return;
-      entry.reviewRetry = { ...entry.reviewRetry, exhausted: undefined, notBefore: 0, manual: true };
+  const visible = subscriptions.get(project)?.board.tasks.find(task => task.id === id);
+  if (!visible) return;
+  try {
+    onBoard(runtimeLocation(project), store => {
+      const task = store.card(id);
+      if (visible.reviewApproved || visible.reviewNoted || visible.reviewSubmitted !== task.git?.submission?.sha) return;
+      retryReview(store, id, { revision: visible.revision, submission: visible.reviewSubmissionSequence }, visible.reviewTargetHead);
     });
-  });
+  } catch (error) {
+    if (error instanceof TaskboardError && ["INVALID_STATE", "REVISION_CONFLICT"].includes(error.code)) return;
+    throw error;
+  }
   notifyRunChange(project);
   scheduleAgentWork();
 }
@@ -11903,6 +11957,9 @@ else {
     if (quitting || restoreFailed) return;
     try {
       const control = await serveDesktopRestart(profile, shutDownDesktop, handoff, async action => {
+        if (action.action === "desktop") {
+          return controlDesktop(action.project, action.name, action.args);
+        }
         if (action.action === "launchTask") {
           if (typeof action.project !== "string" || !action.project || typeof action.id !== "string" || !taskIdPattern.test(action.id)) {
             throw new TaskboardError("INVALID_INPUT", "Supply a valid board root and task ID.");
