@@ -922,6 +922,15 @@
   "settings.windows_login_failed": "No se pudo cambiar la configuración de inicio de Windows.",
   "settings.system": "Sistema",
   "settings.save_language_error": "No se pudo guardar el idioma.",
+  "result.created": "Creado",
+  "result.modified": "Modificado",
+  "result.deleted": "Eliminado",
+  "result.binary": "Binario",
+  "result.unknown": "Datos de archivos no disponibles.",
+  "result.view": "Ver cambios",
+  "result.collapse": "Contraer archivos",
+  "result.total": "Archivos modificados: {count}",
+  "result.more": "Mostrar más archivos ({count})",
   "tasks.show_more": {
     "one": "Mostrar {count} más: tarea",
     "other": "Mostrar {count} más: tareas"

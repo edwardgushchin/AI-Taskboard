@@ -1114,6 +1114,18 @@
   "settings.windows_login_failed": "Could not change the Windows startup setting.",
   "settings.system": "System",
   "settings.save_language_error": "Could not save the language.",
+  "result.created": "Added",
+  "result.modified": "Modified",
+  "result.deleted": "Deleted",
+  "result.binary": "Binary",
+  "result.unknown": "Result file data unavailable.",
+  "result.view": "View changes",
+  "result.collapse": "Collapse files",
+  "result.total": "Files changed: {count}",
+  "result.more": {
+    "one": "Show {count} more file",
+    "other": "Show {count} more files"
+  },
   "tasks.show_more": {
     "one": "Show {count} more task",
     "other": "Show {count} more tasks"
