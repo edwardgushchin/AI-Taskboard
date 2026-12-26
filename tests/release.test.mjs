@@ -257,8 +257,16 @@ test("alpha tag profile stages eight packages and publishes only after GitHub as
   const version = alpha;
   const signed = false;
   const build = fixture(t, alpha, false);
+  mkdirSync(join(scratch, "release-notes"));
+  writeFileSync(join(scratch, "release-notes", "v" + alpha + ".md"), alphaChanges);
+  const git = (...args) => execFileSync("git", args, {
+    cwd: scratch, encoding: "utf8", windowsHide: true,
+  }).trim();
+  git("init", "-q");
+  git("add", "release-notes", "package.json", "package-lock.json");
+  git("-c", "user.name=Release", "-c", "user.email=release@example.invalid", "commit", "-qm", "test: stage release");
   const stage = spawnSync(process.execPath, [releaseScript, "stage", build.artifacts, build.output], {
-    cwd: root,
+    cwd: scratch,
     encoding: "utf8",
     env: { ...stageEnv, RELEASE_VERSION: version, SIGNED_BUILD: String(signed) },
   });
@@ -269,7 +277,7 @@ test("alpha tag profile stages eight packages and publishes only after GitHub as
   assert.equal(check.status, 0, check.stderr);
   assert.match(check.stdout, /Verified 8 downloaded packages/);
 
-  const commit = execFileSync("git", ["rev-parse", "HEAD^{commit}"], { cwd: root, encoding: "utf8" }).trim();
+  const commit = git("rev-parse", "HEAD^{commit}");
   const args = { repository: releaseRepository, version, signed, sha: commit, directory: build.downloaded, changes: alphaChanges };
   const github = controlledGitHub();
   const macZip = `ai-taskboard-${alpha}-macos-arm64.zip`;

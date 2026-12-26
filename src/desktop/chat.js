@@ -2264,7 +2264,8 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
   controls.append(attach, microphone, retryReply);
   const discussionPhase = draftDiscussionPhase(task.draftDiscussion);
   const agentDraft = !manualBoard() && task.status === "draft";
-  const canStartReview = !discussionPhase && task.awaitingAnswer !== true && !hasDraftConfirmation(task);
+  const canStartReview = !discussionPhase && !task.deferredOwnerQuestions?.length &&
+    task.awaitingAnswer !== true && !hasDraftConfirmation(task);
   function draftReviewButton(retry) {
     const control = button(() => t(retry ? "draft_discussion.retry" : "draft_discussion.start"), async () => {
       control.disabled = true;

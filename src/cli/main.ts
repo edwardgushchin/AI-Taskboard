@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { incompleteDraftReply, legacyDraftTurn, recoveringLegacyDraftTurn, resumeLegacyDraft } from "./legacy-draft-discussion.ts";
-import { draftOwnerAnswers, markOwnerDecision } from "./draft-owner-answer.ts";
+import { deferOwnerQuestion, draftOwnerAnswers, markOwnerDecision } from "./draft-owner-answer.ts";
 import { foreignUsageFailure } from "./legacy-draft-discussion.ts";
 import { beginBoardOperation } from "../desktop/board-worklog.ts";
 import { recoverStageJournal } from "../desktop/stage-run-recovery.ts";
@@ -61,6 +61,7 @@ import { reconcileSettingsDefaults, syncSettingsNotices } from "../desktop/setti
 import { requireCheckReview } from "./check-review.ts";
 import { fulfillCheckOrder } from "../desktop/check-orders.ts";
 import { checkProfile, cliProjectChecks } from "../desktop/project-check-settings.ts";
+import { armRecovery, recoverChecks, retryChecks } from "./check-recovery.ts";
 import { createInterface } from "node:readline/promises";
 import { withIntegrationChecks } from "./integration-checks.ts";
 import { runPreviewChecks } from "../desktop/project-check-runner.ts";
@@ -83,6 +84,7 @@ const help = [
   "  --project PATH rules list | rules add/update/delete --stdin (manager session, revision, authorization, 1-based index for update/delete)",
   "Commands: init, list, show, timeline [TASK-ID] [--stdin], create, update, comment, approve, return-to-draft, start, progress,",
   "          pause, block, resume, unblock, build, preview, submit, review, accept, restore-changes, request-changes, cancel, cleanup, cleanup-status, settings, watch, doctor",
+  "          defer-owner-question TASK-ID --stdin (actor manager, revision, question, reason; requires --project)",
   "          auto-queue (read controls), auto-queue --stdin (revision, paused, order, hold, release, replaceHold)",
   "          project-checks [show|preview|request|apply|fulfill] --project PATH [--profile ABSOLUTE_PATH]",
   "            request --stdin asks the active desktop to confirm a Rust image preview (version, rustImage, token)",
@@ -91,6 +93,7 @@ const help = [
   "            {version,rustImage: \"name:tag\"} (pin local ID) or {version,rustImage:null} (default),",
   "            {version,from,to,indices} or {version,rebind:true}. Apply with --input-file, adding token",
   "            from preview. Review the rules and type APPLY in the owner terminal.",
+  '          retry-checks ID --project PATH --stdin ({revision,recovery:"windows-wsl"} or {revision} to recheck)',
   "          desktop [NAME] [--profile ABSOLUTE_PATH] [--stdin] (JSON args array in an object)",
   "            ai-taskboard --project . --json desktop view.state",
   '            ai-taskboard --project . --json desktop view.preview --stdin (gallery, zero-based image index)',
@@ -228,6 +231,7 @@ function compactTask(task: Task, settings: BoardSettings) {
     codexArchiveRetry: task.codexArchiveRetry, codexArchiveReconciled: task.codexArchiveReconciled,
     dependencies, milestone, dueDate: task.dueDate, workingDirectory, schedule, origin, launchRequested, discussionReturn: task.discussionReturn,
     awaitingAnswer: task.awaitingAnswer, draftConfirmed: task.draftConfirmed, reviewReturn: task.reviewReturn,
+    deferredOwnerQuestions: task.deferredOwnerQuestions,
     draftBriefRevision: task.draftBriefRevision,
     managerCanApproveDraft: managerCanApproveDraft(task, settings),
     approvalRequirements: status === "draft" ? approvalRequirements(task, settings) : undefined,
@@ -805,6 +809,8 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
   const gitWork = new AbortController();
   let gitPending = false;
   let nextWorklogMigration = nextCleanup;
+  let nextCheckRecovery = nextCleanup;
+  let probing = false;
   let worklogMigrationIssue: WorklogMigrationIssue | undefined;
   const read = (refreshGit: boolean) => {
     if (refreshGit && Date.now() >= nextWorklogMigration) {
@@ -843,6 +849,19 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
         managerSettingsSequence: store.index.managerSettings?.events.at(-1)?.sequence ?? 0,
       };
     }, refreshRuntime ? 0 : 15_000);
+    if (!probing && Date.now() >= nextCheckRecovery && board.settings.autoMode && !board.settings.autoQueue?.paused) {
+      const waiting = board.tasks.filter(task => task.status === "blocked" && task.blocked?.recovery &&
+        !board.settings.autoQueue?.held.includes(task.id));
+      if (waiting.length) {
+        probing = true;
+        nextCheckRecovery = Date.now() + 60_000;
+        void recoverChecks(location, waiting, gitWork.signal).catch(error => {
+          console.warn("Check environment recovery failed:", error);
+        }).finally(() => {
+          probing = false;
+        });
+      }
+    }
     if (refreshReviews) {
       nextReviewRefresh = Date.now() + 4000;
     }
@@ -965,7 +984,13 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
         if (!refreshRuntime || !(error instanceof TaskboardError && error.code === "BOARD_BUSY")) throw error;
       }
     }
-    observe(location.directory, name => name === "board.json");
+    observe(location.directory, name => {
+      if (name === "review-checks.json") {
+        nextCheckRecovery = 0;
+        return true;
+      }
+      return name === "board.json";
+    });
     observe(join(location.directory, "tasks"), name => /^T-[0-9]{4,}\.json$/.test(name));
     interval = setInterval(refresh, 1500, true);
     // Install subscriptions before the early revision can signal readiness.
@@ -973,6 +998,7 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
     if (preparing) {
       nextCleanup = Date.now() + boardWatchHandoffMs;
       nextWorklogMigration = nextCleanup;
+      nextCheckRecovery = nextCleanup;
     }
   } catch (error) {
     stop();
@@ -1088,6 +1114,7 @@ function run(
     member(input.outcome, ["confirmed", "retry"], "outcome"));
   if (command === "expert-notify") return claimTeamMailNotification(store, text(id, "task ID", true),
     member(input.actor, ["agent", "reviewer"], "actor"), number(input.afterSequence, "afterSequence", 0), input.includeMailbox === true, input.reserve === true);
+  if (command === "defer-owner-question") return deferOwnerQuestion(store, text(id, "task ID", true), input);
   if (command === "expert-message") return sendTeamMessage(store, text(id, "task ID", true),
     typeof input.stage === "string" && (input.actor === "agent" && input.stage.startsWith("work:") ||
       ["reviewer", "manager"].includes(String(input.actor)) && input.stage.startsWith("review:")) ? input.stage :
@@ -1711,6 +1738,9 @@ function run(
       );
     }
     requireRevision(task, input.revision, true);
+    if (input.phase === "running" && task.deferredOwnerQuestions?.length) {
+      throw new TaskboardError("CHAT_CHANGED", "Review deferred questions before continuing.");
+    }
     if (input.phase === "queued" && input.correctedCommandQuestion !== undefined) {
       const question = correctedDraftCommand(task, store.index.settings);
       if (!question || question !== input.correctedCommandQuestion) {
@@ -1952,6 +1982,9 @@ function run(
   if (command === "update" && task.acceptanceRepair &&
       ["title", "description", "criteria", "questions", "subtasks", "dependencies", "execution", "agents"].some(key => input[key] !== undefined)) {
     updated = { ...updated, acceptanceRepair: undefined };
+  }
+  if (command === "block" && input.recovery !== undefined) {
+    updated = armRecovery(store.location.root, updated, input.recovery);
   }
   if (command === "block" && updated.acceptanceRepair?.phase === "failed") {
     updated = sendTaskMessage(updated, { kind: "question", text: updated.acceptanceRepair.reason }, "agent");
@@ -2349,6 +2382,9 @@ async function main() {
       send({ ok: true, data: readTimeline(locateBoard(values.project ?? process.cwd()), id, input) });
       return;
     }
+    if (command === "defer-owner-question" && !values.project?.trim()) {
+      throw new TaskboardError("INVALID_PROJECT", "Specify --project for the held draft.");
+    }
     const location = locateBoard(values.project ?? process.cwd(), command === "init", command === "init" && input.git === true && input.boardType !== "manual", command === "init" && input.boardType === "manual");
     if (command !== "init") guardManual(readBoardSettings(location), command, input);
     if (["worklog-migrate", "recover-test-data"].includes(command) && values.project !== location.root) {
@@ -2364,7 +2400,13 @@ async function main() {
         ? beginBoardOperation(location.root, command + (extra ? "/" + extra : ""), id && /^T-\d+$/.test(id) ? id : undefined) : undefined;
       try {
         let data;
-        if (command === "worklog-migrate") {
+        if (command === "retry-checks") {
+          if (!values.project || relative(location.root, values.project)) {
+            throw new TaskboardError("INVALID_PROJECT", "Specify the board root with --project for retry-checks.");
+          }
+          const task = await retryChecks(location, text(id, "task ID", true), input);
+          data = taskLaunchState(task);
+        } else if (command === "worklog-migrate") {
           if (id !== undefined || Object.keys(input).length) {
             throw new TaskboardError("INVALID_INPUT", "Worklog migration takes no arguments.");
           }

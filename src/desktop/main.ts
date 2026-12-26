@@ -602,9 +602,10 @@ function observeBoardNotices(board: Board) {
     const archived = board.archived.flatMap(({ id, title, ownerNotices }) => ownerNotices
       ? [{ id, title, createdAt: ownerNotices.createdAt, ownerNoticeHistory: ownerNotices.events }]
       : []);
+    const previousUnread = ownerNotificationStore().unread;
     const notices = ownerNotificationStore().observeBoard(projectIdentity(board.project), board.project,
       board.settings.name?.trim() || basename(board.project), [...archived, ...board.tasks]);
-    if (!notices.length) return;
+    if (!notices.length && previousUnread === ownerNotificationStore().unread) return;
     publishOwnerNotifications();
     for (const notice of notices) showNotice(notice);
   } catch (error) {
@@ -4093,7 +4094,7 @@ function scheduleDraftDiscussions() {
         const index = ((watch.draftDiscussionCursor ?? 0) + offset) % tasks.length;
         const task = tasks[index];
         const phase = task.draftDiscussion?.phase;
-        if (task.status !== "draft" || task.closedAt || task.pendingLimitChat?.length || phase !== "queued" ||
+        if (task.status !== "draft" || task.closedAt || task.pendingLimitChat?.length || task.deferredOwnerQuestions?.length || phase !== "queued" ||
             writers.has(task.id)) continue;
         // A persistent storage failure must not cause a new attempt on every watch event.
         if (task.draftDiscussion?.usageRecovery && Date.now() - Date.parse(task.updatedAt) < 60_000) {

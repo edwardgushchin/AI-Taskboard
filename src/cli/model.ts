@@ -197,6 +197,9 @@ export interface TaskEvent {
     attempt: 1 | 2;
   };
   ownerQuestion?: true;
+  deferredQuestion?: number;
+  reviewDeferredQuestion?: number;
+  reopenedQuestion?: number;
   managerResolution?: { question: number; method: "delegated" | "withdraw"; basis: string };
   ownerQuestionsResolved?: true;
   ownerBriefSource?: number;
@@ -370,6 +373,7 @@ export type DraftDiscussion = (
 export interface Task {
   awaitingAnswer?: boolean;
   awaitingOwnerAnswer?: boolean;
+  deferredOwnerQuestions?: { question: number; review?: number }[];
   draftConfirmed?: boolean;
   draftBriefRevision?: number;
   reviewModeOverride?: { mode: ReviewMode; version: number };
@@ -462,9 +466,10 @@ export interface Task {
   reviewReturn?: number;
   childWork?: { key: string; basis: string; id: string }[];
   blocked?: { reason: string; condition: string; previousStatus?: "draft" | "ready"; retryExecutor?: true; unconfirmedTurn?: true; executorStopped?: true;
+    recovery?: { kind: "windows-wsl"; condition: string; required: string[] };
     skillCommand?: Task["skillCommandFailure"];
     turnRequest?: { threadId: string; clientId: string; turnId?: string } };
-  lastCheckAttempt?: { revision: number; checks: NonNullable<Task["result"]>["boardChecks"] };
+  lastCheckAttempt?: { revision: number; checks: NonNullable<Task["result"]>["boardChecks"]; priorFailure?: true };
   result?: { boardChecks?: {
     name: string; program?: string; mode: string; outcome: string; source?: string; sha256?: string;
     rustReview?: number[];
@@ -647,7 +652,7 @@ export function requireState(task: Task, allowed: readonly TaskState[]): void {
 }
 
 export function hasDraftConfirmation(task: Task): boolean {
-  return task.awaitingAnswer === false && task.draftConfirmed !== false && !task.draftDiscussion;
+  return !task.deferredOwnerQuestions?.length && task.awaitingAnswer === false && task.draftConfirmed !== false && !task.draftDiscussion;
 }
 
 export function invalidateDraftDiscussion(task: Task): Task {
@@ -710,6 +715,7 @@ export function record(
   const at = new Date().toISOString();
   const event: Task["history"][number] = { at, actor, action };
   if (action === "submit" && next === "review") {
+    task = { ...task, lastCheckAttempt: undefined };
     event.submissionBrief = { title: task.title, description: task.description, criteria: [...task.criteria] };
   }
   if (message) event.text = message;

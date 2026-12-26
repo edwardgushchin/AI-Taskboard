@@ -770,10 +770,10 @@ async function desktopView(project, action, ...args) {
           throw new Error("No template editor open.");
         }
         cancel();
-      } else if (value === "rust" || value === "stellar") {
+      } else if (value === "rust" || value === "stellar" || value === "taskboard") {
         await openProjectChecks(project, undefined, value);
       } else {
-        throw new Error("Choose rust, stellar or cancel.");
+        throw new Error("Choose rust, stellar, taskboard or cancel.");
       }
       break;
     case "menu":
@@ -7961,10 +7961,11 @@ async function openProjectChecks(project, trigger, template) {
     });
     const rust = button("Rust", () => preset("rust", rust));
     const stellar = button("Rust · StellarDown", () => preset("stellar", stellar));
-    body.append(rust, stellar, button(() => t("checks.add"), () => edit(rules.length), "primary"));
+    const taskboard = button("Node.js · AI Taskboard", () => preset("taskboard", taskboard));
+    body.append(rust, stellar, taskboard, button(() => t("checks.add"), () => edit(rules.length), "primary"));
 
     if (initial) {
-      return preset(initial, initial === "rust" ? rust : stellar);
+      return preset(initial, { rust, stellar, taskboard }[initial]);
     }
 
     async function preset(name, source) {
@@ -7980,12 +7981,12 @@ async function openProjectChecks(project, trigger, template) {
       if (!preview.ok) {
         return notice(boardError(preview.error));
       }
-      const editor = form("project-checks", title, [
+      const editor = form("project-checks", title, name === "taskboard" ? [] : [
         { name: "cwd", label: () => t("ui.working_directory_b37ab351"), value: cwd, required: true },
         { name: "extra", label: () => t("checks.extra"), type: "area" },
       ], () => t("ui.save_7eea8139"), async values => {
-        const extra = values.extra.split("\n").filter(Boolean);
-        const saved = await api.projectChecks(project, { ...request, cwd: values.cwd, extra, save: true });
+        const extra = (values.extra ?? "").split("\n").filter(Boolean);
+        const saved = await api.projectChecks(project, { ...request, cwd: values.cwd ?? cwd, extra, save: true });
         if (!editor.isConnected || !sheet.open || frame.project !== project) {
           return;
         }
