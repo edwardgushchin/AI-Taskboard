@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { join } from "node:path";
 import { checkProfile, planProjectChecks, readProjectChecks, submissionSettings } from "../desktop/project-check-settings.ts";
-import { checkEnvironment, latestCheck, passedCheck, reports } from "../desktop/project-check-runner.ts";
+import { checkEnvironment, usesRust, latestCheck, passedCheck, reports } from "../desktop/project-check-runner.ts";
 import { redactSecrets } from "./redact.ts";
 import { createHash } from "node:crypto";
 import { git, isAncestor, mergeTree, requireRepository, resolveCommit, skipAutoMaintenance, type Worktree } from "./git.ts";
@@ -277,19 +277,23 @@ function directorySubmissionSnapshot(task: Task) {
   return { path, artifactEvidence, token: createHash("sha256").update(JSON.stringify(identity)).digest("hex") };
 }
 
-type Environments = Map<string, Awaited<ReturnType<typeof checkEnvironment>>>;
+type Environments = Map<string, Awaited<ReturnType<typeof checkEnvironment>> | TaskboardError>;
 
 // Probe installed tools outside the board lock, including for direct CLI submissions.
 export async function lintEnvironments(project: string) {
   const environments: Environments = new Map();
-  for (const rule of submissionSettings(project).rules) {
+  const { rules, rustImage } = submissionSettings(project);
+  for (const rule of rules) {
     if (rule.mode === "off" || !rule.stages.includes("review") || environments.has(rule.program) ||
-        !(rule.program === "deslop-please" || rule.program === "cargo" && rule.args[0] === "clippy")) {
+        !(rule.program === "deslop-please" || usesRust(rule))) {
       continue;
     }
     try {
-      environments.set(rule.program, await checkEnvironment(rule));
-    } catch {
+      environments.set(rule.program, await checkEnvironment(rule, rustImage));
+    } catch (error) {
+      if (usesRust(rule) && rustImage && rule.mode === "required" && error instanceof TaskboardError) {
+        environments.set(rule.program, error);
+      }
       // A missing environment cannot validate a prior success.
     }
   }
@@ -326,8 +330,12 @@ function verifyChecks(store: BoardStore, task: Task, snapshot: Snapshot, targetH
       continue;
     }
     const run = latestCheck(profile, project, preview, rule, version);
-    const lint = rule.program === "deslop-please" || rule.program === "cargo" && rule.args[0] === "clippy";
-    const current = run && (!lint || isDeepStrictEqual(run.environment, environments?.get(rule.program)));
+    const environment = environments?.get(rule.program);
+    if (environment instanceof TaskboardError && mode === "required") {
+      throw environment;
+    }
+    const verifyEnvironment = rule.program === "deslop-please" || usesRust(rule);
+    const current = run && (!verifyEnvironment || isDeepStrictEqual(run.environment, environment));
     const passed = current && passedCheck(run);
     const candidates = current && !passed ? lintCandidates(run) : [];
     const pending = candidates.length > 0 && candidates.every(item => requests.has(item.id));
@@ -340,7 +348,7 @@ function verifyChecks(store: BoardStore, task: Task, snapshot: Snapshot, targetH
       run.outcome === "passed" && !passed ? "findings" : run.outcome;
     const report = { name, mode, outcome, lintExceptions: exceptions.length ? exceptions : undefined, cwd: rule.cwd, command: [rule.program, ...rule.args.map(redactSecrets)],
       expected: "Complete successful check with no new or worsened diagnostics", runId: run?.id, output: run?.output,
-      exitCode: run?.exitCode, version, preview };
+      exitCode: run?.exitCode, ...(usesRust(rule) && { environment: run?.environment }), version, preview };
     if (!passed && !pending && mode === "required") {
       failures.push(report);
     }

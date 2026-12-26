@@ -4,7 +4,8 @@ import { rustLint } from "./rust-lint.ts";
 import { execFile, spawn } from "node:child_process";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import { existsSync, createReadStream } from "node:fs";
-import { homedir } from "node:os";
+import { defaultRustImage, localDocker, localImageId, type RustImage } from "./local-docker.ts";
+export { localDocker };
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
@@ -13,7 +14,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import { TaskboardError } from "../cli/model.ts";
 import { redactSecrets } from "../cli/redact.ts";
 import { directory, readJson, removeFile, withLock, writeJson } from "../cli/storage.ts";
-import { checkSettingsKey, planProjectChecks, projectChecks, readProjectChecks } from "./project-check-settings.ts";
+import { checkSettingsKey, planProjectChecks, readProjectChecks } from "./project-check-settings.ts";
 import { deslopBinary, deslopReview } from "./deslop-please.ts";
 
 export type Snapshot = {
@@ -160,47 +161,22 @@ async function manifest(project: string, snapshot: Snapshot, baseline = false) {
   });
 }
 
-// Only context metadata is read with the user's CLI settings. Every daemon
-// request, including attach and crash recovery, uses the same local endpoint.
-export async function localDocker(saved?: string) {
-  const endpoint: string = saved ?? JSON.parse((await execute("docker",
-    ["context", "inspect", "--format", "{{json .Endpoints.docker.Host}}"], options)).stdout);
-  const allowed = process.platform === "win32"
-    ? ["npipe:////./pipe/docker_engine", "npipe:////./pipe/dockerDesktopLinuxEngine"]
-    : ["unix:///var/run/docker.sock", "unix:///run/docker.sock",
-      "unix:///run/user/" + process.getuid?.() + "/docker.sock",
-      "unix://" + join(homedir(), ".docker", "run", "docker.sock"),
-      "unix://" + join(homedir(), ".docker", "desktop", "docker.sock")];
-  if (!allowed.includes(endpoint)) {
-    throw new Error("Local Docker socket or named pipe required. Remote contexts are not allowed.");
-  }
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^DOCKER_/i.test(key)));
-  const prefix = ["--host", endpoint];
-  return {
-    endpoint,
-    async command(...args: string[]) {
-      return (await execute("docker", [...prefix, ...args], { ...options, env })).stdout.trim();
-    },
-    start(name: string, signal: AbortSignal) {
-      return spawn("docker", [...prefix, "start", "-ai", name], { windowsHide: true, signal, env });
-    },
-  };
-}
-
 type Docker = Awaited<ReturnType<typeof localDocker>>;
 
-async function dockerEnvironment(client: Docker, rule: Rule) {
+export function usesRust(rule: Rule) {
+  return rule.program === "cargo" || rule.program === "rust-architecture";
+}
+
+async function dockerEnvironment(client: Docker, rule: Rule, rustImage?: RustImage) {
   const environment = { host: process.platform, endpoint: client.endpoint, image: "", docker: "" };
   environment.docker = await client.command("version", "--format", "{{.Server.Os}}/{{.Server.Arch}} {{.Server.Version}}");
   if (!environment.docker.startsWith("linux/")) {
     throw new Error("Linux Docker Engine required");
   }
-  const cargo = rule.program === "cargo" || rule.program === "rust-architecture";
-  const image = runsEslint(rule) ? "ai-taskboard-eslint:9" : cargo ? "ai-taskboard-rust:1.92" : "python:3.12-slim";
-  environment.image = await client.command("image", "inspect", "--format", "{{.Id}}", image);
-  if (!/^sha256:[0-9a-f]{64}$/.test(environment.image)) {
-    throw new Error("Local check image unavailable");
-  }
+  const cargo = usesRust(rule);
+  const pin = cargo ? rustImage : undefined;
+  const image = runsEslint(rule) ? "ai-taskboard-eslint:9" : cargo ? defaultRustImage : "python:3.12-slim";
+  environment.image = await localImageId(client, pin?.tag ?? image, pin?.id);
   return environment;
 }
 
@@ -217,7 +193,7 @@ async function remove(docker: Docker, id: string) {
 type Manifest = Awaited<ReturnType<typeof manifest>>;
 const clippyConfig = ([path]: Manifest[number]) => /(?:^|\/)\.?clippy\.toml$/.test(path);
 
-async function run(project: string, file: string, report: Result, signal?: AbortSignal, baselineConfig?: Manifest) {
+async function run(project: string, file: string, report: Result, rustImage: RustImage | undefined, signal?: AbortSignal, baselineConfig?: Manifest) {
   let config: Manifest = [];
   const { rule, id, environment } = report;
   const name = "taskboard-" + id;
@@ -308,14 +284,14 @@ async function run(project: string, file: string, report: Result, signal?: Abort
     if (rule.seconds > 2147483) {
       throw new Error("Timeout exceeds timer range");
     }
-    const cargo = rule.program === "cargo" || rule.program === "rust-architecture";
+    const cargo = usesRust(rule);
     const eslint = runsEslint(rule);
     const command = eslint
       ? ["/usr/local/bin/node", "/opt/eslint/node_modules/eslint/bin/eslint.js",
         "--no-config-lookup", "--config", "/opt/eslint/eslint.config.mjs", "--no-inline-config",
         ...rule.args.slice(rule.program === "node" ? 1 : 0)]
       : [rule.program, ...rule.args];
-    Object.assign(environment, await dockerEnvironment(client, rule));
+    Object.assign(environment, await dockerEnvironment(client, rule, rustImage));
     controller.signal.throwIfAborted();
     writeJson(file + ".pending", report);
     docker = client;
@@ -379,7 +355,7 @@ async function run(project: string, file: string, report: Result, signal?: Abort
   if (clippy(rule) && !baselineConfig && !report.truncated && report.outcome === "failed" && report.exitCode === 101) {
     try {
       // The first container has released its abort listener. Follow the caller through the second run.
-      await compareClippy(project, file, report, signal ?? controller.signal, config);
+      await compareClippy(project, file, report, signal ?? controller.signal, config, rustImage);
       signal?.throwIfAborted();
     } catch (error) {
       report.outcome = signal?.aborted ? "cancelled" : "start-error";
@@ -397,7 +373,7 @@ async function run(project: string, file: string, report: Result, signal?: Abort
   return report;
 }
 
-async function compareClippy(project: string, file: string, report: Result, signal: AbortSignal, config: Manifest) {
+async function compareClippy(project: string, file: string, report: Result, signal: AbortSignal, config: Manifest, rustImage?: RustImage) {
   const current = JSON.parse(report.output);
   if (!current.complete || current.missing.length || current.strictExit !== 101 || !current.visible.length) {
     return;
@@ -410,7 +386,7 @@ async function compareClippy(project: string, file: string, report: Result, sign
   const path = file.replace(report.id, previous.id);
   running.add(previous.id);
   try {
-    await run(project, path, previous, signal, config);
+    await run(project, path, previous, rustImage, signal, config);
     signal.throwIfAborted();
     if (previous.truncated || !isDeepStrictEqual(previous.environment, report.environment) ||
         ![0, 101].includes(previous.exitCode ?? -1)) {
@@ -564,7 +540,7 @@ function cacheBucket(dir: string, snapshot: Snapshot, rule: Rule, version: numbe
   };
 }
 
-export async function checkEnvironment(rule: Rule): Promise<Result["environment"]> {
+export async function checkEnvironment(rule: Rule, rustImage?: RustImage): Promise<Result["environment"]> {
   if (rule.program === "deslop-please") {
     const hash = createHash("sha256");
     try {
@@ -581,10 +557,10 @@ export async function checkEnvironment(rule: Rule): Promise<Result["environment"
     const image = hash.digest("hex");
     return { host: process.platform, docker: "", image };
   }
-  return dockerEnvironment(await localDocker(), rule);
+  return dockerEnvironment(await localDocker(), rule, rustImage);
 }
 
-async function sharedCheck(dir: string, project: string, report: Result, signal?: AbortSignal) {
+async function sharedCheck(dir: string, project: string, report: Result, rustImage: RustImage | undefined, signal?: AbortSignal) {
   const { id, snapshot, version, rule } = report;
   const file = resultFile(dir, id);
   const cache = cacheBucket(dir, snapshot, rule, version);
@@ -592,7 +568,7 @@ async function sharedCheck(dir: string, project: string, report: Result, signal?
     try {
       return await withLock(cache.folder, async () => {
         const prior = cache.find();
-        if (prior && !signal?.aborted && isDeepStrictEqual(prior.environment, await checkEnvironment(rule))) {
+        if (prior && !signal?.aborted && isDeepStrictEqual(prior.environment, await checkEnvironment(rule, rustImage))) {
           if (snapshot.stage === "merge") {
             return prior;
           }
@@ -615,7 +591,7 @@ async function sharedCheck(dir: string, project: string, report: Result, signal?
           return review;
         }
         cache.save();
-        const result = await run(project, file, report, signal);
+        const result = await run(project, file, report, rustImage, signal);
         cache.save(result);
         return result;
       }, 0);
@@ -642,7 +618,7 @@ export async function integrationCheck(profile: string, project: string, snapsho
   const report = newReport(snapshot, rule, version);
   running.add(report.id);
   try {
-    return await sharedCheck(dir, project, report);
+    return await sharedCheck(dir, project, report, readProjectChecks(profile, project).rustImage);
   } finally {
     running.delete(report.id);
     removeFile(resultFile(dir, report.id));
@@ -652,17 +628,18 @@ export async function integrationCheck(profile: string, project: string, snapsho
 export async function runProjectCheck(profile: string, project: string, source: Snapshot, name: string,
   signal?: AbortSignal) {
   const snapshot = structuredClone(source);
-  const settings = await projectChecks(profile, () => project, project, undefined, async () => false);
+  const settings = readProjectChecks(profile, project);
+  const { rustImage } = settings;
   const changes = snapshot.paths.map(path => ({ path }));
-  const rule = settings && planProjectChecks(settings.rules, changes).applicable.find(
+  const rule = planProjectChecks(settings.rules, changes).applicable.find(
     item => item.name === name && item.stages.includes(snapshot.stage));
-  if (!settings || !rule) {
+  if (!rule) {
     throw new Error("No applicable owner rule");
   }
   const dir = reports(profile, project);
   if (clippy(rule) && !rule.stages.includes("merge")) {
     const prior = latestCheck(profile, project, snapshot, rule, settings.version);
-    if (prior && passedCheck(prior) && isDeepStrictEqual(prior.environment, await checkEnvironment(rule))) {
+    if (prior && passedCheck(prior) && isDeepStrictEqual(prior.environment, await checkEnvironment(rule, rustImage))) {
       return prior;
     }
   }
@@ -696,8 +673,8 @@ export async function runProjectCheck(profile: string, project: string, source: 
   });
   running.add(id);
   const check = snapshot.stage === "review" && rule.stages.includes("merge")
-    ? sharedCheck(dir, project, report, signal)
-    : run(project, resultFile(dir, id), report, signal);
+    ? sharedCheck(dir, project, report, rustImage, signal)
+    : run(project, resultFile(dir, id), report, rustImage, signal);
   const result = check.finally(() => {
     running.delete(id);
     active.delete(key);
@@ -707,7 +684,7 @@ export async function runProjectCheck(profile: string, project: string, source: 
 }
 
 export async function runPreviewChecks(profile: string, project: string, snapshot: Snapshot, signal?: AbortSignal) {
-  const { version, rules } = readProjectChecks(profile, project);
+  const { version, rules, rustImage } = readProjectChecks(profile, project);
   const plan = planProjectChecks(rules, snapshot.paths.map(path => ({ path })));
   const results = [];
   for (const rule of plan.applicable) {
@@ -715,8 +692,8 @@ export async function runPreviewChecks(profile: string, project: string, snapsho
     signal?.throwIfAborted();
     const prior = latestCheck(profile, project, snapshot, rule, version);
     const reusable = prior && (passedCheck(prior) || signal && rule.mode === "advisory") &&
-      (!(clippy(rule) || runsEslint(rule) || rule.program === "deslop-please") ||
-        isDeepStrictEqual(prior.environment, await checkEnvironment(rule)));
+      (!(usesRust(rule) || runsEslint(rule) || rule.program === "deslop-please") ||
+        isDeepStrictEqual(prior.environment, await checkEnvironment(rule, rustImage)));
     const result = reusable ? prior : await runProjectCheck(profile, project, snapshot, rule.name, signal);
     results.push(reviewCheck(profile, project, snapshot.taskId, { runId: result.id }));
   }
@@ -826,7 +803,7 @@ export function previewChecks(profile: string, project: string, taskId: string) 
         if (!tree || !targetHead) {
           return cliFailure("INVALID_INPUT", "A Git preview is required.");
         }
-        const settings = await projectChecks(profile, () => project, project, undefined, async () => false);
+        const settings = readProjectChecks(profile, project);
         const plan = planProjectChecks(settings?.rules ?? [], paths.map(path => ({ path })));
         saved = { taskId, tree, head, targetHead, paths, token, stage: "review",
           ...(preview.data.base && { base: preview.data.base }) };
