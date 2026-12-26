@@ -4609,6 +4609,47 @@ test("watch reports Git tracking counts when only the upstream reference moves",
   }
 });
 
+test("submission detects a same-size edit at the Git index timestamp", t => {
+  const root = fixture(t, true);
+  git(root, "config", "core.autocrlf", "false");
+  git(root, "config", "core.trustctime", "false");
+  writeFileSync(join(root, "source.txt"), "base\n");
+  git(root, "commit", "-am", "test: prepare source");
+  cli(root, ["init"]);
+  const task = cli(root, ["create"], { title: "Replace base with task" });
+  approveFixture(root, ["approve", task.id]);
+  const { worktree } = cli(root, ["start", task.id]);
+  const source = join(worktree, "source.txt");
+  const index = git(worktree, "rev-parse", "--path-format=absolute", "--git-path", "index");
+  // Reproduce checkout and rewrite in one filesystem tick without relying on clock resolution.
+  const tick = 1_700_000_000;
+  utimesSync(source, tick, tick);
+  git(worktree, "add", "source.txt");
+  utimesSync(index, tick, tick);
+  writeFileSync(source, "task\n");
+  utimesSync(source, tick, tick);
+  const preview = cli(root, ["preview", task.id, "--compact"]);
+  assert.deepEqual(preview.paths, ["source.txt"]);
+  const input = { message: "fix: replace base", summary: "Changed source", checks: [] };
+  const submitted = cli(root, ["submit", task.id], { ...input, token: preview.token });
+  assert.equal(git(root, "show", submitted.git.submission.sha + ":source.txt"), "task");
+});
+
+test("submission rejects a rewrite with unchanged content", t => {
+  const root = fixture(t, true);
+  cli(root, ["init"]);
+  const task = cli(root, ["create"], { title: "Check unchanged source" });
+  approveFixture(root, ["approve", task.id]);
+  const { worktree } = cli(root, ["start", task.id]);
+  const source = join(worktree, "source.txt");
+  writeFileSync(source, readFileSync(source));
+  const preview = cli(root, ["preview", task.id]);
+  assert.deepEqual(preview.paths, []);
+  cli(root, ["submit", task.id], {
+    token: preview.token, message: "fix: replace base", summary: "Changed source", checks: [],
+  }, "NO_CHANGES");
+});
+
 test("submission commits the confirmed snapshot and rejects changed or incomplete inputs", t => {
   const root = fixture(t, true);
   cli(root, ["init"]);
