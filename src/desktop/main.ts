@@ -3123,6 +3123,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
       task.reviewSubmissionSequence, task.reviewSubmitted, task.reviewDecision]);
   const canIntegrate = (task: Board["tasks"][number], settings: BoardSettings, paused: boolean) =>
     task.status === "review" && taskReviewMode(task, settings) === "reviewer" &&
+    !settings.autoQueue?.held.includes(task.id) && !task.schedule?.paused &&
     !task.expertPlanPending && !task.acceptanceRepair && !task.acceptanceWaitUnchanged && task.reviewApproved &&
     !executorBusy(project, task.id) && !watch.reviewerRuns.has(task.id) &&
     (queue.integrations.get(integrationKey(task, settings)) ?? 0) <= now &&
@@ -3423,7 +3424,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
             autoMode: true, actor: "manager", reviewMode: "reviewer", reviewModeVersion: review.data.reviewModeVersion, revision: review.data.revision,
             targetHead: review.data.targetHead, ...(review.data.message ? { message: review.data.message } : {}),
           }, { retryBusy: false }));
-          if (accepted.ok && (accepted.data.status === "done" || accepted.data.acceptanceWait || accepted.data.acceptanceRepair)) {
+          if (accepted.ok && (accepted.data.status === "done" || accepted.data.status === "in_progress" || accepted.data.acceptanceWait || accepted.data.acceptanceRepair)) {
             queue.integrations.delete(attempt);
           } else if (!accepted.ok) {
             if (accepted.error.code === "STALE_SUBMISSION") {
@@ -3435,8 +3436,10 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
               deferredIntegrations.add(task.id);
               continue;
             }
-            if (accepted.error.code === "AUTO_MODE_DISABLED") {
+            if (accepted.error.code === "AUTO_MODE_DISABLED" || accepted.error.code === "AUTO_QUEUE_PAUSED") {
               queue.integrations.delete(attempt);
+              deferredIntegrations.add(task.id);
+              if (paused) queue.pausedReviews.set(task.id, attempt);
               continue;
             }
             if (accepted.error.code === "AUTO_REVIEW_DISABLED") {

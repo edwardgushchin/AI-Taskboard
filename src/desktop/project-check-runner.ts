@@ -1,15 +1,15 @@
 import { execFile, spawn } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { createHash, createHmac, randomUUID } from "node:crypto";
+import { existsSync, createReadStream } from "node:fs";
 import { homedir } from "node:os";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { isDeepStrictEqual, promisify, stripVTControlCharacters } from "node:util";
 import { redactSecrets } from "../cli/redact.ts";
-import { directory, readJson, removeFile, writeJson } from "../cli/storage.ts";
+import { directory, readJson, removeFile, withLock, writeJson } from "../cli/storage.ts";
 import { checkSettingsKey, planProjectChecks, projectChecks, readProjectChecks } from "./project-check-settings.ts";
-import { deslopReview } from "./deslop-please.ts";
+import { deslopBinary, deslopReview } from "./deslop-please.ts";
 
 export type Snapshot = {
   taskId: string;
@@ -149,6 +149,21 @@ export async function localDocker(saved?: string) {
 
 type Docker = Awaited<ReturnType<typeof localDocker>>;
 
+async function dockerEnvironment(client: Docker, rule: Rule) {
+  const environment = { host: process.platform, endpoint: client.endpoint, image: "", docker: "" };
+  environment.docker = await client.command("version", "--format", "{{.Server.Os}}/{{.Server.Arch}} {{.Server.Version}}");
+  if (!environment.docker.startsWith("linux/")) {
+    throw new Error("Linux Docker Engine required");
+  }
+  const cargo = rule.program === "cargo";
+  const image = cargo ? "ai-taskboard-rust:1.92" : "python:3.12-slim";
+  environment.image = await client.command("image", "inspect", "--format", "{{.Id}}", image);
+  if (!/^sha256:[0-9a-f]{64}$/.test(environment.image)) {
+    throw new Error("Local check image unavailable");
+  }
+  return environment;
+}
+
 async function remove(docker: Docker, id: string) {
   try {
     await docker.command("rm", "-fv", "taskboard-" + id);
@@ -184,6 +199,7 @@ async function run(project: string, file: string, report: Result, signal?: Abort
   try {
     signal?.throwIfAborted();
     if (rule.program === "deslop-please") {
+      if (!environment.image) Object.assign(environment, await checkEnvironment(rule));
       const snapshot = report.snapshot;
       const analysis = await deslopReview(project, {
         id: snapshot.taskId, targetHead: snapshot.targetHead, tree: snapshot.tree,
@@ -231,16 +247,8 @@ async function run(project: string, file: string, report: Result, signal?: Abort
     if (rule.seconds > 2147483) {
       throw new Error("Timeout exceeds timer range");
     }
-    environment.docker = await client.command("version", "--format", "{{.Server.Os}}/{{.Server.Arch}} {{.Server.Version}}");
-    if (!environment.docker.startsWith("linux/")) {
-      throw new Error("Linux Docker Engine required");
-    }
     const cargo = rule.program === "cargo";
-    const image = cargo ? "ai-taskboard-rust:1.92" : "python:3.12-slim";
-    environment.image = await client.command("image", "inspect", "--format", "{{.Id}}", image);
-    if (!/^sha256:[0-9a-f]{64}$/.test(environment.image)) {
-      throw new Error("Local check image unavailable");
-    }
+    Object.assign(environment, await dockerEnvironment(client, rule));
     controller.signal.throwIfAborted();
     writeJson(file + ".pending", report);
     docker = client;
@@ -380,6 +388,88 @@ export function latestCheck(profile: string, project: string, snapshot: Snapshot
   }
 }
 
+// A profile-local signature binds the complete outcome, including its exit status.
+// Sharded SQLite locks also coalesce requests from independent CLI processes.
+function cacheBucket(dir: string, snapshot: Snapshot, rule: Rule, version: number) {
+  const comparison = rule.program === "deslop-please" ? [snapshot.targetHead, snapshot.base] : null;
+  const key = digest(JSON.stringify([
+    dir, snapshot.tree, comparison, version, rule, bootstrap, process.version, process.arch, 1,
+  ]));
+  const folder = join(dir, "merge-" + key[0]);
+  directory(folder, true);
+  const file = join(folder, "results.json");
+  const secret = join(folder, "key.json");
+  type Entry = { key: string; report: Result; signature: string };
+  function entries(): Entry[] {
+    try {
+      const saved = readJson(file);
+      if (Array.isArray(saved)) return saved.filter(item => item?.key).slice(0, 8);
+    } catch {
+      // Missing or damaged storage requires a fresh run.
+    }
+    return [];
+  }
+  function sign(report: Result) {
+    if (!existsSync(secret)) writeJson(secret, randomUUID());
+    return createHmac("sha256", String(readJson(secret))).update(JSON.stringify([key, report])).digest("hex");
+  }
+  return {
+    folder,
+    find() {
+      const entry = entries().find(item => item.key === key);
+      if (entry && entry.signature === sign(entry.report) && entry.report.pending === false) {
+        return entry.report;
+      }
+    },
+    save(report?: Result) {
+      const keep = entries().filter(item => item.key !== key);
+      if (report && !report.pending && !report.truncated && ["passed", "failed"].includes(report.outcome)) {
+        keep.unshift({ key, report, signature: sign(report) });
+      }
+      writeJson(file, keep.slice(0, 8));
+    },
+  };
+}
+
+export async function checkEnvironment(rule: Rule): Promise<Result["environment"]> {
+  if (rule.program === "deslop-please") {
+    const hash = createHash("sha256");
+    for await (const chunk of createReadStream(deslopBinary)) {
+      hash.update(chunk);
+    }
+    const image = hash.digest("hex");
+    return { host: process.platform, docker: "", image };
+  }
+  return dockerEnvironment(await localDocker(), rule);
+}
+
+export async function integrationCheck(profile: string, project: string, snapshot: Snapshot, rule: Rule, version: number) {
+  const dir = reports(profile, project);
+  const cache = cacheBucket(dir, snapshot, rule, version);
+  return withLock(cache.folder, async () => {
+    const environment = await checkEnvironment(rule);
+    const prior = cache.find();
+    if (prior && isDeepStrictEqual(prior.environment, environment)) {
+      return prior;
+    }
+    cache.save();
+    const id = randomUUID();
+    const file = resultFile(dir, id);
+    running.add(id);
+    try {
+      const report = await run(project, file, {
+        id, snapshot, rule, version, environment, started: Date.now(), durationMs: 0,
+        outcome: "start-error", exitCode: null, output: "", sha256: digest(""), pending: true, truncated: false,
+      });
+      cache.save(report);
+      return report;
+    } finally {
+      running.delete(id);
+      removeFile(file);
+    }
+  }, 0);
+}
+
 export async function runProjectCheck(profile: string, project: string, source: Snapshot, name: string,
   signal?: AbortSignal) {
   const snapshot = structuredClone(source);
@@ -391,14 +481,17 @@ export async function runProjectCheck(profile: string, project: string, source: 
     throw new Error("No applicable owner rule");
   }
   const dir = reports(profile, project);
-  const key = digest(JSON.stringify([dir, snapshot.taskId, snapshot.stage, snapshot.tree,
-    snapshot.head, snapshot.targetHead,
-    snapshot.stage === "review" && snapshot.token, settings.version, name]));
+  const key = digest(JSON.stringify([dir, snapshot, settings.version, rule]));
   const current = active.get(key);
   if (current) {
     return current;
   }
   const id = randomUUID();
+  const cache = snapshot.stage === "review" && rule.stages.includes("merge")
+    ? cacheBucket(dir, snapshot, rule, settings.version) : undefined;
+  if (cache) {
+    withLock(cache.folder, () => cache.save(), 0);
+  }
   writeJson(latestFile(dir, snapshot, name), { id });
   running.add(id);
   const result = run(project, resultFile(dir, id), {
@@ -406,7 +499,16 @@ export async function runProjectCheck(profile: string, project: string, source: 
     environment: { host: process.platform, image: "", docker: "" },
     started: Date.now(), durationMs: 0, outcome: "start-error", exitCode: null,
     output: "", sha256: digest(""), pending: true, truncated: false,
-  }, signal).finally(() => {
+  }, signal).then(report => {
+    if (cache && passedCheck(report)) {
+      withLock(cache.folder, () => {
+        if (latestCheck(profile, project, snapshot, rule, settings.version)?.id === report.id) {
+          cache.save(report);
+        }
+      }, 0);
+    }
+    return report;
+  }).finally(() => {
     running.delete(id);
     active.delete(key);
   });

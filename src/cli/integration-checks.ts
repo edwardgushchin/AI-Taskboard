@@ -1,0 +1,140 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { setTimeout as wait } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
+import { checkEnvironment, integrationCheck, passedCheck, type Snapshot } from "../desktop/project-check-runner.ts";
+import { checkProfile, checkSettingsKey, planProjectChecks, submissionSettings } from "../desktop/project-check-settings.ts";
+import { autoQueuePaused } from "./auto-queue.ts";
+import { git } from "./git.ts";
+import { TaskboardError, taskReviewMode, taskReviewModeVersion, type Task } from "./model.ts";
+import { currentReviewApproval } from "./task-messages.ts";
+import type { BoardStore } from "./storage.ts";
+
+type Report = Awaited<ReturnType<typeof integrationCheck>>;
+type Plan = {
+  project: string;
+  identity: string;
+  revision: number;
+  mode: string;
+  modeVersion?: number;
+  version: number;
+  rules: Report["rule"][];
+  snapshot: Snapshot;
+  automatic: boolean;
+};
+type Decision = { plan: Plan; failure?: Report; mergeOnly?: boolean };
+const checked = new AsyncLocalStorage<Decision>();
+
+class ChecksNeeded extends Error {
+  plan: Plan;
+
+  constructor(plan: Plan) {
+    super("Run integration checks outside the board transaction.");
+    this.plan = plan;
+  }
+}
+
+async function evaluate(plan: Plan): Promise<Decision> {
+  const { project, snapshot, version } = plan;
+  const reports: Report[] = [];
+  for (const rule of plan.rules) {
+    const check = async (tree: string) => {
+      const report = await integrationCheck(checkProfile(), project, { ...snapshot, tree }, rule, version);
+      reports.push(report);
+      return report;
+    };
+    const failure = await check(snapshot.tree);
+    if (passedCheck(failure)) continue;
+    let mergeOnly = false;
+    if (plan.automatic && failure.outcome === "failed" && !failure.truncated) {
+      const trees = [snapshot.head, snapshot.targetHead].map(sha =>
+        git(project, ["--no-replace-objects", "rev-parse", sha + "^{tree}"]).trim());
+      if (!trees.includes(snapshot.tree)) {
+        mergeOnly = passedCheck(await check(trees[0])) && passedCheck(await check(trees[1]));
+      }
+    }
+    await verifyEnvironment(reports);
+    return { plan, failure, mergeOnly };
+  }
+  await verifyEnvironment(reports);
+  return { plan };
+}
+
+async function verifyEnvironment(reports: Report[]) {
+  for (const report of reports) {
+    if (!isDeepStrictEqual(report.environment, await checkEnvironment(report.rule))) {
+      throw new TaskboardError("CHECKS_CHANGED", "The check environment changed during acceptance.");
+    }
+  }
+}
+
+// Only this call stack can supply a decision. Never deserialize one from CLI input.
+export async function withIntegrationChecks<T>(attempt: () => T): Promise<T> {
+  try {
+    return attempt();
+  } catch (error) {
+    if (!(error instanceof ChecksNeeded)) throw error;
+    for (;;) {
+      let decision;
+      try {
+        decision = await evaluate(error.plan);
+      } catch (cause) {
+        if (cause instanceof TaskboardError && cause.code === "BOARD_BUSY") {
+          await wait(250);
+          continue;
+        }
+        throw new TaskboardError("CHECKS_REQUIRED", "Cannot verify integration checks.", {
+          ...error.plan.snapshot, reason: String(cause),
+        });
+      }
+      return checked.run(decision, attempt);
+    }
+  }
+}
+
+export function requireIntegrationChecks(store: BoardStore, task: Task, targetHead: string, tree: string,
+  automatic = false, approvalHead = targetHead) {
+  const project = store.location.root;
+  const settings = submissionSettings(project);
+  const decision = checked.getStore();
+  if (!decision && !settings.rules.some(rule => rule.mode === "required" && rule.stages.includes("merge"))) {
+    return { version: settings.version, required: false };
+  }
+  const head = task.git!.submission!.sha;
+  const paths = git(project, ["diff", "--no-renames", "--name-only", "-z", targetHead, tree]).split("\0").filter(Boolean);
+  const rules = planProjectChecks(settings.rules, paths.map(path => ({ path }))).applicable.filter(
+    rule => rule.mode === "required" && rule.stages.includes("merge"));
+  const plan: Plan = {
+    project, identity: checkSettingsKey(project), revision: task.revision, version: settings.version,
+    mode: taskReviewMode(task, store.index.settings), modeVersion: taskReviewModeVersion(task, store.index.settings),
+    snapshot: { taskId: task.id, stage: "merge", head, targetHead, tree, paths }, rules, automatic,
+  };
+  if (rules.length && automatic && (autoQueuePaused(store.index.settings, task.id) || task.schedule?.paused)) {
+    throw new TaskboardError("AUTO_QUEUE_PAUSED", "The automatic queue or task is paused.");
+  }
+  if (rules.length && plan.mode === "reviewer" &&
+      currentReviewApproval(task, store.index.settings)?.reviewApproval?.targetHead !== approvalHead) {
+    throw new TaskboardError("REVIEW_REQUIRED", "Review the current target and submission before integration.");
+  }
+  if (!decision) {
+    if (rules.length) throw new ChecksNeeded(plan);
+    return { version: settings.version, required: false };
+  }
+  if (!isDeepStrictEqual(plan, decision.plan)) {
+    throw new TaskboardError("CHECKS_CHANGED", "The integration inputs changed. Review the current target again.");
+  }
+  const { failure } = decision;
+  if (failure) {
+    const reason = [
+      "Integration check: " + failure.rule.name + " " + failure.outcome + " exit=" + failure.exitCode,
+      "target=" + targetHead, "submitted=" + head, "tree=" + tree,
+      "run=" + failure.id, failure.output.slice(0, 3000),
+    ].join("\n");
+    if (decision.mergeOnly && automatic) {
+      return { version: settings.version, required: true, reason };
+    }
+    throw new TaskboardError("INTEGRATION_CHECK_FAILED", reason, {
+      ...plan.snapshot, runId: failure.id, exitCode: failure.exitCode, outcome: failure.outcome,
+    });
+  }
+  return { version: settings.version, required: true };
+}
