@@ -31,6 +31,7 @@ import type { BoardSettings, GitHubMilestone, Task } from "./model.ts";
 import { codexThreadPattern } from "./model.ts";
 import { draftReplayInputUnavailable, draftReplayUnavailable, exists, initializeBoard, locateBoard, onBoard, readBoardSettings, sha256, withMilestoneLinksLock, withTaskStartLock } from "./storage.ts";
 import { inheritedLimits, recordPendingLimits, recordSettings } from "./settings-notices.ts";
+import { planQueue, recordReadiness } from "./queue-plan.ts";
 import { autoQueuePaused, requireAutoQueue, requireReleaseTurn, updateAutoQueue } from "./auto-queue.ts";
 import { recordBoardChange } from "./timeline.ts";
 import type { BoardLocation, BoardStore } from "./storage.ts";
@@ -1264,6 +1265,7 @@ function run(
     const sender = command === "manager-message" ? "manager" : "agent";
     const updated = sendTaskMessage(task, input, sender);
     const reply = updated.history.at(-1)!;
+    recordReadiness(store, task, reply, input.readyToSubmit);
     if (sender === "manager" && reply.messageKind !== "question" && reply.replyToMessage &&
         reply.replyToMessage === targetChangeQuestion(task) && task.git && store.location.repository) {
       reply.targetReplyHead = resolveCommit(store.location.repository.root, task.git.target);
@@ -2611,6 +2613,15 @@ async function main() {
             });
             return readReviewArtifact(artifact);
           });
+        } else if (command === "auto-queue" && !Object.keys(input).length) {
+          const snapshot = onBoard(location, store => ({
+            controls: updateAutoQueue(store, input),
+            store,
+            tasks: store.snapshot().tasks,
+          }));
+          const entries = runtimeEntries(location.root);
+          const limits = cachedTaskLimits(entries, readProfileTaskLimits()) ?? inheritedLimits;
+          data = { ...snapshot.controls, plan: planQueue(snapshot.store, snapshot.tasks, entries, limits) };
         } else if (command === "review-queue") {
           if (id !== undefined || Object.keys(input).length) {
             throw new TaskboardError("INVALID_INPUT", "Review queue takes no arguments.");

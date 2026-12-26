@@ -5658,6 +5658,88 @@ function submitFixture(root: string, edit: (worktree: string) => void, target?: 
   return { task: reviewed, worktree };
 }
 
+test("queue plan binds one submission reminder to executor revision and HEAD", t => {
+  const root = fixture(t, true);
+  cli(root, ["init"]);
+  const { id } = cli(root, ["create"], { title: "Finish", criteria: ["Delivered"] });
+  approveFixture(root, ["approve", id]);
+  const { worktree } = cli(root, ["start", id]);
+  const { revision } = cli(root, ["show", id]);
+  const head = git(worktree, "rev-parse", "HEAD");
+  const plan = () => cli(root, ["auto-queue"]).plan;
+  const message = { text: "Ready", readyToSubmit: { revision, head } };
+  writeFileSync(join(worktree, "pending.txt"), "unfinished");
+  cli(root, ["message", id], { text: "Ready" });
+  assert.equal(plan().next, null);
+  cli(root, ["manager-message", id], message, "INVALID_INPUT");
+  cli(root, ["message", id], { ...message, readyToSubmit: { revision: revision - 1, head } }, "REVISION_CONFLICT");
+  const first = cli(root, ["message", id], message);
+  assert.equal(plan().next.replyTo, first.sequence);
+  git(worktree, "commit", "--allow-empty", "-m", "test: move head");
+  assert.equal(plan().next, null);
+  cli(root, ["manager-message", id], { text: "Submit", replyTo: first.sequence }, "INVALID_TRANSITION");
+  message.readyToSubmit.head = git(worktree, "rev-parse", "HEAD");
+  const second = cli(root, ["message", id], message);
+  const reminder = { text: "Submit", replyTo: second.sequence };
+  assert.equal(plan().next.action, "remind");
+  cli(root, ["manager-message", id], reminder);
+  cli(root, ["manager-message", id], reminder, "INVALID_TRANSITION");
+  cli(root, ["message", id], message, "INVALID_INPUT");
+  assert.equal(plan().waiting[0].reason, "awaiting-submission");
+  assert.equal(cli(root, ["show", id]).status, "in_progress");
+});
+
+test("queue plan separates busy roles and rechecks approved integrations", t => {
+  const root = fixture(t, true);
+  const { task } = submitFixture(root, folder => writeFileSync(join(folder, "result.txt"), "ok"));
+  cli(root, ["settings"], { reviewMode: "reviewer", taskLimits: { executor: 1, reviewer: 1 } });
+  const draft = cli(root, ["create"], { title: "New" });
+  const other = cli(root, ["create"], { title: "Independent", criteria: ["Delivered"] });
+  approveFixture(root, ["approve", other.id]);
+  const plan = () => cli(root, ["auto-queue"]).plan;
+  assert.equal(plan().next.action, "review");
+  const release = registerRuntime(root, { kind: "slot", role: "reviewer", task: draft.id })!;
+  try {
+    const available = plan();
+    assert.equal(available.next.id, other.id);
+    assert.equal(available.waiting.find((item: { id: string }) => item.id === task.id).reason, "reviewer-busy");
+    assert.deepEqual(plan(), available);
+  } finally {
+    release();
+  }
+  const targetHead = git(root, "rev-parse", "HEAD");
+  cli(root, ["review-approve", task.id], {
+    revision: task.revision, targetHead, summary: "Verified", evidence: ["Result checked"],
+  });
+  const confirmed = cli(root, ["create"], { title: "Finish the correction", criteria: ["Corrected"] });
+  approveFixture(root, ["approve", confirmed.id]);
+  const { worktree } = cli(root, ["start", confirmed.id]);
+  const { revision } = cli(root, ["show", confirmed.id]);
+  cli(root, ["message", confirmed.id], {
+    text: "Corrected", readyToSubmit: { revision, head: git(worktree, "rev-parse", "HEAD") },
+  });
+  const approved = plan();
+  assert.deepEqual(approved.alternatives.map((item: { action: string }) => item.action), ["remind", "start", "plan"]);
+  assert.equal(approved.next.action, "integrate");
+  assert.equal(approved.next.targetHead, targetHead);
+  assert.deepEqual(plan(), approved);
+  assert.equal(git(root, "rev-parse", "HEAD"), targetHead);
+  cli(root, ["auto-queue"], { revision: 0, order: [other.id] });
+  assert.equal(plan().next.id, other.id);
+  cli(root, ["auto-queue"], { revision: 1, order: [] });
+  cli(root, ["manager-message", confirmed.id], { text: "Submit", replyTo: approved.alternatives[0].replyTo });
+  git(root, "commit", "--allow-empty", "-m", "test: advance target");
+  assert.equal(plan().next.action, "review");
+  const executor = registerRuntime(root, { kind: "slot", role: "executor", task: other.id })!;
+  try {
+    assert.equal(plan().next.action, "review");
+  } finally {
+    executor();
+  }
+  cli(root, ["settings"], { reviewMode: "human" });
+  assert.equal(plan().next.id, other.id);
+});
+
 test("retry-review rejects malformed or stale requests without changing either project", t => {
   const roots = [fixture(t, true), fixture(t, true)];
   const [first, other] = roots.map(root => {

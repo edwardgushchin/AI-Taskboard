@@ -220,6 +220,7 @@ export interface TaskEvent {
   expertMessage?: { from: string; to: string; replyTo?: number; ownerAnswerSequence?: number; targetHead?: string };
   targetChanged?: true;
   targetReplyHead?: string;
+  readyToSubmit?: { revision: number; head: string | null };
   expertSkill?: { expertId: string; skillId: string; name: string; source: "plan" | "tool" };
   expertSkillProof?: { phase: "work" | "review"; key?: string; targetHead?: string | null;
     agentId: string; sessionId: string; expertId: string; expertRevision: number; items: Record<string, string>;

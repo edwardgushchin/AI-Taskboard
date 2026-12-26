@@ -46,6 +46,12 @@ test("queue controls persist, reject stale edits and gate an automatic start und
   assert.equal(cli(["start", task.id], { revision: ready.revision, autoMode: true, autoQueueRevision: 4 }).ok, true);
   assert.equal(cli(["auto-queue"], { revision: 4, hold: [task.id] }).error.code, "INVALID_TRANSITION");
 
+  const { revision, git } = cli(["show", task.id]).data;
+  const readyMessage = cli(["message", task.id], {
+    text: "Ready", readyToSubmit: { revision, head: git.base },
+  });
+  assert.equal(readyMessage.ok, true, readyMessage.error?.message);
+  assert.equal(cli(["auto-queue"]).data.plan.next.replyTo, readyMessage.data.sequence);
   const reviewed = onBoard({ root: project, directory: join(project, ".tasks"), repository: null }, store =>
     store.save({ ...store.card(task.id), status: "review" }));
   const reason = "Carry this feedback into the next turn.";
@@ -54,9 +60,13 @@ test("queue controls persist, reject stale edits and gate an automatic start und
   const pending = () => runtimeEntries(project).find(entry => matchesQueuedExecutor(entry, returned.data));
   const request = pending();
   assert.ok(request?.reviewReturn);
+  assert.equal(cli(["auto-queue"]).data.plan.next.reason, "changes-requested");
+  const oldReminder = cli(["manager-message", task.id], { text: "Submit", replyTo: readyMessage.data.sequence });
+  assert.equal(oldReminder.error.code, "INVALID_TRANSITION");
   assert.equal(cli(["auto-queue"], { revision: 4, order: [task.id] }).error.code, "INVALID_TRANSITION");
   assert.equal(cli(["auto-queue"], { revision: 4, hold: [task.id] }).ok, true);
   assert.deepEqual(cli(["auto-queue"]).data.held, [task.id]);
+  assert.equal(cli(["auto-queue"]).data.plan.waiting[0].reason, "paused");
   assert.deepEqual(pending(), request);
   assert.equal(cli(["show", task.id]).data.history.at(-1).text, reason);
   const dispatch = {
