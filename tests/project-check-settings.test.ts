@@ -111,6 +111,44 @@ test("CLI moves only selected directories and literal mask prefixes without migr
   ]);
 });
 
+test("relocation treats directory names as literals and preserves glob suffixes on subsequent moves", async t => {
+  const { project, profile, save, read } = fixture(t);
+  cli(project, "init", {});
+  const folders = ["src", "app/[id]", "app/@(page)", "src"];
+  for (const folder of folders) {
+    mkdirSync(join(project, folder), { recursive: true });
+  }
+  const rule = { ...rust, cwd: "src", patterns: ["src/**/*.ts", "src/test?.js", "shared/**"] };
+  await save(rule);
+  for (const [index, to] of folders.slice(1).entries()) {
+    const from = folders[index];
+    const move = { version: index + 1, from, to, indices: [0] };
+    const preview = await cliProjectChecks(profile, project, "preview", move, unexpected);
+    assert.ok(preview && "token" in preview);
+    await cliProjectChecks(profile, project, "apply", { ...move, token: preview.token }, yes);
+    const saved = await read();
+    assert.deepEqual(saved, preview.after);
+    assert.ok(saved);
+    assert.equal(saved.rules[0].cwd, to);
+    assert.equal(saved.rules[0].mode, "required");
+    const selected = (path: string) => planProjectChecks(saved.rules, [{ path }]).applicable.length;
+    for (const path of [to + "/page.ts", to + "/inner/a.ts", to + "/test1.js", "shared/a"]) {
+      assert.equal(selected(path), 1, path);
+    }
+    for (const path of [from + "/page.ts", "app/i/page.ts", "app/page/page.ts", to + "/test12.js"]) {
+      assert.equal(selected(path), 0, path);
+    }
+  }
+  assert.deepEqual((await read())?.rules, [rule]);
+  mkdirSync(join(project, "{a,b}"));
+  const unsupported = { version: 4, from: "src", to: "{a,b}", indices: [0] };
+  await assert.rejects(cliProjectChecks(profile, project, "preview", unsupported, unexpected), /braces/);
+  assert.deepEqual(await read(), { version: 4, rules: [rule] });
+  const root = await cliProjectChecks(profile, project, "preview", { ...unsupported, to: "." }, unexpected);
+  assert.ok(root && "after" in root);
+  assert.deepEqual(root.after.rules[0].patterns, ["**/*.ts", "test?.js", "shared/**"]);
+});
+
 test("failed profile replacement restores the previous board fingerprint", async t => {
   const { project, profile, save, read } = fixture(t);
   cli(project, "init", {});
