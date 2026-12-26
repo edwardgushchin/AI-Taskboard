@@ -123,6 +123,7 @@ const handlerDependencies = [
   "let quitPending =", "let restartQuiescing =", "const projectClosing =", "function ownerNotificationStore(", "function publishOwnerNotifications(",
   "function showOwnerNotification(", "async function openOwnerNotice(", "function showWindow(",
   "function quotaFailure(", "function queuedQuotaFailure(", "function writeReviewRetry(",
+  "function reviewPolicyRefusal(", "function notifyReviewPolicy(", "function dailyShareReview(",
   "function managerQuotaPaused(", "function resumeWaitingBoardGoal(", "const goalRecoveryRetryMs =", "function reconcileGoalTurn(",
 ];
 const handlerSource = stripTypeScriptTypes(main.statements.map(node => node.getText(main)).filter(text =>
@@ -2824,7 +2825,7 @@ test("the queue requests one repair and waits for a compatible independent revie
     board, reviewerRuns: new Map(), reviewAttempts: new Map(), reviewReports: new Map(),
     tabs: new Set([{ window: { isDestroyed: () => false, webContents: {} } }]),
   };
-  const reviewerFunctions = ["reviewAttempt", "reviewRetryBinding", "reviewRetryFor", "readyReviews"];
+  const reviewerFunctions = ["reviewAttempt", "reviewRetryBinding", "reviewRetryFor", "reviewPolicyRefusal", "readyReviews"];
   const reviewerSource = stripTypeScriptTypes(main.statements.map(node => node.getText(main)).filter(text =>
     reviewerFunctions.some(name => text.startsWith("function " + name + "("))).join("\n"));
   const prompts: string[] = [];
@@ -8212,6 +8213,90 @@ async function rolloutReviewFixture(t: TestContext) {
   return { f, id, board };
 }
 
+test("review policy refusal restores legacy stops and skips stale submissions", async t => {
+  const { f, board, id } = await rolloutReviewFixture(t);
+  const task = board.tasks[0];
+  const reason = "Invalid prompt: your prompt was flagged as potentially violating our usage policy.";
+  runtimeTransaction(f.project, entries => {
+    const binding = JSON.stringify([task.reviewSubmissionSequence, task.reviewDecision, "reviewer",
+      taskReviewModeVersion(task, board.settings)]);
+    entries.push({
+      id: "review-retry:" + id, task: "review-retry:" + id, kind: "review-retry", owner: 0,
+      reviewRetry: {
+        binding, reason, notBefore: 0, exhausted: true,
+        reportBinding: JSON.stringify([task.revision, task.reviewTargetHead, task.reviewSubmitted]),
+      },
+    });
+  });
+  const watch = f.schedule(board, async () => assert.fail());
+  watch.tick();
+  watch.tick();
+  assert.equal(watch.reviewDone(id), undefined);
+  assert.equal((await f.cli(["manager-inbox"])).data.filter((item: any) => item.kind === "decision").length, 1);
+  assert.ok(watch.retryState(id)?.policyRefusal);
+  task.reviewSubmitted = "a".repeat(40);
+  assert.equal(watch.retryState(id), undefined);
+  await watch.retryReview(id);
+  assert.ok(runtimeEntries(f.project).find(entry => entry.kind === "review-retry")?.reviewRetry?.exhausted);
+});
+
+test("review policy refusal survives a busy manager and target change without delaying another review", async t => {
+  const f = fixture(t);
+  const { id } = await submitForAutoReview(f, "reviewer", false);
+  const { data: board } = await f.cli(["list", "--compact"]);
+  const queue = f.schedule(board, async () => assert.fail());
+  const heads: string[] = [];
+  f.setReviewer(async context => {
+    if (context.id === id) {
+      heads.push(context.targetHead);
+      if (heads.length === 1) throw new Error("Invalid prompt: your prompt was flagged as potentially violating our usage policy.");
+    }
+    return { summary: "Checked", evidence: ["Verified"], findings: [], needsHuman: false };
+  });
+  const busy = await f.run("Work on a different request", async () => {
+    queue.tick();
+    await queue.reviewDone(id);
+    assert.ok(queue.retryState(id)?.policyRefusal);
+    return { text: "Finished the other request" };
+  });
+  assert.ok(busy.ok, JSON.stringify(busy));
+  const target = spawnSync("git", ["-C", f.project, "commit", "--allow-empty", "-m", "Advance target"], {
+    encoding: "utf8", windowsHide: true,
+  });
+  assert.equal(target.status, 0, target.stderr);
+  const { data: other } = await f.cli(["create"], plannedDraft({ title: "Independent", criteria: ["Verified"] }));
+  await f.cli(["approve", other.id]);
+  const { data: start } = await f.cli(["start", other.id]);
+  await writeFile(join(start.worktree, "other.txt"), "Independent");
+  const { data: preview } = await f.cli(["preview", other.id]);
+  assert.ok((await f.cli(["submit", other.id], {
+    token: preview.token, message: "test: independent change", summary: "Ready", checks: ["Verified"],
+  })).ok);
+  await queue.refresh();
+  queue.tick();
+  await queue.done();
+  assert.equal(heads.length, 1);
+  assert.ok((await f.cli(["review", other.id, "--compact"])).data.reviewerApproval);
+  const response = await f.run("Read the pending decision", async act => {
+    const decisions = (await act("manager_inbox", {})).data.filter((item: any) => item.kind === "decision");
+    assert.equal(decisions.length, 1);
+    assert.equal(decisions[0].id, id);
+    assert.equal((await act("manager_inbox", {})).data.length, 0);
+    assert.ok((await act("manager_ack", { id, through: decisions[0].sequence })).ok);
+    return { text: "Investigated the policy refusal" };
+  });
+  assert.ok(response.ok, JSON.stringify(response));
+  await queue.retryReview(id);
+  queue.tick();
+  await queue.done();
+  assert.equal(heads.length, 2);
+  assert.notEqual(heads[0], heads[1]);
+  const review = (await f.cli(["review", id, "--compact"])).data;
+  assert.equal(review.reviewerApproval.targetHead, heads[1]);
+  assert.equal((await f.cli(["show", id])).data.status, "review");
+  assert.equal(f.activeOperations(), 0);
+});
+
 test("missing rollout review follows the target read after TARGET_CHANGED", async t => {
   const f = fixture(t);
   const { id } = await submitForAutoReview(f, "reviewer", false);
@@ -10917,7 +11002,15 @@ test("private cleanup repair persists, runs independently of reviewer capacity a
   assert.equal(f.agentSlots.available(f.project, "reviewer", { reviewer: 1 }), 1);
 });
 
-for (const autoMode of [false, true]) test("acceptance conflict returns to the executor once after restart, autoMode=" + autoMode, { timeout: 150_000 }, async t => {
+for (const autoMode of [false, true]) {
+  test("acceptance conflict returns to the executor once after restart, autoMode=" + autoMode,
+    { timeout: 150_000 }, t => checkAcceptanceConflict(t, autoMode));
+}
+
+test("review policy refusal after acceptance conflict stops until manual retry",
+  { timeout: 180_000 }, t => checkAcceptanceConflict(t, true, true));
+
+async function checkAcceptanceConflict(t: TestContext, autoMode: boolean, refusal = false) {
   const f = fixture(t);
   f.agentSlots.configure({ ...f.agentSlots.limits, executor: 1, reviewer: 1 });
   const git = (...args: string[]) => {
@@ -11001,8 +11094,63 @@ for (const autoMode of [false, true]) test("acceptance conflict returns to the e
   assert.equal(repaired.data.acceptanceRepair.phase, "checking");
   f.setRunning(card.id, false);
   await scheduler.refresh();
-  scheduler.tick();
-  await scheduler.done();
+  if (refusal) {
+    const raw = "Invalid prompt: your prompt was flagged as potentially violating our usage policy. Private diagnostic";
+    let calls = 0;
+    f.setReviewer(async context => {
+      calls++;
+      if (calls === 1) throw new CodexRpcRejection(raw);
+      return { summary: "Verified", evidence: context.criteria.map(() => "Checked"), findings: [], needsHuman: false };
+    });
+    scheduler.tick();
+    await scheduler.done();
+    const stop = scheduler.retryState(card.id);
+    assert.ok(stop?.policyRefusal, JSON.stringify(f.reviewNotices));
+    assert.match(stop.reason, /usage policy.*Retry review/);
+    const renderer = source("renderer.js");
+    const status = renderer.slice(renderer.indexOf("function queuePauseLabel("), renderer.indexOf("function taskIndicator("));
+    const task = { ...repaired.data, managerGoalId: "active" };
+    const frame = { board: { tasks: [task], settings: {} }, routingRetries: { [card.id]: stop } };
+    const ui = runInNewContext(status + "\n({ goalReviewStops, renderAgentRunStatus, acceptanceRepairStatus })", {
+      frame, t: (key: string) => key,
+    });
+    const target = { textContent: "", childNodes: [1] };
+    ui.renderAgentRunStatus(target, task, { compactQueue: true });
+    assert.equal(target.textContent, stop.reason);
+    assert.equal(ui.acceptanceRepairStatus(task), stop.reason);
+    assert.equal(ui.goalReviewStops(frame, "active"), card.id + " · " + stop.reason);
+    assert.equal(ui.goalReviewStops(frame, "other"), "");
+    assert.equal(ui.goalReviewStops({ ...frame, routingRetries: {} }, "active"), "");
+    assert.equal(runtimeEntries(f.project).find(entry => entry.kind === "review-retry")?.reviewRetry?.reason, raw);
+    assert.doesNotMatch(JSON.stringify([stop, f.reviewNotices]), /Private diagnostic|Invalid prompt/);
+    assert.equal(f.agentSlots.available(f.project, "reviewer", { reviewer: 1 }), 1);
+    assert.equal(f.activeOperations(), 0);
+    const decisions = async () => (await f.cli(["manager-inbox"])).data.filter((item: any) => item.kind === "decision");
+    const recorded = (await f.cli(["show", card.id])).data;
+    assert.equal(recorded.history.at(-1).reviewPolicySubmission, repaired.data.history.length);
+    assert.equal((await decisions()).length, 1);
+    assert.match((await decisions())[0].text, new RegExp(repaired.data.git.submission.sha));
+    f.restartReviewRuntime();
+    const restarted = f.schedule((await f.cli(["list", "--compact"])).data, noManagerTurn);
+    restarted.tick();
+    restarted.tick();
+    await restarted.done();
+    assert.equal(calls, 1);
+    assert.equal((await decisions()).length, 1);
+    assert.equal((await f.cli(["show", card.id])).data.acceptanceRepair.phase, "checking");
+    await restarted.retryReview(card.id);
+    assert.doesNotMatch(JSON.stringify(restarted.retryState(card.id)), /Private diagnostic|Invalid prompt/);
+    await restarted.retryReview(card.id);
+    restarted.tick();
+    await restarted.done();
+    assert.equal(calls, 2);
+    assert.equal((await decisions()).length, 0);
+    assert.equal(f.reviewNotices.filter(notice => notice.error).length, 1);
+    await scheduler.refresh();
+  } else {
+    scheduler.tick();
+    await scheduler.done();
+  }
   const approved = await f.cli(["review", card.id, "--compact"]);
   assert.equal(approved.data.reviewerApproval.targetHead, head);
   assert.equal((await f.cli(["show", card.id])).data.status, "review");
@@ -11015,9 +11163,9 @@ for (const autoMode of [false, true]) test("acceptance conflict returns to the e
   assert.equal(readFileSync(local, "utf8"), "unsaved local changes\n");
   assert.equal(readFileSync(join(f.project, "source.txt"), "utf8"), "target\ntask\n");
   assert.equal(f.cliCalls.filter(args => args[0] === "start" && args[1] === card.id).length, startsBeforeRepair + 1);
-  assert.deepEqual(f.reviewNotices.filter(notice => notice.error), []);
+  assert.equal(f.reviewNotices.filter(notice => notice.error).length, refusal ? 1 : 0);
   assert.equal((await f.cli(["manager-inbox"])).data.filter((entry: any) => entry.kind === "question").length, 0);
-});
+}
 
 test("manager Git branch workflow stays scoped and uses checked commits", { timeout: 240_000 }, async t => {
   const f = fixture(t);

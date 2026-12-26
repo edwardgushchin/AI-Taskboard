@@ -234,6 +234,7 @@ export interface TaskEvent {
   action: string;
   text?: string;
   mergedInto?: { id: string; title: string; transferred: string };
+  reviewPolicySubmission?: number;
   messageKind?: "question" | "update" | "decision";
   reviewApproval?: { reviewModeVersion?: number; revision: number; targetHead: string | null; evidence: string[] };
   reviewEvidence?: { submitted: string; targetHead: string };

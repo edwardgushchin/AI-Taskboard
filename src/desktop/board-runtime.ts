@@ -51,6 +51,7 @@ export interface RuntimeEntry {
     binding: string;
     reason: string;
     notBefore: number;
+    policyRefusal?: boolean;
     exhausted?: true;
     manual?: true;
     reportBinding?: string;

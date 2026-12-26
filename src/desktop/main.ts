@@ -137,6 +137,7 @@ interface Board {
   tags: BoardTag[];
   tasks: (Task & { questionAudience?: "owner" | "manager"; activity?: ReturnType<typeof taskActivity>; historyLength?: number; reviewApproved?: boolean; reviewApprovalTargetHead?: string | null; acceptanceWaitUnchanged?: boolean; reviewNoted?: true;
     reviewStagePause?: { targetHead: string | null; missingStages: { key: string; title: string }[] };
+    reviewPolicyNotified?: boolean;
     reviewHasCommit?: true; reviewPending?: true; reviewSubmissionSequence?: number; reviewDecision?: number; mergeRepair?: true; unfinishedDependencies?: string[];
     reviewSkillActionIssue?: string;
     repairReviewDiff?: true;
@@ -784,7 +785,7 @@ function frame(state: ProjectTab) {
     waitingReviewTasks,
     retryingReviewTasks,
     routingRetries: Object.fromEntries(state.board?.tasks.flatMap<[string, {
-      reason: string; exhausted: boolean; stoppedExecutor?: true; executorRecovery?: string; waitingForChat?: true;
+      reason: string; exhausted: boolean; policyRefusal?: boolean; stoppedExecutor?: true; executorRecovery?: string; waitingForChat?: true;
     }]>(task => {
       if (task.status === "in_progress") {
         const stopped = sharedRuns.find(entry => entry.task === task.id && entry.stoppedTurn);
@@ -797,6 +798,7 @@ function frame(state: ProjectTab) {
       const reviewRetry = reviewRetryFor(task, state.board!.settings, sharedRuns);
       if (reviewRetry && !reviewRetry.invalidReports) return [[task.id, {
         reason: reviewRetry.reason,
+        ...(reviewRetry.policyRefusal && reviewRetry.exhausted ? { policyRefusal: true } : {}),
         exhausted: Boolean(reviewRetry.exhausted),
       }]];
       const planRefusal = sharedRuns.find(entry => entry.recoveryPlan?.refusal?.revision === task.revision &&
@@ -8053,8 +8055,26 @@ function reviewRetryBinding(task: Task & { reviewSubmissionSequence?: number; re
 function reviewRetryFor(task: Board["tasks"][number], settings: Board["settings"], entries: RuntimeEntry[]) {
   if (task.status !== "review" || task.reviewApproved || task.reviewNoted) return;
   const retry = entries.find(entry => entry.kind === "review-retry" && entry.task === "review-retry:" + task.id)?.reviewRetry;
-  if (retry?.binding === reviewRetryBinding(task, settings) &&
-      (retry.pauseRevision === undefined || retry.pauseRevision === task.revision) &&
+  if (!retry || retry.binding !== reviewRetryBinding(task, settings)) return;
+  // Older checkpoints retain only the original Codex error. A moving target alone
+  // cannot authorize another attempt on a refused submission.
+  if (retry.policyRefusal ?? (retry.exhausted && reviewPolicyRefusal(retry.reason))) {
+    const current = JSON.stringify([task.revision, task.reviewTargetHead, task.reviewSubmitted]);
+    if (retry.reportBinding && retry.reportBinding !== current) {
+      // A repair can replace the submitted commit without leaving review.
+      try {
+        const saved: unknown = JSON.parse(retry.reportBinding);
+        if (Array.isArray(saved) && saved.length === 3 && saved[2] !== (task.reviewSubmitted ?? null)) return;
+      } catch {
+        // An unreadable checkpoint must not trigger an automatic retry.
+      }
+    }
+    if (!retry.exhausted && retry.manual && retry.reportBinding === current) {
+      return { ...retry, reason: t("ui.waiting_for_codex_retry") };
+    }
+    return { ...retry, exhausted: true as const, policyRefusal: true, reason: t("work.review_policy_refusal") };
+  }
+  if ((retry.pauseRevision === undefined || retry.pauseRevision === task.revision) &&
       (!retry.reportBinding || retry.reportBinding === JSON.stringify([task.revision, task.reviewTargetHead, task.reviewSubmitted]))) {
     // Older versions removed the checkpoint and stored only the resume failure.
     const prefix = "no rollout found for thread id ";
@@ -8083,6 +8103,37 @@ function reviewRetryFor(task: Board["tasks"][number], settings: Board["settings"
   }
 }
 
+function reviewPolicyRefusal(reason: string) {
+  return /\byour prompt was flagged as potentially violating our usage polic(?:y|ies)\b/i.test(reason);
+}
+
+function notifyReviewPolicy(project: string, task: Board["tasks"][number]) {
+  if (task.reviewPolicyNotified) return;
+  try {
+    onBoard(runtimeLocation(project), store => {
+      const current = store.card(task.id);
+      // Repair resubmissions stay in review and have no status transition.
+      const submission = current.history.findLastIndex(event => event.action === "submit") + 1;
+      if (!submission || current.status !== "review" || current.revision !== task.revision ||
+          current.git?.submission?.sha !== task.reviewSubmitted ||
+          current.history.some(event => event.reviewPolicySubmission === submission)) return;
+      const sha = task.reviewSubmitted ? " · " + task.reviewSubmitted : "";
+      const notice: Task["history"][number] = {
+        at: new Date().toISOString(),
+        action: "coordination",
+        actor: "agent",
+        messageKind: "decision",
+        reviewPolicySubmission: submission,
+        text: task.id + " #" + submission + sha + " · " + t("work.review_policy_refusal"),
+      };
+      store.save({ ...current, history: [...current.history, notice] });
+    }, 0);
+  } catch (error) {
+    // The scheduler retries delivery from the durable stop without launching a reviewer.
+    if (!(error instanceof TaskboardError && error.code === "BOARD_BUSY")) throw error;
+  }
+}
+
 function writeReviewRetry(project: string, id: string, next?: NonNullable<RuntimeEntry["reviewRetry"]>) {
   runtimeTransaction(project, entries => {
     const key = "review-retry:" + id;
@@ -8102,6 +8153,12 @@ function readyReviews(watch: BoardWatch, display?: (task: Board["tasks"][number]
     const independent = usesIndependentReviewer(mode);
     const pending = independent ? watch.reviewReports.get(task.id)?.pendingDecision : undefined;
     let retry = reviewRetryFor(task, settings, entries);
+    if (retry?.policyRefusal && retry.exhausted) {
+      if (!display) {
+        notifyReviewPolicy(project, task);
+      }
+      return false;
+    }
     if (!display && independent && retry?.exhausted && !retry.invalidReports && !retry.manual &&
         /\bkimi\b/i.test(retry.reason) && kimiFiveHourMessage(retry.reason)) {
       const previous = retry;
@@ -8290,6 +8347,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
   let skillAttempt: ReviewSkillAttempt | undefined;
   let checkpointToRemove: string | undefined;
   let missingRolloutBinding: string | undefined;
+  let policyRefusal = false;
   let rejectedResume = false;
   let recoverMissingThread = false;
   let providerOverload: CodexProviderOverload | undefined;
@@ -8438,6 +8496,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
             .catch(error => {
               reviewOutcome(project, id, reviewSignal.aborted ? "interrupted" :
                 error instanceof CodexRpcRejection ? "rejected" : "unknown");
+              policyRefusal = provider === "Codex" && reviewPolicyRefusal(error.message);
               rejectedResume = !reviewSignal.aborted && error instanceof CodexRpcRejection &&
                 missingCodexThread(error.message, resumeId);
               recoverMissingThread = rejectedResume && !retry?.missingRollout;
@@ -8754,7 +8813,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
             ? t(recoverMissingThread ? "ui.manager_recovery_wait" : "work.review_session_lost")
             : result.error.message;
           setRetry({
-            binding, reason, notBefore: 0,
+            binding, reason, notBefore: 0, policyRefusal,
             ...(missing ? {
               missingRollout: result.error.message,
               providerAttempts: retry?.manual ? 0 : retry?.providerAttempts ?? 0,
@@ -8768,7 +8827,10 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
           if (checkpointToRemove && (!missing || rejectedResume)) {
             rmSync(checkpointToRemove, { force: true });
           }
-          if (!recoverMissingThread) {
+          if (policyRefusal) {
+            notifyReviewPolicy(project, task);
+            notify(t("work.review_policy_refusal"));
+          } else if (!recoverMissingThread) {
             notify(reason);
           }
           return;
@@ -8908,6 +8970,19 @@ function retryBoardReview(project: string, id: string) {
       reviewDecision: reviewDecisionSequence(task) }, settings);
     runtimeTransaction(project, entries => {
       const entry = entries.find(item => item.kind === "review-retry" && item.task === "review-retry:" + id);
+      const retry = entry?.reviewRetry;
+      if (retry && (retry.policyRefusal ?? reviewPolicyRefusal(retry.reason))) {
+        if (!visibleTask || !reviewRetryFor(visibleTask, settings, entries)?.exhausted ||
+            retry.binding !== binding || visibleTask.revision !== task.revision ||
+            visibleTask.reviewSubmissionSequence !== submission || visibleTask.reviewSubmitted !== task.git?.submission?.sha ||
+            visibleTask.reviewApproved || visibleTask.reviewNoted) return;
+        retry.manual = true;
+        retry.policyRefusal = true;
+        retry.exhausted = undefined;
+        retry.notBefore = 0;
+        retry.reportBinding = JSON.stringify([task.revision, visibleTask.reviewTargetHead, visibleTask.reviewSubmitted]);
+        return;
+      }
       if (visibleTask?.reviewStagePause && visibleTask.revision === task.revision) {
         const next = { binding, reason: "", notBefore: 0, manual: true as const, pauseRevision: task.revision };
         if (entry) entry.reviewRetry = next;

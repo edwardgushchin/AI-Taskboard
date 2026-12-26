@@ -163,10 +163,14 @@ function compactTask(task: Task, settings: BoardSettings) {
     draftDiscussion = { ...draftDiscussion, legacyTurn: true, reason: "unconfirmed" };
   }
   const ownerNoticeHistory = taskNoticeHistory(task);
+  const policyNotice = task.status === "review" && task.history.findLast(event => event.reviewPolicySubmission);
   const { id, title, description, status, revision, tags, priority, attachments, coverAttachment, codexThreadId,
     createdAt, updatedAt, blocked, subtasks, goalThreadId, managerGoalId, summary, nextStep, dependencies, milestone, workingDirectory, schedule, origin, launchRequested } = task;
   return { reviewModeOverride: task.reviewModeOverride, expertId: task.expertId, expertTeam: task.expertTeam, expertStage: task.expertStage, expertStages: task.expertStages,
     reviewDecision: status === "review" ? reviewDecisionSequence(task) : undefined,
+    reviewPolicyNotified: policyNotice
+      ? policyNotice.reviewPolicySubmission === task.history.findLastIndex(event => event.action === "submit") + 1
+      : undefined,
     reviewSubmissionSequence: status === "review" ? task.history.findLastIndex(event => event.action === "submit" && event.to === "review") + 1 : undefined,
     acceptanceRepair: task.acceptanceRepair, acceptanceWait: task.acceptanceWait,
     id, title, description: description.slice(0, 512), status, revision, tags, priority, attachments,
