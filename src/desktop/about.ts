@@ -8,6 +8,15 @@ import { repositoryUrl } from "./updates.ts";
 import { checkWebPreferences, checkWindowOptions, hiddenCheckWindows } from "./check-window-mode.ts";
 
 const title = "AI Taskboard";
+const summaries = new WeakMap<BrowserWindow, string>();
+
+export function controlAbout(parent: BrowserWindow, channel: string) {
+  const window = openDialogs.get(parent);
+  if (!window || window.isDestroyed()) throw new Error("Open About first.");
+  if (channel === "about:copy") clipboard.writeText(summaries.get(window)!);
+  else if (channel === "about:close") window.close();
+}
+
 const openDialogs = new WeakMap<BrowserWindow, BrowserWindow>();
 const t = localization.text;
 
@@ -186,6 +195,7 @@ export async function showAbout(parent: BrowserWindow) {
     },
   });
   openDialogs.set(parent, window);
+  summaries.set(window, summary);
   window.once("closed", () => openDialogs.delete(parent));
   window.removeMenu();
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
@@ -204,8 +214,8 @@ export async function showAbout(parent: BrowserWindow) {
       });
     }
   });
-  window.webContents.ipc.on("about:copy", () => clipboard.writeText(summary));
-  window.webContents.ipc.on("about:close", () => window.close());
+  window.webContents.ipc.on("about:copy", () => controlAbout(parent, "about:copy"));
+  window.webContents.ipc.on("about:close", () => controlAbout(parent, "about:close"));
   try {
     await window.loadURL("data:text/html;charset=utf-8," + encodeURIComponent(html));
     if (!window.isDestroyed() && !hiddenCheckWindows) window.show();

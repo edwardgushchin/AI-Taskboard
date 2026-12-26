@@ -16,7 +16,7 @@ import { maintenanceQueue, claimMaintenance, releaseMaintenance, maintenanceFail
 import { guardManual, manualAction, isManual } from "./manual-board.ts";
 import { existsSync, readFileSync, watch } from "node:fs";
 import type { FSWatcher, Stats } from "node:fs";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { resolve, isAbsolute, join, relative, sep } from "node:path";
 import { isDeepStrictEqual, parseArgs } from "node:util";
 import { isMainThread, MessageChannel, parentPort, receiveMessageOnPort, workerData } from "node:worker_threads";
 import { ReviewSnapshot, acceptanceWaitUnchanged, applyAcceptance, cleanAcceptedTask, inspectReview, inspectReviewDiff, inspectReviewQueue, reopenConflictingReview, reviewDetails, reviewSubmissionIsCurrent, verifyReviewDecision, verifyStaleReviewReturn } from "./acceptance.ts";
@@ -49,7 +49,7 @@ import { prepareBuild } from "./build-output.ts";
 import { hasMultipleReviewSubmissions, openReviewArtifact, readReviewArtifact, reviewArtifactFiles } from "./artifacts.ts";
 import { readTaskDetails } from "./task-details.ts";
 import { latestTargetResponse, targetChangeQuestion } from "./task-messages.ts";
-import { reviewStop, acknowledgeTaskMessages, currentReviewApproval, draftDependencyDecision, draftDependencyRequest, draftManagerQuestion, draftManagerReply, linkedDraftManagerReply, managerInbox, matchesDraftDependency, matchesOwnerAnswer, taskQuestionState, pendingDraftDependency, sendTaskMessage, taskMessages, taskNoticeHistory, taskQuestionAudience } from "./task-messages.ts";
+import { acknowledgeTaskMessages, currentReviewApproval, draftDependencyDecision, draftDependencyRequest, draftManagerQuestion, draftManagerReply, linkedDraftManagerReply, managerInbox, matchesDraftDependency, matchesOwnerAnswer, taskQuestionState, pendingDraftDependency, sendTaskMessage, taskMessages, taskNoticeHistory, taskQuestionAudience } from "./task-messages.ts";
 import { taskActivity } from "./task-activity.ts";
 import packageInfo from "../../package.json" with { type: "json" };
 import { grantTaskTool, requestTaskTool } from "./task-tools.ts";
@@ -62,7 +62,9 @@ import { requireCheckReview } from "./check-review.ts";
 import { checkProfile } from "../desktop/project-check-settings.ts";
 import { runPreviewChecks } from "../desktop/project-check-runner.ts";
 import { cachedTaskLimits, createAgentSlots, defaultDesktopProfile, readProfileTaskLimits, savedDefaults } from "../desktop/agent-limits.ts";
-import { requestDesktopRestart } from "../desktop/desktop-restart.ts";
+import { retryReview, currentReviewNote } from "./retry-review.ts";
+import { desktopActions } from "../desktop/desktop-actions.ts";
+import { requestDesktopControl, requestDesktopRestart } from "../desktop/desktop-restart.ts";
 import { deferExecutor, forgetExecutor, isManualExecutorRequest, linkQueuedExecutor, markQueuedExecutorManual, matchesQueuedExecutor,
   preserveLegacyFirstLaunch, queueEarlyExecutor, registerRuntime, runtimeEntries } from "../desktop/board-runtime.ts";
 import { boardWatchHandoffMs } from "../desktop/board-watch-protocol.ts";
@@ -79,6 +81,25 @@ const help = [
   "Commands: init, list, show, timeline [TASK-ID] [--stdin], create, update, comment, approve, return-to-draft, start, progress,",
   "          pause, block, resume, unblock, build, preview, submit, review, accept, restore-changes, request-changes, cancel, cleanup, cleanup-status, settings, watch, doctor",
   "          auto-queue (read controls), auto-queue --stdin (revision, paused, order, hold, release, replaceHold)",
+  "          desktop [NAME] [--profile ABSOLUTE_PATH] [--stdin] (JSON args array in an object)",
+  "            ai-taskboard --project . --json desktop view.state",
+  '            ai-taskboard --project . --json desktop view.preview --stdin (gallery, zero-based image index)',
+  '            Examples: {"args":["draft",0]}, {"args":["queue",1,"message-id"]}, {"args":["close"]}',
+  '            ai-taskboard --project . --json desktop view.draft --stdin (state, text, files, tasks, task, goal, start, stop, cancel)',
+  '            Draft examples: {"args":["task","T-0352"]}, {"args":["goal",true]}, {"args":["start"]} (microphone)',
+  "            ai-taskboard --json desktop openServerBoards (also from the welcome window)",
+  "            ai-taskboard --json desktop backupStatus (also from the welcome window)",
+  "            ai-taskboard --json desktop view.updateDetails (show release notes without downloading)",
+  "            ai-taskboard --json desktop view.updateLater",
+  "            ai-taskboard --json desktop view.panel --stdin (settings, statistics, backups, updates, settings-menu, limits or notifications without a board)",
+  "            Board panels: experts, branches, automation, agents, draft-add. Pass false to close a popover.",
+  '            ai-taskboard --project . --json desktop view.panel --stdin (e.g. {"args":["branches"]} or {"args":["automation",false]})',
+  "            ai-taskboard --json desktop serverBoards.view --stdin (state, select, archive, filter, chat, section, history, edit)",
+  "            ai-taskboard --project . --json desktop view.template --stdin (args: [rust], [stellar] or [cancel])",
+  "            ai-taskboard --project . --json desktop taskRunHistory --input-file args.json",
+  "          retry-review TASK-ID (status), retry-review TASK-ID --stdin (revision, submission)",
+  "            ai-taskboard --project . --json retry-review T-0352",
+  "            ai-taskboard --project . --json retry-review T-0352 --input-file retry.json (revision 12, submission 24)",
   "          restart [--profile ABSOLUTE_PATH] (restart all open boards in the running desktop profile)",
   "            Success returns the ready desktop PID. Errors: DESKTOP_RESTART_UNAVAILABLE,",
   "            DESKTOP_RESTART_REFUSED, DESKTOP_RESTART_RESTORE_FAILED, DESKTOP_RESTART_TIMEOUT.",
@@ -232,13 +253,6 @@ function compactTaskDetails(task: ReturnType<typeof readTaskDetails>, input: Rec
     ...entry, sequence: start + index + 1, ...(chat?.files?.length ? { files: chat.files } : {}),
   }));
   return { ...current, historyLength: history.length, ...(limit ? { history: entries } : {}) };
-}
-
-function currentReviewNote(task: Task) {
-  if (task.status !== "review") return;
-  const note = task.history.findLast(event => event.actor === "reviewer" &&
-    (event.action === "review-note" || event.action === "review-approve"))?.reviewNote;
-  if (note?.revision === task.revision) return { ...note, stop: reviewStop(task) };
 }
 
 function reviewWithSettings(store: BoardStore, task: Task, review: ReturnType<typeof inspectReview>, input: Record<string, unknown>) {
@@ -983,9 +997,13 @@ function run(
   id: string | undefined,
   extra: string | undefined,
   input: Record<string, unknown>,
-  filters: { archived?: boolean; tag?: string; compact?: boolean },
+  filters: { stdin?: boolean; "input-file"?: string; archived?: boolean; tag?: string; compact?: boolean },
   lockWaitMs: number,
 ) {
+  if (command === "retry-review") {
+    if (!id || !taskIdPattern.test(id)) throw new TaskboardError("INVALID_INPUT", "Supply a task ID.");
+    return retryReview(store, id, filters.stdin || filters["input-file"] !== undefined ? input : undefined);
+  }
   if (command === "experts") {
     const roles = listExperts(store, typeof input.query === "string" ? input.query : "", input.catalogOnly === true);
     return input.catalogOnly === true ? roles.map(({ id, name, group, enabled }) => ({ id, name, group, enabled })) : roles;
@@ -2161,7 +2179,7 @@ async function main() {
     }
     if (values.archived && command !== "list") throw new TaskboardError("INVALID_INPUT", "Use --archived with list.");
     if (values.tag !== undefined && command !== "list") throw new TaskboardError("INVALID_INPUT", "Use --tag with list.");
-    if (values.profile !== undefined && command !== "restart") throw new TaskboardError("INVALID_INPUT", "Use --profile with restart.");
+    if (values.profile !== undefined && command !== "restart" && command !== "desktop") throw new TaskboardError("INVALID_INPUT", "Use --profile with restart or desktop.");
     if (command === "restart") {
       const profile = values.profile ?? defaultDesktopProfile();
       if (id !== undefined || values.stdin || values["input-file"] !== undefined ||
@@ -2172,6 +2190,29 @@ async function main() {
       return;
     }
     const input = readInput(values.stdin, values["input-file"]);
+    if (command === "desktop") {
+      const profile = values.profile ?? defaultDesktopProfile();
+      const args = Object.hasOwn(input, "args") ? input.args : [];
+      if (!isAbsolute(profile) || profile.includes("\0") || !Array.isArray(args) ||
+          Object.keys(input).some(key => key !== "args") || (id !== undefined && !desktopActions.has(id))) {
+        throw new TaskboardError("INVALID_INPUT", "Supply an absolute profile, known desktop name and {args: [...]}.");
+      }
+      if (!id) {
+        send({ ok: true, data: [...desktopActions.keys()] });
+        return;
+      }
+      const project = resolve(values.project ?? process.cwd());
+      const result = await requestDesktopControl(profile, { action: "desktop", project, name: id, args });
+      if (result && typeof result === "object" && "ok" in result && result.ok === false) {
+        send("error" in result ? result : {
+          ok: false, error: { code: "DESKTOP_ACTION_FAILED", message: "Desktop action failed.", details: result },
+        });
+        process.exitCode = 1;
+        return;
+      }
+      send({ ok: true, data: result ?? null });
+      return;
+    }
     if (command === submissionJobCommand && values.project !== undefined && id === undefined) {
       process.exitCode = runSubmissionJobWatcher(values.project);
       return;

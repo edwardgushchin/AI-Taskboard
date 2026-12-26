@@ -5497,6 +5497,27 @@ function submitFixture(root: string, edit: (worktree: string) => void, target?: 
   return { task: reviewed, worktree };
 }
 
+test("retry-review rejects malformed or stale requests without changing either project", t => {
+  const roots = [fixture(t, true), fixture(t, true)];
+  const [first, other] = roots.map(root => {
+    const { task } = submitFixture(root, folder => writeFileSync(join(folder, "file.txt"), "text"));
+    cli(root, ["settings"], { reviewMode: "reviewer" });
+    return task;
+  });
+  assert.equal(first.id, other.id);
+  const args = ["retry-review", first.id];
+  const { revision, submission } = cli(roots[0], args);
+  for (const invalid of ["12x", "1e2", "0x10", false, 1.5, null]) {
+    cli(roots[0], args, { revision, submission: invalid }, "INVALID_INPUT");
+  }
+  cli(roots[0], args, { revision: revision + 1, submission }, "REVISION_CONFLICT");
+  cli(roots[0], args, { revision, submission: submission + 1 }, "REVISION_CONFLICT");
+  cli(roots[0], args, { revision, submission }, "INVALID_STATE");
+  for (const root of roots) {
+    assert.equal(cli(root, args).state, "idle");
+  }
+});
+
 test("build output cleanup isolates sequential and parallel acceptance cycles", { timeout: 240_000 }, async t => {
   const root = fixture(t, true);
   const delay = promisify(setTimeout);

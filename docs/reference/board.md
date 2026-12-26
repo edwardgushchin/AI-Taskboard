@@ -296,6 +296,8 @@ archiveAfterDays задаёт срок архивации закрытых за�
 
 ## CLI
 
+[Действия окна и повтор ревью](desktop-cli.md) доступны через `desktop` и `retry-review`.
+
 Общий формат:
 
 ```text

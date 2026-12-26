@@ -37,6 +37,7 @@ import { universalConversationHistory, universalSessionHistory } from "../src/de
 import { managerInbox, matchesDraftDependency, needsManagerAttention } from "../src/cli/task-messages.ts";
 import { changeTask, createTask } from "../src/cli/tasks.ts";
 import { skillEvidence } from "../src/desktop/skill-evidence.ts";
+import { retryReview } from "../src/cli/retry-review.ts";
 import { createExpertPlan, reassessExpertPlan, requireExpertResults, reviewDecisionSequence, reviewSkillActionIssue } from "../src/cli/expert-team.ts";
 import { usageKey } from "../src/cli/token-usage.ts";
 import type { RunActivity, Task } from "../src/cli/model.ts";
@@ -358,7 +359,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
     boardReviewModeTool, reviewModeConfirmation, reviewModeQuestion, reviewModeReceipt,
     reviewModeReply, setReviewModeFromChat,
     advancedRepairFailure, reviewsAcceptanceRepair, usesIndependentReviewer, defaultBoardAgents, reviewVerifier, reviewReportProblem, reviewSkillActionIssue,
-    taskIdPattern, reviewDecisionSequence, autoQueuePaused,
+    taskIdPattern, reviewDecisionSequence, retryReview, autoQueuePaused,
     existsSync, storageDirectory, readdirSync, rmSync, hash, randomUUID, readJson, writeJson, saveReviewReports, withReviewerChat, reviewerActivity,
     backgroundDialogueHistory, backgroundGoalHistory, completedManagerAnswer, goalActivityItems, goalMessages, hasGoalHistory, hasManagerMessage, managerChatItems, managerHistoryFile, managerUnread, managerUnreadSnapshot,
     managerWorkItems, readDialogueReference, readManagerHistory, readManagerProviderHistory, readManagerRecovery, readManagerView,
@@ -5520,7 +5521,7 @@ for (const { outcome, repeat, findings, advance } of [
 }
 
 // This scenario starts a separate CLI process for each persisted board operation.
-test("T-0416: an unfinished review stays paused across two target updates and a restart", { timeout: 600_000 }, async t => {
+test("retry-review T-0416 and T-0352: an unfinished review stays paused across two target updates and a restart", { timeout: 600_000 }, async t => {
   const f = fixture(t);
   const git = (...args: string[]) => {
     const result = spawnSync("git", ["-C", f.project, ...args], { encoding: "utf8", windowsHide: true });
@@ -5535,12 +5536,12 @@ test("T-0416: an unfinished review stays paused across two target updates and a 
     reviewMode: "reviewer", autoMode: false, reviewer: { model: "fixture", effort: "low" },
   })).ok, true);
   const { data: task } = await f.cli(["create"], plannedDraft({
-    title: "T-0416 source comparison", criteria: ["Verify the source evidence"],
+    title: "T-0416 source comparison", criteria: ["Scope", "Inputs", "Output", "Verify the protocol evidence"],
   }));
   const plan = await f.cli(["expert-plan", task.id], {
     phase: "review", revision: task.revision, lead: "independent-reviewer", reason: "Independent source verification",
     stages: [{
-      key: "verify", expertId: "independent-reviewer", title: "Verify source evidence",
+      key: "documentation", expertId: "independent-reviewer", title: "Verify source evidence",
       criteria: ["Inspect the source"], inputs: [], outputs: ["evidence"], dependsOn: [],
     }],
   });
@@ -5561,7 +5562,7 @@ test("T-0416: an unfinished review stays paused across two target updates and a 
   const providerHeads: string[] = [];
   f.setReviewer(async ({ targetHead }) => {
     providerHeads.push(targetHead);
-    return { summary: "Source comparison reviewed.", findings: ["The source excerpt is missing."], needsHuman: false, evidence: [null] };
+    return { summary: "Source comparison reviewed.", findings: ["Criterion 4: The protocol excerpt is missing."], needsHuman: false, evidence: ["Checked scope", "Checked inputs", "Checked output", null] };
   });
   const refreshAndReview = async (retry = false) => {
     const { data: board } = await f.cli(["list", "--compact"]);
@@ -5585,15 +5586,23 @@ test("T-0416: an unfinished review stays paused across two target updates and a 
   assert.equal(paused.revision, submitted.data.revision);
   assert.equal(paused.status, "review");
   assert.equal(notes.length, 1);
-  assert.match(notes[0].text, /The source excerpt is missing/);
-  assert.deepEqual(notes[0].reviewNote.missingStages, [{ key: "verify", title: "Verify source evidence" }]);
+  assert.match(notes[0].text, /Criterion 4: The protocol excerpt is missing/);
+  assert.deepEqual(notes[0].reviewNote.missingStages, [{ key: "documentation", title: "Verify source evidence" }]);
   assert.equal(paused.history.filter((event: { action: string }) => event.action === "expert-stage").length, 0);
 
+  const status = (await f.cli(["retry-review", task.id])).data;
+  assert.equal(status.state, "paused");
+  assert.deepEqual(status.missingStages, notes[0].reviewNote.missingStages);
+  const request = { revision: status.revision, submission: status.submission };
   const retryStarted = Date.now();
   f.setClock(retryStarted);
   f.beforeReviewRead(() => {
     f.busyDecisions.set("review " + task.id, 1);
   });
+  assert.equal((await f.cli(["retry-review", task.id], request)).data.created, true);
+  f.restartReviewRuntime();
+  assert.equal((await f.cli(["retry-review", task.id], request)).data.created, false);
+  assert.deepEqual((await f.cli(["show", task.id])).data.history, paused.history);
   await refreshAndReview(true);
   assert.equal(providerHeads.length, 1);
   const retryAfterRead = runtimeEntries(f.project).find(entry => entry.task === "review-retry:" + task.id)?.reviewRetry;
@@ -5612,7 +5621,7 @@ test("T-0416: an unfinished review stays paused across two target updates and a 
   assert.equal(readReviewReports(f.folder, f.project).get(task.id)?.pendingDecision, undefined);
   assert.equal(current.reviewStagePause.targetHead, current.reviewTargetHead);
   const stage = {
-    revision: current.revision, targetHead: current.reviewTargetHead, key: "verify", phase: "review", actor: "reviewer",
+    revision: current.revision, targetHead: current.reviewTargetHead, key: "documentation", phase: "review", actor: "reviewer",
   };
   assert.equal((await f.cli(["expert-stage", task.id], { ...stage, state: "running" })).ok, true);
   assert.equal((await f.cli(["expert-stage", task.id], {
@@ -5622,7 +5631,7 @@ test("T-0416: an unfinished review stays paused across two target updates and a 
   const reviewArtifacts = review.artifacts.map(({ source, sha256 }: { source: string; sha256: string }) => ({ source, sha256 }));
   assert.equal(reviewArtifacts.length, 1);
   const rejectedBinding = await f.cli(["review-approve", task.id], {
-    revision: current.revision, targetHead: current.reviewTargetHead, summary: "Reviewed", evidence: ["Observed"],
+    revision: current.revision, targetHead: current.reviewTargetHead, summary: "Reviewed", evidence: Array(4).fill("Observed"),
     reviewArtifacts: [{ ...reviewArtifacts[0], sha256: "0".repeat(64) }],
   });
   assert.equal(rejectedBinding.error.code, "REVISION_CONFLICT");
@@ -5655,7 +5664,9 @@ test("T-0416: an unfinished review stays paused across two target updates and a 
     ...updatedStage, state: "done", result: "Inspected current target", outputs: { evidence: "Current target verified" },
   })).ok, true);
   f.busyDecisions.set("request-changes " + task.id, 1);
-  await refreshAndReview(true);
+  const resumed = await f.cli(["retry-review", task.id], request);
+  assert.equal(resumed.data.state, "queued");
+  await refreshAndReview();
   const deferredReuse = readReviewReports(f.folder, f.project).get(task.id)?.pendingDecision;
   assert.ok(deferredReuse);
   f.setClock(deferredReuse.retryAfter);
@@ -5664,6 +5675,7 @@ test("T-0416: an unfinished review stays paused across two target updates and a 
   const { data: returned } = await f.cli(["show", task.id]);
   assert.equal(returned.status, "in_progress");
   assert.equal(returned.history.at(-1).action, "request-changes");
+  assert.match(returned.history.at(-1).text, /Criterion 4: The protocol excerpt is missing/);
   t.diagnostic("Explicit retry reused the report once the stage was complete for the current target.");
 
   await writeFile(join(worktree, "evidence.txt"), "Comparison updated\n");
@@ -5699,7 +5711,7 @@ test("T-0416: an unfinished review stays paused across two target updates and a 
       writeJson(manifest, [{ ...originalManifest[0], sha256: "0".repeat(64) }]);
       return undefined;
     });
-    return { summary: "Evidence reviewed", findings: [], needsHuman: false, evidence: ["Source inspected"] };
+    return { summary: "Evidence reviewed", findings: [], needsHuman: false, evidence: Array(4).fill("Source inspected") };
   });
   try {
     await refreshAndReview(true);
@@ -8896,7 +8908,7 @@ test("missing rollout review follows the target read after TARGET_CHANGED", asyn
   assert.equal(f.activeOperations(), 0);
 });
 
-test("missing rollout review retries a lost correction in a fresh session and stops on recurrence", async t => {
+test("retry-review missing rollout review retries a lost correction in a fresh session and stops on recurrence", async t => {
   const { f, id, board } = await rolloutReviewFixture(t);
   const threads = [randomUUID(), randomUUID()];
   const path = join(f.project, ".tasks", "reviewer-quota-" + id + ".json");
@@ -8942,7 +8954,14 @@ test("missing rollout review retries a lost correction in a fresh session and st
     checkpoint.save(randomUUID());
     return { summary: "Checked", evidence: ["Verified"], findings: [], needsHuman: true };
   });
-  await restarted.retryReview(id);
+  const status = await f.cli(["retry-review", id]);
+  assert.equal(status.data.state, "exhausted");
+  const { revision, submission } = status.data;
+  const [result] = await Promise.all([
+    f.cli(["retry-review", id], { revision, submission }),
+    restarted.retryReview(id),
+  ]);
+  assert.equal(result.data.state, "queued");
   await restarted.retryReview(id);
   restarted.tick();
   await restarted.done();
