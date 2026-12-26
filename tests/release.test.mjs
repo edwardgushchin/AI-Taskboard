@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -257,8 +257,16 @@ test("alpha tag profile stages eight packages and publishes only after GitHub as
   const version = alpha;
   const signed = false;
   const build = fixture(t, alpha, false);
+  mkdirSync(join(scratch, "release-notes"));
+  writeFileSync(join(scratch, "release-notes", "v" + alpha + ".md"), alphaChanges);
+  const git = (...args) => execFileSync("git", args, {
+    cwd: scratch, encoding: "utf8", windowsHide: true,
+  }).trim();
+  git("init", "-q");
+  git("add", "release-notes", "package.json", "package-lock.json");
+  git("-c", "user.name=Release", "-c", "user.email=release@example.invalid", "commit", "-qm", "test: stage release");
   const stage = spawnSync(process.execPath, [releaseScript, "stage", build.artifacts, build.output], {
-    cwd: root,
+    cwd: scratch,
     encoding: "utf8",
     env: { ...stageEnv, RELEASE_VERSION: version, SIGNED_BUILD: String(signed) },
   });
@@ -269,12 +277,13 @@ test("alpha tag profile stages eight packages and publishes only after GitHub as
   assert.equal(check.status, 0, check.stderr);
   assert.match(check.stdout, /Verified 8 downloaded packages/);
 
-  const args = { repository: releaseRepository, version, signed, sha, directory: build.downloaded, changes: alphaChanges };
+  const commit = git("rev-parse", "HEAD^{commit}");
+  const args = { repository: releaseRepository, version, signed, sha: commit, directory: build.downloaded, changes: alphaChanges };
   const github = controlledGitHub();
   const macZip = `ai-taskboard-${alpha}-macos-arm64.zip`;
   const windowsExe = `ai-taskboard-${alpha}-windows-x64.exe`;
   writeFileSync(join(build.downloaded, windowsExe), "Corrupted download");
-  await assert.rejects(publishRelease(args, github.api, () => sha), /Checksum mismatch: .*windows-x64\.exe/);
+  await assert.rejects(publishRelease(args, github.api, () => commit), /Checksum mismatch: .*windows-x64\.exe/);
   assert.deepEqual(github.writes, []);
   cpSync(join(build.output, windowsExe), join(build.downloaded, windowsExe));
 
@@ -287,11 +296,11 @@ test("alpha tag profile stages eight packages and publishes only after GitHub as
     draft.assets.find(asset => asset.name === macZip).digest = "sha256:" + hash("Corrupted remote ZIP");
     return JSON.stringify(draft);
   };
-  await assert.rejects(publishRelease(args, readCorruptDraft, () => sha), /GitHub checksum mismatch: .*macos-arm64\.zip/);
+  await assert.rejects(publishRelease(args, readCorruptDraft, () => commit), /GitHub checksum mismatch: .*macos-arm64\.zip/);
   assert.deepEqual(github.writes, ["create", "upload"]);
   assert.equal(github.releases[0].draft, true);
   assert.equal(github.releases[0].prerelease, true);
-  assert.equal(await publishRelease(args, github.api, () => sha), releasesUrl + "/tag/v" + alpha);
+  assert.equal(await publishRelease(args, github.api, () => commit), releasesUrl + "/tag/v" + alpha);
   const { body } = github.releases[0];
   assert.ok(body.includes("Changes since `v0.1.0-alpha`."));
   assert.ok(body.includes("https://github.com/" + releaseRepository + "/compare/v0.1.0-alpha...v" + alpha));
@@ -302,7 +311,7 @@ test("alpha tag profile stages eight packages and publishes only after GitHub as
   assert.match(body, /Get-FileHash -LiteralPath "package-file" -Algorithm SHA256/);
   assert.deepEqual(github.writes, ["create", "upload", "publish"]);
   assert.deepEqual(github.releases[0].assets.map(asset => asset.name).sort(), [...build.names, "SHA256SUMS"].sort());
-  assert.equal(await publishRelease(args, github.api, () => sha), releasesUrl + "/tag/v" + alpha);
+  assert.equal(await publishRelease(args, github.api, () => commit), releasesUrl + "/tag/v" + alpha);
   assert.deepEqual(github.writes, ["create", "upload", "publish"]);
 });
 

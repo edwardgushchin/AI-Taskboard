@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { args, files, lib, manifest, workspace } from "./fixtures/rust-architecture.ts";
+import { args, files, lib, manifest, skip, workspace } from "./fixtures/rust-architecture.ts";
 
-test("a registry dependency does not point to the workspace member of the same name", async t => {
+test("a registry dependency does not point to the workspace member of the same name", { skip }, async t => {
   const { run } = await workspace(t);
   const { report } = await run({
     "library/Cargo.toml": manifest("library") + '[dependencies]\nclient = "0.2"\n',
@@ -11,7 +11,7 @@ test("a registry dependency does not point to the workspace member of the same n
   assert.match(report.output, /packages {"client": {"library": "client\/Cargo.toml"}, "library": {}}/);
 });
 
-test("Cargo feature selection controls paths and root macro exports together", async t => {
+test("Cargo feature selection controls paths and root macro exports together", { skip }, async t => {
   const { run, configure } = await workspace(t);
   const features = manifest("library") + "[features]\nextra = []\n";
   const changes = {

@@ -364,7 +364,10 @@ async function run(project: string, file: string, report: Result, signal?: Abort
     controller.signal.throwIfAborted();
     writeJson(file + ".pending", report);
     docker = client;
+    // Git workers can outlive their parents. Reap them without raising the PID limit.
+    const init = runsAffectedTests(rule) ? ["--init"] : [];
     await client.command("create", "-i", "--name", name, "--pull=never", "--network=none", "--read-only",
+      ...init,
       "--cap-drop=ALL", "--security-opt=no-new-privileges", "--user=65534:65534", "--log-driver=none",
       "--pids-limit=128", "--memory=1g", "--cpus=2", "--tmpfs=/tmp:rw,exec,nosuid,nodev,size=512m",
       "--entrypoint=/usr/bin/env", environment.image, "-i", cargo

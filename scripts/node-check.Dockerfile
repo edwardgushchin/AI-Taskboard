@@ -1,4 +1,4 @@
-FROM node:24.14.0-bookworm
+FROM node:24.14.0-trixie
 WORKDIR /opt/check
 COPY package.json package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm \

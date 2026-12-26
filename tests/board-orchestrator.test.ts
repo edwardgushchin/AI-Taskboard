@@ -66,6 +66,7 @@ import { projectRulesTool, appendRuleTool, goalChatTools, goalWorkTools, manager
   migrateRulesTool } from "../src/desktop/manager-request-context.ts";
 import { russianWriting } from "../src/desktop/russian-writing.ts";
 import { autoQueuePaused, autoQueueSettings, earliestOpenRelease, releaseWait, updateAutoQueue } from "../src/cli/auto-queue.ts";
+import { recordBoardChange } from "../src/cli/timeline.ts";
 import { launchableTasks, needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
 import { acknowledgeInterval, advanceInterval, goalQueueCondition, intervalDeadline, iterativeEnabled, ownerIterationDirective,
   goalEventConditions, goalReserveTarget, iterationDirectiveAfterEdit, normalizeGoalRules,
@@ -112,7 +113,9 @@ const dispatcherSource = stripTypeScriptTypes(main.statements.map(node => node.g
   text.startsWith("async function launchDeferredExecutor(") ||
   text.startsWith("const projectClosing =") || text.startsWith("let restartQuiescing =") ||
   text.startsWith("function scheduleAutoBoard(")).join("\n"));
+const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII=", "base64");
 const dispatcherRecovery = { onBoard, runtimeLocation, queueMissingExecutorContinuations, taskWriterId, TaskboardError,
+  autoQueuePaused, isManualExecutorRequest,
   quotaPlanSettings: () => ({ enabled: false }),
   readAutoBoardVersion: async () => undefined,
   availableRoleModel, roleModelChain, taskAgentSettings, taskQuotaProvider: () => "Codex",
@@ -352,6 +355,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
     scheduleAutoBoard: () => {}, scheduleDraftDiscussions: () => {}, scheduleLimitChat: () => {},
     scheduleDraftDiscussionChecks: () => {},
     boardIsVisible, OwnerNotifications, windowsOwnerToast, hiddenCheckWindows: false, syncTrayMenu: () => {},
+    nativeImage: { createFromBuffer: (bytes: Buffer) => ({ isEmpty: () => !png.equals(bytes) }) },
     acceptanceActivity,
     activeRunSummary, discussionActivityByTask: new Map(), runActivityByTask: new Map(), replyingTasks: new Set(), projectLabels: () => [], recentBoards: [], russian: true, theme: "dark",
     captureFileLink, isFileLink, verifyFileLink, AbortSignal, AbortController, ArrayBuffer, Buffer, Error, basename, dirname, extname, join, writeFile, maxAttachmentBytes, boardActions, boardInstructions, boardTools, callCli,
@@ -361,7 +365,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
     boardReviewModeTool, reviewModeConfirmation, reviewModeQuestion, reviewModeReceipt,
     reviewModeReply, setReviewModeFromChat,
     advancedRepairFailure, reviewsAcceptanceRepair, usesIndependentReviewer, defaultBoardAgents, reviewVerifier, reviewReportProblem, reviewSkillActionIssue,
-    taskIdPattern, reviewDecisionSequence, retryReview, autoQueuePaused,
+    taskIdPattern, reviewDecisionSequence, retryReview, autoQueuePaused, recordBoardChange,
     existsSync, storageDirectory, readdirSync, rmSync, hash, randomUUID, readJson, writeJson, saveReviewReports, withReviewerChat, reviewerActivity,
     backgroundDialogueHistory, backgroundGoalHistory, completedManagerAnswer, goalActivityItems, goalMessages, hasGoalHistory, hasManagerMessage, managerChatItems, managerHistoryFile, managerUnread, managerUnreadSnapshot,
     managerWorkItems, readDialogueReference, readManagerHistory, readManagerProviderHistory, readManagerRecovery, readManagerView,
@@ -1955,6 +1959,7 @@ describe("acceptance of a converted queue hold dispatches once when a slot opens
         return result.data;
       };
       await cli(["init"], { git: false });
+      await cli(["settings"], { reviewMode: "human" });
       const create = (title: string, dependencies: string[] = []) =>
         cli(["create"], plannedDraft({ title, criteria: ["Verified"], dependencies, workingDirectory: f.project }));
       const submit = async (id: string) => {
@@ -2339,6 +2344,7 @@ test("executor release dispatch latency", { timeout: 60_000 }, async t => {
       const errors: string[] = [];
       const launches: string[] = [];
       const times: number[] = [];
+      const expectedReads = scenario === "pause" ? 0 : 1;
       let reads = 0;
       let releaseNext: (() => void) | undefined;
       const runtime = runInNewContext(dispatcherSource + "\n" + source +
@@ -2399,7 +2405,7 @@ test("executor release dispatch latency", { timeout: 60_000 }, async t => {
         runtime.scheduleAutoBoard(watch);
         await new Promise(resolve => setImmediate(resolve));
         assert.deepEqual(errors, []);
-        assert.equal(reads, 1);
+        assert.equal(reads, expectedReads);
       }
       const released = performance.now();
       if (scenario === "missed") {
@@ -2417,7 +2423,7 @@ test("executor release dispatch latency", { timeout: 60_000 }, async t => {
         await wait(1);
       }
       assert.deepEqual(errors, []);
-      assert.equal(reads, 1);
+      assert.equal(reads, expectedReads);
       const expected = ["pause", "quota", "dependencies"].includes(scenario) ? [] :
         [scenario === "continuation" ? resume.id : ready[0].id];
       if (f) {
@@ -2975,6 +2981,7 @@ for (const modeChange of [false, true]) {
       ...dispatcherRecovery,
       Date: class extends Date { static now() { return now; } },
       applicationUpdates: { installing: false }, quotaWait: undefined, quotaPlanPaused: () => false,
+      reviewTaskPaused: () => false,
       boardBudgetFailure: () => undefined,
       closingProjects: new Set(), subscriptions: new Map([[project, watch]]),
       isManual, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer, reviewSkillActionIssue,
@@ -7190,7 +7197,7 @@ test("a confirmed pre-start overload keeps the queued dialogue and bounds its at
   await f.cli(["init"]);
   const text = "Give me the board summary";
   const quotedReferences = "Quote 1: previous board result";
-  const attachments = [file("source.png", "image/png", "saved attachment")];
+  const attachments = [{ name: "source.png", type: "image/png", bytes: Uint8Array.from(png).buffer }];
   writeJson(f.binding, { provider: "codex", id: f.threadId, goal: { objective: "Saved goal", status: "active" } });
   const { data: id } = await f.queue("add", undefined, text, false, attachments, undefined, quotedReferences);
   let now = Date.now();
@@ -7208,7 +7215,7 @@ test("a confirmed pre-start overload keeps the queued dialogue and bounds its at
     assert.equal(queued.id, id);
     assert.equal(queued.draft, text);
     assert.equal(queued.quotedReferences, quotedReferences);
-    assert.equal(new TextDecoder().decode(queued.files[0].bytes), "saved attachment");
+    assert.deepEqual(Buffer.from(queued.files[0].bytes), png);
     assert.equal(queued.failed, undefined);
     assert.equal(queued.retryAt, now + 750);
     now = queued.retryAt;
@@ -7227,7 +7234,7 @@ test("dialogue verifies a timed-out accepted turn before trying a new one", { ti
   await f.cli(["init"]);
   const text = "Give me the board summary";
   const quotedReferences = "Quote 1: previous board result";
-  const attachments = [file("source.png", "image/png", "saved attachment")];
+  const attachments = [{ name: "source.png", type: "image/png", bytes: Uint8Array.from(png).buffer }];
   writeJson(f.binding, { provider: "codex", id: f.threadId, goal: { objective: "Saved goal", status: "active" } });
   const { data: id } = await f.queue("add", undefined, text, false, attachments, undefined, quotedReferences);
   const timedOut = await f.run(text, async (_act, _prompt, _images, _thread, _context, _waiting, _signal, session) => {
@@ -7240,7 +7247,7 @@ test("dialogue verifies a timed-out accepted turn before trying a new one", { ti
   assert.equal(queued.draft, text);
   assert.equal(queued.quotedReferences, quotedReferences);
   assert.equal(queued.files[0].name, "source.png");
-  assert.equal(new TextDecoder().decode(queued.files[0].bytes), "saved attachment");
+  assert.deepEqual(Buffer.from(queued.files[0].bytes), png);
   const path = join(f.project, ".tasks", "manager-queue", queued.id + ".json");
   const due = () => {
     const stored = readJson(path) as { recoveryWait: { retryAt: number } };
@@ -7306,7 +7313,7 @@ test("dialogue verifies overload on an accepted turn before recovering without a
   assert.equal(draft.ok, true);
   const text = "Record the evidence on the card and summarize it";
   const quote = "Quote 1: previous result";
-  const attachments = [file("source.png", "image/png", "original attachment")];
+  const attachments = [{ name: "source.png", type: "image/png", bytes: Uint8Array.from(png).buffer }];
   const goal = { provider: "codex", id: f.threadId, goal: { objective: "Saved goal", status: "active" } };
   writeJson(f.binding, goal);
   const start = Date.now();
@@ -7331,7 +7338,7 @@ test("dialogue verifies overload on an accepted turn before recovering without a
   [queued] = (await f.queue("list")).data;
   assert.equal(queued.retryAt, due);
   assert.equal(queued.quotedReferences, quote);
-  assert.equal(new TextDecoder().decode(queued.files[0].bytes), "original attachment");
+  assert.deepEqual(Buffer.from(queued.files[0].bytes), png);
   f.setClock(due);
   const done = await f.run(text, async (act, _prompt, images) => {
     assert.equal(images.length, 1);
@@ -7685,14 +7692,14 @@ test("send-now-turn-ended leaves the active steering path unchanged", { timeout:
     assert.equal(readdirSync(f.folder).length, duringRun.length + 1);
     assert.equal(f.boardListeners.size, 1);
     const id = "00000000-0000-4000-8000-000000000002";
-    const attachments = [file("new.png", "image/png", "bytes")];
+    const attachments = [{ name: "new.png", type: "image/png", bytes: Uint8Array.from(png).buffer }];
     const quotedReferences = "Quote 1:\n```\nКонтекст.\n```";
     assert.equal((await f.queue("add", id, "Черновик", false, attachments, undefined, quotedReferences)).ok, true);
     assert.equal((await f.queue("edit", id, "Send this first")).ok, true);
     const [queued] = (await f.queue("list")).data;
     assert.equal(queued.draft, "Send this first");
     assert.equal(queued.quotedReferences, quotedReferences);
-    assert.equal(new TextDecoder().decode(queued.files[0].bytes), "bytes");
+    assert.deepEqual(Buffer.from(queued.files[0].bytes), png);
     assert.equal((await f.sendNow("Send this first", attachments, id)).ok, true);
     assert.equal((await f.queue("list")).data.length, 0);
     assert.equal(sent.length, 1);
@@ -7719,7 +7726,7 @@ for (const outcome of ["ended", "late receipt", "late history", "quota", "reject
     const finish = Promise.withResolvers<void>();
     const earlier = "00000000-0000-4000-8000-000000000001";
     const selected = "00000000-0000-4000-8000-000000000002";
-    const attachments = [file("selected.png", "image/png", "original bytes")];
+    const attachments = [{ name: "selected.png", type: "image/png", bytes: Uint8Array.from(png).buffer }];
     const quoted = "Quote 1:\n```\nOriginal reference\n```";
     const errors = {
       ended: new CodexRpcRejection("No active turn."),
@@ -9291,7 +9298,9 @@ test("a reviewer leaves gaps on review and wakes the waiting manager on approval
   assert.equal(missing.revision, waiting.revision);
   assert.equal(missing.history.at(-1).text, report.summary);
   const { data: unread } = await f.cli(["manager-inbox"]);
-  assert.deepEqual(unread.map((message: { kind: string }) => message.kind), ["submit", "decision"]);
+  assert.deepEqual(unread.map((message: { kind: string }) => message.kind), ["submit", "decision", "decision"]);
+  assert.equal(unread[1].text, "Check the missing criterion.");
+  assert.equal(unread[2].reviewStop, "clarify");
   assert.equal((await f.cli(["manager-ack", task.id], { through: unread.at(-1).sequence })).ok, true);
   const { data: other } = await f.cli(["create"], plannedDraft({ title: "Independent work", criteria: ["Complete independent work."] }));
   assert.equal((await f.cli(["approve", other.id])).ok, true);
