@@ -71,6 +71,8 @@ function fixture(projects = ["slow", "active", "broken"], selected = "active", h
     cliFailure: (code: string, message: string) => ({ ok: false, error: { code, message } }), lang: (v: string) => v,
     subscriptions: new Map(),
     subscribe: (_project: string, board: unknown) => ({ board, tabs: bound }),
+    readProjectChecks() {},
+    recoverProjectChecks: async () => {},
     observeBoardNotices() {},
     scheduleAutoReview() {},
     commonCodexUsage: () => ({ register() {} }),
