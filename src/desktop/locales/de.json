@@ -1,5 +1,7 @@
 {
   "checks.title": "Projektprüfungen",
+  "checks.timeout": "Zeitlimit überschritten",
+  "checks.no-match": "Keine passenden Dateien",
   "checks.extra": "Weitere Eingabemuster, eines pro Zeile",
   "checks.add": "Prüfung hinzufügen",
   "checks.off": "Aus",

@@ -24,7 +24,7 @@ import type { ConfirmedTurnUsage, TurnUsageStatus, UsageWriter } from "./codex-t
 import { CodexTokenUsage, isTerminalUsageStatus } from "./codex-token-usage.ts";
 import localization from "./localization.cjs";
 import { recoverProjectChecks } from "./project-check-runner.ts";
-import { projectChecks } from "./project-check-settings.ts";
+import { projectChecks, readProjectChecks } from "./project-check-settings.ts";
 import { BackupService } from "./backup-service.ts";
 import { backgroundWorklogArchive } from "./worklog-background.ts";
 import { activeRunSummary, observeActiveRuns, enableSharedRuns } from "./active-runs.ts";
@@ -1272,7 +1272,16 @@ async function readProject(owner: WindowState, state: ProjectTab, project: strin
     if (duplicate) {
       owner.tabs.splice(owner.tabs.indexOf(state), 1);
       if (owner.active === state) owner.active = duplicate;
-    } else bind(state, result.data);
+    } else {
+      try {
+        readProjectChecks(app.getPath("userData"), result.data.project);
+      } catch (error) {
+        state.error = { code: "CHECKS_REQUIRED", message: String(error), operation: "open" };
+      }
+      if (!state.error) {
+        bind(state, result.data);
+      }
+    }
   } else state.error = { ...result.error, operation: create ? "create" : "open" };
   // Only an untouched startup selection may fall back after a failed load.
   // User selection/closure cancels this even when its request is still pending.
@@ -11669,6 +11678,7 @@ ipcMain.handle("kimi:auto", event => {
   return currentKimiStatus(app.getPath("userData"));
 });
 app.setName(desktopAppName);
+process.env.AI_TASKBOARD_CHECK_PROFILE = app.getPath("userData");
 
 async function shutDownDesktop(restart?: Attempt, shellExit = false) {
   const refuse = (message: string) => {

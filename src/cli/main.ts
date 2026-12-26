@@ -58,6 +58,9 @@ import { assignedExpertSkills, expertContext, expertSkill, expertSkillReadEvent,
 import { approvalRequirements, correctedDraftCommand, resumeDraftCommand, finishTeamMailNotification, claimTeamMailNotification, createExpertPlan, expertStagesStatus, missingExpertStages, planNewTask, reassessExpertPlan, requireApprovalPlan, requireCurrentExpertPlan, requireExpertPlan, requireExpertResults, requireIndependentReviewResults, requireReviewSkillActions, reviewDecisionSequence, reviewSkillActionIssue, sendTeamMessage, submissionReviewSkillActionIssue, taskExpertPhase, teamInbox, updateExpertStage } from "./expert-team.ts";
 import { syncTaskStatusNotices } from "../desktop/manager-history.ts";
 import { reconcileSettingsDefaults, syncSettingsNotices } from "../desktop/settings-notices.ts";
+import { requireCheckReview } from "./check-review.ts";
+import { checkProfile } from "../desktop/project-check-settings.ts";
+import { runPreviewChecks } from "../desktop/project-check-runner.ts";
 import { cachedTaskLimits, createAgentSlots, defaultDesktopProfile, readProfileTaskLimits, savedDefaults } from "../desktop/agent-limits.ts";
 import { requestDesktopRestart } from "../desktop/desktop-restart.ts";
 import { deferExecutor, forgetExecutor, isManualExecutorRequest, linkQueuedExecutor, markQueuedExecutorManual, matchesQueuedExecutor,
@@ -984,12 +987,14 @@ function run(
   lockWaitMs: number,
 ) {
   if (command === "experts") {
-    const roles = listExperts(store, typeof input.query === "string" ? input.query : "");
+    const roles = listExperts(store, typeof input.query === "string" ? input.query : "", input.catalogOnly === true);
     return input.catalogOnly === true ? roles.map(({ id, name, group, enabled }) => ({ id, name, group, enabled })) : roles;
   }
   if (command === "expert-get") return readExpert(store, text(input.expertId, "expert ID", true), false);
   if (command === "expert-save") return saveExpert(store, input);
-  if (command === "expert-context") return expertContext(store, strings(input.ids, "expert IDs"));
+  if (command === "expert-context") {
+    return expertContext(store, strings(input.ids, "expert IDs"), input.includeLibrary === true);
+  }
   if (command === "expert-skill" || command === "expert-skills") {
     const task = id ? store.card(id) : undefined;
     const actor = input.actor === "reviewer" ? "reviewer" : "agent";
@@ -1499,8 +1504,9 @@ function run(
             if (recorded !== task) store.save(recorded);
             return filters.compact ? taskReceipt(recorded) : recorded;
           }
+          const checkReview = requireCheckReview(store, task, targetHead, version, evidence);
           const approved = record(task, command, "reviewer", task.status, summary);
-          approved.history.at(-1)!.reviewApproval = { revision: task.revision, targetHead, evidence, reviewModeVersion: version };
+          approved.history.at(-1)!.reviewApproval = { revision: task.revision, targetHead, evidence, reviewModeVersion: version, checkReview };
           const saved = store.save(withReviewerUsage(withOwnerQuestion({ ...approved, revision: task.revision })));
           return filters.compact ? taskReceipt(saved) : saved;
         }
@@ -2437,7 +2443,14 @@ async function main() {
         } else if (command === "preview") {
           if (!id) throw new TaskboardError("INVALID_INPUT", "Supply a task ID.");
           const { store, task } = onBoard(location, store => ({ store, task: previewTask(store, id) }));
-          data = previewSubmission(store, task, values.compact === true, input);
+          const preview = previewSubmission(store, task, values.compact === true, input);
+          data = preview;
+          if (input.runChecks === true && "tree" in preview && preview.tree && preview.targetHead) {
+            const { head, tree, targetHead, token, paths } = preview;
+            const checks = await runPreviewChecks(checkProfile(), location.root,
+              { taskId: id, head, tree, targetHead, token, paths, stage: "review" });
+            data = { ...preview, checks };
+          }
           onBoard(location, store => previewTask(store, id, task.revision));
         } else if (command === "review-artifact") {
           if (!id) throw new TaskboardError("INVALID_INPUT", "Supply a task ID.");

@@ -1,5 +1,7 @@
 {
   "checks.title": "Controlli del progetto",
+  "checks.timeout": "Tempo scaduto",
+  "checks.no-match": "Nessun file corrispondente",
   "checks.extra": "Modelli di input aggiuntivi, uno per riga",
   "checks.add": "Aggiungi controllo",
   "checks.off": "Disattivato",

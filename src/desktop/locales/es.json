@@ -1,5 +1,7 @@
 {
   "checks.title": "Comprobaciones del proyecto",
+  "checks.timeout": "Tiempo agotado",
+  "checks.no-match": "No hay archivos coincidentes",
   "checks.extra": "Patrones de entrada adicionales, uno por línea",
   "checks.add": "Añadir comprobación",
   "checks.off": "Desactivada",

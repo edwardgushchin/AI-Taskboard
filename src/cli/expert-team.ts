@@ -317,6 +317,21 @@ function checkProjectSkills(store: BoardStore, task: Task, lead: string | null |
   return required;
 }
 
+function checkAvailableSkills(store: BoardStore, expert: ReturnType<typeof readExpert> | undefined,
+  skills: string[] = [], checked: string[] = []) {
+  if (!skills.length) {
+    return;
+  }
+  if (!expert || new Set(skills).size !== skills.length) {
+    throw new TaskboardError("INVALID_INPUT", "Assign an expert and select distinct skills.");
+  }
+  for (const id of skills) {
+    if (!checked.includes(id) && !expert.skills.some(skill => skill.id === id)) {
+      expertSkill(store, expert.id, id);
+    }
+  }
+}
+
 function parseExpertPlan(store: BoardStore, task: Task, phase: Phase, input: Record<string, unknown>,
   previous?: ExpertPhase, skillReads?: unknown): ExpertPhase {
   const lead = input.lead === undefined ? previous?.lead : input.lead === null ? null : text(input.lead, "lead specialization", true);
@@ -326,10 +341,7 @@ function parseExpertPlan(store: BoardStore, task: Task, phase: Phase, input: Rec
   const previousSkills = previous?.lead === lead ? previous?.skills : undefined;
   const skills = input.skills === undefined ? previousSkills : strings(input.skills, "lead skills");
   const required = phase === "work" ? checkProjectSkills(store, task, lead, skills) : [];
-  const unknown = skills?.some(id => !required.includes(id) && !expert?.skills.some(skill => skill.id === id));
-  if (skills && (new Set(skills).size !== skills.length || unknown)) {
-    throw new TaskboardError("INVALID_INPUT", "Select distinct skills from the lead specialization.");
-  }
+  checkAvailableSkills(store, expert, skills, required);
   const skillChecks = parseSkillChecks(input.skillChecks ?? (input.skills === undefined && previous?.lead === lead ? previous?.skillChecks : undefined), skills);
   checkSkillAssignments({ skills, skillChecks }, phase + " lead");
   const sameLeadSelection = previousSkills !== undefined && previous?.skillExpertRevision === (skillChecks ? expert?.revision : undefined) &&
@@ -344,9 +356,7 @@ function parseExpertPlan(store: BoardStore, task: Task, phase: Phase, input: Rec
     const expertId = text(stage.expertId, "expert ID", true);
     const stageExpert = readExpert(store, expertId);
     const stageSkills = stage.skills === undefined ? undefined : strings(stage.skills, "stage skills");
-    if (stageSkills && (new Set(stageSkills).size !== stageSkills.length || stageSkills.some(id => !stageExpert.skills.some(skill => skill.id === id)))) {
-      throw new TaskboardError("INVALID_INPUT", "Select distinct skills from the stage specialization.");
-    }
+    checkAvailableSkills(store, stageExpert, stageSkills);
     const stageChecks = parseSkillChecks(stage.skillChecks, stageSkills);
     checkSkillAssignments({ skills: stageSkills, skillChecks: stageChecks }, phase + ":" + key);
     const saved = previous?.stages.find(old => old.key === key && old.expertId === expertId);

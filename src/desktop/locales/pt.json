@@ -1,5 +1,7 @@
 {
   "checks.title": "Verificações do projeto",
+  "checks.timeout": "Tempo esgotado",
+  "checks.no-match": "Nenhum arquivo correspondente",
   "checks.extra": "Padrões de entrada adicionais, um por linha",
   "checks.add": "Adicionar verificação",
   "checks.off": "Desativada",
