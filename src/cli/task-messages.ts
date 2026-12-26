@@ -878,6 +878,8 @@ export function taskMessages(task: Task, recipient: "manager" | "agent") {
   return task.history.flatMap((event, index) => {
     if (event.expertMessage && (recipient !== "manager" || event.expertMessage.from === "manager" ||
         event.expertMessage.from !== "owner" && !["manager", "owner", "team"].includes(event.expertMessage.to))) return [];
+    if (event.reviewPolicySubmission && (task.status !== "review" || approval ||
+        event.reviewPolicySubmission !== latestSubmissionEvent + 1)) return [];
     const notice = stop?.sequence === index + 1 && (stop.kind === "run" || stop.kind === "clarify");
     const question = recipient === "manager" ? draftManagerQuestion(task, index + 1) : undefined;
     const message = question || (event.action === "coordination" &&

@@ -1200,6 +1200,8 @@ function queuePauseLabel(budgetPaused, pause) {
 
 function acceptanceRepairStatus(task) {
   const { id, acceptanceRepair: repair } = task;
+  const retry = frame.routingRetries?.[id];
+  if (retry?.policyRefusal) return retry.reason;
   if (repair.reason) return repair.reason;
   if (repair.phase === "queued") {
     const budgetPaused = frame.budgetPausedTasks?.includes(id);
@@ -1215,6 +1217,18 @@ function acceptanceRepairStatus(task) {
     return t(frame.startingTasks?.includes(id) ? "ui.starting_39fd3c7e" : "ui.board_run_inactive_2a932a2f");
   }
   return repair.phase === "checking" ? t("ui.accepting_task_39473c27") : "";
+}
+
+function goalReviewStops(frame, goalId) {
+  const stops = [];
+  for (const [id, retry] of Object.entries(frame.routingRetries ?? {})) {
+    if (!retry.policyRefusal) continue;
+    const task = frame.board?.tasks.find(card => card.id === id);
+    if (task?.status === "review" && (!task.managerGoalId || task.managerGoalId === goalId)) {
+      stops.push(id + " · " + retry.reason);
+    }
+  }
+  return stops.join("\n");
 }
 
 function renderAgentRunStatus(target, task, { compactQueue = false, meta } = {}) {
@@ -1266,7 +1280,7 @@ function renderAgentRunStatus(target, task, { compactQueue = false, meta } = {})
     const reviewerSlotLabel = "ui.waiting_for_a_reviewer_slot_8918dd95";
     let status = "";
     const pendingReview = repair?.phase === "checking" && (waitsForReview || (hybridReview && !task.reviewApproved));
-    if (repair && !stagePause && !pendingReview) {
+    if (repair && !stagePause && !pendingReview && !routingRetry?.policyRefusal) {
       const repairLabel = () => acceptanceRepairStatus(boardTask);
       if (compactQueue && (repair.phase === "queued" || (repair.phase === "running" && starting))) {
         showQueueHourglass(target, repairLabel);
@@ -1277,7 +1291,7 @@ function renderAgentRunStatus(target, task, { compactQueue = false, meta } = {})
       status = t("ui.acceptance_wait_local_changes");
     } else if (routingRetry?.stoppedExecutor || (routingRetry?.waitingForChat && !queuePause)) {
       status = routingRetry.reason;
-    } else if ((budgetPaused || queuePause) && (compactQueue || !routingRetry?.exhausted)) {
+    } else if (!routingRetry?.policyRefusal && (budgetPaused || queuePause) && (compactQueue || !routingRetry?.exhausted)) {
       status = pauseLabel;
       if (compactQueue && waitsForExecutor && queuePause && !budgetPaused) {
         showQueueHourglass(target, pauseText);
@@ -1304,7 +1318,7 @@ function renderAgentRunStatus(target, task, { compactQueue = false, meta } = {})
     } else if (routingRetry && (!waitsForReview || routingRetry.exhausted)) {
       if (routingRetry.exhausted && !compactQueue) {
         const previous = target.querySelector("button");
-        const label = budgetPaused || queuePause ? pauseLabel : routingRetry.reason;
+        const label = !routingRetry.policyRefusal && (budgetPaused || queuePause) ? pauseLabel : routingRetry.reason;
         if (target.firstElementChild?.textContent !== label || !previous ||
             previous.dataset.recovery !== routingRetry.executorRecovery) {
           const retry = routingRetry.executorRecovery
@@ -2713,7 +2727,15 @@ function draftComposer() {
     blocked: ["ui.goal_blocked_553f6449"], complete: ["ui.goal_completed_a63116cb"],
     usageLimited: ["ui.usage_limit_reached_32616e2a"], budgetLimited: ["ui.token_budget_reached_7e820132"],
   };
+  const reviewStops = element("p", undefined, "muted");
+  reviewStops.setAttribute("role", "status");
+  reviewStops.hidden = true;
   const syncGoal = () => {
+    if (frame.project === project) {
+      const stops = goalReviewStops(frame, goalScope);
+      if (reviewStops.textContent !== stops) reviewStops.textContent = stops;
+      reviewStops.hidden = !stops;
+    }
     clearDialogueGoal.hidden = !goalConflict;
     clearDialogueGoal.disabled = changingGoal;
     goalText.hidden = goalActions.hidden = !currentGoal;
@@ -2940,7 +2962,7 @@ function draftComposer() {
   const workOlderLabel = () => t(workOlderLoading ? "ui.loading_2ad65fd8" : "ui.earlier_activity_e8606f75");
   const workOlder = button("", () => void loadWork(workCursor), "quiet board-chat-older");
   workOlder.hidden = true;
-  work.append(workOlder, workStatus, workTimeline);
+  work.append(workOlder, workStatus, workTimeline, reviewStops);
   workPanel.append(work, workError);
   let workCursor;
   let failedWorkCursor;
@@ -6127,7 +6149,10 @@ async function showReview(task, messageDraft, acceptanceError) {
     if (card.expertPlanPending) {
       editor.before(expertReassessmentStatus(task.id, card.revision, card.expertPlanMissing));
     }
-    editor.before(status);
+    const retry = button(() => t("ui.retry_review"), () => api.retryReview(task.id));
+    retry.id = "acceptance-repair-retry";
+    retry.hidden = !frame.routingRetries?.[task.id]?.policyRefusal;
+    editor.before(status, retry);
     body.append(button(() => t("ui.work_activity_e01957b7"), () => showTask(task.id)));
     return;
   }
@@ -8400,6 +8425,8 @@ function update(next) {
       else void showTask(current.id);
     } else if (current?.acceptanceRepair) {
       const status = byId("acceptance-repair-status");
+      const retry = byId("acceptance-repair-retry");
+      if (retry) retry.hidden = !frame.routingRetries?.[current.id]?.policyRefusal;
       const label = acceptanceRepairStatus(current);
       if (status && status.textContent !== label) status.textContent = label;
     }
