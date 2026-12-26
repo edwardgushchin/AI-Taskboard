@@ -7374,7 +7374,11 @@ test("target changed handoff requires confirmed delivery for the current target"
   cli(root, ["review-approve", id], { ...decision, targetHead, pauseForStages: true });
   assert.equal(show().expertStageStatus.review[0].state, "ready");
   for (const paused of [board().tasks[0], cli(root, ["review", id, "--compact"], { includeReviewerSettings: true })]) {
-    assert.deepEqual(paused.reviewStagePause, { targetHead, missingStages: [{ key: "docs", title: "Documentation" }] });
+    assert.equal(paused.reviewStagePause.targetHead, targetHead);
+    assert.deepEqual(paused.reviewStagePause.missingStages, [{ key: "docs", title: "Documentation" }]);
+    if ("continueStages" in paused.reviewStagePause) {
+      assert.equal(paused.reviewStagePause.continueStages, true);
+    }
     assert.deepEqual(paused.reviewHandoff, expected);
     assert.equal(paused.questionAudience, undefined);
   }
@@ -7400,7 +7404,36 @@ test("target changed handoff requires confirmed delivery for the current target"
   assert.equal(questions().length, 0);
   assert.deepEqual(show().reviewHandoff, { ...expected, sequence: returned.sequence });
   git(root, "update-ref", "HEAD", next, targetHead);
-  assert.ok(send(next).sequence > returned.sequence);
+  const failed = send(next);
+  assert.ok(failed.sequence > returned.sequence);
+  finish(reserve().token, "retry");
+  assert.equal(send(next).sequence, failed.sequence);
+  git(root, "update-ref", "HEAD", targetHead, next);
+  const waiting = () => {
+    const snapshot = board();
+    for (const card of [show(), snapshot.tasks[0], cli(root, ["review", id, "--compact"])]) {
+      assert.equal(card.questionAudience, "manager");
+      assert.equal(card.reviewHandoff, undefined);
+    }
+    for (const inbox of [questions(), snapshot.managerInbox]) {
+      const open = inbox.filter((item: { targetChanged?: boolean }) => item.targetChanged);
+      assert.equal(open.length, 1);
+      assert.equal(open[0].sequence, replyTo);
+      assert.equal(open[0].targetHead, targetHead);
+    }
+  };
+  waiting();
+  const replacement = send(targetHead);
+  assert.ok(replacement.sequence > failed.sequence);
+  waiting();
+  const retryA = reserve();
+  assert.equal(retryA.sequence, replacement.sequence);
+  finish(retryA.token, "confirmed");
+  assert.equal(questions().length, 0);
+  assert.deepEqual(show().reviewHandoff, { ...expected, sequence: replacement.sequence });
+  assert.equal(reserve().sequence, null);
+  git(root, "update-ref", "HEAD", next, targetHead);
+  assert.ok(send(next).sequence > replacement.sequence);
   cli(root, ["message", id], { kind: "question", text: "Separate question" });
   finish(reserve().token, "confirmed");
   assert.equal(show().reviewHandoff.targetHead, next);

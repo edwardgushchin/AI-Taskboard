@@ -242,7 +242,8 @@ export function latestTargetResponse(task: Task, includePending = false) {
     }
     if (mail?.from === "manager" && mail.to === "reviewer" && mail.replyTo === question && mail.targetHead) {
       if (!includePending && index + 1 > (task.teamMailNotifiedThrough?.reviewer ?? 0)) {
-        continue;
+        // A newer assignment supersedes the earlier one even before delivery.
+        return;
       }
       return { question, sequence: index + 1, targetHead: mail.targetHead, responsible: "reviewer" as const };
     }
