@@ -1,6 +1,6 @@
 {
   "checks.title": "Controlli del progetto",
-  "checks.hint": "I comandi non vengono ancora eseguiti. Le regole non influiscono sull’accettazione.",
+  "checks.extra": "Modelli di input aggiuntivi, uno per riga",
   "checks.add": "Aggiungi controllo",
   "checks.off": "Disattivato",
   "checks.advisory": "Consigliato",

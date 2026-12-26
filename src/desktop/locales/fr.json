@@ -1,6 +1,6 @@
 {
   "checks.title": "Vérifications du projet",
-  "checks.hint": "Les commandes ne sont pas encore exécutées. Les règles ne modifient pas l’acceptation.",
+  "checks.extra": "Motifs supplémentaires, un par ligne",
   "checks.add": "Ajouter une vérification",
   "checks.off": "Désactivée",
   "checks.advisory": "Recommandée",

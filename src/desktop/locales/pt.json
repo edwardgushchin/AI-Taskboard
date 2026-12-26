@@ -1,6 +1,6 @@
 {
   "checks.title": "Verificações do projeto",
-  "checks.hint": "Os comandos ainda não são executados. As regras não afetam a aceitação.",
+  "checks.extra": "Padrões de entrada adicionais, um por linha",
   "checks.add": "Adicionar verificação",
   "checks.off": "Desativada",
   "checks.advisory": "Recomendada",

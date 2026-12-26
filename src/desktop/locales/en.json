@@ -1,6 +1,6 @@
 {
   "checks.title": "Project checks",
-  "checks.hint": "Commands do not run yet. Rules do not affect acceptance.",
+  "checks.extra": "Additional input patterns, one per line",
   "checks.add": "Add check",
   "checks.off": "Off",
   "checks.advisory": "Advisory",

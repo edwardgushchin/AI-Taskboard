@@ -1,6 +1,6 @@
 {
   "checks.title": "Comprobaciones del proyecto",
-  "checks.hint": "Los comandos aún no se ejecutan. Las reglas no afectan a la aceptación.",
+  "checks.extra": "Patrones de entrada adicionales, uno por línea",
   "checks.add": "Añadir comprobación",
   "checks.off": "Desactivada",
   "checks.advisory": "Recomendada",
