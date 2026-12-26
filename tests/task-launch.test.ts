@@ -1837,7 +1837,10 @@ test("a provider interruption persists the ordinary continuation before releasin
   f.faults.start = "BOARD_BUSY";
   f.faults.attempts = 1;
   f.runtime.scheduleAgentWork();
-  await waitFor(() => f.faults.attempts === 0 && f.runtime.projectOperations.size === 0, "busy attempt released its slot");
+  // Slot release schedules another pass with setImmediate. Inspect this pass before the retry.
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.faults.attempts, 0);
+  assert.equal(f.runtime.projectOperations.size, 0, "busy attempt released its slot");
   assert.equal(f.launched.length, 1);
   assert.ok(pending());
 
@@ -2108,8 +2111,11 @@ test("a connection loss preserves the exact old turn and an eventual launch refu
   f.recovery.verdict = "crashed";
   settings.autoQueue.paused = false;
   f.runtime.scheduleAgentWork();
-  await waitFor(() => pending()?.confirmPreviousTurn === undefined && f.runtime.projectOperations.size === 0,
-    "resolved request no longer needs confirmation");
+  // Install the refusal between the confirmation pass and the retry scheduled by slot release.
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(pending());
+  assert.equal(pending()?.confirmPreviousTurn, undefined, "resolved request no longer needs confirmation");
+  assert.equal(f.runtime.projectOperations.size, 0);
   f.faults.start = "WORKTREE_MISSING";
   f.faults.attempts = 1;
   f.runtime.scheduleAgentWork();
