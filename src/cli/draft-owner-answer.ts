@@ -27,15 +27,13 @@ function quoteBlock(value: string) {
   return [fence, value, fence].join("\n");
 }
 
-// A manager note is not an owner reply. Match a complete saved quotation,
-// the owner's comment and the same decision in the brief under review.
-export function draftOwnerAnswers(project: string, task: Task) {
-  const answers: NonNullable<TaskEvent["draftOwnerAnswers"]> = [];
+export function draftOwnerQuestions(task: Task) {
   const { history } = task;
   const questions = new Map<number, TaskEvent>();
   const seen = new Set<string>();
   const duplicates = new Set<string>();
   for (const [index, event] of history.entries()) {
+    if (event.managerResolution) questions.delete(event.managerResolution.question);
     const confirmed = event.action === "chat" && event.actor === "agent" && event.ownerQuestionsResolved === true;
     if (event.to === "draft" || confirmed) {
       questions.clear();
@@ -52,6 +50,14 @@ export function draftOwnerAnswers(project: string, task: Task) {
       questions.set(index + 1, event);
     }
   }
+  return { questions, duplicates };
+}
+
+// Match the complete saved quotation, owner comment and decision in the brief.
+export function draftOwnerAnswers(project: string, task: Task) {
+  const answers: NonNullable<TaskEvent["draftOwnerAnswers"]> = [];
+  const { history } = task;
+  const { questions, duplicates } = draftOwnerQuestions(task);
   const waiting = { answers, complete: false };
   if (!questions.size) return waiting;
   const lines = briefLines(task);

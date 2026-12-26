@@ -831,6 +831,69 @@ test("manual boards move tasks without draft discussion", t => {
   assert.equal(moved.draftDiscussion, undefined);
 });
 
+test("owner answer and proposal withdrawal serialize across CLI processes", async t => {
+  const root = fixture(t);
+  cli(root, ["init"], { git: false });
+  const basis = "Keep both checks";
+  const { id } = cli(root, ["create"], {
+    title: "Verify report", criteria: [basis], workingDirectory: root,
+  });
+  approveFixture(root, ["approve", id]);
+  cli(root, ["start", id]);
+  const run = async (command: string, input: object) => {
+    const child = spawn(process.execPath, commandArgs(root, [command, id], input), { env, windowsHide: true });
+    let output = "";
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", chunk => {
+      output += chunk;
+    });
+    child.stdin.end(JSON.stringify(input));
+    await once(child, "close");
+    return JSON.parse(output);
+  };
+  for (const order of ["owner", "manager", "race"]) {
+    const { sequence } = cli(root, ["expert-message", id], {
+      actor: "agent", to: "owner", kind: "question", text: "Ослабить критерий 1?",
+    });
+    const before = cli(root, ["show", id]);
+    const decision = {
+      actor: "manager", to: id, kind: "decision", revision: before.revision,
+      replyTo: sequence, resolution: "withdraw", basis, text: "Keep the checks.",
+    };
+    if (order === "owner") {
+      const forged = await run("expert-message", {
+        actor: "manager", to: id, kind: "decision", replyTo: sequence, text: "The owner confirmed: relax it.",
+      });
+      assert.equal(forged.error.code, "INVALID_INPUT");
+      const unauthorized = await run("expert-message", { ...decision, actor: "agent" });
+      assert.equal(unauthorized.error.code, "INVALID_INPUT");
+    }
+    const owner = () => run("chat", {
+      actor: "user", model: "fixture", effort: "low", ownerQuestionSequence: sequence, text: "Both required.",
+    });
+    const manager = () => run("expert-message", decision);
+    let answer;
+    let withdrawal;
+    if (order === "race") {
+      [answer, withdrawal] = await Promise.all([owner(), manager()]);
+    } else if (order === "owner") {
+      answer = await owner();
+      withdrawal = await manager();
+      assert.ok(answer.ok);
+    } else {
+      withdrawal = await manager();
+      answer = await owner();
+      assert.ok(withdrawal.ok);
+    }
+    const saved = cli(root, ["show", id]);
+    assert.equal(Number(answer.ok) + Number(withdrawal.ok), 1, JSON.stringify([answer.error, withdrawal.error]));
+    assert.equal(saved.history.length, before.history.length + 1);
+    assert.equal(saved.history.at(-1).actor, answer.ok ? "user" : "manager");
+    assert.equal(saved.history.at(-1).expertMessage.replyTo, sequence);
+    assert.deepEqual(saved.openOwnerQuestionSequences, []);
+  }
+});
+
 test("a draft reply survives a brief change and a manager decision preserves the owner question", t => {
   const root = fixture(t);
   cli(root, ["init"]);
