@@ -2088,7 +2088,9 @@ test("submit handoff isolates two boards and admits each review once without a p
   const manager = { kind: "slot", role: "manager", id: "manager", task: "manager:context" };
   const reviewer = { kind: "slot", role: "reviewer", id: "reviewer" };
   assert.equal(render({ board: board("A") }, task), "ui.board_run_inactive_2a932a2f");
-  for (const order of ["submit", "release", "commit"]) {
+  for (const order of ["submit", "release", "commit", "busy", "stale", "locked", "watcher"]) {
+    const overlapping = ["busy", "stale", "locked", "watcher"].includes(order);
+    const reading = Promise.withResolvers<void>();
     const submitted = {
       ...task, status: "review", revision: 2, expertReviewPlanned: true,
       reviewHasCommit: order === "commit", reviewTargetHead: order === "commit" ? "base" : null,
@@ -2126,6 +2128,15 @@ test("submit handoff isolates two boards and admits each review once without a p
             return { ok: false, error: { code: "BOARD_BUSY" } };
           }
           reads++;
+          if (overlapping && reads === 1) {
+            await reading.promise;
+          }
+          if (overlapping && (reads === 1 || order === "locked")) {
+            return { ok: false, error: { code: "BOARD_BUSY" } };
+          }
+          if (order === "stale") {
+            return { ok: true, data: board(project) };
+          }
           return { ok: true, data: board(project, submitted) };
         }
         return { ok: true, data: {} };
@@ -2180,17 +2191,35 @@ test("submit handoff isolates two boards and admits each review once without a p
       quota = true;
       emit(undefined, [manager, reviewer]);
     }
+    if (overlapping) {
+      assert.equal(reads, 1);
+      busy = false;
+      emit(undefined, [manager]);
+      if (order === "watcher") {
+        snapshot(submitted);
+      }
+      reading.resolve();
+      await flush();
+      if (order === "stale" || order === "locked") {
+        snapshot(task);
+        await flush();
+        assert.equal(watch.handoffs.get(task.id), submitted.revision);
+        assert.equal(starts.length, 0);
+        snapshot(submitted);
+      }
+    }
     await flush();
     await flush();
     assert.deepEqual(errors, []);
     assert.ok(displayed >= start);
     assert.equal(watch.board.tasks[0].status, "review");
     assert.equal(subscriptions.get("B").board.tasks[0].status, "in_progress");
-    assert.equal(starts.length, order === "commit" ? 1 : 0);
+    const immediatelyEligible = order === "commit" || overlapping;
+    assert.equal(starts.length, immediatelyEligible ? 1 : 0);
     snapshot(task);
     await flush();
     assert.equal(watch.board.tasks[0].status, "review");
-    assert.equal(starts.length, order === "commit" ? 1 : 0);
+    assert.equal(starts.length, immediatelyEligible ? 1 : 0);
     if (order === "release") {
       watch.refreshTask(task.id, submitted.revision);
       quota = false;
@@ -2204,7 +2233,7 @@ test("submit handoff isolates two boards and admits each review once without a p
       capacity = 1;
     }
     busy = false;
-    const eligible = order === "commit" ? displayed : performance.now();
+    const eligible = immediatelyEligible ? displayed : performance.now();
     emit(undefined, [manager]);
     await flush();
     assert.deepEqual(errors, []);
@@ -2218,7 +2247,7 @@ test("submit handoff isolates two boards and admits each review once without a p
     await flush();
     assert.deepEqual(errors, []);
     assert.equal(starts.length, 1);
-    assert.equal(reads, 1);
+    assert.equal(reads, overlapping && order !== "watcher" ? 2 : 1);
     assert.equal(releases, 1);
     assert.equal(watch.reviewerRuns.size, 0);
     assert.equal(watch.handoffs.size, 0);

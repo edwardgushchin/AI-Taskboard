@@ -1022,29 +1022,43 @@ function subscribe(project: string, board: Board): BoardWatch {
   // A completed tool call or a disappearing executor can precede the worker's board snapshot.
   // Use the same compact projection (including review gates) as the watcher.
   const handoffs = watch.handoffs = new Map<string, number>();
-  watch.refreshTask = (id, revision = 0) => {
+  watch.refreshTask = async (id, revision = 0) => {
     const current = watch.board.tasks.find(task => task.id === id);
     if (stopped || !current || (revision ? current.revision >= revision : current.status !== "in_progress") ||
         (handoffs.get(id) ?? -1) >= revision) {
       return;
     }
     handoffs.set(id, revision);
-    void callCli<Board>(project, ["list", "--compact"]).then(reply => {
-      if (stopped || handoffs.get(id) !== revision) return;
-      handoffs.delete(id);
+    // Bound retries even when the board stays locked. The watcher can satisfy
+    // a confirmed submission while either read is pending or after both fail.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const reply = await callCli<Board>(project, ["list", "--compact"], undefined, { retryBusy: false });
+      if (stopped || handoffs.get(id) !== revision) {
+        return;
+      }
+      if (!reply.ok && reply.error.code === "BOARD_BUSY" && attempt === 0) {
+        continue;
+      }
       const fresh = reply.ok && reply.data.tasks.find(task => task.id === id && task.createdAt === current.createdAt);
+      if (revision && (!fresh || fresh.revision < revision)) {
+        return;
+      }
+      handoffs.delete(id);
       const index = watch.board.tasks.findIndex(task => task.id === id && task.createdAt === current.createdAt);
       if (fresh && index >= 0 && fresh.revision > watch.board.tasks[index].revision) {
         watch.board = { ...watch.board, tasks: watch.board.tasks.with(index, fresh) };
         watch.snapshotRevision = (watch.snapshotRevision ?? 0) + 1;
-        for (const listener of watch.listeners) listener(watch.board);
+        for (const listener of watch.listeners) {
+          listener(watch.board);
+        }
         scheduleAgentWork();
       }
       for (const state of tabs) {
         state.board = watch.board;
         send(state);
       }
-    });
+      return;
+    }
   };
   const stopWatch = boardWatchProcess.subscribe(project, (snapshot, runtime) => {
     if (stopped) return;
@@ -1088,6 +1102,12 @@ function subscribe(project: string, board: Board): BoardWatch {
         const saved = prior.get(task.id);
         return saved && saved.createdAt === task.createdAt && saved.revision > task.revision ? saved : task;
       });
+      for (const [id, revision] of handoffs) {
+        const task = result.data.tasks.find(card => card.id === id);
+        if (!task || task.createdAt !== prior.get(id)?.createdAt || (revision && task.revision >= revision)) {
+          handoffs.delete(id);
+        }
+      }
       queueNotices(result.data);
       if ((result.data.managerSettingsSequence ?? 0) > (watch.board.managerSettingsSequence ?? 0)) {
         const key = projectIdentity(project);
