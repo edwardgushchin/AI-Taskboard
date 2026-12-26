@@ -250,7 +250,8 @@ function reviewWithSettings(store: BoardStore, task: Task, review: ReturnType<ty
     ...(currentNote?.stop ? { reviewStop: currentNote.stop } : {}),
     ...(evidence ? { reviewEvidence: { ...evidence.reviewEvidence, text: evidence.text } } : {}),
     ...(currentNote?.missingStages
-    ? { reviewStagePause: { targetHead: currentNote.targetHead, missingStages: currentNote.missingStages } } : {}) };
+    ? { reviewStagePause: { targetHead: currentNote.targetHead, missingStages: currentNote.missingStages,
+        continueStages: currentNote.continueStages } } : {}) };
   if (input.includeReviewerSettings !== true) return details;
   return { ...details, questionAudience: taskQuestionAudience(task), ...(currentNote && !currentNote.missingStages ? { reviewNoted: true } : {}), reviewTeam: task.expertTeam?.review,
     reviewDecision: reviewDecision || undefined, settings: {
@@ -349,7 +350,8 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
       const currentNote = note && note.decision === task.reviewDecision &&
         note.reviewMode === mode && note.reviewModeVersion === taskReviewModeVersion(task, header.settings) ? note : undefined;
       const reviewStagePause = !task.reviewApproved && currentNote?.missingStages
-        ? { targetHead: currentNote.targetHead, missingStages: currentNote.missingStages } : undefined;
+        ? { targetHead: currentNote.targetHead, missingStages: currentNote.missingStages,
+            continueStages: currentNote.continueStages } : undefined;
       const reviewNoted = currentNote && !currentNote.missingStages && currentNote.targetHead === reviewTargetHead;
       for (const message of messages) {
         if (!message.reviewStop || reviewNoted) inbox.push(message);
@@ -1379,7 +1381,13 @@ function run(
             evidence.some(item => item !== null && (typeof item !== "string" || !item.trim())))) {
           throw new TaskboardError("INVALID_INPUT", "Supply one non-empty string or null per review criterion.");
         }
+        const prior = previous?.reviewNote;
+        const samePause = prior?.missingStages && prior.revision === task.revision && prior.decision === decision &&
+          prior.reviewMode === mode && prior.reviewModeVersion === version;
+        const continueStages = missingStages && command === "review-approve" && !input.ownerQuestion &&
+          (!samePause || (prior.continueStages && input.stageContinuation !== true));
         const binding = { revision: task.revision, targetHead, reviewMode: mode, decision,
+          ...(continueStages ? { continueStages: true as const } : {}),
           ...(evidence && !missingStages ? { evidence } : {}),
           ...(version === undefined ? {} : { reviewModeVersion: version }),
           ...(missingStages ? { missingStages } : {}) };
@@ -1387,6 +1395,15 @@ function run(
         if (previous?.text !== summary || !isDeepStrictEqual(previous?.reviewNote, binding)) {
           noted = { ...record(task, "review-note", "reviewer", task.status, summary), revision: task.revision };
           noted.history.at(-1)!.reviewNote = binding;
+          if (missingStages && samePause && prior.continueStages && input.stageContinuation === true) {
+            const keys = missingStages.map(stage => "review:" + stage.key).join(", ");
+            noted.history.push({
+              at: new Date().toISOString(), action: "coordination", actor: "reviewer", messageKind: "update",
+              expertMessage: { from: "reviewer", to: "manager" },
+              text: "После продолжения ревью нет заключения по " + keys +
+                ". Проверьте замечания и назначьте ручной повтор для завершения этапов.\n\n" + summary,
+            });
+          }
         }
         const recorded = withReviewerUsage(withOwnerQuestion(noted));
         if (recorded !== task) store.save(recorded);
