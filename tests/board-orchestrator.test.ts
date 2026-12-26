@@ -122,6 +122,8 @@ const quotaAdmission = stripTypeScriptTypes(main.statements.map(node => node.get
 const handlerDependencies = [
   "const boardBusyReviewDelay =",
   "const managerNoticeKey =", "const managerRecoveryDelays =", "function nextQueuedDialogue(",
+  "function queuedAttachmentError(", "function queuedAttachmentFailure(", "function storeQueuedFile(",
+  "function boardImageExtension(",
   "function reconcileQueuedSteering(", "function managerSteeringTurnEnded(",
   "let ownerNotifications:", "let closeToTray =",
   "let quitPending =", "let restartQuiescing =", "const projectClosing =", "function ownerNotificationStore(", "function publishOwnerNotifications(",

@@ -41,7 +41,7 @@ const code = parsed.statements.filter(node => ts.isFunctionDeclaration(node) &&
   .map(node => node.getText(parsed)).join("\n");
 
 const quotaCode = parsed.statements.filter(node => ts.isFunctionDeclaration(node) &&
-  ["quotaPlanPaused", "refreshQuota", "updateQuota", "updateQuotaPlan", "publishQuotaPlan"].includes(node.name?.text ?? ""))
+  ["quotaPlanPaused", "refreshQuota", "updateQuota", "updateQuotaPlan", "publishQuotaPlan", "applyRunningTurnPolicy"].includes(node.name?.text ?? ""))
   .map(node => node.getText(parsed)).join("\n");
 
 function fixture(mode = "human", readVersion?: () => Promise<string | undefined>, quota?: {
@@ -157,7 +157,7 @@ function fixture(mode = "human", readVersion?: () => Promise<string | undefined>
     refreshQuota: async () => {},
     scheduleDraftDiscussionChecks: () => {},
     scheduleLimitChat: () => assert.fail("limit chat dispatch while quota is paused"),
-    reviewTaskPaused: () => true,
+    reviewTaskPaused: () => quotaPlanWaiting === true || exhausted,
     scheduleAutoReview: () => assert.fail("automatic review dispatch while quota is paused"),
     scheduleDraftDiscussions: () => assert.fail("draft discussion dispatch while quota is paused"),
     restoreMissingExecutorContinuations: () => {},
