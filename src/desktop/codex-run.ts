@@ -337,7 +337,8 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     }
     if (name === recurringChildTool.name && task.schedule) return worklog.remind(await callCli(project, ["spawn-child", task.id, "--compact"], args));
     if (name === executorResultTool.name) {
-      return recordExecutorResult(project, task.id, args, worklog);
+      return recordExecutorResult(project, task.id, args, worklog, desktopProfile,
+        signal ? AbortSignal.any([signal, requestSignal]) : requestSignal);
     }
     if (name === accessTool.name && desktopProfile) {
       const input = args as { reason?: unknown; windowsGui?: unknown } | null;

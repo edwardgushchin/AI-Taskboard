@@ -5,7 +5,8 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { deslopBinary, deslopReview } from "../src/desktop/deslop-please.ts";
+import { projectChecks } from "../src/desktop/project-check-settings.ts";
+import { deslopBinary, deslopChecks, deslopReview } from "../src/desktop/deslop-please.ts";
 
 const signal = new AbortController().signal;
 
@@ -30,7 +31,7 @@ test("independent review skips unrelated changes and distinguishes a missing lin
     id: "T-0001", revision: 4, targetHead: "HEAD", submitted: "HEAD",
     paths: ["README.md", "Game.cs", "app.css", "api.d.ts"],
   };
-  assert.equal(await deslopReview(".", review, signal), undefined);
+  assert.equal((await deslopReview(".", review, signal)).status, "skipped");
   for (const path of ["a.d.js", "a.tsx", "a.rs", "a.go", "a.py", "a.swift", "a.java", "a.kt", "a.h", "a.hh", "a.hxx"]) {
     const result = await deslopReview(".", { ...review, paths: [path] }, signal, join(tmpdir(), "absent-deslop-please"));
     assert.equal(result?.status, "unavailable", path);
@@ -148,4 +149,141 @@ test("mixed nested projects compare each language independently without package.
   }
   assert.deepEqual(snapshots(), before);
   assert.equal(existsSync(sentinel), false);
+});
+
+const installed = { skip: !existsSync(deslopBinary) && "Install deslop-please 0.3.0" };
+const rule: NonNullable<Parameters<typeof deslopReview>[1]["rule"]> = {
+  name: "Static", program: "deslop-please", cwd: ".", args: [], seconds: 60,
+  mode: "required", stages: ["review", "merge"], patterns: ["**/*.ts"],
+};
+
+test("required review and merge count unchanged A, new B and the clean tree", installed, async t => {
+  const { project, git, commit } = fixture(t);
+  const profile = mkdtempSync(join(tmpdir(), "check profile "));
+  t.after(() => rmSync(profile, { recursive: true, force: true }));
+  const save = (version: number, mode: typeof rule.mode) => projectChecks(profile, () => project, project,
+    { version, index: 0, rule: { ...rule, mode, cwd: "src" } }, async () => true);
+  mkdirSync(join(project, "src"));
+  const long = "void 0;\n".repeat(2001);
+  writeFileSync(join(project, "outside.ts"), long);
+  const a = join(project, "src/a.ts");
+  const b = join(project, "src/b.ts");
+  writeFileSync(a, long);
+  const targetHead = commit();
+  writeFileSync(b, long);
+  const both = commit();
+  const review = { id: "T-0003", revision: 5, targetHead, submitted: both, paths: ["src/b.ts"] };
+  await save(0, "off");
+  const [off] = await deslopChecks(project, review, signal, profile);
+  assert.ok("reason" in off && off.reason === "disabled");
+  await save(1, "advisory");
+  const [advice] = await deslopChecks(project, review, signal, profile);
+  assert.ok("text" in advice && !advice.blocking);
+  assert.equal(JSON.parse(advice.text).findings[0].file, "src/b.ts");
+  await save(2, "required");
+  writeFileSync(b, "void 0;");
+  const old = commit();
+  writeFileSync(a, "void 0;");
+  const clean = commit();
+  let previous = "";
+  for (const [submitted, total, newCount] of [[both, 2, 1], [old, 1, 0], [clean, 0, 0]] as const) {
+    const tree = git("rev-parse", submitted + "^{tree}");
+    for (const stage of ["review", "merge"] as const) {
+      const [result] = await deslopChecks(project, {
+        ...review, stage, submitted: stage === "merge" ? clean : submitted, tree,
+      }, signal, profile);
+      assert.ok("text" in result, JSON.stringify(result));
+      assert.equal(result.complete, true);
+      assert.equal(result.blocking, total > 0);
+      assert.deepEqual([result.total, result.newCount], [total, newCount]);
+      const report = JSON.parse(result.text);
+      assert.equal(report.tree, tree);
+      assert.equal(report.allFindings.length, total);
+      if (total) {
+        assert.ok(report.allFindings.some((d: { file: string; isNew: boolean }) => d.file === "src/a.ts" && !d.isNew));
+      }
+      const args = { ...result.artifact, id: review.id, revision: review.revision };
+      assert.equal(result.read(args)?.text, result.text);
+      assert.equal(result.read({ ...args, sha256: previous }), undefined);
+      previous = args.sha256;
+      t.diagnostic(JSON.stringify(report));
+    }
+  }
+});
+
+test("README-only changes trigger unfiltered required checks for review and merge", installed, async t => {
+  const { project, git, commit } = fixture(t);
+  writeFileSync(join(project, "old.ts"), "void 0;\n".repeat(2001));
+  const targetHead = commit();
+  writeFileSync(join(project, "README.md"), "Updated\n");
+  const submitted = commit();
+  const tree = git("rev-parse", submitted + "^{tree}");
+  const missing = join(project, "absent-deslop-please");
+  for (const stage of ["review", "merge"] as const) {
+    const review = { id: "T-0006", revision: 1, paths: ["README.md"], targetHead, submitted, tree, stage };
+    const filtered = await deslopReview(project, { ...review, rule }, signal, missing);
+    assert.ok("reason" in filtered && filtered.reason === "no-match" && !filtered.blocking);
+    const advisory = await deslopReview(project, {
+      ...review, rule: { ...rule, mode: "advisory", patterns: [] },
+    }, signal, missing);
+    assert.ok("reason" in advisory && advisory.reason === "no-source" && !advisory.blocking);
+    const required = await deslopReview(project, { ...review, rule: { ...rule, patterns: [] } }, signal);
+    assert.equal(required.status, "findings", stage);
+    assert.ok("text" in required && required.complete && required.blocking);
+    assert.deepEqual([required.total, required.newCount], [1, 0]);
+    assert.equal(JSON.parse(required.text).allFindings[0].file, "old.ts");
+    t.diagnostic(JSON.stringify({ stage, total: required.total, newCount: required.newCount, blocking: required.blocking }));
+  }
+});
+
+test("disabled and unmatched checks skip before invoking the binary", async t => {
+  const review = { id: "T-0004", revision: 1, targetHead: "HEAD", submitted: "HEAD", rule };
+  const missing = join(tmpdir(), "absent-deslop-please");
+  for (const [mode, path, reason] of [["off", "a.ts", "disabled"], ["required", "README.md", "no-match"]] as const) {
+    const result = await deslopReview(".", { ...review, paths: [path], rule: { ...rule, mode } }, signal, missing);
+    assert.ok("reason" in result && result.reason === reason && !result.blocking);
+  }
+  for (const [binary, status] of [[missing, "unavailable"], [process.execPath, "version-mismatch"]]) {
+    const result = await deslopReview(".", { ...review, paths: ["a.ts"] }, signal, binary);
+    assert.equal(result.status, status);
+    assert.ok(result.blocking && "complete" in result && !result.complete);
+    t.diagnostic(JSON.stringify(result));
+  }
+});
+
+test("locationless diagnostics deduplicate per language and malformed responses fail closed", installed, async t => {
+  const { project, commit } = fixture(t);
+  writeFileSync(join(project, "a.ts"), "void 0;");
+  const targetHead = commit();
+  const review = { id: "T-0005", revision: 1, targetHead, submitted: targetHead, paths: ["a.ts"], rule };
+  const diagnostic = { lint: "rule", key: "a", message: "warning" };
+  const output = (key: unknown) => JSON.stringify({ count: 2, diagnostics: [{ ...diagnostic, key }, { ...diagnostic, key }] });
+  const valid = async () => output("a");
+  const single = await deslopReview(project, review, signal, deslopBinary, undefined, valid);
+  assert.ok("text" in single && single.blocking && single.complete);
+  assert.deepEqual([single.total, single.newCount], [1, 0]);
+  assert.deepEqual(JSON.parse(single.text).allFindings, [{ ...diagnostic, language: "typescript", isNew: false }]);
+  writeFileSync(join(project, "other.rs"), "fn main() {}");
+  const mixed = { ...review, submitted: commit() };
+  for (const bad of ["{", output(1), output(null), output(undefined), output(" ")]) {
+    const partial = await deslopReview(project, mixed, signal, deslopBinary, undefined,
+      async (_, __, language) => language === "rust" ? bad : valid());
+    assert.ok("text" in partial && partial.blocking && !partial.complete);
+    assert.equal(partial.status, "failed");
+    assert.deepEqual(partial.failures, { rust: "failed" });
+    assert.equal(partial.total, 1);
+    t.diagnostic(JSON.stringify({ bad, failures: partial.failures, total: partial.total, blocking: partial.blocking }));
+  }
+  const repaired = await deslopReview(project, mixed, signal, deslopBinary, undefined, valid);
+  assert.ok("text" in repaired && repaired.complete && repaired.blocking);
+  assert.deepEqual([repaired.total, repaired.newCount, JSON.parse(repaired.text).withoutLocation], [2, 1, 1]);
+  const timed = await deslopReview(project, { ...review, rule: { ...rule, seconds: 1 } }, signal, deslopBinary, undefined,
+    async (_, __, ___, deadline) => {
+      await new Promise(resolve => setTimeout(resolve, 1050));
+      deadline.throwIfAborted();
+      return valid();
+    });
+  assert.ok("complete" in timed && !timed.complete && timed.blocking);
+  assert.equal(timed.status, "timeout");
+  t.diagnostic(JSON.stringify(timed));
 });

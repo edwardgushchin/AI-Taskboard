@@ -1,5 +1,5 @@
 import { isManual } from "../cli/manual-board.ts";
-import { deslopReview } from "./deslop-please.ts";
+import { deslopChecks } from "./deslop-please.ts";
 import { CodexRoutingRetry } from "./codex-routing-retry.ts";
 import { readBoardSettings, locateBoard } from "../cli/storage.ts";
 import { deleteGitHubMilestone } from "../cli/repository.ts";
@@ -517,7 +517,7 @@ export function boardActions(project: string, attachments: { path: string; name:
   activeGoal: () => { threadId: string; id?: string; objective: string; signal: AbortSignal } | undefined,
   isTaskRunning: (id: string) => boolean, observe: ObserveTasks, notifyExecutor: (id: string, sequence: number) => Promise<boolean>,
   deliveredMessages: Set<string> | undefined, waitInterrupt: () => AbortSignal,
-  reviewRunner?: ReviewRunner | { run: ReviewRunner; resumeStagePause: boolean },
+  reviewRunner?: ReviewRunner | { run: ReviewRunner; resumeStagePause: boolean; profile?: string },
   reviewReports = new Map<string, ReviewedSubmission>(),
   returnToDraft?: (id: string, revision: number) => Promise<CliReply<Task>>,
   allowAutoModeChange = false,
@@ -935,10 +935,18 @@ export function boardActions(project: string, attachments: { path: string; name:
             if (!reply.ok && ["REVISION_CONFLICT", "INVALID_TRANSITION"].includes(reply.error.code)) outdated = true;
             return reply;
           };
-          const deslop = await deslopReview(project, data, signal);
-          const report = deslop && "artifact" in deslop ? deslop : undefined;
-          const context = { ...data, previousReview: previous, deslop,
-            artifacts: report ? [...artifacts, report.artifact] : artifacts };
+          const checks = await deslopChecks(project, data, signal,
+            typeof reviewRunner === "object" ? reviewRunner.profile : undefined);
+          const reports = checks.filter(check => "artifact" in check);
+          const summaries = checks.map(check => {
+            if ("artifact" in check) {
+              const { read, text, ...summary } = check;
+              return summary;
+            }
+            return check;
+          });
+          const context = { ...data, previousReview: previous, deslop: summaries.length === 1 ? summaries[0] : summaries,
+            artifacts: [...artifacts, ...reports.map(report => report.artifact)] };
           const reviewer = await runReview(reviewerSettings, JSON.stringify(context), (name, input) => {
             signal.throwIfAborted();
             const args = input as Record<string, unknown> | null;
@@ -956,7 +964,7 @@ export function boardActions(project: string, attachments: { path: string; name:
                 paths: args.paths, offset: args.offset, line: args.line, lineRadius: args.lineRadius, contextLines: args.contextLines, ...comparison }));
             }
             if (name === "task_review_artifact" && args?.id === id) {
-              const page = report?.read(args);
+              const page = reports.find(report => report.artifact.sha256 === args.sha256)?.read(args);
               if (page) {
                 return Promise.resolve({ ok: true, data: page });
               }

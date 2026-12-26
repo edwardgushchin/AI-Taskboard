@@ -92,7 +92,7 @@ function toolStatus(status: string | undefined): RunActivity["status"] {
 // the returned threadId through the board CLI and persists the published activity.
 export async function startKimiRun(client: KimiClient, project: string, cwd: string, task: ExecutorTask,
   onActivity?: (item: RunActivity, currentTurn: boolean) => void, signal?: AbortSignal,
-  beforeTurn?: (threadId: string, created: boolean) => Promise<unknown>): Promise<KimiRun> {
+  beforeTurn?: (threadId: string, created: boolean) => Promise<unknown>, desktopProfile?: string): Promise<KimiRun> {
   signal?.throwIfAborted();
   const apiKey = client.apiKey;
   if (client.authMode === "api" && !apiKey) throw new Error("Add a Kimi API key in AI Taskboard settings.");
@@ -175,7 +175,8 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
     }
     if (name === recurringChildTool.name && task.schedule) return worklog.remind(await callCli(project, ["spawn-child", task.id, "--compact"], args));
     if (name === executorResultTool.name) {
-      return recordExecutorResult(project, task.id, args, worklog);
+      return recordExecutorResult(project, task.id, args, worklog, desktopProfile,
+        signal ? AbortSignal.any([signal, requestSignal]) : requestSignal);
     }
     if (name === requestTool.name) return worklog.remind(await callCli(project, ["tool-request", task.id, "--compact"], args));
     if (name === checkWaitTool.name) {
