@@ -2208,6 +2208,7 @@ test("manager assigns matching cards by tag without changing the others", async 
 test("dependencies prevent worktree creation until every dependency is completed", t => {
   const root = fixture(t, true);
   cli(root, ["init"]);
+  cli(root, ["settings"], { reviewMode: "human" });
   const fields = { criteria: ["Verified"] };
   const first = cli(root, ["create"], { ...fields, title: "First" });
   const second = cli(root, ["create"], { ...fields, title: "Second" });
@@ -2495,6 +2496,7 @@ test("acceptance conflicts queue one executor repair and preserve its original a
     assert.equal(queued.status, "review");
     assert.equal(queued.acceptanceRepair.phase, "queued");
     assert.equal(queued.acceptanceRepair.actor, reviewMode === "reviewer" ? "manager" : "user");
+    assert.equal(queued.acceptanceRepair.autoMode, autoMode || undefined);
     assert.equal(queued.acceptanceRepair.message, accept.message ?? task.git.submission.message);
     const repeated = cli(root, ["accept", task.id], { ...accept, revision: queued.revision });
     assert.equal(repeated.revision, queued.revision);
@@ -2739,6 +2741,7 @@ test("normal commands enforce task state, criteria, and revisions", t => {
 test("return to draft preserves the card and invalidates queued and late lifecycle operations", async t => {
   const root = fixture(t);
   cli(root, ["init"]);
+  cli(root, ["settings"], { reviewMode: "human" });
   const restore = (task: Task) => {
     const draft = cli(root, ["return-to-draft", task.id], { revision: task.revision });
     assert.equal(draft.status, "draft");
@@ -2846,6 +2849,7 @@ test("return to draft preserves the card and invalidates queued and late lifecyc
 test("task chat records a clarification once, with its sources and lifecycle intact", async t => {
   const root = fixture(t);
   cli(root, ["init"]);
+  cli(root, ["settings"], { reviewMode: "human" });
   const draft: Task = cli(root, ["create"], {
     title: "Границы колонок", description: "Проверить раскладку доски.", criteria: ["Колонки помещаются в окно."],
     questions: ["На какой ширине?"],
@@ -5486,6 +5490,7 @@ test("cleanup preserves unregistered QA, queues dependency repair and closes its
 
 function submitFixture(root: string, edit: (worktree: string) => void, target?: string, artifacts?: string[]) {
   cli(root, ["init"]);
+  cli(root, ["settings"], { reviewMode: "human" });
   const task = cli(root, ["create"], { title: "Deliver result", criteria: ["Result is delivered."] });
   approveFixture(root, ["approve", task.id]);
   const { worktree } = cli(root, ["start", task.id], target ? { target } : undefined);
@@ -5882,6 +5887,7 @@ test("an existing working directory supports start, resume, review and acceptanc
   const cwd = fixture(t);
   const head = git(root, "rev-parse", "HEAD");
   cli(root, ["init"]);
+  cli(root, ["settings"], { reviewMode: "human" });
   cli(root, ["create"], { title: "Invalid path", workingDirectory: "relative" }, "INVALID_INPUT");
   const executor = { provider: "codex", model: "board-executor", effort: "low" };
   cli(root, ["settings"], { executor });
@@ -6411,6 +6417,7 @@ test("review and cleanup discount only the verified Worklog deletion in a submit
     "",
   ].join("\n");
   cli(root, ["init"]);
+  cli(root, ["settings"], { reviewMode: "human" });
   const draft = cli(root, ["create"], { title: "Deliver result with a historical journal" });
   approveFixture(root, ["approve", draft.id]);
   const { worktree } = cli(root, ["start", draft.id]);
@@ -6721,6 +6728,7 @@ test("accepted task cleanup removes legacy attachments, keeps unknown QA and ref
 test("required stage artifacts are pinned to the submitted snapshot and available in review", { timeout: 90_000 }, t => {
   const root = fixture(t, true);
   cli(root, ["init"]);
+  cli(root, ["settings"], { reviewMode: "human" });
   const stage = {
     key: "verify", expertId: "qa-engineer", title: "Verify the visible result",
     criteria: ["Inspect the screen and exercise the action."], outputs: ["Screen", "Scenario"],
@@ -6788,7 +6796,7 @@ test("required stage artifacts are pinned to the submitted snapshot and availabl
 test("registered QA waits for a successful submission and the active writer, then remains readable in review", t => {
   const root = fixture(t, true);
   cli(root, ["init"]);
-  cli(root, ["settings"], { autoMode: false });
+  cli(root, ["settings"], { reviewMode: "human", autoMode: false });
   const task = cli(root, ["create"], { title: "Check transient QA" });
   approveFixture(root, ["approve", task.id]);
   const { worktree } = cli(root, ["start", task.id]);
@@ -7047,6 +7055,7 @@ test("confirmed findings can be reused from another card after archiving the sou
 test("artifact retention is bounded until cleanup and changed or unknown originals stay put", t => {
   const root = fixture(t, true);
   cli(root, ["init"]);
+  cli(root, ["settings"], { reviewMode: "human" });
   const draft = cli(root, ["create"], { title: "Preserve reports", criteria: ["Report is saved."] });
   approveFixture(root, ["approve", draft.id]);
   const started = cli(root, ["start", draft.id]);

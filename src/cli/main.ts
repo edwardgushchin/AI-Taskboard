@@ -60,6 +60,7 @@ import { syncTaskStatusNotices } from "../desktop/manager-history.ts";
 import { reconcileSettingsDefaults, syncSettingsNotices } from "../desktop/settings-notices.ts";
 import { requireCheckReview } from "./check-review.ts";
 import { checkProfile } from "../desktop/project-check-settings.ts";
+import { withIntegrationChecks } from "./integration-checks.ts";
 import { runPreviewChecks } from "../desktop/project-check-runner.ts";
 import { cachedTaskLimits, createAgentSlots, defaultDesktopProfile, readProfileTaskLimits, savedDefaults } from "../desktop/agent-limits.ts";
 import { retryReview, currentReviewNote } from "./retry-review.ts";
@@ -2469,12 +2470,12 @@ async function main() {
           } finally { release(); }
         } else if (command === "accept") {
           if (!id) throw new TaskboardError("INVALID_INPUT", "Supply a task ID.");
-          data = withTaskStartLock(location, id, () => {
+          data = await withIntegrationChecks(() => withTaskStartLock(location, id, () => {
             const { store, task } = onBoard(location, (store, lockWaitMs) => ({
               store, task: run(store, command, id, extra, input, values, lockWaitMs) as Task,
             }));
-            return cleanAcceptedTask(store, task);
-          });
+            return task.status === "done" ? cleanAcceptedTask(store, task) : task;
+          }));
         } else if (command === "cleanup" || command === "cleanup-status") {
           if (!id) throw new TaskboardError("INVALID_INPUT", "Supply a task ID.");
           data = withTaskStartLock(location, id, () => {

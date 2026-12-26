@@ -3234,6 +3234,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
       task.reviewSubmissionSequence, task.reviewSubmitted, task.reviewDecision]);
   const canIntegrate = (task: Board["tasks"][number], settings: BoardSettings, paused: boolean) =>
     !watch.reviewAdmissionError && task.status === "review" && taskReviewMode(task, settings) === "reviewer" &&
+    !autoQueuePaused(settings, task.id) && !task.schedule?.paused &&
     !task.expertPlanPending && !task.acceptanceRepair && !task.acceptanceWaitUnchanged && task.reviewApproved &&
     !executorBusy(project, task.id) && !watch.reviewerRuns.has(task.id) &&
     (queue.integrations.get(integrationKey(task, settings)) ?? 0) <= now &&
@@ -3534,7 +3535,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
             autoMode: true, actor: "manager", reviewMode: "reviewer", reviewModeVersion: review.data.reviewModeVersion, revision: review.data.revision,
             targetHead: review.data.targetHead, ...(review.data.message ? { message: review.data.message } : {}),
           }, { retryBusy: false }));
-          if (accepted.ok && (accepted.data.status === "done" || accepted.data.acceptanceWait || accepted.data.acceptanceRepair)) {
+          if (accepted.ok && (accepted.data.status === "done" || accepted.data.status === "in_progress" || accepted.data.acceptanceWait || accepted.data.acceptanceRepair)) {
             queue.integrations.delete(attempt);
           } else if (!accepted.ok) {
             if (accepted.error.code === "STALE_SUBMISSION") {
@@ -3546,8 +3547,10 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
               deferredIntegrations.add(task.id);
               continue;
             }
-            if (accepted.error.code === "AUTO_MODE_DISABLED") {
+            if (accepted.error.code === "AUTO_MODE_DISABLED" || accepted.error.code === "AUTO_QUEUE_PAUSED") {
               queue.integrations.delete(attempt);
+              deferredIntegrations.add(task.id);
+              if (paused) queue.pausedReviews.set(task.id, attempt);
               continue;
             }
             if (accepted.error.code === "AUTO_REVIEW_DISABLED") {
@@ -4315,7 +4318,7 @@ async function continueAcceptance(project: string, task: Board["tasks"][number])
       result = await callCli(project, ["accept", task.id], { revision: task.revision,
         repairFailure: "The repair process ended before submitting checked results. Inspect its saved activity and worktree before retrying." });
     } else return;
-    if (!returningDrafts.has(key) && !result.ok && !["PROVIDER_QUOTA", "BOARD_CODEX_BUDGET", "BOARD_BUSY", "TARGET_CHANGED", "REVISION_CONFLICT", "CHAT_BUSY", "LAUNCH_IN_PROGRESS", "EXECUTOR_LIMIT", "REVIEWER_LIMIT", "BOARD_REQUEST_IN_PROGRESS", "REVIEW_REQUIRED", "EXPERT_PLAN_STALE"].includes(result.error.code)) {
+    if (!returningDrafts.has(key) && !result.ok && !["AUTO_QUEUE_PAUSED", "AUTO_MODE_DISABLED", "PROVIDER_QUOTA", "BOARD_CODEX_BUDGET", "BOARD_BUSY", "TARGET_CHANGED", "REVISION_CONFLICT", "CHAT_BUSY", "LAUNCH_IN_PROGRESS", "EXECUTOR_LIMIT", "REVIEWER_LIMIT", "BOARD_REQUEST_IN_PROGRESS", "REVIEW_REQUIRED", "EXPERT_PLAN_STALE"].includes(result.error.code)) {
       const current = await callCli<Task>(project, ["show", task.id]);
       if (current.ok && current.data.acceptanceRepair) await callCli(project, ["accept", task.id], {
         revision: current.data.revision, repairFailure: result.error.message });
