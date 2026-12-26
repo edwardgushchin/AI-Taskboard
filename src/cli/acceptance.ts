@@ -1,3 +1,4 @@
+import { autoQueuePaused } from "./auto-queue.ts";
 import type { BrowserWindow } from "electron";
 import localization from "../desktop/localization.cjs";
 import { setTimeout as wait } from "node:timers/promises";
@@ -1075,6 +1076,11 @@ function executeAcceptance(store: BoardStore, task: Task, input: Record<string, 
     const reason = text(input.repairFailure, "repairFailure", true);
     return store.save(sendTaskMessage(record({ ...task, acceptanceRepair: { ...task.acceptanceRepair, phase: "failed", reason } },
       "acceptance-failed", "agent"), { kind: "question", text: reason }, "agent"));
+  }
+  const continuing = input.continueRepair === true || input.recheckRepair === true;
+  const automatic = input.autoMode === true || (continuing && task.acceptanceRepair?.autoMode);
+  if (automatic && (autoQueuePaused(store.index.settings, task.id) || task.schedule?.paused)) {
+    throw new TaskboardError("AUTO_QUEUE_PAUSED", "The automatic queue or task is paused.");
   }
   const mode = taskReviewMode(task, store.index.settings);
   const plan = task.expertTeam?.review;

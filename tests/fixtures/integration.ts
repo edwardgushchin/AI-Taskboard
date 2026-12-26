@@ -69,7 +69,7 @@ export function fixture(t: TestContext, automatic = false) {
     } }, async () => true);
     version++;
   }
-  async function setup() {
+  async function setup(edit = true) {
     git("init", "-b", "main");
     git("config", "maintenance.auto", "false");
     git("config", "user.name", "Test");
@@ -87,7 +87,9 @@ export function fixture(t: TestContext, automatic = false) {
       await cli(["auto-queue"], { revision: 0, paused: true, hold: [id] });
     }
     const { worktree } = await cli(["start", id, "--compact"], { actor: "user" });
-    writeFileSync(join(worktree, "app.ts"), addition + middle);
+    if (edit) {
+      writeFileSync(join(worktree, "app.ts"), addition + middle);
+    }
     async function submit() {
       const { token } = await cli(["preview", id, "--compact"]);
       return cli(["submit", id], { token, message: "fix: integrate", summary: "Updated", checks: ["Checked"] });

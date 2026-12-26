@@ -3125,7 +3125,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
       task.reviewSubmissionSequence, task.reviewSubmitted, task.reviewDecision]);
   const canIntegrate = (task: Board["tasks"][number], settings: BoardSettings, paused: boolean) =>
     !watch.reviewAdmissionError && task.status === "review" && taskReviewMode(task, settings) === "reviewer" &&
-    !settings.autoQueue?.held.includes(task.id) && !task.schedule?.paused &&
+    !autoQueuePaused(settings, task.id) && !task.schedule?.paused &&
     !task.expertPlanPending && !task.acceptanceRepair && !task.acceptanceWaitUnchanged && task.reviewApproved &&
     !executorBusy(project, task.id) && !watch.reviewerRuns.has(task.id) &&
     (queue.integrations.get(integrationKey(task, settings)) ?? 0) <= now &&

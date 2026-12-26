@@ -457,8 +457,22 @@ async function sharedCheck(dir: string, project: string, report: Result, signal?
           if (snapshot.stage === "merge") {
             return prior;
           }
+          const latest = latestFile(dir, snapshot, rule.name);
           const review = { ...prior, id, snapshot };
-          writeJson(file, review);
+          // Keep the original run readable by ID. Only the current preview needs a copy.
+          withLock(dir, () => {
+            if ((readJson(latest) as { id: string }).id !== id) {
+              return;
+            }
+            if (isDeepStrictEqual(prior.snapshot, snapshot)) {
+              writeJson(resultFile(dir, prior.id), prior);
+              writeJson(latest, { id: prior.id });
+              review.id = prior.id;
+            } else {
+              writeJson(latest, { id, cachedCopy: true });
+              writeJson(file, review);
+            }
+          });
           return review;
         }
         cache.save();
@@ -514,7 +528,27 @@ export async function runProjectCheck(profile: string, project: string, source: 
   }
   const report = newReport(snapshot, rule, settings.version);
   const { id } = report;
-  writeJson(latestFile(dir, snapshot, name), { id });
+  const latest = latestFile(dir, snapshot, name);
+  withLock(dir, () => {
+    if (existsSync(latest)) {
+      let obsolete;
+      try {
+        const previous = readJson(latest) as { id: string; cachedCopy?: boolean };
+        if (previous?.cachedCopy === true) {
+          const copy = readProjectCheck(profile, project, previous.id);
+          if (latestFile(dir, copy.snapshot, copy.rule.name) === latest) {
+            obsolete = resultFile(dir, previous.id);
+          }
+        }
+      } catch {
+        // A damaged or missing pointer cannot identify a disposable copy.
+      }
+      if (obsolete) {
+        removeFile(obsolete);
+      }
+    }
+    writeJson(latest, { id });
+  });
   running.add(id);
   const check = snapshot.stage === "review" && rule.stages.includes("merge")
     ? sharedCheck(dir, project, report, signal)

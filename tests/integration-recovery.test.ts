@@ -6,6 +6,49 @@ import { addition, fixture, middle, skip } from "./fixtures/integration.ts";
 import { locateBoard, onBoard, writeJson } from "../src/cli/storage.ts";
 
 suite("integration recovery", { concurrency: true }, () => {
+  for (const scenario of ["noChanges", "conflict"]) {
+    test("pause and hold prevent automatic " + scenario + " transitions", async t => {
+      const { setup, project, git, cli, disposed } = fixture(t, true);
+      const noChanges = scenario === "noChanges";
+      const { id, submit } = await setup(!noChanges);
+      let task;
+      if (noChanges) {
+        const { token } = await cli(["preview", id, "--compact"]);
+        task = await cli(["submit", id], { token, noChanges, summary: "Verified", checks: ["Checked"] });
+      } else {
+        task = await submit();
+        writeFileSync(join(project, "app.ts"), "conflicting edit\n");
+        git("commit", "-am", "target");
+      }
+      const head = git("rev-parse", "HEAD");
+      const targetHead = noChanges ? null : head;
+      const revision = task.revision;
+      await cli(["review-approve", id], { revision, targetHead, summary: "Verified", evidence: ["Checked"] });
+      const input = { revision, targetHead, actor: "manager", autoMode: true };
+      const before = await cli(["show", id]);
+      for (const paused of [true, false]) {
+        if (!paused) {
+          await cli(["auto-queue"], { revision: 1, paused: false });
+        }
+        await cli(["accept", id], input, "AUTO_QUEUE_PAUSED");
+        const current = await cli(["show", id]);
+        assert.equal(current.status, "review");
+        assert.equal(current.acceptanceRepair, undefined);
+        assert.deepEqual(current.history, before.history);
+        assert.equal(git("rev-parse", "HEAD"), head);
+      }
+      await cli(["auto-queue"], { revision: 2, release: [id] });
+      const accepted = await cli(["accept", id], input);
+      if (noChanges) {
+        assert.equal(accepted.status, "done");
+      } else {
+        assert.equal(accepted.acceptanceRepair.phase, "queued");
+        assert.equal(accepted.acceptanceRepair.autoMode, true);
+      }
+      disposed(0);
+    });
+  }
+
   for (const route of ["retry", "repair"]) {
     test("automatic " + route + " retains holds and returns a merge-only failure", { skip }, async t => {
       const { setup, project, git, cli, rule, saved, disposed } = fixture(t, true);

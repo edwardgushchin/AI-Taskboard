@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
+import { readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { suite, test } from "node:test";
 import { addition, fixture, middle, skip } from "./fixtures/integration.ts";
+import { reports, reviewCheck, runProjectCheck } from "../src/desktop/project-check-runner.ts";
 import { execFile } from "node:child_process";
 
 suite("integration snapshots", { concurrency: true }, () => {
@@ -83,7 +84,26 @@ suite("integration snapshots", { concurrency: true }, () => {
       });
     });
     await Promise.all([preview, concurrent]);
+    const profile = env.AI_TASKBOARD_CHECK_PROFILE;
+    const dir = reports(profile, project);
+    const count = () => readdirSync(dir).filter(file => file.endsWith(".json")).length;
+    const original = saved()[0].item.report;
+    const repeat = (token: string) => runProjectCheck(profile, project, {
+      ...original.snapshot, token,
+    }, "Compatibility");
+    for (let i = 0; i < 5; i++) {
+      assert.equal((await repeat(snapshot.token)).id, original.id);
+      assert.equal(count(), 1);
+      const copy = await repeat(snapshot.token + i);
+      assert.equal(count(), 2);
+      assert.equal(reviewCheck(profile, project, id, { runId: copy.id }).ok, true);
+    }
+    assert.equal((await repeat(snapshot.token)).id, original.id);
+    assert.equal(count(), 1);
+    assert.equal(reviewCheck(profile, project, id, { runId: original.id }).ok, true);
+    t.diagnostic("11 cache hits, reports=1, peak=2");
     const task = await submit();
+    assert.equal(task.result.boardChecks[0].source, "check-" + original.id + ".json");
     await cli(["accept", id], { revision: task.revision, targetHead: git("rev-parse", "HEAD") });
     assert.equal(git("rev-parse", "HEAD^{tree}"), saved()[0].item.report.snapshot.tree);
     disposed(1);
