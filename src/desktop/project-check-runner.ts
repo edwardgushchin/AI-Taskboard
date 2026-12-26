@@ -1,3 +1,4 @@
+import { rustLint } from "./rust-lint.ts";
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -57,10 +58,18 @@ if {p.parent.name for p in interfaces if int(p.read_text(), 16) & 1} != {"lo"}:
 stream = sys.stdin.buffer
 root = pathlib.Path("/tmp/source")
 root.mkdir()
+names = []
+base = {}
 for name, oid, mode in json.loads(stream.readline()):
     header = stream.readline().split()
     if header[:2] != [oid.encode(), b"blob"]:
         sys.exit("Invalid Git blob")
+    if mode == 0:
+        base[name] = stream.read(int(header[2])).decode()
+        if stream.read(1) != b"\n":
+            sys.exit("Invalid base framing")
+        continue
+    names.append(name)
     path = root / name
     path.parent.mkdir(parents=True, exist_ok=True)
     remaining = int(header[2])
@@ -84,6 +93,13 @@ if sys.argv[2] == "cargo":
         if not shutil.which(tool):
             print("Missing Rust component: " + tool, file=sys.stderr)
             sys.exit(127)
+`;
+
+function clippy(rule: Rule) {
+  return rule.program === "cargo" && rule.args[0] === "clippy";
+}
+
+const launch = String.raw`
 try:
     os.execvp(sys.argv[2], sys.argv[2:])
 except OSError as error:
@@ -91,7 +107,7 @@ except OSError as error:
     sys.exit(127)
 `;
 
-async function manifest(project: string, snapshot: Snapshot) {
+async function manifest(project: string, snapshot: Snapshot, baseline = false) {
   const { tree, head, targetHead, base } = snapshot;
   for (const id of [tree, head, targetHead, base ?? head]) {
     if (!oid.test(id)) {
@@ -101,7 +117,7 @@ async function manifest(project: string, snapshot: Snapshot) {
   const git = ["--no-replace-objects"];
   const config = { ...options, cwd: project };
   const type = await execute("git", [...git, "cat-file", "-t", tree], config);
-  if (type.stdout.trim() !== "tree") {
+  if (type.stdout.trim() !== "tree" && !(baseline && type.stdout.trim() === "commit")) {
     throw new Error("Expected a Git tree");
   }
   const { stdout } = await execute("git", [...git, "ls-tree", "-rz", tree], {
@@ -224,6 +240,12 @@ async function run(project: string, file: string, report: Result, signal?: Abort
     const client = await localDocker();
     environment.endpoint = client.endpoint;
     const files = await manifest(project, report.snapshot);
+    const previous = clippy(rule) ? await manifest(project, {
+      ...report.snapshot, tree: report.snapshot.base ?? report.snapshot.targetHead,
+    }, true) : [];
+    const records = [...files, ...previous.filter(([path]) =>
+      /(?:\.rs|(?:^|\/)(?:Cargo\.toml|\.cargo\/config(?:\.toml)?))$/.test(path)
+    ).map(([path, hash]) => [path, hash, 0])];
     if (rule.cwd !== "." && (rule.cwd.split("/").some(p => !p || p === "." || p === ".." || p.includes("\\")) ||
         !files.some(([path]) => path.startsWith(rule.cwd + "/")))) {
       throw new Error("Invalid check directory");
@@ -250,7 +272,7 @@ async function run(project: string, file: string, report: Result, signal?: Abort
       "--entrypoint=/usr/bin/env", environment.image, "-i", cargo
         ? "PATH=/opt/rust-bin:/usr/local/bin:/usr/bin:/bin"
         : "PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/tmp",
-      cargo ? "python3" : "python", "-I", "-c", bootstrap, rule.cwd, rule.program, ...rule.args);
+      cargo ? "python3" : "python", "-I", "-c", bootstrap + (clippy(rule) ? rustLint : launch), rule.cwd, rule.program, ...rule.args);
     controller.signal.throwIfAborted();
     const child = client.start(name, controller.signal);
     const blobs = spawn("git", ["--no-replace-objects", "cat-file", "--batch"], {
@@ -268,10 +290,10 @@ async function run(project: string, file: string, report: Result, signal?: Abort
       process.once("close", resolve);
     });
     child.stdin.on("error", () => blobs.kill());
-    child.stdin.write(JSON.stringify(files) + "\n");
+    child.stdin.write(JSON.stringify(records) + "\n");
     const sent = pipeline(blobs.stdout, child.stdin).catch(() => false);
     blobs.stdin.on("error", () => blobs.kill());
-    blobs.stdin.end(files.map(([, hash]) => hash + "\n").join(""));
+    blobs.stdin.end(records.map(([, hash]) => hash + "\n").join(""));
     const [code, gitCode, transfer] = await Promise.all([closed(child), closed(blobs), sent]);
     clearTimeout(timer);
     if (!stopped && gitCode === 0 && transfer !== false) {
@@ -291,6 +313,9 @@ async function run(project: string, file: string, report: Result, signal?: Abort
   if (rule.program !== "deslop-please" || report.snapshot.stage !== "review") {
     report.truncated ||= report.output.length > limit;
     report.output = report.output.slice(0, limit);
+  }
+  if (clippy(rule) && !report.output.startsWith('{"normal":')) {
+    report.output = JSON.stringify({ complete: false, suppressed: null, unavailable: report.output });
   }
   report.sha256 = digest(report.output);
   report.pending = false;
@@ -391,8 +416,14 @@ export async function runProjectCheck(profile: string, project: string, source: 
     throw new Error("No applicable owner rule");
   }
   const dir = reports(profile, project);
+  if (clippy(rule)) {
+    const prior = latestCheck(profile, project, snapshot, rule, settings.version);
+    if (prior && passedCheck(prior)) {
+      return prior;
+    }
+  }
   const key = digest(JSON.stringify([dir, snapshot.taskId, snapshot.stage, snapshot.tree,
-    snapshot.head, snapshot.targetHead,
+    snapshot.head, snapshot.targetHead, snapshot.base,
     snapshot.stage === "review" && snapshot.token, settings.version, name]));
   const current = active.get(key);
   if (current) {
@@ -443,7 +474,21 @@ export function passedCheck(result: Result) {
   const count = /\b[1-9]\d*[ \t]+(?:warnings?|errors?)\b|"(?:warningCount|errorCount)"\s*:\s*[1-9]/i;
   // Match a severity at a line or source location, including Python warning categories.
   const warning = /(?:^|:\d+:?)[ \t]*(?:warning(?=[: \t]|$)|[a-z_]\w*Warning:)/im;
-  return !count.test(result.output) && !warning.test(result.output);
+  let output = result.output;
+  if (clippy(result.rule)) {
+    try {
+      const audit = JSON.parse(output);
+      if (audit.complete !== true || audit.missing?.length !== 0 || !Array.isArray(audit.exceptions) ||
+          audit.count !== audit.exceptions.length || !Array.isArray(audit.diagnostics) ||
+          audit.suppressed !== audit.diagnostics.length || typeof audit.normal !== "string") {
+        return false;
+      }
+      output = audit.normal;
+    } catch {
+      return false;
+    }
+  }
+  return !count.test(output) && !warning.test(output);
 }
 
 export async function runRequiredChecks(profile: string, project: string, source: Snapshot, signal?: AbortSignal) {
@@ -456,7 +501,8 @@ export async function runRequiredChecks(profile: string, project: string, source
     results.push(await runProjectCheck(profile, project, snapshot, rule.name, signal));
   }
   const allowed = readProjectChecks(profile, project).version === settings.version &&
-    results.every(result => result.version === settings.version && result.outcome === "passed" && result.exitCode === 0);
+    results.every(result => result.version === settings.version &&
+      (clippy(result.rule) ? passedCheck(result) : result.outcome === "passed" && result.exitCode === 0));
   return { allowed, results };
 }
 

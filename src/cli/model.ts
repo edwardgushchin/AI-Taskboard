@@ -462,7 +462,10 @@ export interface Task {
     skillCommand?: Task["skillCommandFailure"];
     turnRequest?: { threadId: string; clientId: string; turnId?: string } };
   lastCheckAttempt?: { revision: number; checks: NonNullable<Task["result"]>["boardChecks"] };
-  result?: { boardChecks?: { name: string; program?: string; mode: string; outcome: string; source?: string; sha256?: string }[];
+  result?: { boardChecks?: {
+    name: string; program?: string; mode: string; outcome: string; source?: string; sha256?: string;
+    rustReview?: number[];
+  }[];
     summary: string; checks: string[]; limitations: string[]; noChanges?: { head: string | null };
     artifactEvidence?: { stage: string; output: string; kind: ArtifactKind; source: string; sha256: string }[];
     reviewArtifacts?: { source: string; sha256: string }[];
