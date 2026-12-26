@@ -91,7 +91,7 @@ import { rememberTaskCodexThread } from "../src/desktop/codex-task-archive.ts";
 import { registerReviewSkillAttempt } from "../src/desktop/skill-evidence.ts";
 import { confirmedQuota, type ProviderLimits, type QuotaWait } from "../src/desktop/provider-limits.ts";
 import { quotaViewPaused, quotaViewState, type QuotaPlanView } from "../src/desktop/codex-quota-plan.ts";
-import { migrateBoardProjectRules, readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-agents.ts";
+import { boardProjectRulesPrompt, migrateBoardProjectRules, readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-agents.ts";
 
 process.env.GIT_CEILING_DIRECTORIES = realpathSync(tmpdir());
 process.env.GIT_CONFIG_NOSYSTEM = "1";
@@ -409,6 +409,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
     process, closingProjects: new Set(), setImmediate, setTimeout, clearTimeout, performance, console, agentSlots, wait,
     hasPendingMaintenance, Date: class extends Date { static now() { return clock ?? Date.now(); } },
     russianWriting, isManual, manualContext, reviewOutcome, runtimeEntries, runtimeLocation, runtimeTransaction, onBoard, readBoardSettings, TaskboardError,
+    boardProjectRulesPrompt,
     availableRoleModel, managerModelChain, roleModelChain, preferredRoleModel: async (role: string, settings: unknown) => {
       if (role === "reviewer" && reviewerProvider) {
         return { ...settings as ChatSettings, provider: reviewerProvider() };
@@ -723,6 +724,27 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
         tabs: new Set([{ window }]) };
       subscriptions.set(project, watch);
       return {
+        frame: () => runtime.frame({ project, board: watch.board, window }),
+        openByLink: (origin: string) => {
+          const owner = windowStates.get("scheduled-review");
+          owner.active = { project: origin, window };
+          owner.tabs = [owner.active];
+          watch.tabs.clear();
+          subscriptions.delete(project);
+          const functions = main.statements.filter(node => ts.isFunctionDeclaration(node) &&
+            ["bind", "activateTab"].includes(node.name?.text ?? ""));
+          const code = stripTypeScriptTypes(functions.map(node => node.getText(main)).join("\n"));
+          const { bind, activateTab } = runInNewContext(code + "\n({ bind, activateTab })", {
+            subscriptions, subscribe: () => watch, unbind() {}, recoverProjectChecks: async () => {},
+            app: { getPath: () => folder }, observeBoardNotices() {}, rememberBoard() {},
+            scheduleAutoReview: runtime.scheduleAutoReview, send() {}, saveSession() {},
+          });
+          const target = { window };
+          bind(target, board);
+          owner.tabs[0] = target;
+          activateTab(owner, target);
+          return runtime.frame(owner.active);
+        },
         tick: () => runtime.scheduleAutoReview(watch),
         retryReview: (id: string) => handlers.get("board:retryReview")!({ sender }, id),
         addWindow: () => watch.tabs.add({
@@ -6240,6 +6262,96 @@ async function submitForAutoReview(f: ReturnType<typeof fixture>, mode: "reviewe
   assert.equal(submission.ok, true, JSON.stringify(submission));
   return submission.data;
 }
+
+test("incompatible review data stops admission until reopen without blocking a neighboring board", async t => {
+  const f = fixture(t);
+  const neighbor = fixture(t);
+  const { id } = await submitForAutoReview(f, "reviewer", false);
+  await submitForAutoReview(neighbor, "reviewer", false);
+  const { data: board } = await f.cli(["list", "--compact"]);
+  const noManager = async () => assert.fail("Unexpected manager run");
+  const open = () => f.schedule(board, noManager);
+  const card = onBoard(locateBoard(f.project), store => store.cardPath(id));
+  const original = readFileSync(card, "utf8");
+  const rules = join(f.project, "AGENTS.md");
+  const compatible = "<!-- ai-taskboard:project-rules:start -->\n## Project rules\n\nKeep tests.\n<!-- ai-taskboard:project-rules:end -->\n";
+  await writeFile(rules, compatible);
+  const futureCard = JSON.stringify({ ...JSON.parse(original), tokenUsage: { version: 99 } });
+  let reviews = 0;
+  f.setReviewer(async () => {
+    reviews++;
+    return { summary: "Verified", needsHuman: false, findings: [], evidence: ["Checked"] };
+  });
+  const futureRules = compatible.replace("## Project rules", "## Project rules v99");
+  const renderer = source("renderer.js");
+  const notices = renderer.slice(renderer.indexOf("let displayedBoardError;"), renderer.indexOf("const gitErrorKeys"));
+  for (const [path, future, restored, reason, byLink] of [
+    [card, futureCard, original, "Invalid token usage", true],
+    [rules, futureRules, compatible, "AGENTS.md", true],
+    [card, futureCard, original, "Invalid token usage", false],
+    [rules, futureRules, compatible, "AGENTS.md", false],
+  ] as const) {
+    await writeFile(path, future);
+    const watch = open();
+    let frame;
+    if (byLink) {
+      frame = watch.openByLink(neighbor.project);
+    } else {
+      assert.equal(watch.frame().reviewAdmissionError, undefined);
+      watch.tick();
+      frame = watch.frame();
+    }
+    watch.tick();
+    await watch.done();
+    assert.equal(watch.frame().reviewAdmissionError, frame.reviewAdmissionError);
+    assert.equal(frame.project, f.project);
+    const nodes: Record<string, { hidden?: boolean; textContent?: string }> = {};
+    let renders = 0;
+    const sync = runInNewContext(notices + "\nsyncBoardNotice", {
+      frame, byId: (key: string) => nodes[key] ??= {},
+      controlLabelForIcon() {
+        renders++;
+      },
+      t: (key: string) => localization.text(key, {}, "en"),
+    });
+    sync(true);
+    sync(false);
+    assert.equal(renders, 1);
+    assert.equal(nodes.notice.hidden, false);
+    const message = nodes["notice-message"].textContent ?? "";
+    assert.ok(message.includes(id) && message.includes(reason), message);
+    assert.match(message, /update AI Taskboard/i);
+    assert.equal(f.reviewNotices.length, 0);
+    assert.equal(readFileSync(path, "utf8"), future);
+    assert.deepEqual(f.agentSlots.entries(f.project), []);
+    if (byLink && path === card) {
+      const other = neighbor.schedule((await neighbor.cli(["list", "--compact"])).data, noManager);
+      other.tick();
+      await other.done();
+      assert.equal(other.frame().reviewAdmissionError, undefined);
+      assert.equal((await neighbor.cli(["show", id])).data.history.at(-1).action, "review-approve");
+    }
+    await writeFile(path, restored);
+    watch.tick();
+    await watch.done();
+    assert.equal(reviews, 0);
+  }
+  const reopened = open();
+  assert.equal(reopened.frame().reviewAdmissionError, undefined);
+  const beforeBusy = f.reviewNotices.length;
+  onBoard(locateBoard(f.project), () => reopened.tick());
+  assert.equal(reopened.frame().reviewAdmissionError, undefined);
+  assert.equal(f.reviewNotices.length, beforeBusy);
+  assert.equal(reopened.reviewDone(id), undefined);
+  reopened.tick();
+  reopened.tick();
+  await reopened.done();
+  reopened.tick();
+  await reopened.done();
+  assert.equal(reviews, 1);
+  assert.deepEqual(f.agentSlots.entries(f.project), []);
+  assert.equal((await f.cli(["show", id])).data.history.at(-1).action, "review-approve");
+});
 
 test("reviewer indicator continuity across busy preparation and decision writes", { timeout: 150_000 }, async t => {
   const f = fixture(t);
