@@ -24,11 +24,19 @@ struct Row {
     total: crate::population::Size,
 }
 impl crate::math::Measure for Row {}
+#[macro_export]
+macro_rules! extra {
+    () => {}
+}
+macro_rules! private {
+    () => {}
+}
 `,
   });
   assert.match(paths.report.output, /naming.rs:6:.*forbidden naming -> population/);
   assert.match(paths.report.output, /naming.rs:8:.*forbidden naming -> math/);
-  assert.match(paths.report.output, /violations 2/);
+  assert.match(paths.report.output, /naming.rs:10:.*forbidden export extra/);
+  assert.match(paths.report.output, /violations 3/);
   const cycle = await run({
     [lib + "population.rs"]: files[lib + "population.rs"] + "use crate::spatial::Index;\n",
     [lib + "lib.rs"]: files[lib + "lib.rs"] + "pub mod extra {}\npub use spatial::Index;\n",
@@ -65,7 +73,8 @@ mod tests {
     assert.doesNotMatch(alias.report.output, /cycle:/);
   }
   const reverse = await run({
-    "library/Cargo.toml": manifest("library") + '[dependencies]\nclient = { path = "../client" }\n',
+    "library/Cargo.toml": manifest("library") +
+      '[dependencies]\nrenamed = { package = "client", path = "../client" }\n',
   });
   assert.match(reverse.report.output, /library\/Cargo.toml: forbidden library -> client/);
   const broken = await run({ [lib + "math.rs"]: "mod missing;" });

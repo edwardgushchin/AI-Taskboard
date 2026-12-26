@@ -50,15 +50,20 @@ metadata = subprocess.check_output([
 ], cwd="/tmp")
 members = {p["name"]: p for p in json.loads(metadata)["packages"]}
 require(library in members, "missing library package")
+directories = {pathlib.Path(p["manifest_path"]).parent: name for name, p in members.items()}
 package_graph = {}
 for name, package in members.items():
     location = str(pathlib.Path(package["manifest_path"]).relative_to(root))
     if name not in packages:
         errors.append(f"{location}: unknown package {name}")
-    package_graph[name] = {
-        dep["name"]: location for dep in package["dependencies"]
-        if dep["kind"] != "dev" and dep["name"] in members
-    }
+    package_graph[name] = {}
+    for dep in package["dependencies"]:
+        if dep["kind"] == "dev" or not dep.get("path"):
+            continue
+        member = directories.get(pathlib.Path(dep["path"]).resolve())
+        if member:
+            require(member == dep["name"], "package mismatch in " + location)
+            package_graph[name][member] = location
 check(package_graph, packages)
 print("packages", json.dumps(package_graph, sort_keys=True), flush=True)
 for error in errors:
@@ -69,11 +74,27 @@ package = members[library]
 targets = [t for t in package["targets"] if "lib" in t["kind"]]
 require(len(targets) == 1, "expected one lib target")
 require(not any("custom-build" in t["kind"] for t in package["targets"]), "build script")
-require(not package["features"].get("default"), "default features")
 target = targets[0]
 source = pathlib.Path(target["src_path"]).relative_to(root)
 command = ["rustc", "--crate-type=lib", "--crate-name", target["name"],
-           "--edition", target["edition"], "-Zunpretty=hir-tree", source]
+           "--edition", target["edition"], source]
+if package["features"]:
+    tree = subprocess.run([
+        "cargo", "tree", "--offline", "--workspace", "--edges", "normal",
+        "--prefix", "none", "--format", "{p}|{f}", "--manifest-path", manifest
+    ], cwd="/tmp", stdout=subprocess.PIPE, text=True)
+    require(tree.returncode == 0, "Cargo could not resolve workspace features")
+    identity = '{} v{} ({})'.format(library, package["version"], pathlib.Path(package["manifest_path"]).parent)
+    selections = {
+        row.removeprefix(identity + "|").removesuffix(" (*)")
+        for row in tree.stdout.splitlines() if row.startswith(identity + "|")
+    }
+    require(len(selections) == 1, "missing or ambiguous feature selection for " + library)
+    selected = selections.pop()
+    print("features", library, selected or "(none)", flush=True)
+    for feature in filter(None, selected.split(",")):
+        require(feature in package["features"], "unexpected Cargo feature " + feature)
+        command.extend(["--cfg", 'feature="' + feature + '"'])
 version = subprocess.check_output(["rustc", "-V"], text=True)
 require(version.startswith("rustc 1.92."), "unsupported HIR version " + version)
 
@@ -87,7 +108,9 @@ graph = {}
 references = {}
 exports = {}
 seen = False
-with subprocess.Popen(command, cwd=root, env=dict(os.environ, RUSTC_BOOTSTRAP="1"),
+compiler_env = dict(os.environ, RUSTC_BOOTSTRAP="1")
+has_macros = False
+with subprocess.Popen(command + ["-Zunpretty=hir-tree"], cwd=root, env=compiler_env,
                       stdout=subprocess.PIPE, text=True) as compiler:
     for line in compiler.stdout:
         if match := owner.match(line):
@@ -105,6 +128,7 @@ with subprocess.Popen(command, cwd=root, env=dict(os.environ, RUSTC_BOOTSTRAP="1
         require(seen, "unexpected HIR header")
         if line.startswith("                kind: ") and kind is None:
             kind = re.search(r"kind: (\w+)", line)[1]
+            has_macros |= kind == "Macro"
         if single:
             alias = line.strip().split("#")[0]
             single = False
@@ -134,6 +158,39 @@ with subprocess.Popen(command, cwd=root, env=dict(os.environ, RUSTC_BOOTSTRAP="1
                 if kind == "Mod" or module_use or exported not in public:
                     errors.append(f"{location}: forbidden export {exported}")
     require(compiler.wait() == 0 and seen, "rustc could not resolve library paths")
+
+# HIR visibility is empty for both private and exported macro_rules. Inspect
+# expanded item attributes with the same cfg, including cfg_attr and nested items.
+if has_macros:
+    with subprocess.Popen(command + ["-Zunpretty=ast-tree,expanded"], cwd=root, env=compiler_env,
+                          stdout=subprocess.PIPE, text=True) as compiler:
+        indent = None
+        definitions = 0
+        for line in compiler.stdout:
+            if line.strip() == "Item {":
+                exported = False
+                location = None
+                indent = " " * (len(line) - len(line.lstrip()) + 4)
+            elif indent is None:
+                continue
+            elif re.fullmatch(r"\s+ident: macro_export#\d+,\s*", line):
+                exported = True
+            elif line.startswith(indent + "span: "):
+                match = span.match(line)
+                location = match[1] if match else None
+            elif line.startswith(indent + "kind: "):
+                indent = None
+                if line.strip() != "kind: MacroDef(":
+                    continue
+                definitions += 1
+                if not exported:
+                    continue
+                macro = next(compiler.stdout).strip().split("#")[0]
+                require(location, "missing macro location for " + macro)
+                exports[macro] = location
+                if macro not in public:
+                    errors.append(f"{location}: forbidden export {macro}")
+        require(compiler.wait() == 0 and definitions, "rustc could not inspect macro exports")
 for (name, dest), location in references.items():
     if name in graph and dest in graph:
         require(location, "missing reference location for " + dest)
