@@ -688,9 +688,15 @@ async function openDesktopPanel(name) {
 }
 
 async function desktopView(project, action, ...args) {
-  if (project !== frame.project || !frame.board) throw new Error("Board changed.");
+  if (project !== frame.project || (!frame.board && project !== undefined)) {
+    throw new Error("Board changed.");
+  }
   const [value, options] = args;
-  const cards = [...frame.board.tasks, ...frame.board.archived];
+  if (!frame.board && !["state", "close", "updateLater", "menu"].includes(action)
+      && !(action === "panel" && value === "backups")) {
+    throw new Error("Board changed.");
+  }
+  const cards = frame.board ? [...frame.board.tasks, ...frame.board.archived] : [];
   switch (action) {
     case "search": {
       if (typeof value !== "string") throw new Error("Supply search text.");
@@ -699,6 +705,22 @@ async function desktopView(project, action, ...args) {
         .some(text => text.toLocaleLowerCase().includes(query)))
         .map(({ id, title, status }) => ({ id, title, status }));
     }
+    case "updateLater":
+      closeUpdateDialog();
+      return { project, updateOpen: updateDialog.open };
+    case "template":
+      if (value === "cancel") {
+        const cancel = templateCancel.get(body.querySelector("form"));
+        if (!sheet.open || !cancel) {
+          throw new Error("No template editor open.");
+        }
+        cancel();
+      } else if (value === "rust" || value === "stellar") {
+        await openProjectChecks(project, undefined, value);
+      } else {
+        throw new Error("Choose rust, stellar or cancel.");
+      }
+      break;
     case "menu":
       await runDesktopMenu(value);
       break;
@@ -810,6 +832,10 @@ function mountAppMenu() {
   runDesktopMenu = action => {
     if (!groups.some(([, items]) => items.some(([name]) => name === action))) throw new Error("Unknown menu action.");
     if (action === "open-recent") {
+      const parent = menus.find(menu => menu.items.includes(recentMenu.trigger));
+      if (active !== parent) {
+        open(parent);
+      }
       const popup = recentMenu.popup;
       popup.replaceChildren();
       for (const recent of frame.recentBoards ?? []) {
@@ -7573,9 +7599,14 @@ function appendProjectRules(project, before) {
   return form;
 }
 
-async function openProjectChecks(project, trigger) {
+const templateCancel = new WeakMap();
+
+async function openProjectChecks(project, trigger, template) {
   const result = await api.projectChecks(project);
-  if (!trigger.isConnected || !sheet.open || frame.project !== project) {
+  if (template && (frame.project !== project || !result.ok)) {
+    throw new Error(result.ok ? "Board changed." : boardError(result.error));
+  }
+  if (trigger && (!trigger.isConnected || !sheet.open || frame.project !== project)) {
     return;
   }
   if (!result.ok) {
@@ -7589,7 +7620,7 @@ async function openProjectChecks(project, trigger) {
     return [label, t("checks." + rule.mode), stages].join(" · ");
   }
 
-  function list({ version, rules }) {
+  function list({ version, rules }, initial) {
     openSheet("project-checks", title);
     rules.forEach((rule, index) => {
       body.append(button(() => rule.cwd + " · " + summary(rule), () => edit(index), "project-rule"));
@@ -7598,10 +7629,17 @@ async function openProjectChecks(project, trigger) {
     const stellar = button("Rust · StellarDown", () => preset("stellar", stellar));
     body.append(rust, stellar, button(() => t("checks.add"), () => edit(rules.length), "primary"));
 
+    if (initial) {
+      return preset(initial, initial === "rust" ? rust : stellar);
+    }
+
     async function preset(name, source) {
       const cwd = name === "stellar" ? "src/generator" : ".";
       const request = { version, preset: name, cwd, extra: [], save: false };
       const preview = await api.projectChecks(project, request);
+      if (initial && (!source.isConnected || !sheet.open || frame.project !== project || !preview.ok)) {
+        throw new Error(preview.ok ? "Board changed." : boardError(preview.error));
+      }
       if (!source.isConnected || !sheet.open || frame.project !== project) {
         return;
       }
@@ -7627,7 +7665,9 @@ async function openProjectChecks(project, trigger) {
       for (const rule of preview.data.rules) {
         editor.insertBefore(element("div", () => summary(rule)), editor.lastElementChild);
       }
-      editor.append(button(() => t("ui.cancel_4c6dcc32"), () => list({ version, rules })));
+      const cancel = () => list({ version, rules });
+      templateCancel.set(editor, cancel);
+      editor.append(button(() => t("ui.cancel_4c6dcc32"), cancel));
     }
 
     function edit(index) {
@@ -7690,7 +7730,7 @@ async function openProjectChecks(project, trigger) {
       }
     }
   }
-  list(result.data);
+  return list(result.data, template);
 }
 
 function boardSettings() {
@@ -9042,7 +9082,7 @@ byId("update-release").addEventListener("click", event => {
   void api.openLink(event.currentTarget.href);
 });
 function closeUpdateDialog(event) {
-  event.preventDefault();
+  event?.preventDefault();
   updateDialog.close();
 }
 byId("update-later").addEventListener("click", closeUpdateDialog);

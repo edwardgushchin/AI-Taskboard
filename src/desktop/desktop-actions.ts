@@ -103,6 +103,8 @@ export const desktopActions = new Map<string, string>([
   ["view.chat", "view:action"],
   ["view.panel", "view:action"],
   ["view.dismiss", "view:action"],
+  ["view.template", "view:action"],
+  ["view.updateLater", "view:action"],
   ["view.menu", "view:action"],
   ["view.filter", "view:action"],
   ["view.task", "view:action"],

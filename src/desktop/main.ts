@@ -427,7 +427,14 @@ async function controlDesktop(path: string, name: string, args: unknown[]) {
   const windows = [...windowStates.values()].filter(owner => !owner.closing && !owner.window.isDestroyed());
   return dispatchDesktopAction(name, args, async (channel, ...values) => {
     if (channel.startsWith("serverBoards:")) return controlServerBoards(channel, values);
-    const owner = windows.find(item => item.active.project === project);
+    const welcome = channel === "board:openServer" || channel === "backups:status" || channel === "backups:restore"
+      || (channel === "view:action" && (
+        ["view.state", "view.close", "view.updateLater"].includes(name)
+        || (name === "view.panel" && values[1] === "backups")
+        || (name === "view.menu" && values[1] === "open-recent")
+      ));
+    const owner = windows.find(item => item.active.project === project)
+      ?? (welcome ? windows.find(item => !item.active.project && !item.active.board && !item.active.loading) : undefined);
     if (channel === "board:open" || channel === "board:create") {
       const host = owner ?? windows.find(item => item.tabs.some(tab => tab.project === project)) ?? windows[0];
       if (!host) throw new TaskboardError("DESKTOP_CONTROL_UNAVAILABLE", "Open an application window first.");
@@ -444,16 +451,19 @@ async function controlDesktop(path: string, name: string, args: unknown[]) {
     if (!owner) throw new TaskboardError("BOARD_CHANGED", "Activate this project using desktop open.");
     const sender = owner.window.webContents;
     const event = { sender, senderFrame: sender.mainFrame } as IpcMainInvokeEvent;
-    if (stateOf(event).project !== project) throw new TaskboardError("BOARD_CHANGED", "The active board changed.");
+    const target = owner.active.project;
+    if (stateOf(event).project !== target) {
+      throw new TaskboardError("BOARD_CHANGED", "The active board changed.");
+    }
     if (channel.startsWith("about:")) return controlAbout(owner.window, channel);
-    if (channel === "view:action") return controlView(sender, project, values);
+    if (channel === "view:action") return controlView(sender, target, values);
     const handler = ipcMain.handlers.get(channel);
     if (!handler) throw new TaskboardError("INVALID_INPUT", "Unknown desktop action.");
     return handler(event, ...values);
   });
 }
 
-function controlView(sender: IpcMainInvokeEvent["sender"], project: string, args: unknown[]) {
+function controlView(sender: IpcMainInvokeEvent["sender"], project: string | undefined, args: unknown[]) {
   const { port1, port2 } = new MessageChannelMain();
   return new Promise<unknown>((resolve, reject) => {
     const unavailable = () => {

@@ -13,6 +13,7 @@ import ts from "typescript";
 import { TaskboardError, taskIdPattern, taskReviewMode } from "../src/cli/model.ts";
 import { desktopActions, dispatchDesktopAction } from "../src/desktop/desktop-actions.ts";
 import { serveDesktopRestart } from "../src/desktop/desktop-restart.ts";
+import { projectChecks, readProjectChecks } from "../src/desktop/project-check-settings.ts";
 
 function source(path: string) {
   return readFileSync(new URL("../" + path, import.meta.url), "utf8");
@@ -268,7 +269,9 @@ function rendererControls(text: string) {
           control = target + "." + event;
         }
       }
-      if (control) {
+      // Shared factories and automatic media-query listeners are not user actions.
+      const factory = owner === "button" && control === "item.click" || owner === "form" && control === "form.submit";
+      if (control && !factory && control !== "systemPalette.change" && control !== "reducedMotion.change") {
         (controls[owner] ??= []).push(control);
       }
     }
@@ -278,98 +281,166 @@ function rendererControls(text: string) {
   return controls;
 }
 
-// Local buttons and listeners can be added without touching preload or the IPC registry.
-// Review new bindings against the documented commands before updating this inventory.
-test("renderer controls with no matching CLI review are detected independently of preload", t => {
-  const reviewed: Record<string, string> = {
-    button: "item.click",
-    checkUpdates: "retry",
-    run: "release ui.all_releases_b5b6002c",
-    projectStatistics: "retry project application",
-    openSettingsMenu: "app board statistics backups server update check",
-    mountAppMenu: "item empty item trigger.click bar.keydown document.keydown",
-    renderAgentRunStatus: "ui.retry_executor_recovery ui.retry_review",
-    card: "button",
-    codexTaskAction: "stop launch",
-    laneTools: "answerFilter reset archive options.change toggle more button",
-    renderBatch: "resetLabel",
-    renderWelcome: "open",
-    form: "form.submit",
-    managerQuestionDialog: "close skip option form.submit input.input",
-    draftComposer: "pin resize.keydown dialogueToggle workToggle backgroundToggle saveGoal pauseGoal resumeGoal " +
-      "clearGoal clearDialogueGoal goalText.input workRetry workOlder log.click olderHistory item " +
-      "taskSearch.input microphone cancelVoice stopVoice voiceRow.keydown goalChip send.click answer " +
-      "button button field.click input.input queue.drop editor.submit picker.change editor.drop " +
-      "input.contextmenu input.paste input.keydown",
-    renderBackgroundRun: "id",
-    openBackground: "older retry",
-    renderTaskResults: "button",
-    syncMentions: "option.click",
-    renderHistoryTurns: "recover",
-    renderQueuedAttachmentErrors: "picker.change replace remove",
-    renderQueuedActions: "ui.retry_553b2066 ui.edit_086d59cf ui.send_now_84358b1c remove",
-    editQueuedMessage: "saveButton cancel edit.input edit.keydown",
-    updateQueuedAttachments: "thumbnail",
-    addFiles: "remove view",
-    taskEditor: "scheduleMode.change month.change",
-    reviewAttemptsDetails: "ui.retry_loading_d44dbc69",
-    showTask: "retry ui.github_milestone_11d33bfa button picker.change view ui.resume_schedule " +
-      "task_question.open_dialogue_button approve ui.return_to_draft_ccd17679 reviewLabel " +
-      "ui.request_changes_d5a65360 ui.open_worktree_c2f75966 ui.edit_c25be9fb ui.cancel_task_e9e056a5 " +
-      "select.change",
-    appendFiles: "row",
-    showResultFiles: "toggle result.view",
-    showTaskArtifacts: "link",
-    taskAttachmentButton: "download",
-    savedChangesSection: "ui.restore_in_15dbe6f3 ui.restore_in_a_separate_worktree_194c39a7",
-    expertReassessmentStatus: "retry",
-    showReview: "retry ui.work_activity_e01957b7 ui.retry_loading_d44dbc69 ui.recover_interrupted_acceptance " +
-      "ui.copy_request_for_agent_867df7ad ui.use_an_existing_acceptance_commit_90cb1c90",
-    providerAuthSettings: "mode.change key.change",
-    codexSettings: "sandbox.change",
-    roleModelSettings: "add list.drop",
-    appendEntry: "provider.change model.change effort.change remove",
-    tagColorInput: "hex.input picker.change",
-    renderTagMerge: "source.change target.change cancel.click confirm.click form.submit",
-    renderTagSettings: "add.submit hex.keydown hex.change",
-    expertSettings: "experts.disabled search.input experts.new",
-    editExpert: "name.input experts.view content.input experts.remove experts.add_skill add",
-    expertTeamSection: "link",
-    expertTeamMail: "button jump",
-    backupSettings: "create restore automatic.change",
-    quotaSwitch: "input.change",
-    settings: "backup.title experts.title",
-    budgetSetting: "budget.submit",
-    bindReorderKeys: "handle.keydown",
-    appendProjectRules: "add list.drop form.submit",
-    appendRule: "remove",
-    list: "checks. checks.add",
-    edit: "ui.cancel_4c6dcc32 ui.remove_ddae809b",
-    boardSettings: "checks experts.title review.change model.change provider.change ui.check_archives_now_511c7ff2",
-    root: "systemPalette.change reducedMotion.change welcome-create.click status-publish.click " +
-      "status-tracking.click autoModeSwitch.change autoQueuePauseSwitch.change app-settings.click " +
-      "app-settings.keydown settings-menu.keydown welcome-open.click welcome-server.click " +
-      "welcome-restore.click notice-close.click close-sheet.click lanes.click document.keydown " +
-      "reducedMotion.change update-release.click update-later.click update-cancel.click " +
-      "update-action.click",
-    windowsLoginSetting: "checkbox.change",
-    appearanceSettings: "languageSelect.change trayCheckbox.change select.change",
-    openGitBranches: "item search.input menu.keydown",
-    draw: "entry",
-    renderNotifications: "row",
-    renderProjectTabs: "select container.drop select.keydown close",
-    createBoard: "choice button",
-    render: "name.input color.input terminal.change move button button button",
-  };
-  const controls = rendererControls(renderer);
-  for (const owner of new Set([...Object.keys(controls), ...Object.keys(reviewed)])) {
-    const expected = reviewed[owner]?.split(" ").sort();
-    assert.deepEqual(controls[owner]?.toSorted(), expected, "Check CLI coverage for " + owner);
+test("renderer controls have a registered and documented CLI route", t => {
+  // Bind local controls to their route even when the UI never calls preload.
+  const bindings = [
+    ["checkUpdates", "checkUpdates", "retry"],
+    ["run", "openLink", "release ui.all_releases_b5b6002c"],
+    ["projectStatistics", "view.panel", "retry"],
+    ["projectStatistics", "command project-usage", "project"],
+    ["projectStatistics", "command application-usage", "application"],
+    ["openSettingsMenu", "view.menu settings", "app"],
+    ["openSettingsMenu", "view.menu board-settings", "board"],
+    ["openSettingsMenu", "view.panel", "statistics backups"],
+    ["openSettingsMenu", "openServerBoards", "server"],
+    ["openSettingsMenu", "downloadUpdate", "update"],
+    ["openSettingsMenu", "checkUpdates", "check"],
+    ["mountAppMenu", "openRecent", "item"],
+    ["mountAppMenu", "view.menu open-recent", "empty"],
+    ["mountAppMenu", "view.menu", "item trigger.click bar.keydown document.keydown"],
+    ["renderAgentRunStatus", "launchTask", "ui.retry_executor_recovery"],
+    ["renderAgentRunStatus", "retryReview", "ui.retry_review"],
+    ["card", "view.task", "button"],
+    ["codexTaskAction", "chatStop", "stop"],
+    ["codexTaskAction", "launchTask", "launch"],
+    ["laneTools", "view.filter", "answerFilter reset options.change toggle"],
+    ["laneTools", "command archive-cancelled", "archive"],
+    ["laneTools", "view.more", "more"],
+    ["laneTools", "command create", "button"],
+    ["renderBatch", "view.filter", "resetLabel"],
+    ["renderWelcome", "openRecent", "open"],
+    ["managerQuestionDialog", "view.close", "close"],
+    ["managerQuestionDialog", "answerBoardQuestion", "skip option form.submit input.input"],
+    ["draftComposer", "view.chat", "pin resize.keydown button button field.click"],
+    ["draftComposer", "view.work", "dialogueToggle workToggle backgroundToggle log.click"],
+    ["draftComposer", "boardGoal", "saveGoal pauseGoal resumeGoal clearGoal clearDialogueGoal goalText.input goalChip"],
+    ["draftComposer", "boardHistory", "workRetry workOlder olderHistory"],
+    ["draftComposer", "view.task", "item"],
+    ["draftComposer", "view.search", "taskSearch.input"],
+    ["draftComposer", "transcribeVoice", "microphone stopVoice"],
+    ["draftComposer", "windowsSpeech", "cancelVoice voiceRow.keydown"],
+    ["draftComposer", "boardRequest", "send.click input.input editor.submit picker.change editor.drop input.paste input.keydown"],
+    ["draftComposer", "answerBoardQuestion", "answer"],
+    ["draftComposer", "boardQueue", "queue.drop"],
+    ["draftComposer", "showManagerEditMenu", "input.contextmenu"],
+    ["renderBackgroundRun", "view.task", "id"],
+    ["openBackground", "boardHistory", "older retry"],
+    ["renderTaskResults", "view.search", "button"],
+    ["syncMentions", "boardRequest", "option.click"],
+    ["renderHistoryTurns", "boardRequest", "recover"],
+    ["renderQueuedAttachmentErrors", "boardQueue", "picker.change replace remove"],
+    ["renderQueuedActions", "boardQueue", "ui.retry_553b2066 ui.edit_086d59cf ui.send_now_84358b1c remove"],
+    ["editQueuedMessage", "boardQueue", "saveButton cancel edit.input edit.keydown"],
+    ["updateQueuedAttachments", "boardQueue", "thumbnail"],
+    ["addFiles", "boardRequest", "remove view"],
+    ["taskEditor", "command update", "scheduleMode.change month.change"],
+    ["reviewAttemptsDetails", "reviewerChat", "ui.retry_loading_d44dbc69"],
+    ["showTask", "view.task", "retry button task_question.open_dialogue_button"],
+    ["showTask", "command milestone", "ui.github_milestone_11d33bfa"],
+    ["showTask", "command update", "picker.change ui.resume_schedule ui.edit_c25be9fb"],
+    ["showTask", "attachmentPreview", "view"],
+    ["showTask", "command approve", "approve"],
+    ["showTask", "command return-to-draft", "ui.return_to_draft_ccd17679"],
+    ["showTask", "view.review", "reviewLabel"],
+    ["showTask", "command request-changes", "ui.request_changes_d5a65360"],
+    ["showTask", "openWorktree", "ui.open_worktree_c2f75966"],
+    ["showTask", "command cancel", "ui.cancel_task_e9e056a5"],
+    ["showTask", "command manual-move", "select.change"],
+    ["appendFiles", "taskResult", "row"],
+    ["showResultFiles", "taskResult", "toggle result.view"],
+    ["showTaskArtifacts", "revealArtifact", "link"],
+    ["taskAttachmentButton", "saveAttachment", "download"],
+    ["savedChangesSection", "command restore-changes", "ui.restore_in_15dbe6f3 ui.restore_in_a_separate_worktree_194c39a7"],
+    ["expertReassessmentStatus", "retryExpertReassessment", "retry"],
+    ["showReview", "retryReview", "retry"],
+    ["showReview", "view.task", "ui.work_activity_e01957b7"],
+    ["showReview", "view.review", "ui.retry_loading_d44dbc69"],
+    ["showReview", "command accept", "ui.recover_interrupted_acceptance ui.use_an_existing_acceptance_commit_90cb1c90"],
+    ["showReview", "command review", "ui.copy_request_for_agent_867df7ad"],
+    ["providerAuthSettings", "setCodexAuth", "mode.change"],
+    ["providerAuthSettings", "setKimiAuth", "key.change"],
+    ["codexSettings", "setCodexWindowsSandbox", "sandbox.change"],
+    ["roleModelSettings", "setRoleModelChain", "add list.drop"],
+    ["appendEntry", "setRoleModelChain", "provider.change model.change effort.change remove"],
+    ["tagColorInput", "command tag-color", "hex.input picker.change"],
+    ["renderTagMerge", "command tag-merge-preview", "source.change target.change cancel.click form.submit"],
+    ["renderTagMerge", "command tag-merge", "confirm.click"],
+    ["renderTagSettings", "command tag-create", "add.submit"],
+    ["renderTagSettings", "command tag-color", "hex.keydown hex.change"],
+    ["expertSettings", "command experts", "experts.disabled search.input"],
+    ["expertSettings", "command expert-save", "experts.new"],
+    ["editExpert", "command expert-save", "name.input content.input experts.remove experts.add_skill add"],
+    ["editExpert", "command expert-skill", "experts.view"],
+    ["expertTeamSection", "view.task", "link"],
+    ["expertTeamMail", "view.task", "button"],
+    ["expertTeamMail", "command expert-inbox", "jump"],
+    ["backupSettings", "backupCreate", "create"],
+    ["backupSettings", "backupRestore", "restore"],
+    ["backupSettings", "backupAutomatic", "automatic.change"],
+    ["quotaSwitch", "setQuotaPlan", "input.change"],
+    ["settings", "view.panel", "backup.title experts.title"],
+    ["budgetSetting", "codexBudget", "budget.submit"],
+    ["bindReorderKeys", "setRoleModelChain", "handle.keydown"],
+    ["appendProjectRules", "projectRules", "add list.drop form.submit"],
+    ["appendRule", "projectRules", "remove"],
+    ["list", "projectChecks", "button checks.add"],
+    ["list", "view.template", "rust stellar"],
+    ["edit", "projectChecks", "ui.cancel_4c6dcc32 ui.remove_ddae809b"],
+    ["boardSettings", "projectChecks", "checks"],
+    ["boardSettings", "view.panel", "experts.title"],
+    ["boardSettings", "command settings", "review.change model.change provider.change"],
+    ["boardSettings", "command archive", "ui.check_archives_now_511c7ff2"],
+    ["root", "createBoard", "welcome-create.click"],
+    ["root", "command git-publish", "status-publish.click"],
+    ["root", "command git-push", "status-tracking.click"],
+    ["root", "command settings", "autoModeSwitch.change"],
+    ["root", "command auto-queue-pause", "autoQueuePauseSwitch.change"],
+    ["root", "view.menu settings", "app-settings.click app-settings.keydown settings-menu.keydown"],
+    ["root", "open", "welcome-open.click"],
+    ["root", "openServerBoards", "welcome-server.click"],
+    ["root", "view.panel", "welcome-restore.click"],
+    ["root", "view.dismiss", "notice-close.click"],
+    ["root", "view.close", "close-sheet.click document.keydown"],
+    ["root", "view.chat", "lanes.click"],
+    ["root", "openLink", "update-release.click"],
+    ["root", "view.updateLater", "update-later.click"],
+    ["root", "discardUpdate", "update-cancel.click"],
+    ["root", "confirmUpdate", "update-action.click"],
+    ["windowsLoginSetting", "windowsLogin", "checkbox.change"],
+    ["appearanceSettings", "setLanguage", "languageSelect.change"],
+    ["appearanceSettings", "setCloseToTray", "trayCheckbox.change"],
+    ["appearanceSettings", "setTheme", "select.change"],
+    ["openGitBranches", "command git-refs", "item search.input menu.keydown"],
+    ["draw", "command git-switch", "entry"],
+    ["renderNotifications", "openNotification", "row"],
+    ["renderProjectTabs", "selectTab", "select"],
+    ["renderProjectTabs", "reorderTab", "container.drop select.keydown"],
+    ["renderProjectTabs", "closeTab", "close"],
+    ["createBoard", "createBoard", "choice"],
+    ["createBoard", "view.close", "button"],
+    ["render", "command manual-columns", "name.input color.input terminal.change move button button button"],
+    ["preset", "view.template", "ui.cancel_4c6dcc32"],
+  ];
+  const documented = new Set([
+    ...rows("desktop"),
+    ...rows("command").map(action => "command " + action),
+    ...rows("view.menu").map(action => "view.menu " + action),
+  ]);
+  const expected: Record<string, string[]> = {};
+  for (const [owner, route, controls] of bindings) {
+    assert.ok(documented.has(route), `Missing CLI reference for ${owner}: ${route}`);
+    assert.ok(desktopActions.has(route.split(" ")[0]), `Missing CLI operation: ${route}`);
+    (expected[owner] ??= []).push(...controls.split(" "));
   }
-  const added = rendererControls('function newFeature() { button("New", run); }');
-  assert.deepEqual(added.newFeature, ["New"]);
-  assert.ok(!reviewed.newFeature);
-  t.diagnostic(`${Object.values(controls).flat().length} renderer bindings`);
+  function verify(text: string) {
+    const actual = rendererControls(text);
+    for (const owner of new Set([...Object.keys(actual), ...Object.keys(expected)])) {
+      assert.deepEqual(actual[owner]?.toSorted(), expected[owner]?.toSorted(), "Check CLI coverage for " + owner);
+    }
+  }
+  verify(renderer);
+  assert.throws(() => verify(renderer + '\nfunction newFeature() { button("New", run); }'), /newFeature/);
+  t.diagnostic(`${Object.values(expected).flat().length} renderer bindings`);
 });
 
 test("renderer view actions apply filters, browse results and reject stale requests", async () => {
@@ -478,7 +549,7 @@ test("renderer view actions apply filters, browse results and reject stale reque
 
 const cli = fileURLToPath(new URL("../src/cli/main.ts", import.meta.url));
 
-function desktopWindows(projects: string[]) {
+function desktopWindows(projects: (string | undefined)[]) {
   const html = { href: "file:///index.html" };
   const selected = statements.filter(statement =>
     /^(?:async )?function (?:controlDesktop|controlView|stateOf|windowForFrame)\(/.test(statement));
@@ -496,7 +567,7 @@ function desktopWindows(projects: string[]) {
   }));
   const windowStates = new Map(senders.map((webContents, id) => [id, {
     window: { webContents, isDestroyed: () => false },
-    active: { project: projects[id] },
+    active: { project: projects[id], window: { isDestroyed: () => false } },
   }]));
   const context = {
     isAbsolute, projectPath: realpathSync, TaskboardError, dispatchDesktopAction, html, windowStates,
@@ -504,8 +575,196 @@ function desktopWindows(projects: string[]) {
   };
   const code = stripTypeScriptTypes(selected.join("\n") + "\ncontrolDesktop");
   const control = runInNewContext(code, context) as (project: string, name: string, args: unknown[]) => Promise<unknown>;
-  return { control, handlers, senders };
+  return { control, handlers, senders, context, selected };
 }
+
+test("welcome window can open server boards and restore a backup after confirmation", async () => {
+  const { control, handlers, context, selected } = desktopWindows([undefined]);
+  const registrations = statements.filter(statement =>
+    /^ipcMain.handle\("(?:board:openServer|backups:status|backups:restore)"/.test(statement));
+  const effects: string[] = [];
+  let response = 1;
+  const copy = { project: "original", id: "copy", createdAt: 0 };
+  runInNewContext(stripTypeScriptTypes([...selected, ...registrations].join("\n")), {
+    ...context,
+    ipcMain: { handle: handlers.set.bind(handlers) },
+    t: (key: string) => key,
+    localization: { locale: "en" },
+    join,
+    showServerBoards: () => effects.push("server"),
+    backups: () => ({
+      status(project: unknown) {
+        assert.equal(project, undefined);
+        return [copy];
+      },
+      verify: () => copy,
+      restore(id: string, parent: string) {
+        effects.push("restore " + id);
+        return join(parent, id);
+      },
+    }),
+    dialog: {
+      showOpenDialog: () => ({ filePaths: [tmpdir()] }),
+      showMessageBox: () => ({ response }),
+    },
+    openProject: (_state: unknown, project: string) => effects.push(project),
+  });
+  const call = (name: string, ...args: unknown[]) => control(tmpdir(), name, args);
+  await call("openServerBoards");
+  assert.deepEqual(await call("backupStatus"), [copy]);
+  await call("backupRestore", copy.id);
+  assert.deepEqual(effects, ["server"]);
+  response = 0;
+  assert.equal(await call("backupRestore", copy.id), true);
+  assert.deepEqual(effects, ["server", "restore copy", join(tmpdir(), copy.id)]);
+  await assert.rejects(call("backupCreate"), /activate/i);
+  await assert.rejects(call("view.panel", "settings"), /activate/i);
+  for (const [name, ...args] of [["panel", "backups"], ["menu", "open-recent"], ["updateLater"], ["state"], ["close"]]) {
+    assert.deepEqual(await call("view." + name, ...args), { project: undefined, args: [name, ...args] });
+  }
+});
+
+function rendererFunction(name: string) {
+  const start = renderer.indexOf("function " + name + "(");
+  assert.notEqual(start, -1, name);
+  return renderer.slice(renderer.lastIndexOf("\n", start) + 1, renderer.indexOf("\n}", start) + 2);
+}
+
+test("welcome actions reveal both menu levels and defer the update without closing the backup panel", async () => {
+  class Item {
+    children: Item[] = [];
+    attributes = new Map<string, string>();
+    hidden = false;
+    text: string;
+    constructor(text = "") {
+      this.text = text;
+    }
+    get firstElementChild() {
+      return this.children[0];
+    }
+    get childElementCount() {
+      return this.children.length;
+    }
+    append(...nodes: Item[]) {
+      this.children.push(...nodes);
+    }
+    replaceChildren() {
+      this.children = [];
+    }
+    setAttribute(key: string, value: string) {
+      this.attributes.set(key, value);
+    }
+    focus() {}
+    addEventListener() {}
+  }
+  const bar = new Item();
+  const frame = { recentBoards: [{ path: "first", name: "First" }] };
+  const sheet = { open: false };
+  const updateDialog = {
+    open: true,
+    close() {
+      this.open = false;
+    },
+  };
+  const code = ["mountAppMenu", "desktopView", "openDesktopPanel", "closeUpdateDialog"].map(rendererFunction);
+  const view = runInNewContext([...code, "mountAppMenu()", "desktopView"].join("\n"), {
+    frame, sheet, updateDialog, sheetKind: "backups", archiveView: false, lanePreferences: {}, taskInSheet: undefined,
+    api: {}, document: new Item(), byId: () => bar, bindLocalized: () => {},
+    protect: (action: unknown) => action,
+    t: (label: string) => label,
+    button: () => new Item(),
+    element: (_type: string, label: string) => new Item(label),
+    backupSettings() {
+      sheet.open = true;
+    },
+  });
+  const run = (name: string, ...args: unknown[]) => dispatchDesktopAction("view." + name, args,
+    (_, ...values) => view(undefined, ...values));
+  const [file, parent] = bar.children[0].children;
+  const [recent, popup] = parent.children[3].children;
+  assert.ok(parent.hidden && popup.hidden);
+  await run("menu", "open-recent");
+  assert.equal(parent.hidden, false);
+  assert.equal(popup.hidden, false);
+  assert.equal(file.attributes.get("aria-expanded"), "true");
+  assert.equal(recent.attributes.get("aria-expanded"), "true");
+  assert.deepEqual(popup.children[0].children.map(node => node.text), ["First", "first"]);
+  frame.recentBoards = [];
+  await run("menu", "open-recent");
+  assert.equal(popup.children[0].attributes.get("aria-disabled"), "true");
+  await assert.rejects(run("panel", "settings"), /changed/i);
+  await run("panel", "backups");
+  await run("updateLater");
+  assert.equal(updateDialog.open, false);
+  assert.equal(sheet.open, true);
+});
+
+test("Rust and StellarDown templates preview, cancel and save only after confirmation", async t => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "taskboard templates "));
+  t.after(() => {
+    rmSync(root, { recursive: true, maxRetries: 3 });
+    assert.equal(existsSync(root), false);
+  });
+  const profile = join(root, "owner");
+  mkdirSync(profile);
+  for (const preset of ["rust", "stellar"]) {
+    const project = join(root, preset);
+    mkdirSync(join(project, "src/generator"), { recursive: true });
+    const cwd = preset === "rust" ? "." : "src/generator";
+    const count = preset === "rust" ? 3 : 4;
+    let confirmed = false;
+    const checks = (path: string, request?: unknown) => dispatchDesktopAction("projectChecks", [path, request],
+      (channel, selected, input) => {
+        assert.equal(channel, "board:projectChecks");
+        return projectChecks(profile, () => project, selected as string, input, async () => confirmed);
+      });
+    const sheet = { open: false };
+    let editor: object | undefined;
+    let previews = 0;
+    const code = ["desktopView", "openProjectChecks"].map(rendererFunction);
+    const view = runInNewContext([...code, "desktopView"].join("\n"), {
+      frame: { project, board: { tasks: [], archived: [] } },
+      api: {
+        projectChecks: async (path: string, input?: unknown) => ({ ok: true, data: await checks(path, input) }),
+      },
+      sheet, sheetKind: "project-checks", archiveView: false, lanePreferences: {}, taskInSheet: undefined,
+      templateCancel: new WeakMap(),
+      body: { append() {}, querySelector: () => editor },
+      openSheet() {
+        editor = undefined;
+        sheet.open = true;
+      },
+      button: () => ({ isConnected: true }),
+      element: () => ({}),
+      form(_kind: string, _title: unknown, fields: { value: string }[]) {
+        assert.equal(fields[0].value, cwd);
+        editor = {
+          append() {},
+          insertBefore() {
+            previews++;
+          },
+        };
+        return editor;
+      },
+    });
+    const select = (name: string) => dispatchDesktopAction("view.template", [name],
+      (_, ...values) => view(project, ...values));
+    await assert.rejects(select("invalid"), /choose/i);
+    await select(preset);
+    assert.ok(editor);
+    assert.equal(previews, count);
+    await select("cancel");
+    assert.equal(editor, undefined);
+    assert.equal(sheet.open, true);
+    await assert.rejects(select("cancel"), /no template/i);
+    const request = { version: 0, preset, cwd, extra: [], save: true };
+    assert.equal(await checks(project, request), null);
+    assert.deepEqual(readProjectChecks(profile, project).rules, []);
+    confirmed = true;
+    await checks(project, request);
+    assert.equal(readProjectChecks(profile, project).rules.length, count);
+  }
+});
 
 function desktopCli(project: string, profile: string, name: string, input: unknown, expectedExit = 0) {
   const argv = [cli, "--project", project, "--profile", profile, "--json", "desktop", name, "--stdin"];

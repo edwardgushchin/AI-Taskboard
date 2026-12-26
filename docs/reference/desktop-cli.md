@@ -22,7 +22,7 @@ ai-taskboard --project . --json retry-review T-0352 --input-file retry.json
 
 ## Вызов действий окна
 
-Для работающего профиля можно указать абсолютный путь `--profile`. Список имён доступен и без приложения. Активируйте нужный проект перед вызовом. В Windows, Linux и macOS используйте путь проекта в формате своей ОС. Автозапуск Windows, песочница Windows и системная диктовка зависят от платформы.
+Для работающего профиля можно указать абсолютный путь `--profile`. Список имён доступен и без приложения. Для проектных команд активируйте нужную доску. В Windows, Linux и macOS используйте путь проекта в формате своей ОС. Автозапуск Windows, песочница Windows и системная диктовка зависят от платформы.
 
 ```sh
 ai-taskboard --project . --json desktop
@@ -46,6 +46,15 @@ ai-taskboard --project . --json desktop view.filter --input-file args.json
 
 ## Чат, вложения и панели
 
+Если в профиле открыто окно приветствия, можно выполнить следующие команды без открытия проекта. Приложение сначала ищет активную доску по пути `--project` (по умолчанию текущий каталог), затем первое свободное окно приветствия. Другая доска не подставляется.
+
+```sh
+ai-taskboard --json desktop openServerBoards
+ai-taskboard --json desktop backupStatus
+```
+
+Для восстановления передайте в `backupRestore` идентификатор из списка копий, выберите каталог и подтвердите действие в приложении. Чтобы открыть сам список в окне, передайте `{"args":["backups"]}` в `view.panel`. Здесь также доступны `view.state`, `view.close`, `view.updateLater` и `view.menu` с `{"args":["open-recent"]}`. Последняя команда раскрывает оба уровня меню даже при закрытом меню.
+
 - В `view.panel` передайте `settings`, `experts`, `backups`, `statistics`, `updates` или `branches`. В общих настройках доступны внешний вид, модели и провайдеры. Поиск по веткам и экспертам можно выполнить над ответами `git-refs` и `experts`.
 - В `view.chat` передайте объект с полями `pinned`, `open`, высотой в пикселях `height` и списком `quotes` из объектов `{source, comment}`. Укажите только изменяемые поля. Пустой список снимает цитаты. Прочитать состояние можно без аргументов.
 - В `boardQueue` используйте `list`, `add`, `add-direct`, `recover`, `edit`, `remove`, `promote`, `move`, `retry` или `repair-attachment`. Для перемещения передайте ID сообщения, ID цели и признак размещения после цели. Перечитайте `list` для проверки порядка и ошибок файлов.
@@ -61,12 +70,12 @@ ai-taskboard --project . --json desktop view.filter --input-file args.json
 | `desktop taskResult` | id, revision, path | Файлы и строки результата | Профиль и проект | `Ответ board:taskResult` |
 | `desktop openFileLink` | link | Открытие ссылки на файл | Профиль и проект | `Ответ board:openFileLink` |
 | `desktop bootstrap` | — | Снимок окна | Профиль и проект | `Ответ board:bootstrap` |
-| `desktop backupStatus` | — | Состояние копий | Профиль и проект | `Ответ backups:status` |
+| `desktop backupStatus` | — | Состояние копий | Доска или приветствие | `Ответ backups:status` |
 | `desktop backupAutomatic` | enabled | Автокопирование | Профиль и проект | `Ответ backups:automatic` |
 | `desktop backupCreate` | — | Новая резервная копия | Профиль и проект | `Ответ backups:create` |
-| `desktop backupRestore` | id | Восстановление копии | Профиль и проект | `Ответ backups:restore` |
+| `desktop backupRestore` | id | Восстановление копии | Доска или приветствие | `Ответ backups:restore` |
 | `desktop open` | — | Открытие или активация проекта | Профиль и проект | `Ответ board:open` |
-| `desktop openServerBoards` | — | Окно серверных досок | Профиль и проект | `Ответ board:openServer` |
+| `desktop openServerBoards` | — | Окно серверных досок | Доска или приветствие | `Ответ board:openServer` |
 | `desktop boardRequest` | request, files, project, goal, immediate, id | Запрос менеджеру | Профиль и проект | `Ответ board:request` |
 | `desktop boardHistory` | project, cursor, view | Страница диалога | Профиль и проект | `Ответ board:history` |
 | `desktop readManagerMessages` | project, ids | Отметка о прочтении | Профиль и проект | `Ответ board:readManagerMessages` |
@@ -137,7 +146,7 @@ ai-taskboard --project . --json desktop view.filter --input-file args.json
 | `desktop setCodexAuth` | mode, key | Авторизация Codex | Профиль и проект | `Ответ codex:auth` |
 | `desktop executionModels` | — | Модели исполнения | Профиль и проект | `Ответ codex:executionModels` |
 | `desktop setTaskAccess` | project, id, createdAt, fullAccess | Права исполнителя | Профиль и проект | `Ответ codex:taskAccess` |
-| `desktop projectChecks` | project, request | Проверки проекта | Профиль и проект | `Ответ board:projectChecks` |
+| `desktop projectChecks` | project, необязательный request с version, preset, cwd, extra, save | Проверки проекта | Профиль и проект | `Ответ board:projectChecks` |
 | `desktop setManagerAccess` | project, mode | Доступ менеджера | Профиль и проект | `Ответ codex:managerAccess` |
 | `desktop chooseCodex` | — | Выбор Codex | Профиль и проект | `Ответ codex:choose` |
 | `desktop autoDetectCodex` | — | Поиск Codex | Профиль и проект | `Ответ codex:auto` |
@@ -157,16 +166,34 @@ ai-taskboard --project . --json desktop view.filter --input-file args.json
 | `desktop about.close` | — | Закрытие сведений | Окно сведений | `Ответ about:close` |
 | `desktop view.chat` | options | Размер, закрепление и цитаты чата | Доступный редактор | Параметры чата |
 | `desktop view.dismiss` | — | Закрытие уведомления | Активная доска | Уведомление скрыто |
-| `desktop view.panel` | name | Раздел окна | Активная доска | `view.state` |
-| `desktop view.menu` | action | Пункт меню | Активная доска | Ответ, `view.state` |
+| `desktop view.panel` | name | Раздел окна | Доска, для backups также приветствие | `view.state` |
+| `desktop view.template` | rust, stellar или cancel | Открыть шаблон Rust или Rust · StellarDown, отменить редактирование | Доска, для отмены нужен открытый редактор шаблона | Форма или список проверок в project-checks |
+| `desktop view.updateLater` | — | Отложить обновление, закрыв его диалог | Доска или приветствие | updateOpen равно false |
+| `desktop view.menu` | action | Пункт меню | Доска, для open-recent также приветствие | Ответ, `view.state` |
 | `desktop view.filter` | column, options | Фильтр и сворачивание | Активная доска | Ответ, `view.state` |
 | `desktop view.task` | id, dialogue | Карточка или диалог | Активная доска | Ответ, `view.state` |
 | `desktop view.review` | id | Результат ревью | Активная доска | Ответ, `view.state` |
 | `desktop view.search` | query | Совпадения | Активная доска | Ответ, `view.state` |
-| `desktop view.state` | — | Состояние окна | Активная доска | Ответ, `view.state` |
+| `desktop view.state` | — | Состояние окна | Доска или приветствие | Ответ, `view.state` |
 | `desktop view.work` | mode | Панель менеджера | Активная доска | Ответ, `view.state` |
-| `desktop view.close` | — | Закрытие панели | Активная доска | Ответ, `view.state` |
+| `desktop view.close` | — | Закрытие панели | Доска или приветствие | Ответ, `view.state` |
 | `desktop view.more` | column | Следующие карточки | Активная доска | Ответ, `view.state` |
+
+### Шаблоны проверок
+
+Передайте в `desktop view.template` объект `{"args":["rust"]}` или `{"args":["stellar"]}`. Редактор покажет команды шаблона. Аргумент `cancel` возвращает список без записи.
+
+Для работы с данными вызовите `desktop projectChecks` с единственным аргументом — абсолютным путём активного проекта. Возьмите из ответа числовую версию `version`. Для предварительного просмотра добавьте вторым аргументом объект запроса. Пример файла `args.json` для проекта без сохранённых проверок в Linux.
+
+```json
+{"args":["/work/demo",{"version":0,"preset":"stellar","cwd":"src/generator","extra":[],"save":false}]}
+```
+
+```sh
+ai-taskboard --project /work/demo --json desktop projectChecks --input-file args.json
+```
+
+Для обычного Rust используйте `preset` со значением `rust` и каталог `cwd` со значением `.`. В `extra` укажите дополнительные шаблоны путей строками. Проверьте список `rules`. Чтобы добавить правила, повторите запрос с актуальной версией и `save` со значением `true`, затем подтвердите запись в приложении. При отказе возвращается `null`, при успехе версия увеличивается. Устаревшая версия блокирует запись.
 
 ## Особые состояния и жесты
 
