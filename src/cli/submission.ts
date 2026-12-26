@@ -301,6 +301,12 @@ export async function lintEnvironments(project: string) {
   return environments;
 }
 
+export function hasUnresolvedCheckFailure(task: Task) {
+  const attempt = task.lastCheckAttempt;
+  return attempt?.priorFailure || attempt?.checks?.some(check =>
+    check.mode === "required" && (check.outcome === "failed" || check.outcome === "findings"));
+}
+
 function verifyChecks(store: BoardStore, task: Task, snapshot: Snapshot, targetHead: string,
   result: SubmitIntent["result"], environments?: Environments) {
   const profile = checkProfile();
@@ -373,7 +379,9 @@ function verifyChecks(store: BoardStore, task: Task, snapshot: Snapshot, targetH
     throw new TaskboardError("CHECKS_REQUIRED", "Remove stale lint exceptions and review the current diagnostics.", { reports: failures });
   }
   if (failures.length) {
-    store.save({ ...task, lastCheckAttempt: { revision: task.revision, checks } });
+    // A missing report on retry cannot clear a previous failure. Only submission does.
+    const priorFailure = hasUnresolvedCheckFailure(task) || undefined;
+    store.save({ ...task, lastCheckAttempt: { revision: task.revision, checks, priorFailure } });
     throw new TaskboardError("CHECKS_REQUIRED",
       "Run preview with runChecks: true to retry. " + failures.map(r => r.name + ": " + r.outcome).join(", "),
       { reports: failures, checks });

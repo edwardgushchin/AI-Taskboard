@@ -9,7 +9,7 @@ import { isAncestor, resolveCommit } from "./git.ts";
 import { isManual } from "./manual-board.ts";
 import { record, requireRevision, TaskboardError, type Task } from "./model.ts";
 import { onBoard, sha256, type BoardLocation, type BoardStore } from "./storage.ts";
-import { taskCheckout } from "./submission.ts";
+import { hasUnresolvedCheckFailure, taskCheckout } from "./submission.ts";
 import { taskQuestionAudience } from "./task-messages.ts";
 import { changeTask } from "./tasks.ts";
 
@@ -28,13 +28,9 @@ export function armRecovery(project: string, task: Task, kind: unknown) {
   }
   const block = task.blocked;
   const event = task.history.findLast(entry => entry.to === "blocked");
-  // Blocking increments the revision. Comments can increment it again before retry-checks.
-  const attempt = task.lastCheckAttempt;
-  const failed = attempt?.revision === (block?.workRevision ?? task.revision - 1) &&
-    attempt.checks?.some(check => check.mode === "required" && ["failed", "findings"].includes(check.outcome));
   if (task.status !== "blocked" || !block || event?.actor !== "agent" || event.from !== "in_progress" ||
       block.executorStopped || block.unconfirmedTurn || block.retryExecutor || block.skillCommand ||
-      !task.git?.worktree || task.acceptanceRepair || task.expertStage || failed) {
+      !task.git?.worktree || task.acceptanceRepair || task.expertStage || hasUnresolvedCheckFailure(task)) {
     throw new TaskboardError("INVALID_TRANSITION", "Expected an executor blocked only by the Rust check environment.");
   }
   const condition = block.recovery?.condition ?? block.condition;
@@ -123,6 +119,12 @@ export async function recoverChecks(location: BoardLocation, candidates: Candida
       const block = task.blocked;
       const retry = block?.recovery;
       if (task.status !== "blocked" || task.revision !== candidate.revision || !block || retry?.kind !== "windows-wsl") {
+        return;
+      }
+      if (hasUnresolvedCheckFailure(task)) {
+        const condition = retry.condition + "\nResolve the required check failure before automatic recovery.";
+        const blocked = { ...block, recovery: undefined, condition };
+        store.save(record({ ...task, blocked }, "check-environment", "agent", "blocked", condition));
         return;
       }
       if (!issue && profile) {

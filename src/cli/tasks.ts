@@ -392,7 +392,6 @@ export function changeTask(task: Task, action: string, input: Record<string, unk
       const skillCommand = actor === "agent" && failure?.reason === reason && failure.condition === condition
         ? failure : undefined;
       return record({ ...task, blocked: {
-        workRevision: task.lastCheckAttempt ? task.revision : undefined,
         reason, condition, previousStatus, retryExecutor, unconfirmedTurn, executorStopped, skillCommand,
       } }, action, actor, "blocked", reason);
     }

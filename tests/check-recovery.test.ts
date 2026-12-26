@@ -53,8 +53,8 @@ if (process.platform === "win32") {
     assert.ok(plan && "token" in plan);
     await cliProjectChecks(profile, project, "apply", { ...edit, token: plan.token }, async () => true);
     const file = join(worktree, "main.rs");
-    const submit = async (error?: string) => {
-      const preview = await cli(["preview", id, "--compact"], { runChecks: true });
+    const submit = async (error?: string, runChecks = true) => {
+      const preview = await cli(["preview", id, "--compact"], { runChecks });
       return cli(["submit", id], {
         token: preview.token, message: "fix: correct snapshot", summary: "Updated", checks: ["Cargo"],
       }, error);
@@ -66,16 +66,33 @@ if (process.platform === "win32") {
     assert.equal(failed.lastCheckAttempt.revision, failed.revision);
     assert.equal(failed.lastCheckAttempt.checks[1].outcome, "failed");
     await cli(["block", id], { ...block, recovery }, "INVALID_TRANSITION");
+    await cli(["comment", id], { text: "Waiting for the environment" });
+    await cli(["block", id], { ...block, recovery }, "INVALID_TRANSITION");
     const stopped = await cli(["block", id], block);
+    assert.equal(Object.hasOwn(stopped.blocked, "workRevision"), false);
     await cli(["retry-checks", id], { revision: stopped.revision, recovery }, "INVALID_TRANSITION");
     const noted = await cli(["comment", id], { text: "Check again" });
     await cli(["retry-checks", id], { revision: noted.revision, recovery }, "INVALID_TRANSITION");
 
+    // An older board could already have armed this task after a comment.
+    onBoard(locateBoard(project), store => {
+      const task = store.card(id);
+      assert.ok(task.blocked);
+      task.blocked.recovery = { kind: recovery, condition: block.condition, required: [] };
+      store.save(task);
+    });
+    const guarded = await cli(["retry-checks", id], { revision: noted.revision });
+    assert.equal(guarded.status, "blocked");
+    assert.equal(guarded.blocked.recovery, undefined);
+
     await cli(["resume", id], { reason: "Fix failing test" });
     writeFileSync(file, "fn snapshot() {}");
+    await submit("CHECKS_REQUIRED", false);
+    await cli(["block", id], { ...block, recovery }, "INVALID_TRANSITION");
     Object.assign(env, { TEST_WSL_EXIT: "0" });
     const reviewed = await submit();
     assert.equal(reviewed.status, "review");
+    assert.equal(reviewed.lastCheckAttempt, undefined);
     await cli(["request-changes", id], { revision: reviewed.revision, reason: "Add coverage", actor: "user" });
     Object.assign(env, { TEST_WSL_MISSING: "1" });
     const waiting = await cli(["block", id], { ...block, recovery });
