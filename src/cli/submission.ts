@@ -10,6 +10,7 @@ import { expertStagesStatus, requireCurrentExpertPlan, requireExpertResults } fr
 import { submissionIndexSnapshot } from "./submission-index.ts";
 
 interface Snapshot {
+  base?: string;
   head: string;
   tree: string;
   token: string;
@@ -317,20 +318,21 @@ export function submitTask(store: BoardStore, task: Task, input: Record<string, 
         ...task, git: { ...context, submission: undefined }, result: { ...verified, noChanges: { head: snapshot.head } },
       }, "submit", "agent", "review", result.summary));
     }
-    checkSubmissionMerge(path, context, snapshot);
+    const targetHead = checkSubmissionMerge(path, context, snapshot);
     if (snapshot.commitMessage !== undefined) {
       if (snapshot.commitMessage !== message) {
         throw new TaskboardError("INVALID_COMMIT_MESSAGE", "Confirm the existing Conventional Commit message with this task's trailer.");
       }
       const verified = withArtifactEvidence(store, task, path, input, result, snapshot.artifactEvidence);
       return store.save(record({
-        ...task, result: verified, git: { ...context, submission: { sha: snapshot.head, message } },
+        ...task, result: verified, git: { ...context, submission: { sha: snapshot.head, message, base: snapshot.base } },
       }, "submit", "agent", "review", result.summary));
     }
     if (!snapshot.paths.length) {
       throw new TaskboardError("NO_CHANGES", "Use noChanges: true to submit a completed result without Git changes.");
     }
     const verified = withArtifactEvidence(store, task, path, input, result, snapshot.artifactEvidence);
+    snapshot.base = git(path, ["merge-base", targetHead, snapshot.head]).trim();
     intent = { action: "submit", revision: task.revision, snapshot, message, result: verified };
     writeJson(pendingPath, intent);
   }
@@ -370,7 +372,7 @@ export function submitTask(store: BoardStore, task: Task, input: Record<string, 
     return task;
   }
   const updated = store.save(record({
-    ...task, result: intent.result, git: { ...context, submission: { sha: head, message } },
+    ...task, result: intent.result, git: { ...context, submission: { sha: head, message, base: intent.snapshot.base } },
   }, "submit", "agent", "review", intent.result.summary));
   removeFile(pendingPath);
   return updated;

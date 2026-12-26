@@ -109,7 +109,7 @@ import { dependsOn, hasUntrackedTurnEffects, ownerDialogueUnblocks, ownerUnblock
   type UnblockAttempts } from "./manager-unblock-recovery.ts";
 import { backgroundManagerUnread } from "./manager-unread-background.ts";
 import { backgroundDialogueHistory, backgroundGoalHistory, backgroundGoalWorkTurn } from "./goal-history-background.ts";
-import { backgroundTaskDetails } from "./task-details-background.ts";
+import { backgroundTaskDetails, backgroundTaskResult } from "./task-details-background.ts";
 import { runGoalAction } from "./goal-actions.ts";
 import { appendRuleTool, goalChatTools, goalWorkTools, managerRequestContext, managerRequestInstructions,
   migrateRulesTool } from "./manager-request-context.ts";
@@ -1765,6 +1765,20 @@ ipcMain.handle("board:fileLink", (event, path: unknown) => {
   stateOf(event);
   if (typeof path !== "string") throw new Error("Invalid file path.");
   return captureFileLink(path);
+});
+
+ipcMain.handle("board:taskResult", async (event, id: string, revision: number, path?: string) => {
+  const state = stateOf(event);
+  const project = state.project;
+  if (!project || typeof id !== "string" || !/^T-\d{4,}$/.test(id) ||
+      !Number.isSafeInteger(revision) || (path !== undefined && typeof path !== "string")) {
+    return cliFailure("INVALID_INPUT", t("errors.38d774058da8c2d9"));
+  }
+  const result = await backgroundTaskResult(project, id, { revision, path });
+  if (!result.ok || !result.data.path) return result;
+  if (state.project !== project) return cliFailure("INVALID_INPUT", t("errors.38d774058da8c2d9"));
+  const error = await shell.openPath(result.data.path);
+  return error ? cliFailure("ATTACHMENT_UNAVAILABLE", error) : { ok: true, data: null };
 });
 
 ipcMain.handle("board:openFileLink", async (event, link: unknown) => {

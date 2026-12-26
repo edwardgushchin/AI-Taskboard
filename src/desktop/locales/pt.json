@@ -918,6 +918,15 @@
   "settings.windows_login_failed": "Não foi possível alterar a definição de arranque do Windows.",
   "settings.system": "Sistema",
   "settings.save_language_error": "Não foi possível salvar o idioma.",
+  "result.created": "Criado",
+  "result.modified": "Alterado",
+  "result.deleted": "Excluído",
+  "result.binary": "Binário",
+  "result.unknown": "Dados dos arquivos indisponíveis.",
+  "result.view": "Ver alterações",
+  "result.collapse": "Recolher arquivos",
+  "result.total": "Arquivos alterados: {count}",
+  "result.more": "Mostrar mais arquivos ({count})",
   "tasks.show_more": {
     "one": "Mostrar mais {count} tarefa",
     "other": "Mostrar mais {count} tarefas"

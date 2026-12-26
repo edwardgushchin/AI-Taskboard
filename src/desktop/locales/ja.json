@@ -918,6 +918,15 @@
   "settings.windows_login_failed": "Windows の起動設定を変更できませんでした。",
   "settings.system": "システム",
   "settings.save_language_error": "言語を保存できませんでした。",
+  "result.created": "追加",
+  "result.modified": "変更",
+  "result.deleted": "削除",
+  "result.binary": "バイナリ",
+  "result.unknown": "ファイル情報がありません。",
+  "result.view": "変更を表示",
+  "result.collapse": "ファイルを折りたたむ",
+  "result.total": "変更ファイル数：{count}",
+  "result.more": "さらに{count}件表示",
   "tasks.show_more": {
     "one": "さらに{count}件のタスクを表示",
     "other": "さらに{count}件のタスクを表示"

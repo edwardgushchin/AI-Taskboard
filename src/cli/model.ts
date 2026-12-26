@@ -142,7 +142,7 @@ export interface TaskGit {
   base: string;
   branch: string;
   worktree?: string;
-  submission?: { sha: string; message: string };
+  submission?: { sha: string; message: string; base?: string };
   accepted?: string;
 }
 

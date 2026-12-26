@@ -918,6 +918,15 @@
   "settings.windows_login_failed": "Impossible de modifier le paramètre de démarrage de Windows.",
   "settings.system": "Système",
   "settings.save_language_error": "Impossible d'enregistrer la langue.",
+  "result.created": "Créé",
+  "result.modified": "Modifié",
+  "result.deleted": "Supprimé",
+  "result.binary": "Binaire",
+  "result.unknown": "Données des fichiers indisponibles.",
+  "result.view": "Voir les modifications",
+  "result.collapse": "Réduire la liste",
+  "result.total": "Fichiers modifiés : {count}",
+  "result.more": "Afficher plus de fichiers ({count})",
   "tasks.show_more": {
     "one": "Afficher encore {count} tâche",
     "other": "Afficher encore {count} tâches"

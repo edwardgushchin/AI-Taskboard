@@ -1062,9 +1062,10 @@ function checkCommandLabel(command) {
   }
 }
 
-function showSubmissionResult(result, target = body) {
+function showSubmissionResult(result, target = body, task) {
+  if (result) section(() => t("ui.result_817dc3f4"), result.summary, target);
+  if (task) showResultFiles(task, target);
   if (!result) return;
-  section(() => (t("ui.result_817dc3f4")), result.summary, target);
   if (result.checks?.length) {
     const area = element("section", undefined, "sheet-section task-checks");
     area.append(element("h3", () => t("ui.checks_33b2cadc")));
@@ -5647,7 +5648,7 @@ async function showTask(id, dialogue = false, source, retryStale = true, approva
     }
     section(() => (t("ui.schedule_dadf83ce")), schedule);
   }
-  showSubmissionResult(task.result);
+  showSubmissionResult(task.result, body, task);
   showTaskArtifacts(task, body, openDetails.has("task-review-files"));
   if (task.git) showTaskGit(task.git, openDetails.has("task-git"));
   if (task.attachments.length) {
@@ -5803,6 +5804,88 @@ function taskDetails(id, title, hint, open) {
   if (hint) header.append(element("span", hint, "task-details-hint"));
   details.append(header);
   return details;
+}
+
+function resultCounts(added, removed) {
+  const counts = element("span", undefined, "result-counts");
+  if (added === null) {
+    counts.append(element("span", () => t("result.binary"), "muted"));
+  } else {
+    counts.append(element("span", "+" + added, "result-added"), element("span", "−" + removed, "result-removed"));
+  }
+  return counts;
+}
+
+function showResultFiles(task, target) {
+  if (!task.git || !["review", "done"].includes(task.status)) return;
+  const files = task.resultFiles;
+  const area = element("section", undefined, "sheet-section task-result-files");
+  target.append(area);
+  if (!files?.length) {
+    area.append(element("p", () => files || task.result?.noChanges
+      ? t("ui.submitted_without_git_changes_f0133a15") : t("result.unknown"), "muted"));
+    return;
+  }
+  const error = element("div", undefined, "muted");
+  error.setAttribute("role", "status");
+  async function open(path) {
+    error.textContent = "";
+    const result = await api.taskResult(task.id, task.revision, path);
+    if (!area.isConnected) return;
+    if (!result.ok) {
+      error.textContent = (path ? path + " · " : "") + t("ui.could_not_open_the_file_check_its_path_and_acces_fb6cdc80");
+      return;
+    }
+    if (!result.data) return;
+    const { content, status } = previewDialog(path ?? t("result.view"));
+    releaseLocalizedTree(status);
+    content.replaceChildren(path
+      ? chatText(result.data.markdown, { taskId: task.status === "review" ? task.id : undefined, source: result.data.source })
+      : renderReviewDiff(result.data.diff));
+  }
+  if (files.length > 1) {
+    const summary = element("div", undefined, "result-summary");
+    const added = files.reduce((sum, file) => sum + (file.added ?? 0), 0);
+    const removed = files.reduce((sum, file) => sum + (file.removed ?? 0), 0);
+    summary.append(element("strong", () => t("result.total", { count: files.length })), resultCounts(added, removed));
+    area.append(summary);
+  }
+  const list = element("div");
+  function appendFiles(start, end) {
+    for (const file of files.slice(start, end)) {
+      const row = button(undefined, () => open(file.path), "quiet task-result-file");
+      row.disabled = file.status === "D";
+      const label = file.status === "D" ? "result.deleted" : file.status === "A" ? "result.created" : "result.modified";
+      row.append(element("span", file.path, "result-path"), element("span", () => t(label), "muted"),
+        resultCounts(file.added, file.removed));
+      list.append(row);
+    }
+  }
+  appendFiles(0, 3);
+  const actions = element("div", undefined, "result-actions");
+  if (files.length > 3) {
+    let expanded = false;
+    const toggle = button("", () => {
+      expanded = !expanded;
+      if (expanded) {
+        appendFiles(3);
+      } else {
+        while (list.childElementCount > 3) {
+          releaseLocalizedTree(list.lastElementChild);
+          list.lastElementChild.remove();
+        }
+      }
+      update();
+    }, "quiet");
+    function update() {
+      toggle.setAttribute("aria-expanded", String(expanded));
+      bindLocalized(toggle, "textContent", () => expanded ? t("result.collapse") : t("result.more", { count: files.length - 3 }));
+    }
+    update();
+    actions.append(toggle);
+  }
+  actions.append(button(() => t("result.view"), () => open(), "quiet"));
+  area.append(list, actions, error);
 }
 
 function showTaskArtifacts(task, target = body, open = false) {
