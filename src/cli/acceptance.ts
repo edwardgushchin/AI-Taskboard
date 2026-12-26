@@ -307,6 +307,7 @@ export function inspectReview(store: BoardStore, task: Task, snapshot: ReturnTyp
   const checkoutPath = reviewWorktreePath(checkout);
   const merge = canCheckMerge ? reviewMerge(checkoutPath ?? repo.root, base, head, submitted) : undefined;
   const summary = { ...approvalState(head, stale, { base, paths }), revision: task.revision,
+    ...(advancedRepairFailure(task.acceptanceRepair) ? { canRecheckRepair: true } : {}),
     targetHead: head, submitted, stale, paths, result: task.result, merge };
   if (details) {
     const targetChanges = base !== head && paths.length

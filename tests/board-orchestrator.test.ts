@@ -175,6 +175,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
   let beforeReviewRead: (() => void) | undefined;
   let snapshot: typeof import("../src/desktop/cli-snapshot.ts") | undefined;
   let beforeReviewDecision: ((input: unknown) => ReturnType<typeof cliFailure> | undefined) | undefined;
+  const repairFeedback: string[] = [];
   const callCli = async (cwd: string, args: string[], input?: unknown, track = true) => {
     assert.equal(cwd, project);
     if (track) cliCalls.push(args);
@@ -475,8 +476,13 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
         if (!resumed.ok) return resumed;
         revision = resumed.data.revision;
       }
-      const result = await callCli(cwd, ["start", id], { revision, resolveConflicts });
-      if (result.ok && resolveConflicts) runningTasks.add(project + "\0" + id);
+      const result = resolveConflicts
+        ? await callCli(cwd, ["start", id, "--compact"], { revision, resolveConflicts, launchDetails: true })
+        : await callCli(cwd, ["start", id], { revision });
+      if (result.ok && resolveConflicts) {
+        runningTasks.add(project + "\0" + id);
+        repairFeedback.push(result.data.task.feedback);
+      }
       return result.ok ? { ok: true, data: result.data.task } : result;
     },
     createAttachmentScratch: (_profile: string, kind: "chat" | "orchestrator") => createAttachmentScratch(attachmentProfile, kind, folder),
@@ -614,7 +620,8 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
   });
   const reviewing = () => runtime.frame({ project, board: subscriptions.get(project)?.board, window: { webContents: {} } }).reviewingTasks;
   return {
-    folder, project, threadId, dialogueId, dialogue, binding, chatBinding, idleGoalActions, cliCalls, boardListeners, executorNotifications, managerNotifications,
+    folder, project, threadId, dialogueId, dialogue, binding, chatBinding, idleGoalActions, cliCalls, repairFeedback,
+    boardListeners, executorNotifications, managerNotifications,
     reviewing, agentSlots, env,
     executorFrame: (project: string, task: object) => runtime.frame({
       project, board: { project, settings: {}, tasks: [task] }, window: { webContents: {} },
@@ -11563,7 +11570,7 @@ test("review policy refusal after acceptance conflict stops until manual retry",
   { timeout: 180_000 }, t => checkAcceptanceConflict(t, true, true));
 
 for (const advance of ["clean", "conflict"] as const) {
-  test("advanced repair target after approval and restart: " + advance,
+  test("T-0760 showReview advanced repair target after approval and restart: " + advance,
     { timeout: 180_000 }, t => checkAcceptanceConflict(t, true, false, advance));
 }
 
@@ -11740,15 +11747,13 @@ async function checkAcceptanceConflict(t: TestContext, autoMode: boolean, refusa
       const task = store.card(id);
       const repair = task.acceptanceRepair!;
       repair.attempts = 2;
-      if (advance === "clean") {
-        repair.phase = "failed";
-        repair.reason = "The target advanced after repair checks. Verify the new target before accepting.";
-        const at = new Date().toISOString();
-        task.history.push(
-          { at, action: "acceptance-failed", actor: "agent" },
-          { at, action: "coordination", actor: "agent", messageKind: "question", text: repair.reason },
-        );
-      }
+      repair.phase = "failed";
+      repair.reason = "The target advanced after repair checks. Verify the new target before accepting.";
+      const at = new Date().toISOString();
+      task.history.push(
+        { at, action: "acceptance-failed", actor: "agent" },
+        { at, action: "coordination", actor: "agent", messageKind: "question", text: repair.reason },
+      );
       store.save(task);
     });
     let calls = 0;
@@ -11764,8 +11769,82 @@ async function checkAcceptanceConflict(t: TestContext, autoMode: boolean, refusa
       await scheduler.done();
     };
     git("commit", "--allow-empty", "-m", "fix: first advance");
-    await tick();
+    git("commit", "--allow-empty", "-m", "fix: another advance");
+    f.restartReviewRuntime();
+    if (advance === "conflict") {
+      await writeFile(join(f.project, "source.txt"), "replacement\n");
+      git("commit", "-am", "fix: conflicting target");
+    }
+    scheduler = f.schedule(await list(), noManagerTurn);
+    const stopped = await show();
+    const currentReview = (await f.cli(["review", id])).data;
+    assert.equal(currentReview.merge.status, advance);
+    const renderer = source("renderer.js");
+    const labels: string[] = [];
+    const actions = new Map<string, () => Promise<void>>();
+    let requests = 0;
+    let resumes = 0;
+    const node = {
+      before() {},
+      append() {},
+      remove() {},
+      setAttribute() {},
+    };
+    const open = runInNewContext(renderer.slice(renderer.indexOf("async function showReview("),
+      renderer.indexOf("function providerAuthSettings(")) + "\nshowReview", {
+      projectGeneration: 1, taskSheetRequest: 1, taskInSheet: undefined, sheet: { open: true }, sheetKind: "review",
+      frame: {}, body: node, form: () => node,
+      t: (key: string, values?: object) => values ? JSON.stringify(values) : key,
+      acceptanceRepairStatus: () => stopped.acceptanceRepair.reason,
+      boardError: (error: Error) => error.message,
+      element(_tag: string, label: string | (() => string)) {
+        labels.push(typeof label === "function" ? label() : label);
+        return { ...node };
+      },
+      button(label: () => string, click: () => Promise<void>) {
+        actions.set(label(), click);
+        return {};
+      },
+      api: {
+        command(action: string, taskId: string, input?: Record<string, unknown>) {
+          assert.equal(taskId, id);
+          if (action === "review" && ++requests === 1) {
+            return Promise.reject(new Error("Git unavailable"));
+          }
+          if (action === "review" && requests === 2) {
+            return Promise.resolve({ ok: true, data: { ...currentReview, merge: { status: "unchecked" } } });
+          }
+          if (action === "accept") {
+            assert.equal(input?.recheckRepair, true);
+            assert.equal(input?.targetHead, currentReview.targetHead);
+            assert.equal(input?.revision, stopped.revision);
+            resumes++;
+            return f.cli([action, taskId, "--compact"], input);
+          }
+          return f.cli([action, taskId], input);
+        },
+      },
+    });
+    await open(stopped);
+    assert.ok(labels.includes("Git unavailable"), JSON.stringify({ labels, merge: currentReview.merge }));
+    await actions.get("ui.check_again_8ea75e16")!();
+    assert.ok(labels.includes("ui.repair_unchecked"));
+    assert.equal(actions.has("ui.continue_06e52fca"), false);
+    labels.length = 0;
+    await actions.get("ui.check_again_8ea75e16")!();
+    assert.ok(labels.includes(stopped.acceptanceRepair.reason));
+    assert.ok(labels.some(label => label?.includes(currentReview.targetHead)));
+    assert.ok(labels.some(label => label?.includes(currentReview.submitted)));
+    assert.equal(labels.includes("source.txt"), advance === "conflict");
+    assert.equal((await show()).revision, stopped.revision);
+    const resume = actions.get("ui.continue_06e52fca")!;
+    await Promise.all([resume(), resume(), advance === "clean" ? tick() : undefined]);
+    assert.equal(resumes, 1);
+    assert.equal((await show()).revision, stopped.revision + 1);
     const first = await show();
+    assert.deepEqual(first.result, stopped.result);
+    assert.deepEqual(first.git.submission, stopped.git.submission);
+    assert.deepEqual(first.history.slice(0, -1), stopped.history);
     assert.equal(first.acceptanceRepair.waitingTarget?.head, git("rev-parse", "HEAD"), JSON.stringify(first.acceptanceRepair));
     assert.equal(first.acceptanceRepair.reason, undefined);
     if (advance === "conflict") {
@@ -11798,6 +11877,10 @@ async function checkAcceptanceConflict(t: TestContext, autoMode: boolean, refusa
       await tick();
       const next = await show();
       assert.equal(next.acceptanceRepair.phase, "running");
+      assert.equal(f.cliCalls.filter(args => args[0] === "start" && args[1] === id).length, startsBeforeRepair + 2);
+      assert.equal(f.repairFeedback.length, 2);
+      assert.ok(f.repairFeedback[1].includes(target));
+      assert.ok(f.repairFeedback[1].includes('"source.txt"'));
       assert.equal(next.acceptanceRepair.attempts, 1);
       assert.equal(calls, 0);
       // Reproduce a persistent conflict at acceptance with the same submitted tree.
