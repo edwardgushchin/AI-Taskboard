@@ -578,6 +578,12 @@ function serverView(action, ...args) {
       renderCards();
     } else if (action === "chat" && args.length === 2) {
       showChat(value);
+    } else if (action === "section" && args.length === 3 && typeof open === "boolean") {
+      if (!["create-card", "transfer-owner", "server-settings"].includes(value) || element(value).hidden) {
+        throw new Error("Server section unavailable.");
+      }
+      element(value).open = open;
+      return { board: id, section: value, open: element(value).open };
     } else if (["history", "edit"].includes(action) && args.length === 3 && typeof open === "boolean") {
       const articles = element("cards").querySelectorAll("article");
       const article = Array.from(articles).find(node => node.dataset.cardId === value);

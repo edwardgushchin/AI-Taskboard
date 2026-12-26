@@ -441,10 +441,11 @@ async function controlDesktop(path: string, name: string, args: unknown[]) {
       "executionModels", "chooseCodex", "autoDetectCodex", "setCodexWindowsSandbox", "kimiStatus",
       "kimiModels", "setKimiAuth", "chooseKimi", "autoDetectKimi", "about.copy",
       "about.close", "view.state", "view.close", "view.updateDetails", "view.updateLater",
-      "view.dismiss", "openLink",
+      "view.dismiss", "openLink", "openNotification",
     ].includes(name)
       || (name === "command" && values[0] === "application-usage")
-      || (name === "view.panel" && typeof args[0] === "string" && ["backups", "settings", "statistics", "updates"].includes(args[0]))
+      || (name === "view.panel" && typeof args[0] === "string"
+        && ["backups", "settings", "statistics", "updates", "settings-menu", "limits", "notifications"].includes(args[0]))
       || (name === "view.menu" && args[0] !== "archive-view" && args[0] !== "board-settings");
     const owner = windows.find(item => item.active.project === project)
       ?? (welcome ? windows.find(item => !item.active.project && !item.active.board && !item.active.loading) : undefined);

@@ -674,14 +674,58 @@ function openSettingsMenu(last = false) {
 
 let runDesktopMenu;
 
-async function openDesktopPanel(name) {
+async function openDesktopPanel(name, open = true) {
+  if (typeof name !== "string" || typeof open !== "boolean") {
+    throw new Error("Supply a panel name and an optional boolean.");
+  }
+  const triggers = {
+    "draft-add": "draft-add",
+    branches: "status-branch",
+    automation: "status-auto-mode",
+    limits: "status-limits",
+    agents: "status-agents",
+    notifications: "status-notifications",
+    "settings-menu": "app-settings",
+  };
+  if (Object.hasOwn(triggers, name)) {
+    const trigger = byId(triggers[name]);
+    const panel = name === "settings-menu" ? byId(name) : trigger?.popoverTargetElement;
+    if (!trigger || !panel || (open && (trigger.disabled || trigger.closest("[hidden], [inert]") || updateDialog.open))) {
+      throw new Error("Panel unavailable.");
+    }
+    if (panel.matches(":popover-open") !== open) {
+      if (!open) {
+        panel.hidePopover();
+      } else if (name === "settings-menu") {
+        openSettingsMenu();
+      } else {
+        panel.showPopover({ source: trigger });
+      }
+    }
+    if (panel.matches(":popover-open") !== open) {
+      throw new Error("Panel unavailable.");
+    }
+    return { panel: name, open };
+  }
+  if (!open) {
+    throw new Error("Use view.close to close a sheet.");
+  }
   switch (name) {
-    case "experts": return expertSettings();
-    case "backups": return backupSettings();
-    case "settings": return settings();
-    case "statistics": return projectStatistics();
-    case "updates": return checkUpdates();
-    case "branches": return openGitBranches();
+    case "experts":
+      await expertSettings();
+      break;
+    case "backups":
+      await backupSettings();
+      break;
+    case "settings":
+      settings();
+      break;
+    case "statistics":
+      await projectStatistics();
+      break;
+    case "updates":
+      await checkUpdates();
+      break;
     default:
       throw new Error("Unknown settings panel.");
   }
@@ -693,7 +737,7 @@ async function desktopView(project, action, ...args) {
   }
   const [value, options] = args;
   if (!frame.board && !["state", "close", "updateLater", "updateDetails", "dismiss", "menu"].includes(action)
-      && !(action === "panel" && ["backups", "settings", "statistics", "updates"].includes(value))) {
+      && !(action === "panel" && ["backups", "settings", "statistics", "updates", "settings-menu", "limits", "notifications"].includes(value))) {
     throw new Error("Board changed.");
   }
   const cards = frame.board ? [...frame.board.tasks, ...frame.board.archived] : [];
@@ -756,9 +800,16 @@ async function desktopView(project, action, ...args) {
       if (!editor?.configureChat) throw new Error("Chat unavailable.");
       return editor.configureChat(value);
     }
-    case "panel":
-      await openDesktopPanel(value);
+    case "panel": {
+      if (args.length > 2) {
+        throw new Error("Unexpected panel arguments.");
+      }
+      const result = await openDesktopPanel(value, options);
+      if (result) {
+        return result;
+      }
       break;
+    }
     case "dismiss":
       dismissNotice();
       break;
@@ -3482,6 +3533,7 @@ function draftComposer() {
   add.append(icon("add"));
   const menu = element("div", undefined, "draft-add-menu");
   menu.popover = "auto";
+  add.id = "draft-add";
   add.popoverTargetElement = menu;
   const menuHeading = element("div", undefined, "draft-menu-heading muted");
   const menuActions = element("div", undefined, "draft-menu-actions");

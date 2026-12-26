@@ -64,7 +64,7 @@ ai-taskboard --json desktop view.updateDetails
 ai-taskboard --json desktop view.updateLater
 ```
 
-- В `view.panel` передайте `settings`, `experts`, `backups`, `statistics`, `updates` или `branches`. В общих настройках доступны внешний вид, модели и провайдеры. Поиск по веткам и экспертам можно выполнить над ответами `git-refs` и `experts`.
+- Имена панелей для `view.panel` приведены ниже. В общих настройках доступны внешний вид, модели и провайдеры. Поиск по веткам и экспертам можно выполнить над ответами `git-refs` и `experts`.
 - В `view.chat` передайте объект с полями `pinned`, `open`, высотой в пикселях `height` и списком `quotes` из объектов `{source, comment}`. Укажите только изменяемые поля. Пустой список снимает цитаты. Прочитать состояние можно без аргументов.
 - В `boardQueue` используйте `list`, `add`, `add-direct`, `recover`, `edit`, `remove`, `promote`, `move`, `retry` или `repair-attachment`. Для перемещения передайте ID сообщения, ID цели и признак размещения после цели. Перечитайте `list` для проверки порядка и ошибок файлов.
 - В `boardRequest` передайте текст и файлы, для новой цели задайте `goal` равным `true`. Для управления целью используйте `boardGoal` с `edit`, `pause`, `resume`, `clear` или `clearDialogue`.
@@ -88,7 +88,7 @@ ai-taskboard --json desktop view.updateLater
 | `desktop boardRequest` | request, files, project, goal, immediate, id | Запрос менеджеру | Профиль и проект | `Ответ board:request` |
 | `desktop boardHistory` | project, cursor, view | Страница диалога | Профиль и проект | `Ответ board:history` |
 | `desktop readManagerMessages` | project, ids | Отметка о прочтении | Профиль и проект | `Ответ board:readManagerMessages` |
-| `desktop openNotification` | id | Переход к уведомлению | Профиль и проект | `Ответ notifications:open` |
+| `desktop openNotification` | id | Переход к источнику уведомления | Доска или приветствие | `Ответ notifications:open` |
 | `desktop taskRunHistory` | id | История запусков | Профиль и проект | `Ответ board:taskRunHistory` |
 | `desktop stageRunHistory` | id | История этапов | Профиль и проект | `Ответ board:stageRunHistory` |
 | `desktop reviewerChat` | id, before | Чат ревьюера | Профиль и проект | `Ответ board:reviewerChat` |
@@ -176,7 +176,7 @@ ai-taskboard --json desktop view.updateLater
 | `desktop about.close` | — | Закрытие сведений | Окно сведений | `Ответ about:close` |
 | `desktop view.chat` | options | Размер, закрепление и цитаты чата | Доступный редактор | Параметры чата |
 | `desktop view.dismiss` | — | Закрытие уведомления | Доска или приветствие | Уведомление скрыто |
-| `desktop view.panel` | name | Раздел окна | Без доски доступны settings, statistics, backups и updates | `view.state` |
+| `desktop view.panel` | name, open для всплывающей панели | Открытие раздела или управление панелью | См. таблицу панелей | sheet или panel и open |
 | `desktop view.template` | rust, stellar или cancel | Открыть шаблон Rust или Rust · StellarDown, отменить редактирование | Доска, для отмены нужен открытый редактор шаблона | Форма или список проверок в project-checks |
 | `desktop view.updateDetails` | — | Показать описание версии без загрузки | Доска или приветствие, есть обновление | updateOpen равно true и указан номер version |
 | `desktop view.updateLater` | — | Отложить обновление, закрыв его диалог | Доска или приветствие | updateOpen равно false |
@@ -189,6 +189,31 @@ ai-taskboard --json desktop view.updateLater
 | `desktop view.work` | mode | Панель менеджера | Активная доска | Ответ, `view.state` |
 | `desktop view.close` | — | Закрытие панели | Доска или приветствие | Ответ, `view.state` |
 | `desktop view.more` | column | Следующие карточки | Активная доска | Ответ, `view.state` |
+
+### Панели окна
+
+Передайте имя первым элементом `args`. Например, сохраните `{"args":["branches"]}` в `args.json` и выполните команду на открытой доске Git.
+
+```sh
+ai-taskboard --project . --json desktop view.panel --input-file args.json
+```
+
+Для всплывающей панели второй аргумент задаёт видимость. По умолчанию панель открывается. Повтор команды оставляет её открытой. Чтобы закрыть список веток, передайте `{"args":["branches",false]}`. Ответ содержит `panel` и `open`. Загрузка содержимого начинается при открытии. Если кнопка скрыта или заблокирована, откройте подходящую доску или закройте перекрывающий диалог. Обычные разделы возвращают `sheet` и закрываются командой `view.close`.
+
+| Команда | Вид | Условие | Видимый результат |
+| --- | --- | --- | --- |
+| `view.panel branches` | Всплывающая панель | Доступна кнопка ветки Git | Ветки и метки, поле поиска при наличии ссылок |
+| `view.panel automation` | Всплывающая панель | Доска с агентами | Переключатели автоматизации и паузы очереди |
+| `view.panel limits` | Всплывающая панель | Доска или приветствие | Лимиты провайдеров |
+| `view.panel agents` | Всплывающая панель | Доска | Активность агентов |
+| `view.panel notifications` | Всплывающая панель | Доска или приветствие | Список уведомлений без перехода к источнику |
+| `view.panel settings-menu` | Всплывающая панель | Доска или приветствие | Меню настроек и обновлений |
+| `view.panel draft-add` | Всплывающая панель | Доступен редактор менеджера | Меню добавления файла, задачи и цели |
+| `view.panel settings` | Раздел | Доска или приветствие | Настройки приложения |
+| `view.panel experts` | Раздел | Доска | Каталог экспертов |
+| `view.panel statistics` | Раздел | Доска или приветствие | Статистика проекта или приложения |
+| `view.panel backups` | Раздел | Доска или приветствие | Резервные копии |
+| `view.panel updates` | Раздел | Доска или приветствие | Проверка обновлений |
 
 ### Шаблоны проверок
 
@@ -243,6 +268,7 @@ ai-taskboard --json desktop serverBoards.view --input-file args.json
 | `serverBoards.view archive` | id, true или false | Доска загружена | archive и список visible для архива или текущих карточек |
 | `serverBoards.view filter` | id, строка | Доска загружена | filter и список visible по ID и заголовку, пустая строка сбрасывает поиск |
 | `serverBoards.view chat` | id, dialogue-view или shared-chat-view | Доска загружена | Вкладка chat, сообщения доступны по правам подключения |
+| `serverBoards.view section` | id, имя раздела, true или false | Доска загружена, раздел виден | section и open для создания карточки (create-card), передачи управления (transfer-owner) или настроек (server-settings) |
 | `serverBoards.view history` | id, ID карточки, true или false | Карточка видима | Раскрытая или закрытая история карточки |
 | `serverBoards.view edit` | id, ID карточки, true или false | Видимая карточка с доступными действиями | Раскрытый или закрытый раздел действий |
 
