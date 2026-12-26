@@ -12,6 +12,7 @@ import { redactSecrets } from "../cli/redact.ts";
 import { directory, readJson, removeFile, withLock, writeJson } from "../cli/storage.ts";
 import { checkSettingsKey, planProjectChecks, projectChecks, readProjectChecks } from "./project-check-settings.ts";
 import { deslopBinary, deslopReview } from "./deslop-please.ts";
+import { rustArchitecture } from "./rust-architecture.ts";
 
 export type Snapshot = {
   taskId: string;
@@ -51,7 +52,7 @@ const limit = 65536;
 
 // The board supplies the image. No checkout, attributes, filters or host mounts.
 // The manifest is followed by git cat-file --batch records in the same order.
-const bootstrap = String.raw`
+const unpack = String.raw`
 import json, os, pathlib, sys
 interfaces = pathlib.Path("/sys/class/net").glob("*/flags")
 if {p.parent.name for p in interfaces if int(p.read_text(), 16) & 1} != {"lo"}:
@@ -80,7 +81,8 @@ for name, oid, mode in json.loads(stream.readline()):
 if stream.read(1):
     sys.exit("Unexpected data")
 os.chdir(root / sys.argv[1])
-if sys.argv[2] == "cargo":
+`;
+const bootstrap = unpack + String.raw`if sys.argv[2] == "cargo":
     import shutil
     if sys.argv[3:4] == ["test"]:
         # A fresh tmpfs cannot reuse incremental builds. Leave room for test binaries.
@@ -162,7 +164,7 @@ async function dockerEnvironment(client: Docker, rule: Rule) {
   if (!environment.docker.startsWith("linux/")) {
     throw new Error("Linux Docker Engine required");
   }
-  const cargo = rule.program === "cargo";
+  const cargo = rule.program === "cargo" || rule.program === "rust-architecture";
   const image = cargo ? "ai-taskboard-rust:1.92" : "python:3.12-slim";
   environment.image = await client.command("image", "inspect", "--format", "{{.Id}}", image);
   if (!/^sha256:[0-9a-f]{64}$/.test(environment.image)) {
@@ -254,7 +256,9 @@ async function run(project: string, file: string, report: Result, signal?: Abort
     if (rule.seconds > 2147483) {
       throw new Error("Timeout exceeds timer range");
     }
-    const cargo = rule.program === "cargo";
+    const architecture = rule.program === "rust-architecture";
+    const cargo = rule.program === "cargo" || architecture;
+    const script = architecture ? unpack + rustArchitecture : bootstrap;
     Object.assign(environment, await dockerEnvironment(client, rule));
     controller.signal.throwIfAborted();
     writeJson(file + ".pending", report);
@@ -265,7 +269,7 @@ async function run(project: string, file: string, report: Result, signal?: Abort
       "--entrypoint=/usr/bin/env", environment.image, "-i", cargo
         ? "PATH=/opt/rust-bin:/usr/local/bin:/usr/bin:/bin"
         : "PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/tmp",
-      cargo ? "python3" : "python", "-I", "-c", bootstrap, rule.cwd, rule.program, ...rule.args);
+      cargo ? "python3" : "python", "-I", "-c", script, rule.cwd, rule.program, ...rule.args);
     controller.signal.throwIfAborted();
     const child = client.start(name, controller.signal);
     const blobs = spawn("git", ["--no-replace-objects", "cat-file", "--batch"], {
@@ -410,7 +414,9 @@ export function latestCheck(profile: string, project: string, snapshot: Snapshot
 function cacheBucket(dir: string, snapshot: Snapshot, rule: Rule, version: number) {
   const comparison = rule.program === "deslop-please" ? [snapshot.targetHead, snapshot.base] : null;
   const key = digest(JSON.stringify([
-    dir, snapshot.tree, comparison, version, rule, bootstrap, process.version, process.arch, 1,
+    dir, snapshot.tree, comparison, version, rule,
+    rule.program === "rust-architecture" ? unpack + rustArchitecture : bootstrap,
+    process.version, process.arch, 1,
   ]));
   const folder = join(dir, "merge-" + key[0]);
   directory(folder, true);
@@ -451,8 +457,15 @@ function cacheBucket(dir: string, snapshot: Snapshot, rule: Rule, version: numbe
 export async function checkEnvironment(rule: Rule): Promise<Result["environment"]> {
   if (rule.program === "deslop-please") {
     const hash = createHash("sha256");
-    for await (const chunk of createReadStream(deslopBinary)) {
-      hash.update(chunk);
+    try {
+      for await (const chunk of createReadStream(deslopBinary)) {
+        hash.update(chunk);
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        throw new Error("deslop-please unavailable", { cause: error });
+      }
+      throw error;
     }
     const image = hash.digest("hex");
     return { host: process.platform, docker: "", image };
