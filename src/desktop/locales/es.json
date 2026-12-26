@@ -1,5 +1,7 @@
 {
   "checks.title": "Comprobaciones del proyecto",
+  "checks.timeout": "Tiempo agotado",
+  "checks.no-match": "No hay archivos coincidentes",
   "checks.extra": "Patrones de entrada adicionales, uno por línea",
   "checks.add": "Añadir comprobación",
   "checks.off": "Desactivada",
@@ -1751,6 +1753,7 @@
   "work.review_finished": "Revisión terminada",
   "work.review_failed": "La revisión fracasó",
   "work.review_policy_refusal": "Codex rechazó la revisión por su política de uso. El gestor debe investigar la causa. Una vez resuelta, repite la revisión desde la tarjeta.",
+  "work.review_admission_failed": "Se detuvo el inicio automático del revisor. Comprueba el formato del tablero. Actualiza AI Taskboard y vuelve a abrir el tablero.",
   "work.review_session_lost": "El chat del revisor no está disponible. La revisión automática se ha detenido. Vuelve a intentarlo desde la tarjeta.",
   "work.review_interrupted": "Revisión interrumpida",
   "work.review_needs_human": "La revisión necesita una decisión",

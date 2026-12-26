@@ -239,25 +239,30 @@ function notice(message, context) {
 }
 
 function syncBoardNotice(projectChanged) {
-  const { project, error, tabs } = frame;
+  const { project, error, tabs, reviewAdmissionError } = frame;
   const migration = frame.board?.worklogMigrationIssue;
   if (Array.isArray(tabs)) {
     for (const path of dismissedBoardErrors.keys()) {
       if (path !== project && !tabs.some(tab => tab.path === path)) dismissedBoardErrors.delete(path);
     }
   }
-  if (!error && !migration) {
+  if (!error && !reviewAdmissionError && !migration) {
     dismissedBoardErrors.delete(project);
     if (projectChanged || displayedBoardError) windowNotice();
     return;
   }
-  const key = JSON.stringify([project, error ?? migration, frame.localization?.locale]);
+  const key = JSON.stringify([project, error ?? reviewAdmissionError ?? migration, frame.localization?.locale]);
   if (key === displayedBoardError) return;
   if (key === dismissedBoardErrors.get(project)) {
     if (projectChanged || displayedBoardError) windowNotice();
     return;
   }
   dismissedBoardErrors.delete(project);
+  if (!error && reviewAdmissionError) {
+    windowNotice(reviewAdmissionError + " " + t("work.review_admission_failed"),
+      [t("ui.automatic_review_was_interrupted_2fded29c"), projectName()].filter(Boolean).join(" · "), key);
+    return;
+  }
   if (!error) {
     const detail = t("worklog.migration_" + migration.reason, migration);
     const message = migration.reason === "failed" && migration.code ? detail + " (" + migration.code + ")" : detail;
@@ -1064,6 +1069,26 @@ function checkCommandLabel(command) {
 
 function showSubmissionResult(result, target = body, task) {
   if (result) section(() => t("ui.result_817dc3f4"), result.summary, target);
+  const checks = task?.status === "in_progress" && task.lastCheckAttempt?.revision === task.revision
+    ? task.lastCheckAttempt.checks : result?.boardChecks;
+  if (checks?.length) {
+    const area = element("section", undefined, "sheet-section task-checks");
+    area.append(element("h3", () => t("checks.review")));
+    for (const { name, mode, outcome } of checks) {
+      const label = () => {
+        const prefix = mode === "off" ? name + " · " : name + " · " + t("checks." + mode) + " · ";
+        if (outcome === "timeout") return prefix + t("checks.timeout");
+        if (outcome === "passed") return prefix + t("ui.passed_68bec83e");
+        if (["disabled", "merge", "no-match"].includes(outcome)) {
+          const reason = outcome === "disabled" ? "off" : outcome;
+          return prefix + t("ui.skipped_8c40ee29") + " · " + t("checks." + reason);
+        }
+        return prefix + t("ui.failed_5f8945bd") + " · " + outcome;
+      };
+      area.append(element("div", label, "task-check"));
+    }
+    target.append(area);
+  }
   if (task) showResultFiles(task, target);
   if (!result) return;
   if (result.checks?.length) {
@@ -1357,7 +1382,7 @@ function renderAgentRunStatus(target, task, { compactQueue = false, meta } = {})
         }
         status = queueLabel();
       }
-    } else if (task.status === "in_progress" && task.codexThreadId) {
+    } else if (boardTask.status === "in_progress" && task.codexThreadId && !frame.refreshingTasks?.includes(task.id)) {
       status = t("ui.board_run_inactive_2a932a2f");
     } else if (hybridReview) {
       status = t(task.reviewApproved ? "ui.awaiting_human_acceptance" : "ui.awaiting_reviewer_approval");
@@ -1452,7 +1477,7 @@ function cardSignature(task, cover) {
   return JSON.stringify([frame.localization?.locale, task.title, task.description,
     task.tags?.map(name => boardTags.get(tagKey(name)) ?? { name }), cover?.file,
     frame.runningTasks?.includes(task.id) ?? false, frame.startingTasks?.includes(task.id), waitsForExecutor,
-    frame.reviewingTasks?.[task.id], waitsForReview, frame.retryingReviewTasks?.includes(task.id),
+    frame.refreshingTasks?.includes(task.id), frame.reviewingTasks?.[task.id], waitsForReview, frame.retryingReviewTasks?.includes(task.id),
     frame.queuePauses?.[task.id], frame.routingRetries?.[task.id],
     frame.budgetPausedTasks?.includes(task.id), task.status, task.mergeRepair, task.acceptanceRepair,
     task.acceptanceWaitUnchanged, task.expertPlanPending, task.expertPlanMissing, task.reviewStagePause, task.reviewStop, Boolean(task.codexThreadId),

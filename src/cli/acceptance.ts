@@ -1008,10 +1008,13 @@ function executeAcceptance(store: BoardStore, task: Task, input: Record<string, 
       const head = verifyReviewDecision(store, task, input.targetHead);
       if (!head) throw new TaskboardError("TARGET_CHANGED", "A repair needs a Git target.");
       const waiting = repair.waitingTarget;
+      const pair = { submitted: reviewed(task).submission.sha, previousHead: waiting?.head ?? repair.targetHead, targetHead: head };
       if (waiting?.head !== head) {
-        return store.save(record({ ...task, acceptanceRepair: {
+        const changed = record({ ...task, acceptanceRepair: {
           ...repair, phase: "checking", reason: undefined, waitingTarget: { head, notBefore: Date.now() + 5000 },
-        } }, "acceptance-target-changed", "agent"));
+        } }, "acceptance-target-changed", "agent");
+        changed.history.at(-1)!.repairTarget = { ...pair, result: "waiting" };
+        return store.save(changed);
       }
       if (Date.now() < waiting.notBefore) {
         return task;
@@ -1023,9 +1026,11 @@ function executeAcceptance(store: BoardStore, task: Task, input: Record<string, 
       const conflict = review.merge?.status === "conflict";
       const attempts = repair.targetHead === head ? repair.attempts : 0;
       if (conflict && attempts >= 2) return stopRepair(store, task);
-      return store.save(record({ ...task, acceptanceRepair: {
+      const checked = record({ ...task, acceptanceRepair: {
         ...repair, phase: conflict ? "queued" : "checking", attempts, targetHead: head, waitingTarget: undefined,
-      } }, "acceptance-target-checked", "agent"));
+      } }, "acceptance-target-checked", "agent");
+      checked.history.at(-1)!.repairTarget = { ...pair, result: conflict ? "conflict" : "checked" };
+      return store.save(checked);
     }
     if (input.recheckRepair === true) return task;
     if (repair.phase !== "checking" || repair.waitingTarget) {

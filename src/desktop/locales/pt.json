@@ -1,5 +1,7 @@
 {
   "checks.title": "Verificações do projeto",
+  "checks.timeout": "Tempo esgotado",
+  "checks.no-match": "Nenhum arquivo correspondente",
   "checks.extra": "Padrões de entrada adicionais, um por linha",
   "checks.add": "Adicionar verificação",
   "checks.off": "Desativada",
@@ -1751,6 +1753,7 @@
   "work.review_finished": "Revisão concluída",
   "work.review_failed": "Revisão falhou",
   "work.review_policy_refusal": "O Codex recusou a revisão devido à política de uso. O gestor deve investigar a causa. Após resolver o problema, repita a revisão no cartão.",
+  "work.review_admission_failed": "O início automático do revisor foi interrompido. Verifique o formato do quadro. Atualize o AI Taskboard e reabra o quadro.",
   "work.review_session_lost": "O chat do revisor está indisponível. A revisão automática parou. Tente novamente no cartão.",
   "work.review_interrupted": "Revisão interrompida",
   "work.review_needs_human": "A revisão precisa de uma decisão",

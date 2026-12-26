@@ -1,5 +1,7 @@
 {
   "checks.title": "プロジェクトのチェック",
+  "checks.timeout": "タイムアウト",
+  "checks.no-match": "一致するファイルがありません",
   "checks.extra": "追加の入力パターン（1 行に 1 つ）",
   "checks.add": "チェックを追加",
   "checks.off": "無効",
@@ -1751,6 +1753,7 @@
   "work.review_finished": "レビュー終了",
   "work.review_failed": "レビュー失敗",
   "work.review_policy_refusal": "Codex が利用ポリシーに基づきレビューを拒否しました。マネージャーが原因を確認し、問題が解消したらカードからレビューを再試行してください。",
+  "work.review_admission_failed": "レビュアーの自動起動を停止しました。ボードの形式を確認し、AI Taskboard を更新してボードを開き直してください。",
   "work.review_session_lost": "レビュアーのチャットを利用できないため、自動レビューを停止しました。カードからレビューを再試行してください。",
   "work.review_interrupted": "レビュー中断",
   "work.review_needs_human": "レビュー 決断が必要",

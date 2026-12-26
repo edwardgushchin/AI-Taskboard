@@ -55,6 +55,9 @@ function reviewerReturn(event: TaskEvent | undefined) {
 export function currentReviewApproval(task: Task, settings?: Pick<BoardSettings, "reviewModeVersion">) {
   if (task.status !== "review" || task.expertPlanReview) return;
   let revision = task.revision;
+  const repair = task.acceptanceRepair;
+  const head = repair?.waitingTarget?.head ?? repair?.targetHead;
+  let rechecked = false;
   for (let index = task.history.length - 1; index >= 0; index--) {
     const event = task.history[index];
     // The reviewer can include a question in the same revision as the approval.
@@ -66,8 +69,18 @@ export function currentReviewApproval(task: Task, settings?: Pick<BoardSettings,
       revision--;
       continue;
     }
+    // Only the wait and merge check for this exact pair can carry an approval forward.
+    if (repair?.phase === "checking" && event.actor === "agent" &&
+        (event.action === "acceptance-target-changed" || event.action === "acceptance-target-checked") &&
+        event.repairTarget && event.repairTarget.result !== "conflict" &&
+        event.repairTarget.submitted === task.git?.submission?.sha && event.repairTarget.targetHead === head) {
+      rechecked = true;
+      revision--;
+      continue;
+    }
     if (event.actor === "reviewer" && event.action === "review-approve" &&
         event.reviewApproval?.revision === revision &&
+        (!rechecked || event.reviewApproval.targetHead === head) &&
         (!settings || event.reviewApproval.reviewModeVersion === taskReviewModeVersion(task, settings))) {
       return event;
     }

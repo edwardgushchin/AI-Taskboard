@@ -24,7 +24,7 @@ import type { ConfirmedTurnUsage, TurnUsageStatus, UsageWriter } from "./codex-t
 import { CodexTokenUsage, isTerminalUsageStatus } from "./codex-token-usage.ts";
 import localization from "./localization.cjs";
 import { recoverProjectChecks } from "./project-check-runner.ts";
-import { projectChecks } from "./project-check-settings.ts";
+import { projectChecks, readProjectChecks } from "./project-check-settings.ts";
 import { BackupService } from "./backup-service.ts";
 import { backgroundWorklogArchive } from "./worklog-background.ts";
 import { activeRunSummary, observeActiveRuns, enableSharedRuns } from "./active-runs.ts";
@@ -76,7 +76,7 @@ import type { ArchiveLink, BoardAgentSettings, BoardSettings, BoardTag, ReviewMo
 import { boardAgentRoles, boardReviewMode, taskAgentSettings, taskReviewMode, taskReviewModeVersion, codexThreadPattern, defaultBoardAgents, scheduleTimePattern, isAgentProvider, kimiSessionPattern, maxAttachmentBytes, advancedRepairFailure, reviewsAcceptanceRepair, reviewVerifier, taskIdPattern, TaskboardError, threadAgentProvider, usesIndependentReviewer } from "../cli/model.ts";
 import { managerGoalBinding, managerGoalState } from "../cli/manager-goal.ts";
 import { directory as storageDirectory, locateBoard, onBoard, readBoardSettings, readDraftReplayInput, readJson, withProjectRulesLock, writeJson } from "../cli/storage.ts";
-import { appendBoardProjectRule, boardProjectRuleRequestApplied, migrateBoardProjectRules, projectRuleBlockFromMessage,
+import { appendBoardProjectRule, boardProjectRuleRequestApplied, boardProjectRulesPrompt, migrateBoardProjectRules, projectRuleBlockFromMessage,
   readBoardProjectRules, writeBoardProjectRules } from "../cli/board-agents.ts";
 import { applyDesktopAcceptance } from "../cli/acceptance.ts";
 import { missingCodexThread, preflightTimeoutCode, startCodexRun, writeProbeTimeoutCode } from "./codex-run.ts";
@@ -239,6 +239,8 @@ function completedReserveTurn(project: string, state: IterativeGoalState) {
 
 interface BoardWatch {
   executorReleased?: boolean;
+  handoffs?: Map<string, number>;
+  refreshTask?: (id: string, revision?: number) => void;
   reserveRecovery?: { key: string; completed: boolean };
   goalRecovery?: { key: string; controller: AbortController; retryAt: number };
   dispatchedGoalTurn?: string;
@@ -263,6 +265,7 @@ interface BoardWatch {
   openingRuntime?: RuntimeEntry[];
   stop: () => void;
   reviewAttempts: Map<string, AutoReviewAttempt>;
+  reviewAdmissionError?: string;
   managerAutoReviewRunning?: boolean;
   shared?: { runtime: string; context?: string; goalRunning: boolean; activity: string; queue: number; history: number;
     binding: number; iteration: number; unread: number };
@@ -745,6 +748,7 @@ function frame(state: ProjectTab) {
       sharedRuns.some(entry => entry.budgetPaused && matchesQueuedExecutor(entry, task)) &&
       !sharedRuns.some(entry => entry.kind === "slot" && entry.task === task.id)
     ).map(task => task.id),
+    refreshingTasks: watch?.handoffs?.size ? [...watch.handoffs.keys()] : undefined,
     runningTasks: busyTasks,
     startingTasks,
     replyingTasks: state.board?.tasks.filter(task => (replyingTasks.has(state.project + "\0" + task.id) || sharedRuns.some(entry => entry.kind === "task" && entry.task === task.id))).map(task => task.id),
@@ -782,6 +786,7 @@ function frame(state: ProjectTab) {
         isManualExecutorRequest(queued) || queued.writeProbeRetry || queued.confirmPreviousTurn ||
         queued.routingRetryAt || queued.writerRetryAt !== undefined || queuePauses[task.id] || settings.autoMode;
     }).map(task => task.id),
+    reviewAdmissionError: watch?.reviewAdmissionError,
     reviewingTasks,
     waitingReviewTasks,
     retryingReviewTasks,
@@ -966,6 +971,7 @@ function subscribe(project: string, board: Board): BoardWatch {
     reviewReports: readReviewReports(app.getPath("userData"), project), reviewerRuns: new Map(),
     stop: () => {
       stopped = true;
+      watch.handoffs?.clear();
       watch.unreadMigration?.abort();
       watch.goalRecovery?.controller.abort();
       if (noticeRetry) clearTimeout(noticeRetry);
@@ -1015,20 +1021,65 @@ function subscribe(project: string, board: Board): BoardWatch {
     noticesPending = true;
     void syncNotices();
   }
+  // A completed tool call or a disappearing executor can precede the worker's board snapshot.
+  // Use the same compact projection (including review gates) as the watcher.
+  const handoffs = watch.handoffs = new Map<string, number>();
+  watch.refreshTask = async (id, revision = 0) => {
+    const current = watch.board.tasks.find(task => task.id === id);
+    if (stopped || !current || (revision ? current.revision >= revision : current.status !== "in_progress") ||
+        (handoffs.get(id) ?? -1) >= revision) {
+      return;
+    }
+    handoffs.set(id, revision);
+    // Bound retries even when the board stays locked. The watcher can satisfy
+    // a confirmed submission while either read is pending or after both fail.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const reply = await callCli<Board>(project, ["list", "--compact"], undefined, { retryBusy: false });
+      if (stopped || handoffs.get(id) !== revision) {
+        return;
+      }
+      if (!reply.ok && reply.error.code === "BOARD_BUSY" && attempt === 0) {
+        continue;
+      }
+      const fresh = reply.ok && reply.data.tasks.find(task => task.id === id && task.createdAt === current.createdAt);
+      if (revision && (!fresh || fresh.revision < revision)) {
+        return;
+      }
+      handoffs.delete(id);
+      const index = watch.board.tasks.findIndex(task => task.id === id && task.createdAt === current.createdAt);
+      if (fresh && index >= 0 && fresh.revision > watch.board.tasks[index].revision) {
+        watch.board = { ...watch.board, tasks: watch.board.tasks.with(index, fresh) };
+        watch.snapshotRevision = (watch.snapshotRevision ?? 0) + 1;
+        for (const listener of watch.listeners) {
+          listener(watch.board);
+        }
+        scheduleAgentWork();
+      }
+      for (const state of tabs) {
+        state.board = watch.board;
+        send(state);
+      }
+      return;
+    }
+  };
   const stopWatch = boardWatchProcess.subscribe(project, (snapshot, runtime) => {
     if (stopped) return;
     if (runtime) {
-      const previous = watch.runtime;
+      const first = !watch.runtime;
+      const previous = watch.runtime ?? watch.openingRuntime;
       watch.openingRuntime = undefined;
       watch.runtime = runtime;
+      const slots = new Set(runtime.filter(entry => entry.kind === "slot").map(entry => entry.id));
+      const released = previous?.filter(entry => entry.kind === "slot" && !slots.has(entry.id)) ?? [];
+      for (const entry of released) {
+        if (entry.role === "executor" && entry.task) {
+          watch.executorReleased = true;
+          watch.refreshTask?.(entry.task);
+        }
+      }
       for (const state of tabs) send(state);
-      const executorCount = (entries: RuntimeEntry[]) =>
-        entries.filter(entry => entry.kind === "slot" && entry.role === "executor").length;
-      if (!previous) {
-        scheduleAutoBoard(watch);
-      } else if (executorCount(runtime) < executorCount(previous)) {
-        watch.executorReleased = true;
-        scheduleAutoBoard(watch);
+      if (first || released.length) {
+        scheduleAgentWork();
       }
       return;
     }
@@ -1047,6 +1098,18 @@ function subscribe(project: string, board: Board): BoardWatch {
     let activitySettingsChanged = false;
     let budgetSettingsChanged = false;
     if (result.ok) {
+      // A delayed worker frame must not reset the review attempt for a newer submission.
+      const prior = new Map(watch.board.tasks.map(task => [task.id, task]));
+      result.data.tasks = result.data.tasks.map(task => {
+        const saved = prior.get(task.id);
+        return saved && saved.createdAt === task.createdAt && saved.revision > task.revision ? saved : task;
+      });
+      for (const [id, revision] of handoffs) {
+        const task = result.data.tasks.find(card => card.id === id);
+        if (!task || task.createdAt !== prior.get(id)?.createdAt || (revision && task.revision >= revision)) {
+          handoffs.delete(id);
+        }
+      }
       queueNotices(result.data);
       if ((result.data.managerSettingsSequence ?? 0) > (watch.board.managerSettingsSequence ?? 0)) {
         const key = projectIdentity(project);
@@ -1211,7 +1274,16 @@ async function readProject(owner: WindowState, state: ProjectTab, project: strin
     if (duplicate) {
       owner.tabs.splice(owner.tabs.indexOf(state), 1);
       if (owner.active === state) owner.active = duplicate;
-    } else bind(state, result.data);
+    } else {
+      try {
+        readProjectChecks(app.getPath("userData"), result.data.project);
+      } catch (error) {
+        state.error = { code: "CHECKS_REQUIRED", message: String(error), operation: "open" };
+      }
+      if (!state.error) {
+        bind(state, result.data);
+      }
+    }
   } else state.error = { ...result.error, operation: create ? "create" : "open" };
   // Only an untouched startup selection may fall back after a failed load.
   // User selection/closure cancels this even when its request is still pending.
@@ -3052,7 +3124,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
     "busy:" + JSON.stringify([task.id, task.revision, taskReviewModeVersion(task, settings),
       task.reviewSubmissionSequence, task.reviewSubmitted, task.reviewDecision]);
   const canIntegrate = (task: Board["tasks"][number], settings: BoardSettings, paused: boolean) =>
-    task.status === "review" && taskReviewMode(task, settings) === "reviewer" &&
+    !watch.reviewAdmissionError && task.status === "review" && taskReviewMode(task, settings) === "reviewer" &&
     !task.expertPlanPending && !task.acceptanceRepair && !task.acceptanceWaitUnchanged && task.reviewApproved &&
     !executorBusy(project, task.id) && !watch.reviewerRuns.has(task.id) &&
     (queue.integrations.get(integrationKey(task, settings)) ?? 0) <= now &&
@@ -4024,7 +4096,9 @@ function reserveAgent(project: string, role: AgentRole, task?: string, queuedRev
   if (restartQuiescing || applicationUpdates.installing) {
     return;
   }
-  const board = subscriptions.get(project)?.board;
+  const watch = subscriptions.get(project);
+  if (review && watch?.reviewAdmissionError) return;
+  const board = watch?.board;
   const reviewTask = review && board?.tasks.find(task => task.id === review.id);
   const reviewPaused = reviewTask && board ? reviewTaskPaused(project, reviewTask, board.settings) : undefined;
   if (reviewPaused || (quotaWait && role !== "executor" && reviewPaused !== false) ||
@@ -4036,6 +4110,8 @@ function reserveAgent(project: string, role: AgentRole, task?: string, queuedRev
     agentSlots.acquire(projectIdentity(project), role, settings.taskLimits, task, queuedRevision, operation, checkQueued);
   let release;
   try {
+    // Validate the same managed section as the provider before taking a slot or board lock.
+    if (review) boardProjectRulesPrompt(project);
     release = review || checkDeferredQueue
       ? onBoard(location, store => {
         const { settings } = store.index;
@@ -4058,8 +4134,13 @@ function reserveAgent(project: string, role: AgentRole, task?: string, queuedRev
       : acquire(readBoardSettings(location));
   } catch (error) {
     // A later scheduler tick retries from the saved board.
-    if (review && error instanceof TaskboardError && error.code === "BOARD_BUSY") return;
-    throw error;
+    if (!review || !watch) throw error;
+    if (error instanceof TaskboardError && error.code === "BOARD_BUSY") return;
+    const reason = error instanceof TaskboardError ? error.message : String(error);
+    // bind() can schedule a review before the linked tab belongs to its window.
+    watch.reviewAdmissionError = review.id + " · " + reason;
+    publishReviewActivity(project);
+    return;
   }
   if (!release) return;
   return Object.assign((restart: ExecutorRequeueReason = false, budgetPaused = false, turnSettled = false,
@@ -4068,6 +4149,7 @@ function reserveAgent(project: string, role: AgentRole, task?: string, queuedRev
     const watch = subscriptions.get(project);
     if (watch && role === "executor") {
       watch.executorReleased = true;
+      if (task) watch.refreshTask?.(task);
     }
     // The worker may still show the old slot when the frame and dispatcher run.
     if (watch && released) {
@@ -8190,6 +8272,7 @@ function readyReviews(watch: BoardWatch, display?: (task: Board["tasks"][number]
     if (task.status !== "review" || task.expertPlanPending || task.questionAudience === "owner") return false;
     const mode = taskReviewMode(task, settings);
     const independent = usesIndependentReviewer(mode);
+    if (independent && watch.reviewAdmissionError) return false;
     const pending = independent ? watch.reviewReports.get(task.id)?.pendingDecision : undefined;
     let retry = reviewRetryFor(task, settings, entries);
     if (task.reviewStagePause?.continueStages && !retry?.manual && autoQueuePaused(settings, task.id)) {
@@ -10544,8 +10627,9 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         } : undefined,
       };
     };
+    const onSubmitted = (revision: number) => subscriptions.get(project)?.refreshTask?.(id, revision);
     const run = kimiClient
-      ? await releaseSlot.run(() => startKimiRun(kimiClient!, project, cwd, task, trackRunActivity, signal, linkRunThread, desktopProfile))
+      ? await releaseSlot.run(() => startKimiRun(kimiClient!, project, cwd, task, trackRunActivity, signal, linkRunThread, desktopProfile, onSubmitted))
       : await releaseSlot.run(() => startCodexRun(client!, project, cwd, task, trackRunActivity,
         usageWriter(project, report => saveTaskTokenUsage(project, id, role, report)), signal, linkRunThread, desktopProfile, recoveringThreadId,
     fallbackHistory === undefined && Boolean(unsentThreadId || returnTask || restart || earlyThreadId ||
@@ -10566,7 +10650,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         operation.controller.abort(quotaInterruption);
         signal.throwIfAborted();
       }
-    }));
+    }, onSubmitted));
     const { threadId: codexThreadId, completion } = run;
     operation.runningCodexTurn = !kimiClient && role === "executor";
     if (operation.runningCodexTurn) {
@@ -11612,6 +11696,7 @@ ipcMain.handle("kimi:auto", event => {
   return currentKimiStatus(app.getPath("userData"));
 });
 app.setName(desktopAppName);
+process.env.AI_TASKBOARD_CHECK_PROFILE = app.getPath("userData");
 
 async function shutDownDesktop(restart?: Attempt, shellExit = false) {
   const refuse = (message: string) => {

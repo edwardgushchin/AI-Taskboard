@@ -1,5 +1,7 @@
 {
   "checks.title": "Project checks",
+  "checks.timeout": "Timed out",
+  "checks.no-match": "No matching files",
   "checks.extra": "Additional input patterns, one per line",
   "checks.add": "Add check",
   "checks.off": "Off",
@@ -1754,6 +1756,7 @@
   "work.review_finished": "Review finished",
   "work.review_failed": "Review failed",
   "work.review_policy_refusal": "Codex rejected the review request under its usage policy. The manager should investigate. Once resolved, select “Retry review” on the card.",
+  "work.review_admission_failed": "Automatic reviewer startup stopped. Check that the board format is supported. Update AI Taskboard and reopen the board.",
   "work.review_session_lost": "The reviewer chat is unavailable. Automatic review stopped. Select “Retry review” on the card.",
   "work.review_interrupted": "Review interrupted",
   "work.review_needs_human": "Review needs a decision",

@@ -1,0 +1,262 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Worker, isMainThread, workerData } from "node:worker_threads";
+import { once } from "node:events";
+import { suite, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { defaultDesktopProfile } from "../src/desktop/agent-limits.ts";
+import { boardActions } from "../src/desktop/board-actions.ts";
+import { recordExecutorResult } from "../src/desktop/executor-results.ts";
+import { projectChecks } from "../src/desktop/project-check-settings.ts";
+import { reports, runProjectCheck, type Snapshot } from "../src/desktop/project-check-runner.ts";
+import { locateBoard, onBoard, writeJson } from "../src/cli/storage.ts";
+import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
+
+const entry = fileURLToPath(new URL("../src/cli/main.ts", import.meta.url));
+const options = { encoding: "utf8", windowsHide: true } as const;
+
+if (isMainThread) {
+  suite("pre-review checks", { concurrency: true }, () => {
+    for (const mode of ["human", "reviewer", "reviewer-human", "manager"]) {
+      test("workflow / " + mode, async () => {
+        const worker = new Worker(new URL(import.meta.url), { workerData: mode });
+        const [code] = await once(worker, "exit");
+        assert.equal(code, 0);
+      });
+    }
+  });
+} else {
+  await scenario(workerData);
+}
+
+async function scenario(mode: string) {
+  const root = mkdtempSync(join(tmpdir(), "pre-review-"));
+  const signal = new AbortController().signal;
+  try {
+    Object.assign(process.env, { HOME: root, APPDATA: root, XDG_CONFIG_HOME: root, NODE_COMPILE_CACHE: join(root, "cache") });
+    delete process.env.AI_TASKBOARD_CHECK_PROFILE;
+    const profile = defaultDesktopProfile();
+    assert.ok(profile.startsWith(root));
+    mkdirSync(profile, { recursive: true });
+    const display = mode === "human" && process.env.PRE_REVIEW_DISPLAY_DIR;
+    const project = display || join(root, "test board");
+    mkdirSync(project);
+    const git = (...args: string[]) => execFileSync("git", args, { ...options, cwd: project }).trim();
+    function cli(args: string[], input = {}, failure?: string) {
+      const result = spawnSync(process.execPath, [entry, "--project", project, "--json", ...args, "--stdin"],
+        { ...options, input: JSON.stringify(input) });
+      assert.ok(result.stdout, result.stderr);
+      const reply = JSON.parse(result.stdout);
+      assert.equal(reply.error?.code, failure, args.join(" ") + ": " + result.stdout.slice(0, 600));
+      return failure ? reply.error.details : reply.data;
+    }
+    git("init", "-b", "main");
+    git("config", "user.name", "Fixture");
+    git("config", "user.email", "test@example.invalid");
+    writeFileSync(join(project, "a.ts"), "old\n");
+    git("add", ".");
+    git("commit", "-m", "initial");
+    cli(["init"]);
+    const autoMode = mode === "reviewer" || mode === "manager";
+    const { reviewModeVersion } = cli(["settings"], { reviewMode: mode, autoMode });
+    const { id } = cli(["create"], plannedDraft({ title: "Проверить изменения перед ревью" }));
+    confirmFixtureDraft(project, id);
+    cli(["approve", id]);
+    if (mode === "manager") {
+      cli(["auto-queue"], { revision: 0, paused: true, hold: [id] });
+    }
+    const { worktree } = cli(["start", id, "--compact"], { actor: "user" });
+    const a = join(worktree, "a.ts");
+    const b = join(worktree, "b.ts");
+    writeFileSync(a, "old\nnew\n");
+    writeFileSync(b, "new\n");
+    const base = git("rev-parse", "HEAD");
+    let version = 0;
+    async function rule(name: string, mode = "required", patterns: string[] = [], index = version) {
+      await projectChecks(profile, () => project, project, { version, index, rule: {
+        name, mode, patterns, stages: ["review"], cwd: ".", program: "python", args: [name], seconds: 1,
+      } }, async () => true);
+      version++;
+    }
+    await rule("Lint");
+    await rule("Tests");
+    await rule("Docs", "required", ["**/*.md"]);
+    await rule("Legacy", "off");
+    await rule("Audit", "advisory");
+
+    function preview(): Snapshot & { stage: "review" } {
+      const { head, tree, targetHead, paths, token } = cli(["preview", id, "--compact"]);
+      return { taskId: id, stage: "review", head, tree, targetHead, paths, token };
+    }
+    let current = preview();
+    const lines: string[] = [id + " " + mode + " auto=" + autoMode + " base=" + base, "Simulated tool reports"];
+    const submit = () => ({ token: current.token, message: "fix: resolve lint", summary: "Исправлены три замечания.",
+      checks: ["Executor claims success"] });
+    function state(reason: string, review = false) {
+      const task = onBoard(locateBoard(project), store => store.card(id));
+      const transitions = task.history.filter(event => event.to === "review").length;
+      assert.equal(transitions, Number(review));
+      assert.equal(task.status, review ? "review" : "in_progress");
+      assert.equal(task.git?.worktree, worktree);
+      assert.ok(!task.history.some(event => event.actor === "reviewer"));
+      if (!review) {
+        assert.equal(git("-C", worktree, "rev-parse", "HEAD"), base);
+        assert.ok(existsSync(b));
+      }
+      lines.push([reason, current.token, task.status, "transitions=" + transitions, "reviewer=0 approvals=0"].join(" "));
+      return task;
+    }
+    // Reserve real run IDs in a disposable profile. Replace only the external tool's response.
+    async function fixture(name: string, output = "", fields = {}) {
+      const run = await runProjectCheck(profile, project, current, name, AbortSignal.abort());
+      const file = join(reports(profile, project), run.id + ".json");
+      writeFileSync(file, JSON.stringify({ ...run, outcome: "passed", exitCode: 0, output,
+        sha256: createHash("sha256").update(output).digest("hex"), ...fields }));
+      return run.id;
+    }
+    const reject = (reason: string, error = "CHECKS_REQUIRED") => {
+      const details = cli(["submit", id], submit(), error);
+      state(reason);
+      return details;
+    };
+    reject("no reports");
+    if (mode === "human") {
+      const marker = join(project, ".tasks", "review-checks.json");
+      rmSync(marker);
+      process.env.AI_TASKBOARD_CHECK_PROFILE = root;
+      const other = preview();
+      cli(["submit", id], { ...submit(), token: other.token }, "CHECKS_REQUIRED");
+      delete process.env.AI_TASKBOARD_CHECK_PROFILE;
+      assert.ok(existsSync(marker));
+      rmSync(marker);
+      const migrated = await projectChecks(profile, () => project, project, undefined, async () => assert.fail());
+      assert.equal(migrated?.version, version);
+      assert.ok(existsSync(marker));
+      state("wrong profile");
+      onBoard(locateBoard(project), store => {
+        const revision = store.card(id).revision;
+        writeJson(store.pendingPath(id), {
+          action: "submit", snapshot: current, message: submit().message + "\n\nTask: " + id,
+          revision, result: { summary: "Interrupted", checks: ["claimed"], limitations: [] },
+        });
+      });
+      reject("interrupted submission");
+      assert.equal(preview().token, current.token);
+    }
+    await fixture("Tests");
+    await fixture("Lint", "a.ts:1 warning old\na.ts:2 warning new\nb.ts:1 warning new");
+    assert.equal(reject("3 warnings").reports[0].output.split("\n").length, 3);
+    writeFileSync(a, "old\n");
+    writeFileSync(b, "fixed\n");
+    reject("changed tree", "STALE_SNAPSHOT");
+    current = preview();
+    await fixture("Tests");
+    await fixture("Lint", "a.ts:2:0 warning old");
+    assert.equal(reject("1 warning").reports[0].output, "a.ts:2:0 warning old");
+    const pythonWarning = "a.py:2: SyntaxWarning: invalid escape sequence";
+    await fixture("Lint", pythonWarning);
+    const [diagnostic] = reject("Python SyntaxWarning").reports;
+    assert.equal(diagnostic.exitCode, 0);
+    assert.equal(diagnostic.output, pythonWarning);
+    assert.equal(readFileSync(b, "utf8"), "fixed\n");
+    writeFileSync(a, "fixed\n");
+    current = preview();
+    const cleanOutput = "Compiling './warning.py'...\n0 warnings";
+    await fixture("Lint", cleanOutput);
+    await fixture("Tests", "failed test", { outcome: "failed", exitCode: 1 });
+    reject("test failed");
+    const failures: Record<string, object[]> = {
+      human: [{ pending: true }],
+      manager: [{ truncated: true }, { outcome: "start-error" }, { outcome: "cancelled" }],
+      reviewer: [{ outcome: "timeout" }],
+      "reviewer-human": [{ sha256: "bad" }],
+    };
+    for (const fields of failures[mode]) {
+      await fixture("Tests", "", fields);
+      reject(JSON.stringify(fields));
+    }
+    if (mode === "human") {
+      await fixture("Tests");
+      await rule("Tests", "required", ["*.ts"], 1);
+      reject("changed settings", "STALE_SNAPSHOT");
+      current = preview();
+      await fixture("Lint", cleanOutput);
+    }
+    const testId = await fixture("Tests", "ok".repeat(9000));
+    await fixture("Audit", "", { outcome: "timeout", exitCode: null });
+    if (mode === "manager") {
+      await fixture("Audit", "warning: advisory");
+      const reply = await recordExecutorResult(project, id, { action: "submit", input: submit() }, undefined, profile);
+      assert.ok(reply.ok, JSON.stringify(reply));
+    } else {
+      cli(["submit", id], submit());
+    }
+    const task = state("0 warnings", true);
+    const checks = task.result?.boardChecks;
+    assert.ok(checks);
+    assert.equal(checks[1].source, "check-" + testId + ".json");
+    assert.deepEqual(checks.slice(0, 4).map((item: { outcome: string }) => item.outcome),
+      ["passed", "passed", "no-match", "disabled"]);
+    if (mode === "manager") {
+      assert.equal(checks[4].outcome, "findings");
+      assert.equal(cli(["auto-queue"]).paused, true);
+    } else {
+      assert.equal(checks[4].outcome, "timeout");
+    }
+    lines.push(JSON.stringify(checks), "revision=" + task.revision, "submitted=" + task.git?.submission?.sha);
+    if (display) {
+      writeFileSync(display + ".txt", lines.join("\n"));
+    }
+    if (!mode.startsWith("reviewer")) {
+      return;
+    }
+    const revision = task.revision;
+    const targetHead = base;
+    const evidence = ["Both tools passed " + checks[0].source + " " + checks[1].source];
+    const approval = { revision, targetHead, reviewModeVersion, evidence, summary: "Verified" };
+    cli(["review-approve", id], approval, "VERIFICATION_REQUIRED");
+    let omit = true;
+    let namesOnly = true;
+    const act = boardActions(project, [], [], signal, async () => assert.fail("Unexpected launch"),
+      () => undefined, () => false, () => () => {}, async () => false, undefined, () => signal,
+      async (_settings, _context, call) => {
+        assert.equal(JSON.parse(_context).deslop.mode, "advisory");
+        assert.equal((await call("task_check_preview", {})).ok, false);
+        for (const { source, sha256 } of checks.slice(0, omit ? 1 : 2)) {
+          const args = { id, revision, source, sha256, format: "text" };
+          if (omit) {
+            assert.equal((await call("task_review_artifact", { ...args, revision: revision - 1 })).ok, false);
+            assert.equal((await call("task_review_artifact", { ...args, sha256: "bad" })).ok, false);
+          }
+          let offset: number | undefined = 0;
+          while (offset !== undefined) {
+            const page = await call("task_review_artifact", { ...args, offset });
+            assert.ok(page.ok, JSON.stringify(page));
+            offset = (page.data as { nextOffset?: number }).nextOffset;
+          }
+        }
+        const assessment = namesOnly ? [checks[0].source + " " + checks[1].source] : evidence;
+        return { summary: "Verified", evidence: assessment, findings: [], needsHuman: false };
+      });
+    const partial = await act("task_review", { id });
+    assert.ok(!partial.ok && partial.error.code === "REVIEW_REPORT_INVALID", JSON.stringify(partial));
+    omit = false;
+    const empty = await act("task_review", { id });
+    assert.ok(!empty.ok && empty.error.code === "REVIEW_REPORT_INVALID", JSON.stringify(empty));
+    namesOnly = false;
+    const complete = await act("task_review", { id });
+    assert.ok(complete.ok, JSON.stringify(complete));
+    cli(["review-approve", id], { ...approval, evidence: [" "] }, "VERIFICATION_REQUIRED");
+    cli(["review-approve", id], { ...approval, evidence: ["Other answer"] }, "VERIFICATION_REQUIRED");
+    const approved = cli(["review-approve", id], approval);
+    assert.equal(approved.history.at(-1).reviewApproval.checkReview.reads.length, 2);
+    assert.equal(approved.status, "review");
+  } finally {
+    rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+    assert.ok(!existsSync(root));
+  }
+}

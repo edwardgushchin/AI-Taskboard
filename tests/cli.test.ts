@@ -18,6 +18,7 @@ import { locateBoard, onBoard, writeAtomic } from "../src/cli/storage.ts";
 import { writeBoardProjectRules } from "../src/cli/board-agents.ts";
 import { applyDesktopAcceptance } from "../src/cli/acceptance.ts";
 import { isMergeRepair } from "../src/cli/submission.ts";
+import { currentReviewApproval } from "../src/cli/task-messages.ts";
 import { createTask } from "../src/cli/tasks.ts";
 import { restoreChangesOnStart, saveLocalChanges, inspectLocalChanges } from "../src/cli/saved-changes.ts";
 import { readWorklogBlocks } from "../src/cli/worklog-sqlite.ts";
@@ -2354,6 +2355,121 @@ test("automatic settings and task deadlines survive CLI restarts and guard start
   cli(root, ["settings"], { autoMode: true });
   assert.equal(cli(root, ["accept", task.id], input).status, "done");
 });
+
+for (const scenario of ["approved", "advanced", "conflict"] as const) {
+  test("repair target recheck keeps only matching approval: " + scenario, async t => {
+    const root = fixture(t, true);
+    const { task, worktree } = submitFixture(root, path => writeFileSync(join(path, "source.txt"), "task\n"));
+    const { id } = task;
+    const dependent = cli(root, ["create"], { title: "After merge", criteria: ["Ready"], dependencies: [id] });
+    approveFixture(root, ["approve", dependent.id]);
+    const { reviewModeVersion } = cli(root, ["settings"], { reviewMode: "reviewer", autoMode: true });
+    writeFileSync(join(root, "source.txt"), "A\n");
+    git(root, "commit", "-am", "fix: update source");
+    const a = git(root, "rev-parse", "HEAD");
+    // Resume the persisted queue with one attempt already spent on A.
+    const queued = onBoard(locateBoard(root), store => store.save(record({
+      ...store.card(id),
+      acceptanceRepair: { actor: "manager", phase: "queued", attempts: 1, targetHead: a, message: "fix: integrate" },
+    }, "acceptance-requested", "manager")));
+    cli(root, ["start", id], { revision: queued.revision, resolveConflicts: true });
+    assert.throws(() => git(worktree, "merge", "--no-edit", a));
+    writeFileSync(join(worktree, "source.txt"), "combined\n");
+    git(worktree, "add", "source.txt");
+    git(worktree, "commit", "-m", "fix: combine versions\n\nTask: " + id);
+    const preview = cli(worktree, ["preview", id]);
+    const repaired = cli(worktree, ["submit", id], {
+      token: preview.token, message: preview.commitMessage, summary: "Combined", checks: ["Checked source"],
+    });
+    assert.equal(repaired.acceptanceRepair.attempts, 2);
+    const submitted = repaired.git.submission.sha;
+    const advance = (label: string) => {
+      const file = scenario === "conflict" ? "source.txt" : "notes.md";
+      writeFileSync(join(root, file), label + "\n");
+      git(root, "add", file);
+      git(root, "commit", "-m", "fix: advance to " + label);
+      return git(root, "rev-parse", "HEAD");
+    };
+    const b = advance("B");
+    const approval = {
+      revision: repaired.revision, targetHead: b, reviewModeVersion, summary: "Verified", evidence: ["Checked B"],
+    };
+    cli(root, ["review-approve", id], approval);
+    const accept = (revision: number, targetHead: string, recheck = false) => cli(root, ["accept", id], {
+      revision, targetHead, recheckRepair: recheck, continueRepair: !recheck,
+    });
+    const waiting = accept(repaired.revision, b);
+    assert.equal(waiting.acceptanceRepair.waitingTarget.head, b);
+    assert.deepEqual(waiting.history.at(-1).repairTarget, {
+      submitted, previousHead: a, targetHead: b, result: "waiting",
+    });
+    assert.equal(currentReviewApproval(waiting)?.reviewApproval?.targetHead, b);
+    assert.equal(accept(waiting.revision, b, true).revision, waiting.revision);
+    const finishWait = (revision: number, head: string) => {
+      onBoard(locateBoard(root), store => {
+        const saved = store.card(id);
+        saved.acceptanceRepair!.waitingTarget!.notBefore = 0;
+        store.save(saved);
+      });
+      return accept(revision, head, true);
+    };
+    const checked = finishWait(waiting.revision, b);
+    assert.deepEqual(checked.history.at(-1).repairTarget, {
+      submitted, previousHead: b, targetHead: b, result: scenario === "conflict" ? "conflict" : "checked",
+    });
+    assert.equal(checked.acceptanceRepair.targetHead, b);
+    assert.equal(checked.acceptanceRepair.attempts, 0);
+    if (scenario === "conflict") {
+      assert.equal(currentReviewApproval(checked), undefined);
+      assert.equal(checked.acceptanceRepair.phase, "queued");
+      const run = cli(root, ["start", id], { revision: checked.revision, resolveConflicts: true });
+      assert.equal(run.task.acceptanceRepair.phase, "running");
+      return;
+    }
+    assert.equal(checked.acceptanceRepair.phase, "checking");
+    const review = cli(root, ["review", id, "--compact"]);
+    assert.equal(review.reviewerApproval?.targetHead, b);
+    assert.equal(review.submitted, submitted);
+    assert.equal(cli(root, ["list", "--compact"]).tasks.find((item: Task) => item.id === id).reviewApproved, true);
+    if (scenario === "advanced") {
+      const c = advance("C");
+      const next = accept(checked.revision, c, true);
+      const stale = finishWait(next.revision, c);
+      cli(root, ["accept", id], { revision: stale.revision, targetHead: c, continueRepair: true }, "REVIEW_REQUIRED");
+      assert.equal(git(root, "rev-parse", "HEAD"), c);
+      return;
+    }
+    const older = structuredClone(checked);
+    older.history.find((event: TaskEvent) => event.reviewApproval).reviewApproval.targetHead = a;
+    assert.equal(currentReviewApproval(older), undefined);
+    const changed = structuredClone(checked);
+    changed.git.submission.sha = task.git.submission.sha;
+    assert.equal(currentReviewApproval(changed), undefined);
+    assert.equal(currentReviewApproval(record({ ...checked, criteria: ["New requirement"] }, "update", "user")), undefined);
+    assert.equal(currentReviewApproval(checked, { reviewModeVersion: (reviewModeVersion ?? 0) + 1 }), undefined);
+    cli(root, ["review-approve", id], { ...approval, revision: checked.revision });
+    assert.deepEqual(cli(root, ["show", dependent.id]).unfinishedDependencies, [id]);
+    const race = async () => {
+      const input = { revision: checked.revision, targetHead: b, continueRepair: true };
+      const child = spawn(process.execPath, commandArgs(root, ["accept", id], input), { env, windowsHide: true });
+      let output = "";
+      child.stdout.on("data", chunk => {
+        output += chunk;
+      });
+      child.stdin.end(JSON.stringify(input));
+      await once(child, "close");
+      return JSON.parse(output);
+    };
+    const results = await Promise.all([race(), race()]);
+    assert.ok(results.some(result => result.data?.status === "done"), JSON.stringify(results));
+    const done = cli(root, ["show", id]);
+    for (const action of ["review-approve", "resolve-conflicts", "acceptance-target-checked", "accept"]) {
+      assert.equal(done.history.filter((event: TaskEvent) => event.action === action).length, 1, action);
+    }
+    assert.equal(git(root, "rev-list", "--count", "--first-parent", b + "..HEAD"), "1");
+    assert.deepEqual(cli(root, ["show", dependent.id]).unfinishedDependencies, []);
+  });
+}
 
 test("acceptance conflicts queue one executor repair and preserve its original actor", t => {
   for (const { reviewMode, autoMode } of [
