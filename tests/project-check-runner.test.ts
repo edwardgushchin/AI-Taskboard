@@ -2,12 +2,17 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { stripTypeScriptTypes } from "node:module";
+import { createServer } from "node:net";
+import { runInNewContext } from "node:vm";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { projectChecks, checkSettingsKey } from "../src/desktop/project-check-settings.ts";
-import { previewChecks, reviewCheck, readProjectCheck, recoverProjectChecks, runProjectCheck } from "../src/desktop/project-check-runner.ts";
+import {
+  localDocker, previewChecks, reviewCheck, readProjectCheck, recoverProjectChecks, runProjectCheck,
+} from "../src/desktop/project-check-runner.ts";
 import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
 
 const options = { windowsHide: true, encoding: "utf8" } as const;
@@ -38,9 +43,63 @@ print("token=hidden", flush=True)
 subprocess.Popen(["sleep", "90"])
 `.trim();
 
-test("board runs immutable preview and merge in a private Linux container", async t => {
+async function withRemoteContext(root: string, action: () => Promise<void>) {
+  let connections = 0;
+  const server = createServer(socket => {
+    connections++;
+    socket.destroy();
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const original = process.env;
   try {
-    execFileSync("docker", ["image", "inspect", "python:3.12-slim"], { ...options, stdio: "ignore" });
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    const host = "tcp://127.0.0.1:" + address.port;
+    const config = mkdtempSync(join(root, "docker-config-"));
+    process.env = { ...original, DOCKER_CONFIG: config };
+    delete process.env.DOCKER_CONTEXT;
+    delete process.env.DOCKER_HOST;
+    execFileSync("docker", ["context", "create", "remote", "--docker", "host=" + host], options);
+    process.env.DOCKER_CONTEXT = "remote";
+    await action();
+    delete process.env.DOCKER_CONTEXT;
+    process.env.DOCKER_HOST = host;
+    await assert.rejects(localDocker(), /Remote contexts/);
+    assert.equal(connections, 0);
+  } finally {
+    process.env = original;
+    server.close();
+  }
+}
+
+async function openProjectTab(profile: string, project: string) {
+  const source = readFileSync(new URL("../src/desktop/main.ts", import.meta.url), "utf8");
+  const code = source.slice(source.indexOf("function bind(state:"), source.indexOf("function observeBoardTasks("));
+  const noop = () => {};
+  let recovery: Promise<void> | undefined;
+  const bind = runInNewContext(stripTypeScriptTypes(code) + "\nbind", {
+    app: { getPath: () => profile },
+    subscriptions: new Map(),
+    subscribe: () => ({ tabs: new Set(), board: { project } }),
+    unbind: noop,
+    observeBoardNotices: noop,
+    rememberBoard: noop,
+    scheduleAutoReview: noop,
+    recoverProjectChecks: (dir: string, path: string) => {
+      recovery = recoverProjectChecks(dir, path);
+      return recovery;
+    },
+  });
+  bind({}, { project });
+  assert.ok(recovery, "opening the project should trigger recovery");
+  await recovery;
+}
+
+test("board runs immutable preview and merge in a private Linux container", async t => {
+  let docker;
+  try {
+    docker = await localDocker();
+    await docker.command("image", "inspect", "python:3.12-slim");
   } catch {
     return t.skip("Requires local Linux Docker Engine and python:3.12-slim");
   }
@@ -96,6 +155,14 @@ test("board runs immutable preview and merge in a private Linux container", asyn
   const before = () => [git("rev-parse", "HEAD"), git("write-tree"), git("-C", worktree, "rev-parse", "HEAD"),
     git("-C", worktree, "write-tree"), ...[edit, added, marker, rules].map(path => readFileSync(path, "utf8"))];
   await save("print('x' * 4000000)");
+  await withRemoteContext(root, async () => {
+    const refused = await run();
+    assert.equal(refused.outcome, "start-error");
+    assert.match(refused.output, /Remote contexts/);
+    assert.equal(refused.environment.image, "");
+    assert.equal(refused.exitCode, null);
+  });
+  t.diagnostic("remote context and DOCKER_HOST rejected, zero connections");
   const check = previewChecks(profile, project, id);
   const listing = await check({});
   assert.deepEqual(listing, { ok: true, data: { token: preview.token, tree: preview.tree, names: ["test"] } });
@@ -161,8 +228,9 @@ test("board runs immutable preview and merge in a private Linux container", asyn
 
   await save("", 10, "missing-executable");
   assert.equal((await run()).outcome, "start-error");
-  const containers = () => execFileSync("docker", ["ps", "-a", "--filter", "name=taskboard-", "--format",
-    "{{.Names}}"], options);
+  const containers = () => execFileSync("docker", [
+    "--host", docker.endpoint, "ps", "-a", "--filter", "name=taskboard-", "--format", "{{.Names}}",
+  ], options);
   const initial = containers();
   const resources = () => process.getActiveResourcesInfo().filter(type => /Process|Timeout|PipeWrap/.test(type)).sort();
   await new Promise(resolve => setTimeout(resolve, 50));
@@ -202,14 +270,16 @@ test("board runs immutable preview and merge in a private Linux container", asyn
   const file = join(profile, "check-results", checkSettingsKey(project), first.id + ".json");
   writeFileSync(file + ".pending", JSON.stringify({ ...first, pending: true, outcome: "start-error" }));
   const stale = "taskboard-" + first.id;
-  execFileSync("docker", ["run", "-d", "--network=none", "--pull=never", "--name", stale,
+  execFileSync("docker", ["--host", docker.endpoint, "run", "-d", "--network=none", "--pull=never", "--name", stale,
     first.environment.image, "sleep", "60"], options);
   t.after(() => {
     if (containers().includes(stale)) {
-      execFileSync("docker", ["rm", "-fv", stale], options);
+      execFileSync("docker", ["--host", docker.endpoint, "rm", "-fv", stale], options);
     }
   });
-  await recoverProjectChecks(profile, project);
+  assert.ok(containers().includes(stale));
+  await withRemoteContext(root, () => openProjectTab(profile, project));
+  t.diagnostic("project tab opened under remote context, no new check requested");
   assert.equal(containers(), initial);
   assert.ok(!existsSync(file + ".pending"));
   assert.equal(readProjectCheck(profile, project, first.id).outcome, "interrupted");

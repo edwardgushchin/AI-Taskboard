@@ -1,5 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
@@ -25,7 +27,7 @@ type Result = {
   snapshot: Snapshot;
   version: number;
   rule: Rule;
-  environment: { host: string; image: string; docker: string };
+  environment: { host: string; endpoint?: string; image: string; docker: string };
   started: number;
   durationMs: number;
   outcome: Outcome;
@@ -111,13 +113,38 @@ async function manifest(project: string, snapshot: Snapshot) {
   });
 }
 
-async function docker(...args: string[]) {
-  return (await execute("docker", args, options)).stdout.trim();
+// Only context metadata is read with the user's CLI settings. Every daemon
+// request, including attach and crash recovery, uses the same local endpoint.
+export async function localDocker(saved?: string) {
+  const endpoint: string = saved ?? JSON.parse((await execute("docker",
+    ["context", "inspect", "--format", "{{json .Endpoints.docker.Host}}"], options)).stdout);
+  const allowed = process.platform === "win32"
+    ? ["npipe:////./pipe/docker_engine", "npipe:////./pipe/dockerDesktopLinuxEngine"]
+    : ["unix:///var/run/docker.sock", "unix:///run/docker.sock",
+      "unix:///run/user/" + process.getuid?.() + "/docker.sock",
+      "unix://" + join(homedir(), ".docker", "run", "docker.sock"),
+      "unix://" + join(homedir(), ".docker", "desktop", "docker.sock")];
+  if (!allowed.includes(endpoint)) {
+    throw new Error("Local Docker socket or named pipe required. Remote contexts are not allowed.");
+  }
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^DOCKER_/i.test(key)));
+  const prefix = ["--host", endpoint];
+  return {
+    endpoint,
+    async command(...args: string[]) {
+      return (await execute("docker", [...prefix, ...args], { ...options, env })).stdout.trim();
+    },
+    start(name: string, signal: AbortSignal) {
+      return spawn("docker", [...prefix, "start", "-ai", name], { windowsHide: true, signal, env });
+    },
+  };
 }
 
-async function remove(id: string) {
+type Docker = Awaited<ReturnType<typeof localDocker>>;
+
+async function remove(docker: Docker, id: string) {
   try {
-    await docker("rm", "-fv", "taskboard-" + id);
+    await docker.command("rm", "-fv", "taskboard-" + id);
   } catch (error) {
     if (!/No such container/.test(String(error))) {
       throw error;
@@ -139,17 +166,18 @@ async function run(project: string, file: string, report: Result, signal?: Abort
     }
   }
   let timer: NodeJS.Timeout | undefined;
-  let created = false;
+  let docker: Docker | undefined;
   let stopped: "timeout" | "cancelled" | undefined;
   const controller = new AbortController();
   function cancel() {
     stopped ??= "cancelled";
     controller.abort();
   }
-  writeJson(file + ".pending", report);
   signal?.addEventListener("abort", cancel, { once: true });
   try {
     signal?.throwIfAborted();
+    const client = await localDocker();
+    environment.endpoint = client.endpoint;
     const files = await manifest(project, report.snapshot);
     if (rule.cwd !== "." && (rule.cwd.split("/").some(p => !p || p === "." || p === ".." || p.includes("\\")) ||
         !files.some(([path]) => path.startsWith(rule.cwd + "/")))) {
@@ -158,23 +186,24 @@ async function run(project: string, file: string, report: Result, signal?: Abort
     if (rule.seconds > 2147483) {
       throw new Error("Timeout exceeds timer range");
     }
-    environment.docker = await docker("version", "--format", "{{.Server.Os}}/{{.Server.Arch}} {{.Server.Version}}");
+    environment.docker = await client.command("version", "--format", "{{.Server.Os}}/{{.Server.Arch}} {{.Server.Version}}");
     if (!environment.docker.startsWith("linux/")) {
       throw new Error("Linux Docker Engine required");
     }
-    environment.image = await docker("image", "inspect", "--format", "{{.Id}}", "python:3.12-slim");
+    environment.image = await client.command("image", "inspect", "--format", "{{.Id}}", "python:3.12-slim");
     if (!/^sha256:[0-9a-f]{64}$/.test(environment.image)) {
       throw new Error("Local check image unavailable");
     }
     controller.signal.throwIfAborted();
-    created = true;
-    await docker("create", "-i", "--name", name, "--pull=never", "--network=none", "--read-only",
+    writeJson(file + ".pending", report);
+    docker = client;
+    await client.command("create", "-i", "--name", name, "--pull=never", "--network=none", "--read-only",
       "--cap-drop=ALL", "--security-opt=no-new-privileges", "--user=65534:65534", "--log-driver=none",
       "--pids-limit=128", "--memory=1g", "--cpus=2", "--tmpfs=/tmp:rw,exec,nosuid,nodev,size=512m",
       "--entrypoint=/usr/bin/env", environment.image, "-i", "PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/tmp",
       "python", "-I", "-c", bootstrap, rule.cwd, rule.program, ...rule.args);
     controller.signal.throwIfAborted();
-    const child = spawn("docker", ["start", "-ai", name], { windowsHide: true, signal: controller.signal });
+    const child = client.start(name, controller.signal);
     const blobs = spawn("git", ["--no-replace-objects", "cat-file", "--batch"], {
       cwd: project, windowsHide: true, signal: controller.signal,
     });
@@ -197,7 +226,7 @@ async function run(project: string, file: string, report: Result, signal?: Abort
     const [code, gitCode, transfer] = await Promise.all([closed(child), closed(blobs), sent]);
     clearTimeout(timer);
     if (!stopped && gitCode === 0 && transfer !== false) {
-      const state = JSON.parse(await docker("inspect", "--format", "{{json .State}}", name));
+      const state = JSON.parse(await client.command("inspect", "--format", "{{json .State}}", name));
       if (state.Status === "exited" && state.ExitCode === code && !state.Error && !state.OOMKilled) {
         report.exitCode = code;
         if (code !== 127) {
@@ -211,8 +240,8 @@ async function run(project: string, file: string, report: Result, signal?: Abort
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener("abort", cancel);
-    if (created) {
-      await remove(id);
+    if (docker) {
+      await remove(docker, id);
     }
   }
   report.outcome = stopped ?? (signal?.aborted ? "cancelled" : report.outcome);
@@ -252,8 +281,23 @@ export function readProjectCheck(profile: string, project: string, id: string) {
 }
 
 // One desktop owner per profile. Recover on board open before accepting work.
+const recoveries = new Map<string, Promise<void>>();
+
 export async function recoverProjectChecks(profile: string, project: string) {
-  const dir = reports(profile, project);
+  const dir = join(profile, "check-results", checkSettingsKey(project));
+  if (!existsSync(dir)) {
+    return;
+  }
+  const current = recoveries.get(dir);
+  if (current) {
+    return current;
+  }
+  const recovery = recoverPending(reports(profile, project, false)).finally(() => recoveries.delete(dir));
+  recoveries.set(dir, recovery);
+  return recovery;
+}
+
+async function recoverPending(dir: string) {
   for (const file of await readdir(dir)) {
     if (!file.endsWith(".json.pending")) {
       continue;
@@ -265,7 +309,7 @@ export async function recoverProjectChecks(profile: string, project: string) {
     const path = resultFile(dir, id);
     const report = readJson(path + ".pending") as Result;
     if (report.id === id && report.pending) {
-      await remove(report.id);
+      await remove(await localDocker(report.environment.endpoint), report.id);
       report.pending = false;
       report.outcome = "interrupted";
       writeJson(path, report);
