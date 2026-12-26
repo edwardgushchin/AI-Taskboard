@@ -59,7 +59,8 @@ import { approvalRequirements, correctedDraftCommand, resumeDraftCommand, finish
 import { syncTaskStatusNotices } from "../desktop/manager-history.ts";
 import { reconcileSettingsDefaults, syncSettingsNotices } from "../desktop/settings-notices.ts";
 import { requireCheckReview } from "./check-review.ts";
-import { checkProfile } from "../desktop/project-check-settings.ts";
+import { checkProfile, cliProjectChecks } from "../desktop/project-check-settings.ts";
+import { createInterface } from "node:readline/promises";
 import { withIntegrationChecks } from "./integration-checks.ts";
 import { runPreviewChecks } from "../desktop/project-check-runner.ts";
 import { cachedTaskLimits, createAgentSlots, defaultDesktopProfile, readProfileTaskLimits, savedDefaults } from "../desktop/agent-limits.ts";
@@ -82,6 +83,10 @@ const help = [
   "Commands: init, list, show, timeline [TASK-ID] [--stdin], create, update, comment, approve, return-to-draft, start, progress,",
   "          pause, block, resume, unblock, build, preview, submit, review, accept, restore-changes, request-changes, cancel, cleanup, cleanup-status, settings, watch, doctor",
   "          auto-queue (read controls), auto-queue --stdin (revision, paused, order, hold, release, replaceHold)",
+  "          project-checks [show|preview|apply] --project PATH [--profile ABSOLUTE_PATH]",
+  "            show [--stdin] accepts {paths}. Preview {version,index,rule}, {version,preset,cwd,extra},",
+  "            {version,from,to,indices} or {version,rebind:true}. Apply with --input-file, adding token",
+  "            from preview. Review the rules and type APPLY in the owner terminal.",
   "          desktop [NAME] [--profile ABSOLUTE_PATH] [--stdin] (JSON args array in an object)",
   "            ai-taskboard --project . --json desktop view.state",
   '            ai-taskboard --project . --json desktop view.preview --stdin (gallery, zero-based image index)',
@@ -144,6 +149,21 @@ const help = [
 
 function send(result: unknown): void {
   process.stdout.write(JSON.stringify(result) + "\n");
+}
+
+async function confirmChecks(detail: string) {
+  if (!process.stdin.isTTY || !process.stderr.isTTY || process.env.CODEX_THREAD_ID ||
+      process.env.CLAUDECODE || process.env.AI_TASKBOARD_RULES_SESSION ||
+      process.execArgv.some(arg => arg.startsWith("data:text/javascript"))) {
+    throw new TaskboardError("CONFIRMATION_REQUIRED", "Run apply directly in the owner's terminal with --input-file.");
+  }
+  const terminal = createInterface({ input: process.stdin, output: process.stderr });
+  try {
+    const answer = await terminal.question(detail + "\nType APPLY to save these project checks, or Enter to cancel: ");
+    return answer === "APPLY";
+  } finally {
+    terminal.close();
+  }
 }
 
 function describe(error: unknown) {
@@ -2181,7 +2201,9 @@ async function main() {
     }
     if (values.archived && command !== "list") throw new TaskboardError("INVALID_INPUT", "Use --archived with list.");
     if (values.tag !== undefined && command !== "list") throw new TaskboardError("INVALID_INPUT", "Use --tag with list.");
-    if (values.profile !== undefined && command !== "restart" && command !== "desktop") throw new TaskboardError("INVALID_INPUT", "Use --profile with restart or desktop.");
+    if (values.profile !== undefined && !["restart", "desktop", "project-checks"].includes(command)) {
+      throw new TaskboardError("INVALID_INPUT", "Use --profile with restart, desktop or project-checks.");
+    }
     if (command === "restart") {
       const profile = values.profile ?? defaultDesktopProfile();
       if (id !== undefined || values.stdin || values["input-file"] !== undefined ||
@@ -2192,6 +2214,20 @@ async function main() {
       return;
     }
     const input = readInput(values.stdin, values["input-file"]);
+    if (command === "project-checks") {
+      const profile = values.profile ?? checkProfile();
+      if (!values.project || !isAbsolute(profile) || profile.includes("\0") ||
+          (id === "apply" && !values["input-file"])) {
+        throw new TaskboardError("INVALID_INPUT", "Specify --project, an optional absolute --profile and --input-file for apply.");
+      }
+      const location = locateBoard(values.project);
+      if (!existsSync(join(location.directory, "board.json"))) {
+        throw new TaskboardError("INVALID_PROJECT", "Select an initialized board.");
+      }
+      const data = await cliProjectChecks(profile, location.root, id ?? "show", input, confirmChecks);
+      send({ ok: true, data });
+      return;
+    }
     if (command === "desktop") {
       const profile = values.profile ?? defaultDesktopProfile();
       const args = Object.hasOwn(input, "args") ? input.args : [];
