@@ -57,16 +57,17 @@ async function evaluate(plan: Plan): Promise<Decision> {
         mergeOnly = passedCheck(await check(trees[0])) && passedCheck(await check(trees[1]));
       }
     }
-    await verifyEnvironment(reports);
+    await verifyEnvironment(project, reports);
     return { plan, failure, mergeOnly };
   }
-  await verifyEnvironment(reports);
+  await verifyEnvironment(project, reports);
   return { plan };
 }
 
-async function verifyEnvironment(reports: Report[]) {
+async function verifyEnvironment(project: string, reports: Report[]) {
+  const { rustImage } = submissionSettings(project);
   for (const report of reports) {
-    if (!isDeepStrictEqual(report.environment, await checkEnvironment(report.rule))) {
+    if (!isDeepStrictEqual(report.environment, await checkEnvironment(report.rule, rustImage))) {
       throw new TaskboardError("CHECKS_CHANGED", "The check environment changed during acceptance.");
     }
   }

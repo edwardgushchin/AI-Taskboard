@@ -331,3 +331,16 @@ test("a parallel save or tab switch during confirmation invalidates the edit", a
   await assert.rejects(save(rust));
   assert.deepEqual(await read(), { version: 1, rules: [latest] });
 });
+
+test("Rust image changes accept only an explicit local tag or null in the owner CLI", async t => {
+  const { project, profile, read } = fixture(t);
+  for (const rustImage of ["--help", "repo", " repo:1", "repo:1\n", "repo:1 --pull", { tag: "repo:1" }, 1]) {
+    await assert.rejects(cliProjectChecks(profile, project, "preview", { version: 0, rustImage }, unexpected),
+      { code: "INVALID_INPUT" });
+  }
+  await assert.rejects(projectChecks(profile, () => project, project, { version: 0, rustImage: "repo:1" }, unexpected));
+  const reset = await cliProjectChecks(profile, project, "preview", { version: 0, rustImage: null }, unexpected);
+  assert.ok(reset && "token" in reset);
+  assert.deepEqual(reset.after, { version: 1, rules: [] });
+  assert.deepEqual(await read(), { version: 0, rules: [] });
+});
