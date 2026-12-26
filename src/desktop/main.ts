@@ -3161,6 +3161,7 @@ const autoBoards = new WeakMap<BoardWatch, {
   waitingForReview?: boolean;
   executorPass?: Promise<void>;
   running: boolean; milestonesAt: number; dates: Map<number, string | null>; milestonesError?: string;
+  publicationCheck?: { revision: number; next: number };
   idle?: { version: string; snapshotRevision: number | undefined; until: number };
   launches: Map<string, string | undefined>; integrations: Map<string, number>; notices: Set<string>;
   cleanupSnapshot?: number;
@@ -3329,8 +3330,17 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
         return;
       }
       const board = current.data;
+      const controlsForCheck = board.settings.autoQueue;
+      if (!controlsForCheck?.conditions?.some(item => item.publication)) {
+        queue.publicationCheck = undefined;
+      } else if (!cleanupOnly && board.settings.autoMode &&
+          (queue.publicationCheck?.revision !== controlsForCheck.revision || now >= queue.publicationCheck.next)) {
+        queue.publicationCheck = { revision: controlsForCheck.revision, next: now + 60_000 };
+        // The locked commit updates the board. Let normal dispatch pick it up on the next snapshot.
+        void callCli(project, ["auto-queue"], { checkPublications: true }).catch(error => failed(String(error)));
+      }
       if (!cleanupOnly && !isManual(board.settings) && version !== undefined) {
-        const until = autoBoardIdleUntil(board, now);
+        const until = Math.min(autoBoardIdleUntil(board, now), queue.publicationCheck?.next ?? Infinity);
         queue.idle = now < until ? { version, snapshotRevision, until } : undefined;
       }
       const hardPause = Boolean(turnsPaused(board.settings));
@@ -6551,7 +6561,8 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
             if (priorEdit.kind === "pause") {
               if (priorEdit.unresolved) return { confirmed: false, eligible: false };
               const queue = autoQueueSettings(store.index.settings);
-              const confirmed = priorEdit.id ? queue.held.includes(priorEdit.id) : queue.paused;
+              const confirmed = priorEdit.id ? queue.held.includes(priorEdit.id) &&
+                (queue.manual?.includes(priorEdit.id) || !queue.conditions?.some(item => item.id === priorEdit.id)) : queue.paused;
               const eligible = !isManual(store.index.settings) && queue.revision === priorEdit.queueRevision &&
                 (!priorEdit.id || (task && ["draft", "ready", "blocked"].includes(task.status) &&
                   task.revision === priorEdit.revisions[task.id]));

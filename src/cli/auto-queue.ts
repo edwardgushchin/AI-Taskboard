@@ -1,3 +1,4 @@
+import { changeCondition, heldAfterRelease } from "./queue-conditions.ts";
 import { reviewDeferredQuestions } from "./draft-owner-answer.ts";
 import semver from "semver";
 import type { BoardSettings, Task } from "./model.ts";
@@ -46,12 +47,20 @@ export function autoQueuePaused(settings: BoardSettings, id: string) {
 
 export function updateAutoQueue(store: BoardStore, input: Record<string, unknown>) {
   if (isManual(store.index.settings)) throw new TaskboardError("MANUAL_BOARD", "Automatic queues require an agent board.");
-  if (Object.keys(input).some(key => !["revision", "paused", "order", "hold", "release", "replaceHold"].includes(key))) {
-    throw new TaskboardError("INVALID_INPUT", "Use revision, paused, order, hold, release or replaceHold for the automatic queue.");
+  if (Object.keys(input).some(key => !["revision", "paused", "order", "hold", "release", "replaceHold", "waitFor", "confirm", "linkPublication"].includes(key))) {
+    throw new TaskboardError("INVALID_INPUT", "Use revision, paused, order, hold, release, waitFor, confirm, linkPublication or replaceHold for the automatic queue.");
   }
   const previous = autoQueueSettings(store.index.settings);
   if (!Object.keys(input).length) return previous;
   if (input.revision !== previous.revision) throw new TaskboardError("REVISION_CONFLICT", "The automatic queue changed. Read it before updating.");
+  for (const field of ["waitFor", "confirm", "linkPublication"]) {
+    if (Object.hasOwn(input, field)) {
+      if (Object.keys(input).length !== 2) {
+        throw new TaskboardError("INVALID_INPUT", "Change one condition at a time.");
+      }
+      return changeCondition(store, previous, field, input[field]);
+    }
+  }
   if (Object.hasOwn(input, "replaceHold")) {
     const replacement = input.replaceHold as Record<string, unknown> | undefined;
     if (Object.keys(input).length !== 2 || !replacement || typeof replacement !== "object" ||
@@ -71,9 +80,11 @@ export function updateAutoQueue(store: BoardStore, input: Record<string, unknown
       note: "Replace the automatic queue hold with a dependency on " + dependency + "." });
     validateDependencies(store, updated);
     // Keep the hold if saving the card fails. If saving the queue fails, both gates remain.
-    const reviewed = reviewDeferredQuestions(updated);
+    const held = heldAfterRelease(previous, [id]);
+    const reviewed = held.includes(id) ? updated : reviewDeferredQuestions(updated);
     if (reviewed !== task) store.save({ ...reviewed, acceptanceRepair: undefined });
-    const next = { ...previous, revision: previous.revision + 1, held: previous.held.filter(held => held !== id) };
+    const next = { ...previous, revision: previous.revision + 1, held,
+      manual: previous.manual?.filter(item => item !== id) };
     store.index.settings.autoQueue = next;
     store.saveIndex();
     return next;
@@ -103,11 +114,12 @@ export function updateAutoQueue(store: BoardStore, input: Record<string, unknown
   const hold = ids("hold"), release = ids("release");
   if (hold.some(id => release.includes(id))) throw new TaskboardError("INVALID_INPUT", "A task cannot be held and released together.");
   const next = {
-    revision: previous.revision + 1, paused: input.paused as boolean | undefined ?? previous.paused,
-    order, held: [...new Set([...previous.held, ...hold])].filter(id => !release.includes(id)),
+    ...previous, revision: previous.revision + 1, paused: input.paused as boolean | undefined ?? previous.paused,
+    order, held: [...new Set([...heldAfterRelease(previous, release), ...hold])],
+    manual: [...new Set([...(previous.manual ?? []), ...hold])].filter(id => !release.includes(id)),
   };
   for (const id of release) {
-    if (!previous.held.includes(id) || !store.index.tasks[id]) continue;
+    if (next.held.includes(id) || !previous.held.includes(id) || !store.index.tasks[id]) continue;
     const task = store.card(id);
     const reviewed = reviewDeferredQuestions(task);
     if (reviewed !== task) store.save(reviewed);
