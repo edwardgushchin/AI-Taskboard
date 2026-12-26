@@ -169,6 +169,12 @@ export function ownerRelayQuestion(history: TaskEvent[], replyTo: number | undef
   if (ownerTeamQuestion(question) && question?.expertMessage?.from === recipient) return replyTo;
 }
 
+// The dialogue stores selected text and its optional comment in separate fenced blocks.
+export function dialogueQuotes(text: string) {
+  const blocks = /^Quote [1-9]\d*:\n(`{3,})\n([\s\S]*?)\n\1$(?:\nUser comment:\n(`{3,})\n([\s\S]*?)\n\3$)?/gm;
+  return Array.from(text.matchAll(blocks));
+}
+
 export function matchesOwnerAnswer(history: TaskEvent[], question: number, source: number, delivery: number) {
   if (!Number.isSafeInteger(source) || source <= question || source >= delivery) return false;
   const answer = history[source - 1];
@@ -179,10 +185,8 @@ export function matchesOwnerAnswer(history: TaskEvent[], question: number, sourc
       answer.expertMessage.to === history[question - 1]?.expertMessage?.from;
   }
 
-  // The dialogue stores selected text and its optional comment in separate fenced blocks.
   const text = answer.text.replaceAll("\r\n", "\n");
-  const blocks = /^Quote [1-9]\d*:\n(`{3,})\n([\s\S]*?)\n\1$(?:\nUser comment:\n(`{3,})\n([\s\S]*?)\n\3$)?/gm;
-  const quotes = Array.from(text.matchAll(blocks));
+  const quotes = dialogueQuotes(text);
   if (!quotes.length) return false;
   const hasReply = Boolean(text.slice(0, quotes[0].index).trim());
 

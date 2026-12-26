@@ -3,7 +3,7 @@ import { number, record, requireRevision, TaskboardError, text } from "./model.t
 import type { BoardStore } from "./storage.ts";
 import { isManual } from "./manual-board.ts";
 import type { Task, TaskEvent } from "./model.ts";
-import { taskQuestionState } from "./task-messages.ts";
+import { dialogueQuotes, taskQuestionState } from "./task-messages.ts";
 
 function briefLines(task: Task) {
   return new Set([...task.description.split(/\r?\n/), ...task.criteria]);
@@ -30,8 +30,9 @@ function quoteBlock(value: string) {
   return [fence, value, fence].join("\n");
 }
 
-export function draftOwnerQuestions(task: Task) {
+export function draftOwnerQuestions(task: Task, selected?: number) {
   const { history } = task;
+  let hasReply = false;
   const questions = new Map<number, TaskEvent>();
   const seen = new Set<string>();
   const duplicates = new Set<string>();
@@ -54,8 +55,25 @@ export function draftOwnerQuestions(task: Task) {
         event.chat?.dialogueAudience === "owner") {
       questions.set(index + 1, event);
     }
+    if (!hasReply && selected !== undefined && index >= selected && event.action === "chat" && event.actor === "user") {
+      hasReply = targetsDraftQuestion(event, selected, history[selected - 1], questions);
+    }
   }
-  return { questions, duplicates };
+  return { questions, duplicates, hasReply };
+}
+
+// A reply prevents a manager override. Only a confirmed verdict closes the dialogue.
+function targetsDraftQuestion(answer: TaskEvent, selected: number, source: TaskEvent, open: Map<number, TaskEvent>) {
+  if (answer.expertMessage?.replyTo !== undefined) {
+    return answer.expertMessage.replyTo === selected;
+  }
+  const quotes = dialogueQuotes(answer.text?.replaceAll("\r\n", "\n") ?? "");
+  if (quotes.length) {
+    const prompt = source.text?.replaceAll("\r\n", "\n");
+    return quotes.some(([, , quote]) => quote.trim() && prompt?.includes(quote));
+  }
+  // Use the questions visible when the reply arrived. With none visible, protect deferred choices.
+  return !open.size || [...open.keys()].at(-1) === selected;
 }
 
 export function deferOwnerQuestion(store: BoardStore, id: string, input: Record<string, unknown>) {
@@ -63,11 +81,11 @@ export function deferOwnerQuestion(store: BoardStore, id: string, input: Record<
   requireRevision(task, input.revision, true);
   const question = number(input.question, "question");
   const reason = text(input.reason, "reason", true);
-  const pending = draftOwnerQuestions(task).questions;
+  const { questions: pending, hasReply } = draftOwnerQuestions(task, question);
   if (input.actor !== "manager" || task.status !== "draft" || task.closedAt || isManual(store.index.settings) ||
       !store.index.settings.autoQueue?.held.includes(id) || !task.awaitingOwnerAnswer || !task.awaitingAnswer ||
       task.draftDiscussion || !pending.get(question)?.text || reason.length > 4000 ||
-      task.history.some((event, index) => index >= question && event.actor === "user" && event.action === "chat") ||
+      hasReply ||
       draftOwnerAnswers(store.location.root, task).answers.some(answer => answer.question === question)) {
     throw new TaskboardError("INVALID_INPUT", "Select an unanswered dialogue question in a held draft as manager.");
   }

@@ -174,6 +174,82 @@ test("replacing a hold checks the current delegation for the original question",
   assert.deepEqual(taskNoticeHistory(saved), []);
 });
 
+for (const { timing, quoted } of [
+  { timing: "before", quoted: true },
+  { timing: "after", quoted: true },
+  { timing: "before", quoted: false },
+  { timing: "after", quoted: false },
+]) {
+  const mode = quoted ? "with a quote" : "without a quote";
+  test("owner answers the second question " + mode + " " + timing + " deferring the first", t => {
+    const { cli, root, store, task, ask } = fixture(t);
+    const second = "Включить проверку четырёх пар?";
+    task.history.push({ ...ask, text: second });
+    store.save(task);
+    const basis = "Менеджер решает: " + question;
+    writeBoardProjectRules(root, { revision: readBoardProjectRules(root).revision, text: basis });
+    cli("auto-queue", { revision: 0, hold: [id] });
+    if (timing === "after") {
+      cli("defer-owner-question", defer);
+    }
+    const text = quoted ? quoteMessage("", [{ source: second, comment: "Да" }]) : "Да";
+    const answered = cli("chat", {
+      ...chat, actor: "user", text, revision: timing === "before" ? 9 : 10,
+    });
+    cli("defer-owner-question", { ...defer, revision: answered.revision, question: 15 }, "INVALID_INPUT");
+    if (timing === "before") {
+      cli("defer-owner-question", defer, "REVISION_CONFLICT");
+      cli("defer-owner-question", { ...defer, revision: answered.revision });
+    }
+    cli("auto-queue", { revision: 1, release: [id] });
+    const review = cli("show", {});
+    cli("expert-message", {
+      ...resolution, revision: review.revision, replyTo: review.history.length,
+      resolution: "delegated", basis, text: "Сохраняем.",
+    });
+    const saved = cli("show", {});
+    assert.equal(saved.history.at(-1)?.managerResolution?.question, 5);
+    assert.deepEqual(saved.history[answered.history.length - 1], answered.history.at(-1));
+    assert.equal(saved.deferredOwnerQuestions, undefined);
+  });
+}
+
+test("a plain answer targets the remaining first question when the second is deferred", t => {
+  const { cli, root, task, store, ask } = fixture(t);
+  const second = "Когда выпуск?";
+  task.history.push({ ...ask, text: second });
+  store.save(task);
+  const basis = "Менеджер решает: " + second;
+  writeBoardProjectRules(root, { revision: readBoardProjectRules(root).revision, text: basis });
+  cli("auto-queue", { revision: 0, hold: [id] });
+  const held = cli("defer-owner-question", { ...defer, question: 15 });
+  const answered = cli("chat", { ...chat, actor: "user", text: "Да", revision: held.revision });
+  cli("defer-owner-question", { ...defer, revision: answered.revision }, "INVALID_INPUT");
+  cli("auto-queue", { revision: 1, release: [id] });
+  const review = cli("show", {});
+  cli("expert-message", {
+    ...resolution, revision: review.revision, replyTo: review.history.length,
+    resolution: "delegated", basis, text: "После проверки.",
+  });
+  assert.equal(cli("show", {}).history.at(-1)?.managerResolution?.question, 15);
+});
+
+test("a quote of the first question protects it even after a newer question", t => {
+  const { cli, root, task, store, ask } = fixture(t);
+  task.history.push({ ...ask, text: "Когда выпуск?" });
+  store.save(task);
+  const basis = "Менеджер решает: " + question;
+  writeBoardProjectRules(root, { revision: readBoardProjectRules(root).revision, text: basis });
+  cli("auto-queue", { revision: 0, hold: [id] });
+  const text = quoteMessage("Да", [{ source: question }]);
+  const answered = cli("chat", { ...chat, actor: "user", text, revision: 9 });
+  cli("defer-owner-question", { ...defer, revision: answered.revision }, "INVALID_INPUT");
+  cli("expert-message", {
+    ...resolution, revision: answered.revision, replyTo: 5, resolution: "delegated", basis,
+  }, "INVALID_INPUT");
+  cli("defer-owner-question", { ...defer, revision: answered.revision, question: 15 });
+});
+
 test("an owner reply between read and defer survives stale and refreshed attempts", t => {
   const { cli } = fixture(t);
   cli("auto-queue", { revision: 0, hold: [id] });

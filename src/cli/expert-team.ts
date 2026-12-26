@@ -1018,7 +1018,8 @@ function resolveOwnerQuestion(store: BoardStore, task: Task, input: Record<strin
   }
   const source = task.history[question - 1];
   const draft = task.status === "draft";
-  const pending = draft ? draftOwnerQuestions(task).questions : undefined;
+  const dialogue = draft ? draftOwnerQuestions(task, question) : undefined;
+  const pending = dialogue?.questions;
   const chatQuestion = draft && task.awaitingOwnerAnswer && pending?.has(question);
   const open = review || chatQuestion || (source?.expertMessage?.from === task.id &&
     taskQuestionState(task).openOwnerQuestionSequences.includes(question));
@@ -1026,8 +1027,9 @@ function resolveOwnerQuestion(store: BoardStore, task: Task, input: Record<strin
   if (!open || !source?.text || (source.actor !== "agent" && !source.reopenedQuestion) ||
       task.closedAt || isManual(store.index.settings) ||
       (draft && (task.draftDiscussion?.phase === "running" || task.draftDiscussion?.phase === "recovering")) ||
-      (!reopen && task.history.some((event, index) => index >= question && event.actor === "user" &&
-        event.action === "chat" && (draft || matchesOwnerAnswer(task.history, question, index + 1, task.history.length + 1))))) {
+      (!reopen && (draft ? dialogue?.hasReply : task.history.some((event, index) =>
+        index >= question && event.actor === "user" && event.action === "chat" &&
+        matchesOwnerAnswer(task.history, question, index + 1, task.history.length + 1))))) {
     throw new TaskboardError("INVALID_INPUT", "Select an unanswered executor question on the current card.");
   }
 
