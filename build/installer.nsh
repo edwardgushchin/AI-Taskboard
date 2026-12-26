@@ -75,8 +75,21 @@ Var pid
   ${EndIf}
 !macroend
 
+!macro RepairTaskboardShortcuts
+  ${If} ${isUpdated}
+  ${AndIf} $keepShortcuts == "true"
+    File /oname=$PLUGINSDIR\repair-shortcuts.ps1 "${BUILD_RESOURCES_DIR}\repair-shortcuts.ps1"
+    nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\repair-shortcuts.ps1" "$appExe" "$newStartMenuLink" "$newDesktopLink" "${APP_ID}"'
+    Pop $0
+    ${If} $0 != 0
+      DetailPrint "Shortcut repair failed ($0)"
+    ${EndIf}
+  ${EndIf}
+!macroend
+
 !macro customInstall
   Push $0
+  !insertmacro RepairTaskboardShortcuts
   Push $1
   Push $2
   Push $3

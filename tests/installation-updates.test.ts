@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { readdir } from "node:fs/promises";
-import { stripTypeScriptTypes } from "node:module";
+import { createRequire, stripTypeScriptTypes } from "node:module";
 import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import { isRuntimeRecord, type RuntimeEntry } from "../src/desktop/board-runtime.ts";
@@ -17,6 +19,27 @@ const bytes = Buffer.from("MZ test NSIS fixture");
 const digest = createHash("sha256").update(bytes).digest("hex");
 const signal = () => new AbortController().signal;
 const updateDirectories = async () => (await readdir(tmpdir())).filter(name => name.startsWith("ai-taskboard-update-")).sort();
+
+test("windows shortcut repair preserves user choices in an isolated NSIS profile", {
+  skip: process.platform !== "win32",
+}, async () => {
+  const require = createRequire(import.meta.url);
+  const { getMakeNsisPath, getNsisPluginsPath } = require("app-builder-lib/out/toolsets/windows.js");
+  const compiler = await getMakeNsisPath(undefined);
+  const plugins = await getNsisPluginsPath(undefined);
+  const builder = dirname(require.resolve("app-builder-lib/package.json"));
+  const root = mkdtempSync(join(tmpdir(), "taskboard shortcuts "));
+  try {
+    execFileSync("powershell.exe", [
+      "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
+      "tests/fixtures/windows-shortcut.ps1", root, join(builder, "templates", "nsis"),
+      compiler.path, join(plugins, "x86-unicode"),
+    ], { windowsHide: true, stdio: "inherit", env: { ...process.env, ...compiler.env } });
+  } finally {
+    rmSync(root, { recursive: true, maxRetries: 5 });
+    assert.equal(existsSync(root), false);
+  }
+});
 
 test("background checks refresh the offer and preserve the active package through confirmation", async context => {
   const current = "0.1.0-alpha";
