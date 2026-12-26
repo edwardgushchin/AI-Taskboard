@@ -118,6 +118,7 @@ test("manual lifecycle actions retain audit history without notices; agents stil
     return JSON.parse(result.stdout).data;
   };
   cli(["init"]);
+  cli(["settings"], { reviewMode: "human" });
   syncTaskStatusNotices(root);
   const task = cli(["create"], plannedDraft({ title: "Manual", criteria: ["Checked"], workingDirectory: root }));
   const manual = (action: string, input = {}) => {
@@ -129,7 +130,8 @@ test("manual lifecycle actions retain audit history without notices; agents stil
   confirmFixtureDraft(root, task.id);
   manual("approve");
   manual("return-to-draft", { revision: cli(["show", task.id]).revision });
-  manual("approve"); manual("start");
+  manual("approve");
+  manual("start");
   cli(["block", task.id], { reason: "useful blocker", condition: "access" });
   assert.equal(syncTaskStatusNotices(root), true);
   readManagerMessages(root, [...managerUnread(root)]);
@@ -148,9 +150,13 @@ test("manual lifecycle actions retain audit history without notices; agents stil
   manual("start");
   const submit = () => cli(["submit", task.id], { token: cli(["preview", task.id]).token,
     noChanges: true, summary: "result", checks: ["checked"] });
-  submit(); syncTaskStatusNotices(root); readManagerMessages(root, [...managerUnread(root)]);
+  submit();
+  syncTaskStatusNotices(root);
+  readManagerMessages(root, [...managerUnread(root)]);
   manual("request-changes", { reason: "feedback" });
-  submit(); syncTaskStatusNotices(root); readManagerMessages(root, [...managerUnread(root)]);
+  submit();
+  syncTaskStatusNotices(root);
+  readManagerMessages(root, [...managerUnread(root)]);
   manual("accept", { revision: cli(["show", task.id]).revision });
   const source = cli(["create"], plannedDraft({ title: "Source", criteria: ["Checked"] }));
   const target = cli(["create"], plannedDraft({ title: "Main", criteria: ["Checked"] }));
