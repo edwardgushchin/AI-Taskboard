@@ -325,6 +325,8 @@ def target_platform(files, opts, host):
             return opts[i+1]
         if opt.startswith("--target="):
             return opt.split("=", 1)[1]
+    if os.environ.get("CARGO_BUILD_TARGET"):
+        return os.environ["CARGO_BUILD_TARGET"]
     for folder in [Path.cwd(), *Path.cwd().parents]:
         if not folder.is_relative_to(root):
             break
@@ -461,12 +463,15 @@ def audit():
         for event in events:
             if event["reason"] != "compiler-artifact":
                 continue
+            manifest_path = Path(event["manifest_path"]).resolve()
+            if not manifest_path.is_relative_to(root):
+                continue
+            manifest = manifest_path.relative_to(root).as_posix()
             target = event["target"]
             test = event["profile"]["test"]
             name = target["name"]+":"+target["kind"][0]+(":test" if test else "")
             common = {"clippy", "test"} if test else {"clippy"}
             configs[name] = platform | common | {'feature="'+f+'"' for f in event["features"]}
-            manifest = Path(event["manifest_path"]).relative_to(root).as_posix()
             if previous is None:
                 base_configs[name] = configs[name]
             elif manifest in previous:
@@ -474,7 +479,7 @@ def audit():
             elif manifest in base:
                 raise ValueError("Cannot resolve base features for " + manifest)
             include(Path(target["src_path"]),name)
-            include(Path(event["manifest_path"]),name)
+            include(manifest_path, name)
             for file in event["filenames"]:
                 dep = Path(file).with_suffix(".d")
                 if not dep.exists() and dep.name.startswith("lib"):

@@ -1,10 +1,52 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fixture } from "./fixtures/integration.ts";
 import { cliProjectChecks, projectChecks, readProjectChecks } from "../src/desktop/project-check-settings.ts";
 import { reviewCheck } from "../src/desktop/project-check-runner.ts";
+import { rustLint } from "../src/desktop/rust-lint.ts";
+
+test("Clippy counts only snapshot targets even with a registry dependency", t => {
+  const { project } = fixture(t);
+  writeFileSync(join(project, "Cargo.toml"), '[package]\nname = "app"\n');
+  writeFileSync(join(project, "main.rs"), "fn main() {}");
+  const input = String.raw`
+import json, os, pathlib, subprocess, sys
+root = pathlib.Path.cwd()
+names = ["Cargo.toml", "main.rs"]
+base = {}
+sys.argv = ["-", ".", "cargo", "clippy", "--", "-D", "warnings"]
+def artifact(folder):
+    return dict(reason="compiler-artifact", manifest_path=str(folder / "Cargo.toml"),
+                target=dict(name="app", kind=["bin"], src_path=str(folder / "main.rs")),
+                profile=dict(test=False), features=[], filenames=[])
+events = [artifact(root.parent / "registry" / "dep")]
+if os.environ["WITH_PROJECT"] == "yes":
+    events.append(artifact(root))
+events.append(dict(reason="build-finished", success=True))
+def run(args, **kwargs):
+    if args[0] == "rustc":
+        output = "host: x86_64-pc-windows-msvc" if "-vV" in args else 'target_os="windows"'
+    else:
+        output = "\n".join(map(json.dumps, events))
+    return subprocess.CompletedProcess(args, 0, output, "")
+subprocess.run = run
+` + rustLint;
+  for (const withProject of [true, false]) {
+    const result = spawnSync(process.platform === "win32" ? "python.exe" : "python3", ["-I", "-"], {
+      input, cwd: project, windowsHide: true, encoding: "utf8",
+      env: { ...process.env, WITH_PROJECT: withProject ? "yes" : "no" },
+    });
+    assert.equal(result.status, withProject ? 0 : 1, result.stderr || result.stdout);
+    const report = JSON.parse(result.stdout);
+    assert.equal(report.complete, withProject);
+    if (!withProject) {
+      assert.equal(report.unavailable, "No compiled targets");
+    }
+  }
+});
 
 test("trusted Rust needs explicit consent and a distribution name", async t => {
   const { project, env } = fixture(t);
@@ -74,8 +116,23 @@ if (process.platform === "win32") {
     assert.equal(arch.data.environment.versions.rustc, "1.93");
     assert.equal(arch.data.revision.tree, ready.tree);
     assert.equal(arch.data.outcome, "passed");
+    let previous = ready;
+    for (const change of [{ RUSTFLAGS: "--cfg changed_flags" }, { CARGO_BUILD_TARGET: "wasm32-unknown-unknown" }]) {
+      Object.assign(env, change);
+      await submit(previous.token, "CHECKS_REQUIRED");
+      const changed = await preview();
+      for (const [i, check] of previous.checks.entries()) {
+        const prior = check.data;
+        const current = changed.checks[i].data;
+        assert.equal(current.environment.versions.rustc, prior.environment.versions.rustc);
+        assert.notEqual(current.environment.versions.buildEnvironment, prior.environment.versions.buildEnvironment);
+        assert.notEqual(current.runId, prior.runId);
+        assert.doesNotMatch(JSON.stringify(current.environment), /changed_flags|wasm32/);
+      }
+      previous = changed;
+    }
     Object.assign(env, { TEST_WSL_VERSION: "1.94" });
-    await submit(ready.token, "CHECKS_REQUIRED");
+    await submit(previous.token, "CHECKS_REQUIRED");
     const task = await submit((await preview()).token);
     assert.equal(task.status, "review");
     assert.equal(task.result.boardChecks.length, 2);

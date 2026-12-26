@@ -23,27 +23,31 @@ ChildProcess.prototype.spawn = function (options) {
   if (linux) {
     assert.deepEqual(args.slice(1, 7), ["--distribution", "Arch", "--cd", cwd, "--exec", "python3"]);
   }
-  const versions = {
-    rustc: linux ? process.env.TEST_WSL_VERSION || "1.92" : "1.92",
-    cargo: "1.92", rustfmt: "1", "clippy-driver": "1", python: "3.13",
-    host: linux ? "x86_64-unknown-linux-gnu" : "x86_64-pc-windows-msvc",
-  };
-  let script;
   if (args.at(-1).includes("json.dumps(versions())")) {
-    script = linux && process.env.TEST_WSL_MISSING
-      ? "process.exit(1)"
-      : "console.log(" + JSON.stringify(JSON.stringify(versions)) + ")";
+    const host = linux ? "x86_64-unknown-linux-gnu" : "x86_64-pc-windows-msvc";
+    const version = linux ? process.env.TEST_WSL_VERSION || "1.92" : "1.92";
+    const tools = `
+import subprocess
+def version(args, **kwargs):
+    if args[-1] == "-vV":
+        return "host: ${host}"
+    return ${JSON.stringify(version)}
+subprocess.check_output = version
+`;
+    options.file = "python.exe";
+    const probe = linux && process.env.TEST_WSL_MISSING ? "raise SystemExit(1)" : tools + args.at(-1);
+    options.args = [options.file, "-I", "-X", "utf8", "-c", probe];
   } else {
     assert.deepEqual(args.slice(-3), [".", "cargo", "test"]);
     appendFileSync(join(tmpdir(), "runs"), cwd + "\n");
-    script = `
+    const script = `
       const input = require("node:fs").readFileSync(0, "utf8");
       require("node:assert")(input.includes("fn snapshot") && input.includes("toolchain changed"));
       console.log("checked snapshot");
       process.exit(${linux ? Number(process.env.TEST_WSL_EXIT || 0) : 0});
     `;
+    options.file = process.execPath;
+    options.args = [process.execPath, "-e", script];
   }
-  options.file = process.execPath;
-  options.args = [process.execPath, "-e", script];
   return original.call(this, options);
 };
