@@ -109,6 +109,51 @@ cargo test --workspace --locked
 
 Для StellarDown четвёртая строка запускает deslop-please по всему выбранному каталогу. И перед ревью, и перед слиянием профиль требует четыре успеха для подходящих изменений. Недоступный линтер, новое замечание или ухудшение закрывают допуск. Прежние замечания без ухудшения остаются в отчёте как технический долг. Решение профиля само по себе не переводит карточку на следующий этап.
 
+### Проверить границы модулей Rust
+
+К четырём проверкам набора **Rust · StellarDown** добавьте отдельное обязательное правило для сдачи и слияния. Укажите программу `rust-architecture`, каталог с корневым `Cargo.toml` и лимит 300 секунд. Оставьте маски пустыми для проверки любого изменения. В поле аргументов вставьте массив JSON и подтвердите сохранение. Правило действует только в выбранном проекте. После изменения аргументов запустите проверки заново.
+
+Пример основан на разделах 3, 7 и 10 статьи StellarDown «II. Архитектура / 2. Модули и зависимости» из `develop2`. Подставьте имена пакетов из Cargo и свой список открытых имён. Строка `library` выбирает пакет для анализа модулей. В каждой строке `package` или `module` после имени идут разрешённые прямые зависимости. Например, клиент может использовать библиотеку, обратная связь запрещена. Отсутствующие модули создавать не нужно. Строка `public` разрешает имена в корне, включая псевдонимы. Без неё открывать имена нельзя. Открытый модуль и массовый экспорт запрещены.
+
+```json
+[
+  "library stellardawn",
+  "package client stellardawn",
+  "package stellardawn",
+  "public WorldId library_version",
+  "module core",
+  "module math core",
+  "module random core math",
+  "module world core galaxy chemistry stars population spatial naming",
+  "module galaxy core math random",
+  "module population core math random",
+  "module chemistry core math random",
+  "module spatial core math random galaxy population",
+  "module naming core random",
+  "module systems core math random population chemistry stars disks planets small_bodies orbits",
+  "module stars core math random chemistry orbits",
+  "module disks core math random chemistry orbits",
+  "module planets core math random chemistry orbits environment interiors atmospheres surfaces",
+  "module small_bodies core math random chemistry orbits",
+  "module interiors core math chemistry",
+  "module atmospheres core math random chemistry",
+  "module surfaces core math random chemistry",
+  "module orbits core math",
+  "module environment core math",
+  "module query core world spatial naming systems orbits environment cache",
+  "module cache core",
+  "module diagnostics core world query"
+]
+```
+
+В отчёте `packages` показывает объявленные зависимости между участниками workspace, кроме зависимостей для разработки. `modules` показывает прямые ссылки между модулями верхнего уровня с первым местом использования. Вложенные файлы входят в свой модуль. `exports` перечисляет открытые имена. Для `forbidden population -> spatial` проверьте указанный файл и строку. Если есть `cycle`, проследите каждую стрелку по графу и разорвите цикл. Даже разрешённые по отдельности связи не должны образовывать цикл.
+
+Анализатор сопоставляет пути из `cargo metadata --no-deps` с каталогами участников workspace. Переименование зависимости сохраняет связь, а совпадение имени с пакетом из реестра её не создаёт. Если библиотека объявляет возможности, строка `features` показывает набор, который Cargo выбрал для обычных зависимостей всего workspace. Учитываются возможности по умолчанию и запросы клиентов. Если `cargo tree --offline` не может однозначно определить набор, обязательная проверка завершается ошибкой.
+
+Для Linux без `cfg(test)` анализатор проверяет явные пути после разрешения имён в HIR rustc 1.92, включая импорты и повторный экспорт. Он не выводит зависимости из динамического вызова или неявного выбора метода. Проверяется корневой путь без аудита методов и полей открытых типов. Макрос с активным `#[macro_export]` попадает в `exports` даже из закрытого модуля. Чтобы разрешить его, добавьте имя в строку `public`.
+
+Для анализа нужна библиотека, которую rustc может разобрать отдельно, без сборочного скрипта и внешних пакетов для разрешения путей. При сообщении `Incomplete Rust architecture check` устраните указанную причину. Неполный анализ блокирует обязательную проверку.
+
 ## Подключить deslop-please к независимому ревью
 
 Установите [deslop-please](https://github.com/deterministic-machines/deslop-please) отдельно от приложения. Для установки нужны Cargo и компилятор C вашей платформы. Выполните команду в PowerShell или Bash под учётной записью, которая запускает приложение.

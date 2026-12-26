@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import { createServer } from "node:net";
 import { runInNewContext } from "node:vm";
@@ -243,6 +243,7 @@ test("board runs immutable preview and merge in a private Linux container", asyn
     "--filter", "ancestor=" + first.environment.image, "--format", "{{.Names}}",
   ], options);
   const initial = containers();
+  const reportDir = join(profile, "check-results", checkSettingsKey(project));
   const resources = () => process.getActiveResourcesInfo().filter(type => /Process|Timeout|PipeWrap/.test(type)).sort();
   await new Promise(resolve => setTimeout(resolve, 50));
   const baseline = resources();
@@ -257,10 +258,24 @@ test("board runs immutable preview and merge in a private Linux container", asyn
     const timeout = await run();
     assert.equal(timeout.outcome, "timeout");
     assert.match(timeout.output, /^PREVIEW NEW/);
-    await save("time.sleep(90)");
+    await save('Path("/tmp/ready").touch()\ntime.sleep(90)');
     const abort = new AbortController();
-    const stop = setTimeout(() => abort.abort(), 2500);
-    const cancelled = await run(abort.signal).finally(() => clearTimeout(stop));
+    const running = run(abort.signal);
+    // Docker startup can take longer than the old delay. Cancel after the fixture flushed its output.
+    const deadline = Date.now() + 15000;
+    while (Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 250));
+      const marker = readdirSync(reportDir).find(name => name.endsWith(".json.pending"));
+      if (marker) {
+        const name = "taskboard-" + marker.split(".")[0];
+        const ready = await docker.command("exec", name, "test", "-f", "/tmp/ready").then(() => true, () => false);
+        if (ready) {
+          break;
+        }
+      }
+    }
+    abort.abort();
+    const cancelled = await running;
     assert.equal(cancelled.outcome, "cancelled");
     assert.match(cancelled.output, /^PREVIEW NEW/);
     assert.equal(containers(), initial);
@@ -282,7 +297,7 @@ test("board runs immutable preview and merge in a private Linux container", asyn
   assert.deepEqual(reviewCheck(profile, project, id, { runId }), reply);
   t.diagnostic("submitted preview tree matches, reviewer read the same report");
 
-  const file = join(profile, "check-results", checkSettingsKey(project), first.id + ".json");
+  const file = join(reportDir, first.id + ".json");
   writeFileSync(file + ".pending", JSON.stringify({ ...first, pending: true, outcome: "start-error" }));
   const stale = "taskboard-" + first.id;
   execFileSync("docker", ["--host", docker.endpoint, "run", "-d", "--network=none", "--pull=never", "--name", stale,
