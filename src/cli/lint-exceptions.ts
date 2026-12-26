@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { integrationCheck } from "../desktop/project-check-runner.ts";
+import { runsEslint, type integrationCheck } from "../desktop/project-check-runner.ts";
 import { git } from "./git.ts";
 import { object, TaskboardError, text } from "./model.ts";
 import type { BoardStore } from "./storage.ts";
@@ -59,7 +59,7 @@ export function verifyDecisionLinks(project: string, tree: string, exceptions: L
 }
 
 function eslintJson(rule: Report["rule"]) {
-  return (rule.program === "eslint" || rule.program === "node" && rule.args[0] === "node_modules/eslint/bin/eslint.js") &&
+  return runsEslint(rule) &&
     rule.args.some((arg, i) => (arg === "--format" || arg === "-f") && rule.args[i + 1] === "json");
 }
 

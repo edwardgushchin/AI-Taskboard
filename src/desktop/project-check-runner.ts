@@ -103,6 +103,10 @@ if sys.argv[2] == "cargo":
             sys.exit(127)
 `;
 
+export function runsEslint(rule: Rule) {
+  return rule.program === "eslint" || rule.program === "node" && rule.args[0] === "node_modules/eslint/bin/eslint.js";
+}
+
 function clippy(rule: Rule) {
   return rule.program === "cargo" && rule.args[0] === "clippy";
 }
@@ -188,7 +192,7 @@ async function dockerEnvironment(client: Docker, rule: Rule) {
     throw new Error("Linux Docker Engine required");
   }
   const cargo = rule.program === "cargo";
-  const image = cargo ? "ai-taskboard-rust:1.92" : "python:3.12-slim";
+  const image = runsEslint(rule) ? "ai-taskboard-eslint:9" : cargo ? "ai-taskboard-rust:1.92" : "python:3.12-slim";
   environment.image = await client.command("image", "inspect", "--format", "{{.Id}}", image);
   if (!/^sha256:[0-9a-f]{64}$/.test(environment.image)) {
     throw new Error("Local check image unavailable");
@@ -301,6 +305,12 @@ async function run(project: string, file: string, report: Result, signal?: Abort
       throw new Error("Timeout exceeds timer range");
     }
     const cargo = rule.program === "cargo";
+    const eslint = runsEslint(rule);
+    const command = eslint
+      ? ["/usr/local/bin/node", "/opt/eslint/node_modules/eslint/bin/eslint.js",
+        "--no-config-lookup", "--config", "/opt/eslint/eslint.config.mjs", "--no-inline-config",
+        ...rule.args.slice(rule.program === "node" ? 1 : 0)]
+      : [rule.program, ...rule.args];
     Object.assign(environment, await dockerEnvironment(client, rule));
     controller.signal.throwIfAborted();
     writeJson(file + ".pending", report);
@@ -311,7 +321,7 @@ async function run(project: string, file: string, report: Result, signal?: Abort
       "--entrypoint=/usr/bin/env", environment.image, "-i", cargo
         ? "PATH=/opt/rust-bin:/usr/local/bin:/usr/bin:/bin"
         : "PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/tmp",
-      cargo ? "python3" : "python", "-I", "-c", containerScript(rule), rule.cwd, rule.program, ...rule.args);
+      cargo || eslint ? "python3" : "python", "-I", "-c", containerScript(rule), rule.cwd, ...command);
     controller.signal.throwIfAborted();
     const child = client.start(name, controller.signal);
     const blobs = spawn("git", ["--no-replace-objects", "cat-file", "--batch"], {
@@ -701,7 +711,7 @@ export async function runPreviewChecks(profile: string, project: string, snapsho
     signal?.throwIfAborted();
     const prior = latestCheck(profile, project, snapshot, rule, version);
     const reusable = prior && (passedCheck(prior) || signal && rule.mode === "advisory") &&
-      (!(clippy(rule) || rule.program === "deslop-please") ||
+      (!(clippy(rule) || runsEslint(rule) || rule.program === "deslop-please") ||
         isDeepStrictEqual(prior.environment, await checkEnvironment(rule)));
     const result = reusable ? prior : await runProjectCheck(profile, project, snapshot, rule.name, signal);
     results.push(reviewCheck(profile, project, snapshot.taskId, { runId: result.id }));
