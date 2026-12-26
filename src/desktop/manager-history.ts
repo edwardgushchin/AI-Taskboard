@@ -76,6 +76,7 @@ type Run = {
   model?: string;
   durationMs?: number;
   lane?: "chat" | "work" | "notice";
+  background?: NonNullable<import("./board-runtime.ts").RuntimeEntry["state"]>["background"];
   goalId?: string;
   outcome?: { status: "running" | "recovering" | "completed" | "interrupted"; reason?: string };
   provider?: ProviderTurn;
@@ -88,7 +89,7 @@ type Run = {
   unblockAttempts?: import("./manager-unblock-recovery.ts").UnblockAttempts;
 };
 type Turn = { messages: Message[]; items: BoardActivity[]; durationMs?: number; lane?: Run["lane"]; goalId?: string;
-  outcome?: Run["outcome"]; recovery?: string; runId?: string };
+  background?: Run["background"]; startedAt?: number; outcome?: Run["outcome"]; recovery?: string; runId?: string };
 // Status sync writes unscoped notices. Goal notices record exchanges with the owner.
 const isStatusNotice = ({ lane, goalId }: Pick<Run, "lane" | "goalId">) => lane === "notice" && !goalId;
 const cursorPrefix = "local:";
@@ -747,7 +748,7 @@ function goalPage(folder: string, positions: GoalPosition[], before: GoalKey | u
   return { model: selected.find(event => event.model)?.model, turns, nextCursor };
 }
 
-export function readManagerHistory(project: string, cursor: string | null = null, view?: "chat" | "work") {
+export function readManagerHistory(project: string, cursor: string | null = null, view?: "chat" | "work" | "background") {
   if (view === "work") {
     directory(join(project, ".tasks"));
     return new GoalHistoryIndex().readLocal(project, cursor, false).local;
@@ -775,6 +776,23 @@ export function readManagerHistory(project: string, cursor: string | null = null
     const needsConversation = view === "chat" && conversations === 0;
     const run = readJson(path) as Run;
     if (view && (isStatusNotice(run) || (!run.lane && !run.goalId))) {
+      consumed++;
+      continue;
+    }
+    if (view === "background") {
+      if (run.lane === "work" && !run.goalId) {
+        if (exceedsBudget) break;
+        remaining -= size;
+        pages.push([{
+          runId: name.slice(14, -5),
+          startedAt: Number(name.slice(0, 13)),
+          background: run.background,
+          items: run.items,
+          messages: run.message ? [run.message] : [],
+          // Only legacy runs lack an explicit outcome after completion.
+          outcome: run.outcome ?? (!run.background && completedManagerAnswer(run.items) ? { status: "completed" } : undefined),
+        }]);
+      }
       consumed++;
       continue;
     }

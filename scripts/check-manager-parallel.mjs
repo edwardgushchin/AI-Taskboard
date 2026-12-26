@@ -10,6 +10,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { runtimeEntries } from "../src/desktop/board-runtime.ts";
 import { goalMessages, saveManagerHistory } from "../src/desktop/manager-history.ts";
+import { codexLimitSnapshot } from "../src/desktop/provider-limits.ts";
 import { electronCheck } from "./electron-check.mjs";
 
 const { scratch, artifacts } = await electronCheck(import.meta.url, "manager-parallel", 120_000, [[], ["--reopen"]]);
@@ -26,7 +27,7 @@ const dialogueAnswer = "Цель продолжает работу, сейчас
 const busyQuestion = "Когда будет готов отчёт?";
 const pausedQuestion = "Какой результат уже готов?";
 const attachmentQuestion = "Проверь приложенный снимок";
-const attachment = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMB/6uYUV8AAAAASUVORK5CYII=";
+const attachment = "iVBORw0KGgoAAAANSUhEUgAAABQAAAAUCAIAAAAC64paAAAALElEQVR4nGOQy5hFNmIYHJpv//hPEOHTjN+qYasZT1CNOnvU2RTlKlIRRZoBOXg/kxLBIeQAAAAASUVORK5CYII=";
 const queuedAnswer = "Указание поставлено в очередь цели. Жду подтверждения выполнения.";
 const reports = reopen ? JSON.parse(readFileSync(statePath)).reports : [];
 const requests = [];
@@ -34,6 +35,7 @@ const signals = [];
 let goalRun;
 let chatHold;
 let effectTask;
+let backgroundResult;
 
 function pass(text) {
   reports.push(text);
@@ -83,7 +85,7 @@ async function openChat(window) {
 
 async function selectChatView(window, work) {
   await evaluate(window, `document.querySelector(${JSON.stringify(work ? ".board-work-toggle" : ".board-dialogue-toggle")}).click();`);
-  await until(() => evaluate(window, "document.querySelector('.board-work').hidden === " + String(!work)), "selected chat view");
+  await until(() => evaluate(window, "document.querySelector('.board-work-panel').hidden === " + String(!work)), "selected chat view");
   const prompt = await evaluate(window, `({
     placeholder: document.querySelector('#board-draft .draft-placeholder').textContent,
     name: document.querySelector('#board-draft textarea[name=request]').getAttribute('aria-label')
@@ -197,16 +199,27 @@ function prepare() {
   if (!existsSync(join(scratch, "node_modules"))) {
     symlinkSync(dirname(dirname(require.resolve("electron/package.json"))), join(scratch, "node_modules"), "junction");
   }
+  globalThis.parallelQuota = codexLimitSnapshot({ rateLimits: {
+    primary: { usedPercent: 10, windowDurationMins: 300, resetsAt: Date.now() / 1000 + 3600 },
+    secondary: null,
+  } });
   const sourceUrl = new URL("../src/desktop/main.ts", import.meta.url);
   const source = readFileSync(sourceUrl, "utf8")
     .replace("readTaskRunHistory, replyToBoard, replyToTask, reviewWithCodex, updateBoardGoal",
       "readTaskRunHistory, replyToTask, reviewWithCodex")
+    .replace("Promise.all([readCodexProviderLimits(), readKimiProviderLimits()])", "Promise.resolve([globalThis.parallelQuota])")
+    .replace("readDialogueGoal(profile, project, dialogue.id)", "Promise.resolve(null)")
     .replaceAll("import.meta.url", JSON.stringify(sourceUrl.href))
     .replace(/from "(\.\.?\/[^"\n]+)"/g, (_, path) => "from " + JSON.stringify(new URL(path, sourceUrl).href));
   const fixture = [
     "const replyToBoard = (...args) => globalThis.parallelProvider(...args);",
     "const updateBoardGoal = (...args) => globalThis.parallelGoalControl(...args);",
     source,
+    "globalThis.checkBackground = (sender, id, review) => runBoardRequest(sender, windowStates.get(sender.id).active.board,",
+    "  'Background fixture', [], false, false, undefined, review ? [id] : undefined, undefined,",
+    "  review ? false : { reason: 'question', tasks: [id] });",
+    "globalThis.checkSubscriptions = () => subscriptions.size;",
+    "globalThis.checkOpen = (sender, path) => openProject(windowStates.get(sender.id).active, path);",
     "globalThis.openParallelWindow = project => createWindow([project]).window;",
     'globalThis.repeatInboxSignal = () => boardWorkRequests.get(projectIdentity(' + JSON.stringify(project) + '))?.wakeGoal?.();',
   ].join("\n");
@@ -217,6 +230,16 @@ function prepare() {
 
 globalThis.parallelProvider = async (_profile, cwd, prompt, images, action, _tools, _instructions, signal, session) => {
   assert.equal(cwd, project);
+  if (backgroundResult) {
+    assert.ok(runtimeEntries(project).some(entry => entry.task === "manager:background"));
+    session.onTurnStarting?.();
+    backgroundResult.endTurn = () => session.onTurnEnded();
+    session.onActivity([
+      { id: randomUUID(), type: "agentMessage", phase: "commentary", title: "", text: "Проверяю карточку", status: "completed" },
+      { id: randomUUID(), type: "mcpToolCall", title: "task_show", text: effectTask, status: "completed" },
+    ]);
+    return await backgroundResult.promise;
+  }
   const isGoal = Boolean(session.goal || session.resumeGoal);
   const id = session.id ?? randomUUID();
   if (!session.id) {
@@ -276,18 +299,126 @@ function commentCount(task, text) {
   return cli(["show", task]).history.filter(event => event.text === text).length;
 }
 
+async function checkBackground(wide, other) {
+  const select = window => evaluate(window, "document.querySelector('.board-background-toggle').click()");
+  const dialogue = window => evaluate(window, "document.querySelector('.board-dialogue-toggle').click()");
+  const feed = "document.querySelector('.board-background')";
+  const contains = (window, text) => evaluate(window, feed + ".textContent.includes(" + JSON.stringify(text) + ")");
+  await select(wide);
+  if (reopen) {
+    await until(() => contains(wide, "Ошибка проверки"), "saved failure after restart");
+    assert.ok(await contains(wide, "Ответ передан"));
+    assert.equal(await evaluate(wide, feed + ".querySelectorAll('article').length"), 3);
+    await dialogue(wide);
+    pass("Background results survived application restart.");
+    return;
+  }
+  saveManagerHistory(project, Date.now() - 5000, randomUUID(), {
+    lane: "work", background: { reason: "acceptance", tasks: [effectTask] },
+    outcome: { status: "completed" },
+    items: [{ id: randomUUID(), type: "agentMessage", title: "", text: "Сдача принята", status: "completed" }],
+  });
+  for (const review of [false, true]) {
+    backgroundResult = Promise.withResolvers();
+    const reply = globalThis.checkBackground(wide.webContents, effectTask, review);
+    const label = review ? "Проверка менеджером" : "Вопрос агента";
+    await until(() => evaluate(wide, feed + ".lastElementChild.innerText.includes(" + JSON.stringify(label) + ")" +
+      " && " + feed + ".lastElementChild.innerText.includes('Выполняется')" +
+      " && " + feed + ".lastElementChild.innerText.includes('Проверяю карточку')"), "live " + label);
+    // The provider ends the turn before it returns its answer or throws.
+    backgroundResult.endTurn();
+    const runId = await evaluate(wide, feed + ".lastElementChild.dataset.run");
+    const saved = (await history(wide, "background")).data.turns.at(-1);
+    assert.equal(saved.runId, runId);
+    assert.equal(saved.outcome, undefined);
+    await dialogue(wide);
+    await select(wide);
+    const row = feed + ".querySelector('article[data-run=\"" + runId + "\"]')";
+    await until(async () => await contains(wide, "Сдача принята") && await evaluate(wide, "Boolean(" + row + ")"),
+      "intermediate history loaded");
+    await evaluate(wide, "window.pendingBackground = " + row + "; undefined");
+    if (review) {
+      backgroundResult.reject(new Error("Ошибка проверки"));
+    } else {
+      backgroundResult.resolve({ text: "Ответ передан", model: "Fixture provider" });
+    }
+    const result = await reply;
+    backgroundResult = undefined;
+    assert.equal(result.ok, !review, JSON.stringify(result));
+    await until(() => contains(wide, review ? "Ошибка проверки" : "Ответ передан"), "background result");
+    assert.ok(await evaluate(wide, row + " === window.pendingBackground"));
+    assert.equal(await evaluate(wide, feed + ".querySelectorAll('article[data-run=\"" + runId + "\"]').length"), 1);
+    const finalStatus = review ? "Остановлен" : "Завершено";
+    assert.equal(await evaluate(wide, row + ".querySelector('header span').textContent"), finalStatus);
+    await evaluate(wide, "delete window.pendingBackground");
+    pass(label + " — промежуточная запись обновилась на месте, итог «" + finalStatus + "», дубликатов нет.");
+  }
+  assert.ok(await contains(wide, "Приёмка"));
+  assert.equal(await evaluate(wide, feed + ".querySelectorAll('article').length"), 3);
+  assert.equal(await evaluate(wide, feed + ".querySelector('.board-chat-task').textContent"), effectTask);
+  assert.equal(await contains(wide, "Доска готова к работе."), false);
+  await evaluate(wide, feed + ".lastElementChild.querySelector('details.chat-work > summary').click()");
+  await evaluate(wide, feed + ".scrollTop = " + feed + ".scrollHeight");
+  await capture(wide, "manager-background.png", true);
+  await evaluate(wide, feed + ".querySelector('.board-chat-task').click()");
+  await until(() => evaluate(wide, "sheet.open && taskInSheet?.id === " + JSON.stringify(effectTask)), "related card");
+  await evaluate(wide, "sheet.close()");
+  await openChat(wide);
+  await dialogue(wide);
+
+  const second = join(scratch, "second");
+  mkdirSync(second);
+  execFileSync(process.env.TASKBOARD_CHECK_NODE, [join(root, "src/cli/main.ts"), "--project", second, "init"], { windowsHide: true });
+  await globalThis.checkOpen(other.webContents, second);
+  await until(() => evaluate(other, "frame.project === " + JSON.stringify(second)), "second board");
+  await openChat(other);
+  await select(other);
+  await until(() => contains(other, "пока нет событий"), "empty second board");
+  const count = globalThis.checkSubscriptions();
+  const pid = other.webContents.getOSProcessId();
+  const debug = other.webContents.debugger;
+  debug.attach();
+  try {
+    await evaluate(other, "globalThis.backgroundRows = []");
+    for (let i = 0; i < 8; i++) {
+      await api(other, "selectTab", project);
+      await until(() => evaluate(other, "frame.project === " + JSON.stringify(project)), "first board");
+      await select(other);
+      await until(() => contains(other, "Ошибка проверки"), "restored background");
+      await evaluate(other, "backgroundRows.push(new WeakRef(" + feed + ".querySelector('article')))");
+      if (i % 2) await dialogue(other);
+      await api(other, "selectTab", second);
+      await until(() => evaluate(other, "frame.project === " + JSON.stringify(second)), "other board");
+      await until(() => contains(other, "пока нет событий"), "isolated history");
+      assert.equal(await contains(other, "Ответ передан"), false);
+      assert.equal(globalThis.checkSubscriptions(), count);
+      assert.equal(other.webContents.getOSProcessId(), pid);
+    }
+    await delay(1500);
+    await debug.sendCommand("HeapProfiler.collectGarbage");
+    assert.equal(await evaluate(other, "backgroundRows.filter(ref => ref.deref()).length"), 0);
+    pass("Eight background cycles released all sampled rows after GC. Stable renderer and " + count + " board subscriptions.");
+  } finally {
+    debug.detach();
+  }
+  await api(other, "selectTab", project);
+  await until(() => evaluate(other, "frame.project === " + JSON.stringify(project)), "return to first board");
+  await dialogue(other);
+}
+
 async function run() {
   prepare();
   const wide = await until(() => BrowserWindow.getAllWindows()[0], "first window");
   await openChat(wide);
   const other = globalThis.openParallelWindow(project);
   await openChat(other);
+  await checkBackground(wide, other);
   if (!reopen) {
     await until(() => evaluate(wide, "document.querySelector('#board-chat').textContent.includes('Доска готова к работе.')"), "saved dialogue");
-    assert.equal(await evaluate(wide, "document.querySelector('.board-chat-views').hidden"), true);
+    assert.equal(await evaluate(wide, "document.querySelector('.board-work-toggle').hidden"), true);
     assert.equal(await evaluate(wide, "document.querySelector('#board-chat').textContent.includes('UNCLASSIFIED-LEGACY')"), false);
     await capture(wide, "manager-dialog-without-goal.png");
-    pass("No goal/log: dialogue and composer are visible; the tab switch and visible Dialogue caption are absent. Unclassified local history is hidden.");
+    pass("No goal/log: dialogue and composer are visible; Background work is available and Goal Activity is hidden. Unclassified local history is hidden.");
 
     await evaluate(wide, `{
       const form = document.querySelector('#board-draft');
@@ -307,7 +438,7 @@ async function run() {
       form.querySelector('.draft-send').click();
     }`);
     await until(() => goalRun, "goal provider");
-    await until(() => evaluate(other, "!document.querySelector('.board-chat-views').hidden"), "tabs in second window");
+    await until(() => evaluate(other, "!document.querySelector('.board-work-toggle').hidden"), "tabs in second window");
     pass("The separate goal action switches the composer to objective mode and starts exactly one goal turn.");
     assert.equal((await api(other, "boardRequest", "Duplicate goal", [], project, true)).error.code, "BOARD_REQUEST_IN_PROGRESS");
     await sendForm(wide, dialogueQuestion, true);
@@ -393,10 +524,10 @@ async function run() {
     }
     chatHold.resolve();
     await until(async () => !(await api(wide, "boardQueue", project, "list")).data.length, "both queued messages delivered");
-    const chatHistory = JSON.stringify((await history(wide)).data.turns);
+    const chatHistory = (await history(wide)).data.turns.flatMap(turn => turn.messages);
     const workHistory = JSON.stringify((await history(wide, "work")).data.turns);
     for (const question of [busyQuestion, pausedQuestion]) {
-      assert.equal(chatHistory.split(question).length - 1, 1);
+      assert.equal(chatHistory.filter(message => message.text === question).length, 1);
       assert.equal(workHistory.includes(question), false);
       assert.equal(requests.filter(request => request.prompt === question).length, 1);
     }
@@ -427,8 +558,9 @@ async function run() {
     await evaluate(wide, `Array.from(document.querySelectorAll('.board-queued-status button'))
       .find(button => button.textContent === 'Повторить').click()`);
     await until(async () => !(await api(wide, "boardQueue", project, "list")).data.length, "attachment message retried");
-    const delivered = JSON.stringify((await history(wide)).data.turns);
-    assert.equal(delivered.split(attachmentQuestion).length - 1, 1);
+    const deliveredTurns = (await history(wide)).data.turns;
+    const delivered = JSON.stringify(deliveredTurns);
+    assert.equal(deliveredTurns.flatMap(turn => turn.messages).filter(message => message.text === attachmentQuestion).length, 1);
     assert.ok(delivered.includes("route.png") && delivered.includes("Снимок получен."));
     assert.equal(requests.filter(request => request.prompt === attachmentQuestion).length, 2);
     assert.deepEqual(goalMessages(project, pausedGoalId), pausedInbox);
@@ -477,8 +609,8 @@ async function run() {
   assert.equal((await held()).ok, true);
   pass("Second-window resume creates no second goal launch; concurrent dialogue creates no second dialogue writer. Pausing the goal while the ordinary answer is held does not interrupt that answer.");
 
-  const completeReply = await startCall(wide, "completeReply", "boardGoal", "resume", objective);
   const previous = goalRun;
+  const completeReply = await startCall(wide, "completeReply", "boardGoal", "resume", objective);
   await until(() => goalRun !== previous, "final goal continuation");
   goalRun.session.onGoal({ objective, status: "complete" });
   goalRun.done.resolve();
@@ -494,13 +626,14 @@ async function run() {
       rmSync(path);
     }
   }
-  await until(() => evaluate(wide, "document.querySelector('.board-chat-views').hidden && document.querySelector('.board-work').hidden"), "return to dialogue when log removed");
+  await until(() => evaluate(wide, "document.querySelector('.board-work-toggle').hidden && document.querySelector('.board-work-panel').hidden"), "return to dialogue when log removed");
   assert.equal(await evaluate(wide, "!document.querySelector('.board-chat-log:not(.board-work)').hidden"), true);
-  pass("Goal Activity remains available with explicit paused/completed statuses. Removing the available goal log while it is open returns the UI to dialogue and hides both tab captions without reopening the app.");
+  pass("Goal Activity remains available with explicit paused/completed statuses. Removing the available goal log while it is open returns the UI to dialogue and hides only the goal tab without reopening the app.");
 
   const paths = [
     "src/desktop/main.ts", "src/desktop/preload.cjs", "src/desktop/renderer.js", "src/desktop/styles.css",
     "src/desktop/chat.js", "src/desktop/manager-history.ts", "src/desktop/goal-actions.ts",
+    "src/desktop/goal-history-background.ts", "src/desktop/goal-history-worker.ts", "src/desktop/board-runtime.ts",
     "src/desktop/active-runs.ts", "src/desktop/locales/ru.json",
     "scripts/check-manager-parallel.mjs", "scripts/electron-check.mjs", "package-lock.json",
   ];
@@ -510,6 +643,7 @@ async function run() {
     "",
     "Windows Electron прошёл два запуска с одним временным профилем. Проверены два окна 1280×800 CSS-пикселей с масштабом 100% и изоляцией Chromium.",
     "",
+    "- [Фоновая работа](manager-background.png) показывает проверку менеджером, инструмент, карточку и ошибку.",
     "- [Диалог после отправки](manager-dialogue-route.png) показывает вопрос, ответ, подсказку менеджера и активную цель.",
     "- [Ход цели после отправки](goal-history-route.png) показывает журнал той же цели и подсказку менеджера.",
     "",

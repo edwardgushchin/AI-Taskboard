@@ -60,7 +60,8 @@ import { backgroundManagerUnread } from "../src/desktop/manager-unread-backgroun
 import { dependsOn, hasUntrackedTurnEffects, ownerDialogueUnblocks, ownerUnblockSteps, readOnlyUnblockTool } from "../src/desktop/manager-unblock-recovery.ts";
 import { allowsSavedEdit, ownerManagerEdit, remainingBoardTagEdits, savedEditTool } from "../src/desktop/manager-saved-edit.ts";
 import { goalActionTools, runGoalAction } from "../src/desktop/goal-actions.ts";
-import { appendRuleTool, goalChatTools, goalWorkTools, managerRequestContext, managerRequestInstructions,
+import { projectRulesAction } from "../src/desktop/project-rules-action.ts";
+import { projectRulesTool, appendRuleTool, goalChatTools, goalWorkTools, managerRequestContext, managerRequestInstructions,
   migrateRulesTool } from "../src/desktop/manager-request-context.ts";
 import { russianWriting } from "../src/desktop/russian-writing.ts";
 import { autoQueuePaused, autoQueueSettings, earliestOpenRelease, releaseWait, updateAutoQueue } from "../src/cli/auto-queue.ts";
@@ -357,7 +358,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
     backgroundDialogueHistory, backgroundGoalHistory, completedManagerAnswer, goalActivityItems, goalMessages, hasGoalHistory, hasManagerMessage, managerChatItems, managerHistoryFile, managerUnread, managerUnreadSnapshot,
     managerWorkItems, readDialogueReference, readManagerHistory, readManagerProviderHistory, readManagerRecovery, readManagerView,
     saveManagerHistory, sendGoalMessage, goalActionTools, runGoalAction,
-    appendRuleTool, goalChatTools, goalWorkTools, managerRequestContext, managerRequestInstructions, migrateRulesTool,
+    projectRulesAction, projectRulesTool, appendRuleTool, goalChatTools, goalWorkTools, managerRequestContext, managerRequestInstructions, migrateRulesTool,
     readManagerTurn: async (_profile: string, _project: string, reference: { turnId?: string }) => {
       managerTurnReads.push(reference.turnId ?? "");
       return !savedTurnId || savedTurnId === reference.turnId ? savedTurn : undefined;
@@ -555,7 +556,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
           : []),
         ...(!reviewTurn && !cleanupTurn && !instructions.includes("This turn repairs") && !session.goal && !session.resumeGoal &&
           !prompt.startsWith("AI Taskboard queue:") ?
-            ["app_check_updates", "app_install_update", "board_import_project_rules", "board_append_project_rule"] : []),
+            ["app_check_updates", "app_install_update", "board_import_project_rules", "board_append_project_rule", "board_project_rules"] : []),
         ...(!reviewTurn && !manualTurn && !cleanupTurn && !session.goal && !session.resumeGoal &&
           !instructions.includes("This turn repairs") && session.role === "manager" && !prompt.startsWith("AI Taskboard queue:") ?
           ["task_set_review_mode"] : []),
@@ -3282,6 +3283,35 @@ test("cancelling the milestone MCP call closes the approval and prevents deletio
   assert.ok((await request).ok);
   assert.equal(f.pendingQuestion(), undefined);
   assert.equal((await f.answerQuestion(question.id, "Allow once")).error.code, "QUESTION_CLOSED");
+});
+
+test("manager confirms the board, position and exact project rule before each change", async t => {
+  const f = fixture(t);
+  assert.ok((await f.cli(["init"])).ok);
+  for (const [action, authorization, detail] of [
+    ["add", "Add project rule\n\nRun tests.", "Run tests."],
+    ["update", "Update project rule #1\n\nRun checks.", "Run tests.\n\n→\n\nRun checks."],
+    ["delete", "Delete project rule #1", "Run checks."],
+  ]) {
+    const reply = await f.run(authorization, async act => {
+      const list = await act("board_project_rules", { action: "list" });
+      assert.ok(list.ok, JSON.stringify(list.error));
+      const pending = act("board_project_rules", {
+        action, authorization, revision: list.data.revision, ...(action === "add" ? {} : { index: 1 }),
+      });
+      await new Promise(resolve => setImmediate(resolve));
+      const question = f.pendingQuestion();
+      assert.equal(question?.approval, true);
+      assert.match(question.text, /project · .* #1\?/);
+      assert.equal(question.detail, detail);
+      assert.ok((await f.answerQuestion(question.id, question.options[0])).ok);
+      const result = await pending;
+      assert.ok(result.ok, JSON.stringify(result.error));
+      assert.equal(result.data.rules.length, action === "delete" ? 0 : 1);
+      return { text: "Confirmed." };
+    });
+    assert.ok(reply.ok, JSON.stringify(reply.error));
+  }
 });
 
 test("GitHub read is routed to the board host on new and continued manager requests", async t => {
