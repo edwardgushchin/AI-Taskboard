@@ -111,7 +111,8 @@ import { backgroundManagerUnread } from "./manager-unread-background.ts";
 import { backgroundDialogueHistory, backgroundGoalHistory, backgroundGoalWorkTurn } from "./goal-history-background.ts";
 import { backgroundTaskDetails } from "./task-details-background.ts";
 import { runGoalAction } from "./goal-actions.ts";
-import { appendRuleTool, goalChatTools, goalWorkTools, managerRequestContext, managerRequestInstructions,
+import { projectRulesAction } from "./project-rules-action.ts";
+import { projectRulesTool, appendRuleTool, goalChatTools, goalWorkTools, managerRequestContext, managerRequestInstructions,
   migrateRulesTool } from "./manager-request-context.ts";
 import { readManagerImage, saveManagerImage } from "./manager-images.ts";
 import { createAgentSlots, desktopAppName, parseAgentLimits, readProfileTaskLimits } from "./agent-limits.ts";
@@ -6597,8 +6598,21 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         agentSlots.entries(board.project).some(entry => entry.kind === "slot" && entry.role === "reviewer" && entry.task === "review:" + id),
       reviewIds || cleanupJob || repairTask ? undefined : ({ branch, head, remote, scope }, decision) =>
         confirmApproval(t(scope === "local" ? "ui.git_delete_local_branch" : "ui.git_delete_remote_branch", { branch, head, remote }), decision));
+    const rulesAction = projectRulesAction(board.project,
+      () => allowRulesChange ? { message: ownerDirectRequest, version: ownerRequestVersion } : undefined,
+      (change, approvalSignal) => {
+        const label = change.action === "delete" ? t("projectRules.remove") :
+          change.action === "add" ? t("projectRules.add") : t("projectRules.save");
+        const boardName = board.settings.name?.trim() || basename(board.project);
+        const detail = change.action === "update" ? change.before + "\n\n→\n\n" + change.after :
+          change.action === "delete" ? change.before : change.after;
+        return confirmApproval(boardName + " · " + label + " #" + change.index + "?", approvalSignal, detail);
+      });
     const run = async (name: string, args: unknown, toolSignal?: AbortSignal, managerRequestId?: string): Promise<CliReply> => {
       try {
+        if (name === projectRulesTool.name) {
+          return rulesAction(args, toolSignal ? AbortSignal.any([signal, toolSignal]) : signal);
+        }
         if (name === migrateRulesTool.name) {
           const authorization = (args as { authorization?: unknown } | null)?.authorization;
           if (!allowRulesChange || !ownerReviewRequest || authorization !== ownerReviewRequest) {
