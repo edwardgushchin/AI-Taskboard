@@ -299,7 +299,11 @@ function verifyChecks(store: BoardStore, task: Task, snapshot: Snapshot, targetH
     }
     const source = "check-" + run.id + ".json";
     const sha256 = createHash("sha256").update(JSON.stringify(report, null, 2) + "\n").digest("hex");
-    checks.push({ name, mode, outcome, source, sha256, program: rule.program });
+    const rustReview = passed && rule.program === "cargo" && rule.args[0] === "clippy"
+      ? JSON.parse(run.output).exceptions.flatMap(({ status }: { status: string }, index: number) =>
+        status === "existing" ? [] : [index + 1])
+      : undefined;
+    checks.push({ name, mode, outcome, source, sha256, program: rule.program, rustReview });
     files.set(source, sha256);
     if (!result.boardChecks) {
       writeJson(join(reports(profile, project), source), report);
