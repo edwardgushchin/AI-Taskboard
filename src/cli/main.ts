@@ -984,12 +984,14 @@ function run(
   lockWaitMs: number,
 ) {
   if (command === "experts") {
-    const roles = listExperts(store, typeof input.query === "string" ? input.query : "");
+    const roles = listExperts(store, typeof input.query === "string" ? input.query : "", input.catalogOnly === true);
     return input.catalogOnly === true ? roles.map(({ id, name, group, enabled }) => ({ id, name, group, enabled })) : roles;
   }
   if (command === "expert-get") return readExpert(store, text(input.expertId, "expert ID", true), false);
   if (command === "expert-save") return saveExpert(store, input);
-  if (command === "expert-context") return expertContext(store, strings(input.ids, "expert IDs"));
+  if (command === "expert-context") {
+    return expertContext(store, strings(input.ids, "expert IDs"), input.includeLibrary === true);
+  }
   if (command === "expert-skill" || command === "expert-skills") {
     const task = id ? store.card(id) : undefined;
     const actor = input.actor === "reviewer" ? "reviewer" : "agent";

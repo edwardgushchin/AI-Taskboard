@@ -1,5 +1,6 @@
 import { checkSkillEnvironment, skillShell } from "../src/desktop/skill-command.ts";
-import { editingTask } from "./fixtures/editing-skills.ts";
+import { readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-agents.ts";
+import { editingTask, installEditingSkills, useSkillHome } from "./fixtures/editing-skills.ts";
 import { confirmFixtureDraft } from "./fixtures/planned-draft.ts";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -69,7 +70,7 @@ test("assigned skill batches are complete before a lead or stage can start", { t
   const reporter = phaseStageReporter(f.root, "work", task.id);
   t.after(() => reporter.close());
   const stage = { key: "verify", revision: task.revision, state: "running" };
-  const missing = /batch-fixture\/missing: Skill is not part of this expert/;
+  const missing = /batch-fixture\/missing: missing: no SKILL.md/;
   const readCard = () => f.run(store => store.card(task.id));
 
   await assert.rejects(leadSkillInstructions(f.root, task.id, expert, task.expertTeam?.work, "agent"), missing);
@@ -795,6 +796,7 @@ test("desktop skill updates replace stock copies and preserve custom profiles an
   const diagnostic = "obra--superpowers--skills--systematic-debugging";
   const verification = "obra--superpowers--skills--verification-before-completion";
   const fresh = fixture(t);
+  useSkillHome(t, fresh.root);
   const factory = fresh.run(store => expertContext(store, ids));
 
   for (const migrated of [false, true]) {
@@ -933,6 +935,7 @@ test("saved threat-model skill IDs resolve to the shared MIT instruction", t => 
 
 test("legacy expert copies are pruned while profiles and unknown bytes survive a restart", t => {
   const f = fixture(t);
+  useSkillHome(t, f.root);
   const other = fixture(t);
   const legacy = join(f.location.directory, "experts");
   const [qa, owner, reviewer] = f.run(store => expertContext(store, ["qa-engineer", "product-owner", "desktop-qa"]));
@@ -1002,6 +1005,7 @@ test("legacy expert copies are pruned while profiles and unknown bytes survive a
 
 test("a new bundled ID preserves the local profile and saved skill assignment on a migrated board", t => {
   const f = fixture(t);
+  useSkillHome(t, f.root);
   const fresh = fixture(t);
   const local = {
     version: 1,
@@ -2449,7 +2453,7 @@ for (const mode of ["reviewer", "manager"] as const) {
 
 test("project editing skills require both sources and checks before launch", t => {
   const f = fixture(t);
-  const task = editingTask(t, f.root, f.root);
+  const task = editingTask(t, f.root, f.root, true);
   f.run(store => {
     const work = task.expertTeam!.work!;
     assert.deepEqual(work.skills, ["humanizer", "humanizer-ru"]);
@@ -2469,4 +2473,77 @@ test("project editing skills require both sources and checks before launch", t =
       ...task.expertTeam, work: { ...work, skills: [], skillChecks: undefined },
     });
   });
+});
+
+test("project editing skills work outside the backend profile for all roles", async t => {
+  const f = fixture(t);
+  const home = installEditingSkills(t, f.root);
+  const expertId = "backend-developer";
+  const extra = "check-copy";
+  const folder = join(home, "plugins", "cache", "other", "writer", "1.0.0", "skills", extra);
+  mkdirSync(folder, { recursive: true });
+  const file = join(folder, "SKILL.md");
+  writeFileSync(file, "Check the copy.");
+  const read = (skillId: string, actor = "manager", taskId?: string) =>
+    callCli<{ content: string }>(f.root, ["expert-skill", ...(taskId ? [taskId] : [])], { expertId, skillId, actor });
+  const ru = await read("humanizer-ru");
+  assert.ok(ru.ok, JSON.stringify(ru));
+  assert.match(ru.data.content, /Замените/);
+  f.run(store => {
+    const bundled = "anthropics--skills--skills--webapp-testing";
+    const [context] = expertContext(store, [expertId], true);
+    assert.ok(context.librarySkills?.includes(bundled));
+    assert.ok(!context.skills.some(skill => skill.id === bundled));
+    assert.match(expertSkill(store, expertId, bundled).content, /Web Application Testing/i);
+  });
+  for (const rule of ["", "Для вычитки пригодится check-copy."]) {
+    if (rule) {
+      writeBoardProjectRules(f.root, { revision: readBoardProjectRules(f.root).revision, text: rule });
+    }
+    const manager = await read(extra);
+    assert.ok(manager.ok);
+    assert.match(manager.data.content, /Check the copy/);
+    const task = f.run(store => {
+      const profile = readExpert(store, expertId);
+      assert.ok(!profile.skills.some(skill => [extra, "humanizer-ru"].includes(skill.id)));
+      const [context] = expertContext(store, [expertId]);
+      assert.ok(context.installedSkills?.includes(extra));
+      assert.ok(listExperts(store, expertId)[0].skills.some(skill => skill.id === extra));
+      const task: Task = {
+        ...createTask(store.allocateId(), {
+          actor: "user", title: "Check copy", workingDirectory: f.root,
+          description: "Check a document.", criteria: ["Copy checked"],
+        }),
+        reviewModeOverride: { mode: "reviewer", version: 1 },
+      };
+      const lead = { lead: expertId, reason: "Check copy", skills: [extra] };
+      const stage = {
+        ...brief("copy", expertId),
+        skills: ["humanizer-ru"],
+        skillChecks: { "humanizer-ru": { command: "node check.mjs" } },
+      };
+      for (const action of [{ command: "node copy.mjs" }, { tool: "task_update" }]) {
+        assert.throws(() => planNewTask(store, { ...task }, {
+          review: { ...lead, stages: [], skillChecks: { [extra]: action } },
+        }), { code: "SKILL_ACTION_UNAVAILABLE" });
+      }
+      planNewTask(store, task, {
+        work: { ...lead, stages: [stage], skillChecks: { [extra]: { command: "node copy.mjs" } } },
+        review: { ...lead, stages: [], skillChecks: { [extra]: { tool: "task_review_diff" } } },
+      });
+      store.create({ ...task, status: "in_progress" });
+      const started = updateExpertStage(store, task.id, "work", {
+        revision: task.revision, key: "copy", state: "running", actor: "agent",
+      });
+      assert.deepEqual(started.assignedSkills?.map(skill => skill.skillId), ["workflow", "humanizer-ru"]);
+      assert.deepEqual(readExpert(store, expertId), profile);
+      return task;
+    });
+    assert.deepEqual(await read(extra, "agent", task.id), manager);
+    f.run(store => store.save({ ...store.card(task.id), status: "review" }));
+    assert.deepEqual(await read(extra, "reviewer", task.id), manager);
+  }
+  writeFileSync(file, " ");
+  assert.match(JSON.stringify(await read(extra)), /SKILL_UNAVAILABLE.*empty SKILL.md/);
+  assert.match(JSON.stringify(await read("../check-copy")), /INVALID_INPUT/);
 });
