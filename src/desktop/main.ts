@@ -10354,7 +10354,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       };
     };
     const run = kimiClient
-      ? await releaseSlot.run(() => startKimiRun(kimiClient!, project, cwd, task, trackRunActivity, signal, linkRunThread))
+      ? await releaseSlot.run(() => startKimiRun(kimiClient!, project, cwd, task, trackRunActivity, signal, linkRunThread, desktopProfile))
       : await releaseSlot.run(() => startCodexRun(client!, project, cwd, task, trackRunActivity,
         usageWriter(project, report => saveTaskTokenUsage(project, id, role, report)), signal, linkRunThread, desktopProfile, recoveringThreadId,
     fallbackHistory === undefined && Boolean(unsentThreadId || returnTask || restart || earlyThreadId ||

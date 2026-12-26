@@ -1,3 +1,4 @@
+import { reviewCheckTool, reviewCheck } from "./project-check-runner.ts";
 import { manualContext } from "../cli/manual-board.ts";
 import { readBoardSettings, locateBoard } from "../cli/storage.ts";
 import { boardProjectRulesPrompt } from "../cli/board-agents.ts";
@@ -413,6 +414,9 @@ export async function reviewWithCodex(profile: string, project: string, settings
     }),
   };
   const expertAction: RunAction = async (name, args) => {
+    if (taskId && name === reviewCheckTool.name) {
+      return reviewCheck(profile, project, taskId, args);
+    }
     if (name === "expert_stage" && stages) {
       return stages.report(args);
     }
@@ -424,6 +428,9 @@ export async function reviewWithCodex(profile: string, project: string, settings
       { ...args as object, actor: "reviewer", ...(name === "expert_skill" ? { source: "tool" } : {}) });
   };
   const { mcpTools, ...replyOptions } = options;
+  if (taskId) {
+    mcpTools.push(reviewCheckTool);
+  }
   if (settings?.provider === "kimi") {
     replyOptions.instructions += "\nReturn only JSON matching " + JSON.stringify(replyOptions.finalAnswerSchema);
   }

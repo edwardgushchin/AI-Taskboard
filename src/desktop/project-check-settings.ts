@@ -92,7 +92,7 @@ function readSettings(file: string): Settings {
   return { version, rules: rules.map(parseRule) };
 }
 
-function checkSettingsKey(project: string) {
+export function checkSettingsKey(project: string) {
   const root = realpathSync.native(project);
   const stat = statSync(root, { bigint: true });
   if (!stat.isDirectory()) {
