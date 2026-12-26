@@ -16,9 +16,17 @@ function exited(pid) {
   }
   try {
     process.kill(pid, 0);
-    return false;
   } catch (error) {
     return error.code === "ESRCH";
+  }
+  if (process.platform !== "linux") {
+    return false;
+  }
+  // A container's PID 1 may leave exited orphans visible to kill(pid, 0).
+  try {
+    return /^State:\s+Z\b/m.test(readFileSync(`/proc/${pid}/status`, "utf8"));
+  } catch {
+    return false;
   }
 }
 
@@ -80,8 +88,11 @@ try {
       throw error;
     }
   }
+  let cancellation;
   function cancel(signal) {
-    child.kill(signal);
+    if (child.kill(signal)) {
+      cancellation ??= signal;
+    }
   }
   process.on("SIGINT", cancel);
   process.on("SIGTERM", cancel);
@@ -91,8 +102,10 @@ try {
     child.once("exit", (code, signal) => resolve({ code, signal }));
   });
   mirror();
-  process.exitCode = result.code ?? 128 + constants.signals[result.signal];
-  if (result.code !== 0) {
+  // On Linux node:test can handle SIGINT and report a normal exit.
+  const signal = result.code === 0 ? cancellation : result.signal;
+  process.exitCode = signal ? 128 + constants.signals[signal] : result.code;
+  if (process.exitCode !== 0) {
     appendFileSync(log, "\nnode:test exit=" + process.exitCode + "\n");
     console.error("Test log:", log);
   }
