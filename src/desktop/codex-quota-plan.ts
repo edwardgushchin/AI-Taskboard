@@ -3,6 +3,7 @@ import { dailyWindow } from "./codex-daily-budget.ts";
 import type { ProviderLimits } from "./provider-limits.ts";
 
 export interface QuotaDay {
+  kimiWindow?: string;
   startedAt: number;
   lastObservedAt?: number;
   endsAt: number;
@@ -36,18 +37,27 @@ const dayMinutes = 24 * 60;
 const resetTimeToleranceMs = 5_000;
 const minuteMs = 60_000;
 
+function quotaWindowFor(snapshot: ProviderLimits) {
+  const week = snapshot.windows.filter(window => window.durationMins === 7 * dayMinutes);
+  const canonical = week.filter(window => window.name.toLowerCase() === "codex");
+  const weeklyWindow = canonical.length === 1 ? canonical[0] : week.length === 1 ? week[0] : undefined;
+  if (weeklyWindow || snapshot.provider !== "Kimi") return weeklyWindow;
+  return snapshot.windows.find(window => window.name === "monthTotal") ??
+    snapshot.windows.find(window => window.name === "monthCode");
+}
+
+function matchesWindow(day: QuotaDay, kimiWindow?: string) {
+  // Untagged Kimi plans preferred Code, even when both resets coincided.
+  if (!kimiWindow) return true;
+  return day.kimiWindow ? day.kimiWindow === kimiWindow : kimiWindow !== "monthTotal";
+}
+
 export function planCodexQuota(snapshot: ProviderLimits | undefined, previous: QuotaDay | undefined, now: number,
   resetTime?: string) {
   const observedAt = snapshot?.observedAt;
   if (snapshot?.state !== "ready" || !snapshot.resetObservationAccount || observedAt === undefined ||
       !Number.isFinite(observedAt) || observedAt > now || now - observedAt >= 60_000) return;
-  const week = snapshot.windows.filter(window => window.durationMins === 7 * dayMinutes);
-  const canonical = week.filter(window => window.name.toLowerCase() === "codex");
-  const weeklyWindow = canonical.length === 1 ? canonical[0] : week.length === 1 ? week[0] : undefined;
-  const monthlyWindow = snapshot.provider === "Kimi"
-    ? snapshot.windows.find(window => window.name === "monthCode") ?? snapshot.windows.find(window => window.name === "monthTotal")
-    : undefined;
-  const quotaWindow = weeklyWindow ?? monthlyWindow;
+  const quotaWindow = quotaWindowFor(snapshot);
   if (!quotaWindow) return;
   const { remaining, resetsAt, startsAt, invalidForecastTime } = quotaWindow;
   if (invalidForecastTime || resetsAt === undefined || !Number.isFinite(resetsAt) || resetsAt <= now ||
@@ -57,7 +67,8 @@ export function planCodexQuota(snapshot: ProviderLimits | undefined, previous: Q
   const dayWindow = dailyWindow(now, resetTime);
   if (observedAt < dayWindow.startsAt) return;
   const endsAt = Math.min(dayWindow.resetsAt, resetsAt);
-  let active = previous && now < previous.endsAt ? previous : undefined;
+  const kimiWindow = snapshot.provider === "Kimi" ? quotaWindow.name : undefined;
+  let active = previous && now < previous.endsAt && matchesWindow(previous, kimiWindow) ? previous : undefined;
   if (active) {
     const last = active.lastObservedAt ?? active.startedAt;
     const shift = resetsAt - active.resetsAt;
@@ -90,6 +101,8 @@ export function planCodexQuota(snapshot: ProviderLimits | undefined, previous: Q
   };
   if (snapshot.provider === "Codex") {
     day.lastObservedAt = observedAt;
+  } else if (kimiWindow) {
+    day.kimiWindow = kimiWindow;
   }
 
   // The account delta already includes all boards and other provider clients.
@@ -129,8 +142,10 @@ export function planAccountQuota(snapshot: ProviderLimits, accounts: Accounts, n
   const keys = Object.keys(accounts).filter(key => key === account ||
     (key.startsWith(account + "/") && scheduleTimePattern.test(key.slice(account.length + 1))));
   let previous: QuotaDay | undefined;
+  const kimiWindow = snapshot.provider === "Kimi" ? quotaWindowFor(snapshot)?.name : undefined;
   for (const key of keys) {
     const saved = accounts[key];
+    if (!matchesWindow(saved, kimiWindow)) continue;
     const endsAt = saved.startedAt <= schedule.changedAt && schedule.changedAt < saved.endsAt
       ? Math.min(saved.resetsAt, dailyWindow(schedule.changedAt, schedule.time).resetsAt) : saved.endsAt;
     if (endsAt <= now) continue;

@@ -207,7 +207,7 @@ if (typeof document !== "undefined") {
         const remaining = current.allowance > 0 ? 100 * current.remaining / current.allowance : 0;
         const percent = new Intl.NumberFormat(localization.locale, { style: "percent" }).format(Math.ceil(remaining) / 100);
         appendRemainingMeter(plan, remaining, balance, percent);
-        if (current.reason !== "exhausted") {
+        if (provider === "Kimi" || current.reason !== "exhausted") {
           const readout = appendText(plan, "", "limits-budget-remaining");
           const amount = document.createElement("span");
           amount.textContent = balance;

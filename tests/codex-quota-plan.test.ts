@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { legacyQuotaResetTime, planAccountQuota, planCodexQuota, quotaViewPaused } from "../src/desktop/codex-quota-plan.ts";
-import type { ProviderLimits } from "../src/desktop/provider-limits.ts";
+import { confirmedQuota, type ProviderLimits } from "../src/desktop/provider-limits.ts";
 
 const hour = 3_600_000;
 const minute = 60_000;
@@ -26,20 +26,82 @@ test("first partial day uses the weekly balance and the time left to the default
   assert.equal(plan.view.reason, undefined);
 });
 
-test("Kimi pacing uses its coding quota and falls back to the total monthly quota", () => {
-  const monthly = (remaining: number, withCodingQuota = true): ProviderLimits => ({
-    provider: "Kimi", state: "ready", observedAt: enabledAt, resetObservationAccount: "kimi-managed",
-    windows: [
-      { name: "limit5h", durationMins: 300, remaining: 2 },
-      { name: "monthTotal", period: "month", remaining: 80, resetsAt: reset },
-      ...(withCodingQuota ? [{ name: "monthCode", period: "month" as const, remaining, resetsAt: reset }] : []),
-    ],
-  });
-  const coding = planCodexQuota(monthly(40), undefined, enabledAt)!;
-  assert.equal(coding.day.openingBalance, 40);
-  assert.equal(coding.view.allowance, Math.ceil(40 * (nextMorning - enabledAt) / (reset - enabledAt)));
-  const total = planCodexQuota(monthly(80, false), undefined, enabledAt)!;
-  assert.equal(total.day.openingBalance, 80);
+function monthly(total: number | undefined, code: number, observedAt = enabledAt, resetsAt = reset): ProviderLimits {
+  const windows: ProviderLimits["windows"] = [
+    { name: "limit5h", durationMins: 300, remaining: 63, resetsAt: observedAt + hour },
+    { name: "monthCode", period: "month", remaining: code, resetsAt: reset + hour },
+  ];
+  if (total !== undefined) {
+    windows.push({ name: "monthTotal", period: "month", remaining: total, resetsAt });
+  }
+  return { provider: "Kimi", state: "ready", observedAt, resetObservationAccount: "kimi-managed", windows };
+}
+
+test("Kimi uses the total for pacing while each provider window can stop automatic work", () => {
+  const empty = monthly(0, 47);
+  const exhausted = planCodexQuota(empty, undefined, enabledAt)!;
+  assert.equal(exhausted.view.remaining, 0);
+  assert.equal(exhausted.view.reason, "exhausted");
+  assert.ok(quotaViewPaused(exhausted.view, enabledAt));
+  assert.deepEqual(confirmedQuota(empty, enabledAt), { resetsAt: reset });
+
+  const snapshot = monthly(80, 40);
+  const plan = planCodexQuota(snapshot, undefined, enabledAt)!;
+  assert.equal(plan.day.resetsAt, reset);
+  assert.equal(plan.view.allowance, Math.ceil(80 * (nextMorning - enabledAt) / (reset - enabledAt)));
+  assert.equal(confirmedQuota(snapshot, enabledAt), "available");
+  snapshot.windows.reverse();
+  assert.deepEqual(planCodexQuota(snapshot, undefined, enabledAt), plan);
+  for (const name of ["limit5h", "monthCode"]) {
+    const restricted = monthly(80, 40);
+    const window = restricted.windows.find(item => item.name === name)!;
+    window.remaining = 0;
+    assert.deepEqual(planCodexQuota(restricted, plan.day, enabledAt), plan);
+    assert.deepEqual(confirmedQuota(restricted, enabledAt), { resetsAt: window.resetsAt });
+  }
+});
+
+test("Kimi replaces Code before merging old schedules and shares spent points across reloads", () => {
+  const schedule = { time: "09:00", changedAt: 0 };
+  const coding = planCodexQuota(monthly(undefined, 47), undefined, enabledAt)!;
+  assert.equal(coding.day.openingBalance, 47);
+  const at = enabledAt + minute;
+  for (const resetsAt of [reset, coding.day.resetsAt, reset + 2 * hour]) {
+    const legacy = { ...coding.day, lowestBalance: 0 };
+    delete legacy.kimiWindow;
+    const snapshot = monthly(80, 46, at, resetsAt);
+    const migrated = planAccountQuota(snapshot, { "kimi-managed/09:00": legacy }, at, schedule)!;
+    const fresh = planCodexQuota(snapshot, undefined, at)!;
+    assert.deepEqual(migrated.accounts, { "kimi-managed": fresh.day });
+    assert.deepEqual(planCodexQuota(snapshot, coding.day, at), fresh);
+    const otherBoard = monthly(78, 10, at + minute, resetsAt);
+    const spent = planAccountQuota(otherBoard, {
+      ...migrated.accounts,
+      "kimi-managed/10:00": legacy,
+    }, at + minute, schedule)!;
+    assert.equal(spent.view.remaining, fresh.view.allowance! - 2);
+    const reload = JSON.parse(JSON.stringify(spent.accounts));
+    assert.deepEqual(planAccountQuota(otherBoard, reload, at + minute, schedule), spent);
+    const rebound = monthly(80, 47, at + minute, resetsAt);
+    assert.deepEqual(planAccountQuota(rebound, reload, at + minute, schedule), spent);
+  }
+});
+
+test("Kimi waits for a fresh total at reset instead of switching to Code", () => {
+  const at = enabledAt + hour;
+  const before = monthly(0, 47, enabledAt, at);
+  const plan = planCodexQuota(before, undefined, enabledAt)!;
+  assert.equal(plan.view.nextAt, at);
+  const expired = monthly(0, 47, at, at);
+  assert.equal(planCodexQuota(expired, plan.day, at), undefined);
+  assert.ok(quotaViewPaused(plan.view, at));
+  assert.equal(confirmedQuota(expired, at), undefined);
+  const updated = monthly(90, 47, at);
+  updated.windows = updated.windows.filter(window => window.name !== "monthCode");
+  const renewed = planCodexQuota(updated, plan.day, at)!;
+  assert.equal(renewed.day.openingBalance, 90);
+  assert.equal(quotaViewPaused(renewed.view, at), false);
+  assert.equal(planCodexQuota(updated, renewed.day, at + minute), undefined);
 });
 
 test("Kimi legacy weekly quota takes precedence over monthly windows", () => {
@@ -47,6 +109,7 @@ test("Kimi legacy weekly quota takes precedence over monthly windows", () => {
     provider: "Kimi", state: "ready", observedAt: enabledAt, resetObservationAccount: "kimi-managed",
     windows: [
       { name: "limit7d", durationMins: 10080, remaining: 30, resetsAt: reset },
+      { name: "monthTotal", period: "month", remaining: 0, resetsAt: reset },
       { name: "monthCode", period: "month", remaining: 0, resetsAt: reset + 7 * 24 * hour },
     ],
   };
