@@ -1,4 +1,5 @@
 import { verifyReviewDecision } from "./acceptance.ts";
+import { latestTargetResponse, targetChangeQuestion } from "./task-messages.ts";
 import { recordDelivery } from "./timeline.ts";
 import { alive } from "./maintenance-state.ts";
 import { randomUUID } from "node:crypto";
@@ -713,12 +714,18 @@ export function expertStagesStatus(task: Task, phase: Phase, targetHead?: string
   });
 }
 
+export function missingExpertStages(task: Task, phase: Phase, targetHead?: string | null) {
+  return expertStagesStatus(task, phase, targetHead)
+    .filter(stage => stage.state !== "done")
+    .map(({ key, title }) => ({ key, title }));
+}
+
 export function requireExpertResults(task: Task, phase: Phase, targetHead?: string | null, attempt?: ReviewSkillAttempt) {
   requireSkillProof(task, phase, undefined, targetHead, attempt?.agentId, attempt?.sessionId);
-  const pending = expertStagesStatus(task, phase, targetHead).filter(stage => stage.state !== "done");
+  const pending = missingExpertStages(task, phase, targetHead);
   if (pending.length) throw new TaskboardError("EXPERT_STAGES_INCOMPLETE",
-    "Record the required results for " + pending.map(stage => stage.address).join(", ") + " before finishing this phase.",
-    { missingStages: pending.map(({ key, title }) => ({ key, title })) });
+    "Record the required results for " + pending.map(stage => phase + ":" + stage.key).join(", ") + " before finishing this phase.",
+    { missingStages: pending });
 }
 
 export function reviewSkillBinding(task: Task, settings: BoardSettings) {
@@ -1002,7 +1009,20 @@ export function sendTeamMessage(store: BoardStore, taskId: string, sender: strin
     verifyReviewDecision(store, parent, targetHead);
     reviewEvidence = { submitted, targetHead };
   }
-  if (!reviewEvidence && replyTo !== undefined && !(sender === "owner" || sender === "manager"
+  let targetHead: string | undefined;
+  if (input.targetHead !== undefined) {
+    if (sender !== "manager" || to !== "reviewer" || !replyTo || replyTo !== targetChangeQuestion(parent) ||
+        typeof input.targetHead !== "string" || reviewEvidence || !usesIndependentReviewer(taskReviewMode(parent, store.index.settings))) {
+      throw new TaskboardError("INVALID_INPUT", "Reply to the current TARGET_CHANGED question as manager with the review targetHead.");
+    }
+    verifyReviewDecision(store, parent, input.targetHead);
+    targetHead = input.targetHead;
+    const existing = latestTargetResponse(parent, true);
+    if (existing?.responsible === "reviewer" && existing.targetHead === targetHead) {
+      return { parentId: parent.id, sequence: existing.sequence, at: parent.history[existing.sequence - 1].at };
+    }
+  }
+  if (!targetHead && !reviewEvidence && replyTo !== undefined && !(sender === "owner" || sender === "manager"
     ? parent.history[replyTo - 1]?.expertMessage
     : teamInbox(store, taskId, sender).messages.some(m => m.sequence === replyTo)))
     throw new TaskboardError("INVALID_INPUT", "Reply to a team message available to you.");
@@ -1088,6 +1108,7 @@ export function sendTeamMessage(store: BoardStore, taskId: string, sender: strin
     actor: sender === "owner" ? "user" : sender === "manager" || sender === "reviewer" ? sender : "agent", text: message,
     ...(reviewEvidence ? { reviewEvidence } : {}),
     messageKind: kind as "update", expertMessage: { from: sender, to, replyTo,
+      ...(targetHead ? { targetHead } : {}),
       ...(ownerAnswerSequence === undefined ? {} : { ownerAnswerSequence }) },
     ...(dependency?.id ? { draftDependencyId: dependency.id } : {}),
     ...(dependency?.requiresChoice ? { draftDependencyRequiresChoice: true } : {}) };

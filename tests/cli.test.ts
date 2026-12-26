@@ -7323,6 +7323,207 @@ test("ordinary acceptance reports local conflicts before changing the target", t
   assert.equal(cli(root, ["show", task.id]).status, "review");
 });
 
+function handoffFixture(t: TestContext) {
+  const root = fixture(t, true);
+  // Keep separate CLI processes for restart coverage without recompiling every module.
+  const childEnv: NodeJS.ProcessEnv = env;
+  const previous = childEnv.NODE_COMPILE_CACHE;
+  childEnv.NODE_COMPILE_CACHE = join(root, ".git", "compile-cache");
+  t.after(() => {
+    if (previous === undefined) {
+      delete childEnv.NODE_COMPILE_CACHE;
+    } else {
+      childEnv.NODE_COMPILE_CACHE = previous;
+    }
+  });
+  return root;
+}
+
+test("target changed handoff requires confirmed delivery for the current target", { timeout: 180_000 }, t => {
+  const root = handoffFixture(t);
+  cli(root, ["init"]);
+  cli(root, ["settings"], { reviewMode: "reviewer", autoMode: true });
+  const draft = cli(root, ["create"], { title: "Review the source", criteria: ["Document the source"] });
+  const { id } = draft;
+  cli(root, ["expert-plan", id], {
+    phase: "review", revision: draft.revision, lead: "independent-reviewer", reason: "Verify documentation",
+    stages: [{
+      key: "docs", expertId: "independent-reviewer", title: "Documentation",
+      criteria: ["Read source"], inputs: [], outputs: ["source"], dependsOn: [],
+    }],
+  });
+  approveFixture(root, ["approve", id]);
+  const { worktree } = cli(root, ["start", id]);
+  writeFileSync(join(worktree, "source.txt"), "delivered\n");
+  const { token } = cli(root, ["preview", id]);
+  const { revision } = cli(root, ["submit", id], {
+    token, message: "docs: document source", summary: "Documented", checks: ["Read source"],
+  });
+  const completeStage = (targetHead: string) => {
+    const stage = { actor: "reviewer", phase: "review", key: "docs", targetHead, revision };
+    cli(root, ["expert-stage", id], { ...stage, state: "running" });
+    cli(root, ["expert-stage", id], {
+      ...stage, state: "done", result: "Verified source", outputs: { source: "Read source.txt" },
+    });
+  };
+  const original = git(root, "rev-parse", "HEAD");
+  completeStage(original);
+  const decision = { revision, targetHead: original, summary: "Checked source", evidence: ["Read source.txt"] };
+  cli(root, ["review-approve", id], decision);
+  git(root, "commit", "--allow-empty", "-m", "advance target");
+  cli(root, ["accept", id], { actor: "manager", revision, targetHead: original, autoMode: true }, "TARGET_CHANGED");
+  const board = () => cli(root, ["list", "--compact"]);
+  const show = () => cli(root, ["show", id, "--compact"]);
+  const questions = () => cli(root, ["manager-inbox"]).filter((item: { kind: string }) => item.kind === "question");
+  const [{ sequence: replyTo, targetHead }] = questions();
+  assert.equal(targetHead, git(root, "rev-parse", "HEAD"));
+  const message = ["expert-message", id];
+  const request = { actor: "manager", to: "reviewer", text: "Check #" + replyTo };
+  const reserve = () => cli(root, ["expert-notify", id], { actor: "reviewer", afterSequence: 0, reserve: true });
+  const finish = (token: string, outcome: string) =>
+    cli(root, ["expert-notify-result", id], { actor: "reviewer", token, outcome });
+  cli(root, message, request);
+  finish(reserve().token, "confirmed");
+  assert.equal(show().questionAudience, "manager");
+  cli(root, message, { ...request, replyTo, targetHead: original }, "TARGET_CHANGED");
+  const send = (head: string) => cli(root, message, { ...request, replyTo, targetHead: head });
+  const sent = send(targetHead);
+  assert.equal(send(targetHead).sequence, sent.sequence);
+  finish(reserve().token, "retry");
+  assert.equal(show().questionAudience, "manager");
+  assert.equal(questions().length, 1);
+  const retry = reserve();
+  assert.equal(retry.sequence, sent.sequence);
+  finish(retry.token, "confirmed");
+  finish(retry.token, "confirmed");
+  assert.equal(reserve().sequence, null);
+  const snapshot = board();
+  const expected = { question: replyTo, sequence: sent.sequence, targetHead, responsible: "reviewer" };
+  for (const card of [show(), snapshot.tasks[0], cli(root, ["review", id, "--compact"])]) {
+    assert.equal(card.questionAudience, undefined);
+    assert.deepEqual(card.reviewHandoff, expected);
+  }
+  assert.equal(questions().length, 0);
+  assert.equal(snapshot.tasks[0].reviewApproved, false);
+  cli(root, ["accept", id], { actor: "manager", revision, targetHead }, "REVIEW_REQUIRED");
+  cli(root, message, { actor: "reviewer", to: "manager", replyTo: sent.sequence, text: "Checking" });
+  assert.deepEqual(show().reviewHandoff, expected);
+  cli(root, ["review-approve", id], { ...decision, targetHead, pauseForStages: true });
+  assert.equal(show().expertStageStatus.review[0].state, "ready");
+  for (const paused of [board().tasks[0], cli(root, ["review", id, "--compact"], { includeReviewerSettings: true })]) {
+    assert.equal(paused.reviewStagePause.targetHead, targetHead);
+    assert.deepEqual(paused.reviewStagePause.missingStages, [{ key: "docs", title: "Documentation" }]);
+    assert.equal(paused.reviewStagePause.continueStages, true);
+    assert.deepEqual(paused.reviewHandoff, expected);
+    assert.equal(paused.questionAudience, undefined);
+  }
+  git(root, "commit", "--allow-empty", "-m", "advance again");
+  assert.equal(show().questionAudience, "manager");
+  assert.equal(board().tasks[0].reviewHandoff, undefined);
+  const next = git(root, "rev-parse", "HEAD");
+  assert.equal(questions()[0].targetHead, next);
+  const second = send(next);
+  finish(reserve().token, "confirmed");
+  assert.equal(show().reviewHandoff.targetHead, next);
+  // Both commits are empty and belong to this disposable repository.
+  git(root, "update-ref", "HEAD", targetHead, next);
+  assert.equal(questions()[0].previousTargetResponse, second.sequence);
+  const returned = send(targetHead);
+  assert.ok(returned.sequence > second.sequence);
+  assert.equal(send(targetHead).sequence, returned.sequence);
+  assert.equal(board().tasks[0].questionAudience, "manager");
+  const delivery = reserve();
+  assert.equal(delivery.sequence, returned.sequence);
+  finish(delivery.token, "confirmed");
+  assert.equal(reserve().sequence, null);
+  assert.equal(questions().length, 0);
+  assert.deepEqual(show().reviewHandoff, { ...expected, sequence: returned.sequence });
+  git(root, "update-ref", "HEAD", next, targetHead);
+  assert.equal(questions()[0].previousTargetResponse, returned.sequence);
+  const failed = send(next);
+  assert.ok(failed.sequence > returned.sequence);
+  finish(reserve().token, "retry");
+  assert.equal(questions()[0].previousTargetResponse, returned.sequence);
+  assert.equal(send(next).sequence, failed.sequence);
+  git(root, "update-ref", "HEAD", targetHead, next);
+  const waiting = () => {
+    const snapshot = board();
+    for (const card of [show(), snapshot.tasks[0], cli(root, ["review", id, "--compact"])]) {
+      assert.equal(card.questionAudience, "manager");
+      assert.equal(card.reviewHandoff, undefined);
+    }
+    for (const inbox of [questions(), snapshot.managerInbox]) {
+      const open = inbox.filter((item: { targetChanged?: boolean }) => item.targetChanged);
+      assert.equal(open.length, 1);
+      assert.equal(open[0].sequence, replyTo);
+      assert.equal(open[0].targetHead, targetHead);
+      assert.equal(open[0].previousTargetResponse, failed.sequence);
+    }
+  };
+  waiting();
+  const replacement = send(targetHead);
+  assert.ok(replacement.sequence > failed.sequence);
+  waiting();
+  const retryA = reserve();
+  assert.equal(retryA.sequence, replacement.sequence);
+  finish(retryA.token, "confirmed");
+  assert.equal(questions().length, 0);
+  assert.deepEqual(show().reviewHandoff, { ...expected, sequence: replacement.sequence });
+  assert.equal(reserve().sequence, null);
+  git(root, "update-ref", "HEAD", next, targetHead);
+  assert.ok(send(next).sequence > replacement.sequence);
+  cli(root, ["message", id], { kind: "question", text: "Separate question" });
+  finish(reserve().token, "confirmed");
+  assert.equal(show().reviewHandoff.targetHead, next);
+  assert.equal(show().questionAudience, "manager");
+  assert.deepEqual(questions().map((item: { text: string }) => item.text), ["Separate question"]);
+  const owner = cli(root, message, { actor: "reviewer", to: "owner", kind: "question", text: "Owner decision" });
+  assert.equal(show().questionAudience, "owner");
+  assert.deepEqual(show().openOwnerQuestionSequences, [owner.sequence]);
+  assert.equal(show().reviewHandoff.targetHead, next);
+  cli(root, ["review-approve", id], { ...decision, targetHead: next, evidence: [null] }, "VERIFICATION_REQUIRED");
+  completeStage(next);
+  cli(root, ["review-approve", id], { ...decision, targetHead: next });
+  assert.equal(board().tasks[0].reviewApproved, true);
+  assert.equal(show().reviewHandoff, undefined);
+});
+
+test("target changed handoff scopes a direct manager reply to the current commit", { timeout: 120_000 }, t => {
+  const root = handoffFixture(t);
+  const { task } = submitFixture(root, path => writeFileSync(join(path, "source.txt"), "result\n"));
+  const { id, revision } = task;
+  cli(root, ["settings"], { reviewMode: "reviewer", autoMode: true });
+  const advance = () => {
+    const targetHead = git(root, "rev-parse", "HEAD");
+    cli(root, ["review-approve", id], { revision, targetHead, summary: "Verified", evidence: ["Read source"] });
+    git(root, "commit", "--allow-empty", "-m", "advance target");
+    cli(root, ["accept", id], { actor: "manager", revision, targetHead, autoMode: true }, "TARGET_CHANGED");
+  };
+  const check = (open: boolean) => {
+    const board = cli(root, ["list", "--compact"]);
+    const inbox = cli(root, ["manager-inbox"]);
+    for (const messages of [board.managerInbox, inbox]) {
+      assert.equal(messages.filter((item: { targetChanged?: boolean }) => item.targetChanged).length, open ? 1 : 0);
+    }
+    for (const card of [board.tasks[0], cli(root, ["show", id, "--compact"]), cli(root, ["review", id, "--compact"])]) {
+      assert.equal(card.questionAudience, open ? "manager" : undefined);
+      assert.equal(card.reviewHandoff, undefined);
+    }
+    return inbox.find((item: { targetChanged?: boolean }) => item.targetChanged);
+  };
+  advance();
+  const question = check(true);
+  const answer = { replyTo: question.sequence, text: "Handled this target" };
+  cli(root, ["manager-message", id], answer);
+  check(false);
+  advance();
+  const reopened = check(true);
+  assert.equal(reopened.sequence, question.sequence);
+  assert.notEqual(reopened.targetHead, question.targetHead);
+  cli(root, ["manager-message", id], answer);
+  check(false);
+});
+
 test("reviewer acceptance waits without changing the target or invalidating approval", t => {
   const root = fixture(t, true);
   const { task } = submitFixture(root, path => writeFileSync(join(path, "source.txt"), "delivered\n"));
@@ -8171,19 +8372,26 @@ test("user acceptance repairs remain review and continue only after checked subm
       cli(root, ["accept", task.id], { actor: "user", revision: cancelled.revision, continueRepair: true, targetHead: head }, "REPAIR_CANCELLED");
       assert.equal(cli(root, ["show", task.id]).status, "review");
     } else if (outcome === "advance") {
-      writeFileSync(join(root, "other.txt"), "new target\n"); git(root, "add", "other.txt"); git(root, "commit", "-m", "fix: advance target");
-      const next = cli(root, ["accept", task.id], { actor: "user", revision: checked.revision, continueRepair: true, targetHead: git(root, "rev-parse", "HEAD") });
-      assert.equal(next.status, "review"); assert.equal(next.acceptanceRepair.phase, "queued");
-      const second = cli(root, ["start", task.id], { revision: next.revision, resolveConflicts: true });
-      assert.equal(second.worktree, worktree); assert.equal(second.task.acceptanceRepair.attempts, 2);
-      git(worktree, "merge", "--no-commit", "--no-ff", git(root, "rev-parse", "HEAD"));
-      git(worktree, "commit", "-m", "fix: check advanced target\n\nTask: " + task.id);
-      const fresh = cli(root, ["preview", task.id]);
-      const again = cli(root, ["submit", task.id], { ...submit, token: fresh.token, message: fresh.commitMessage });
-      writeFileSync(join(root, "third.txt"), "changed again\n"); git(root, "add", "third.txt"); git(root, "commit", "-m", "fix: advance again");
-      const stopped = cli(root, ["accept", task.id], { actor: "user", revision: again.revision, continueRepair: true, targetHead: git(root, "rev-parse", "HEAD") });
-      assert.equal(stopped.status, "review"); assert.equal(stopped.acceptanceRepair.phase, "failed");
-      assert.ok(cli(root, ["manager-inbox"]).some((item: any) => item.kind === "question"));
+      writeFileSync(join(root, "other.txt"), "new target\n");
+      git(root, "add", "other.txt");
+      git(root, "commit", "-m", "fix: advance target");
+      const targetHead = git(root, "rev-parse", "HEAD");
+      const continuation = { actor: "user", continueRepair: true, targetHead };
+      const waiting = cli(root, ["accept", task.id], { ...continuation, revision: checked.revision });
+      assert.equal(waiting.status, "review");
+      assert.equal(waiting.acceptanceRepair.waitingTarget.head, targetHead);
+      onBoard(locateBoard(root), store => {
+        const saved = store.card(task.id);
+        saved.acceptanceRepair!.waitingTarget!.notBefore = 0;
+        store.save(saved);
+      });
+      const next = cli(root, ["accept", task.id], { ...continuation, revision: waiting.revision });
+      assert.equal(next.status, "review");
+      assert.equal(next.acceptanceRepair.phase, "checking");
+      assert.equal(next.acceptanceRepair.targetHead, targetHead);
+      assert.equal(next.acceptanceRepair.attempts, 0);
+      const accepted = cli(root, ["accept", task.id], { ...continuation, revision: next.revision });
+      assert.equal(accepted.status, "done");
     } else {
       const accepted = cli(root, ["accept", task.id], { actor: "user", revision: checked.revision, continueRepair: true, targetHead: head });
       assert.equal(accepted.status, "done"); assert.equal(accepted.acceptanceRepair, undefined);

@@ -1,6 +1,6 @@
 {
   "checks.title": "Comprobaciones del proyecto",
-  "checks.hint": "Los comandos aún no se ejecutan. Las reglas no afectan a la aceptación.",
+  "checks.extra": "Patrones de entrada adicionales, uno por línea",
   "checks.add": "Añadir comprobación",
   "checks.off": "Desactivada",
   "checks.advisory": "Recomendada",
@@ -148,6 +148,7 @@
   "draft_discussion.ready": "La tarea está lista para su aprobación.",
   "draft_discussion.interrupted": "Se interrumpió la revisión anterior del borrador.",
   "draft_discussion.stopped": "Codex ha confirmado que el turno se detuvo.",
+  "ui.waiting_repair_target": "Esperando a que se estabilice la rama de destino",
   "ui.resolving_acceptance_conflict": "El ejecutor está resolviendo el conflicto",
   "ui.dismiss_notification_9a17797e": "Descartar notificación",
   "ui.board_refresh_4c949d36": "Actualización del tablero",

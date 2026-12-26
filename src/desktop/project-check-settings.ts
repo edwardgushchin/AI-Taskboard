@@ -92,7 +92,7 @@ function readSettings(file: string): Settings {
   return { version, rules: rules.map(parseRule) };
 }
 
-function checkSettingsKey(project: string) {
+export function checkSettingsKey(project: string) {
   const root = realpathSync.native(project);
   const stat = statSync(root, { bigint: true });
   if (!stat.isDirectory()) {
@@ -104,6 +104,32 @@ function checkSettingsKey(project: string) {
 
 export function readProjectChecks(profile: string, project: string) {
   return readSettings(join(profile, "project-checks", checkSettingsKey(project) + ".json"));
+}
+
+function rustRules(preset: unknown, cwd: unknown, extra: unknown): Rule[] {
+  if ((preset !== "rust" && preset !== "stellar") || !Array.isArray(extra)) {
+    invalid();
+  }
+  const patterns = [
+    "**/*.rs", "**/Cargo.toml", "**/Cargo.lock", "**/.cargo/**",
+    "**/rust-toolchain", "**/rust-toolchain.toml", "**/rustfmt.toml", "**/.rustfmt.toml",
+    "**/clippy.toml", "**/.clippy.toml", ...extra,
+  ];
+  const commands = [
+    "cargo fmt --all --check",
+    "cargo clippy --workspace --all-targets --locked -- -D warnings",
+    "cargo test --workspace --locked",
+  ];
+  if (preset === "stellar") {
+    commands.push("deslop-please");
+  }
+  return commands.map(command => {
+    const [program, ...args] = command.split(" ");
+    return parseRule({
+      name: command, program, args, cwd, patterns,
+      mode: "required", stages: ["review", "merge"], seconds: 300,
+    });
+  });
 }
 
 // Only the main process supplies the active tab, profile and native confirmation.
@@ -119,26 +145,46 @@ export async function projectChecks(profile: string, active: () => string | unde
   if (request === undefined) {
     return current;
   }
-  fields(request, "index rule version");
-  const { index, version, rule } = request;
-  if (version !== current.version) {
+  let index: number;
+  let next: Rule[];
+  if (request && typeof request === "object" && Object.hasOwn(request, "preset")) {
+    fields(request, "cwd extra preset save version");
+    next = rustRules(request.preset, request.cwd, request.extra);
+    if (request.save === false) {
+      return { version: current.version, rules: next };
+    }
+    if (request.save !== true) {
+      invalid();
+    }
+    index = current.rules.length;
+  } else {
+    fields(request, "index rule version");
+    if (typeof request.index !== "number" || !Number.isSafeInteger(request.index) ||
+        request.index < 0 || request.index > current.rules.length) {
+      invalid();
+    }
+    index = request.index;
+    next = request.rule === null ? [] : [parseRule(request.rule)];
+  }
+  const version = current.version;
+  if (request.version !== version) {
     invalid("checks.stale");
   }
-  if (typeof index !== "number" || !Number.isSafeInteger(index) || index < 0 || index > current.rules.length) {
-    invalid();
-  }
   const previous = current.rules[index];
-  const next = rule === null ? null : parseRule(rule);
-  if (!previous && !next) {
+  if (!previous && !next.length) {
     invalid();
   }
-  if (next) {
-    validateFolder(project, next.cwd);
-    if (current.rules.some((r, i) => i !== index && r.name === next.name)) {
+  for (const rule of next) {
+    validateFolder(project, rule.cwd);
+    if (current.rules.some((r, i) => i !== index && r.name === rule.name)) {
       invalid();
     }
   }
-  const detail = JSON.stringify({ project, before: previous ?? null, after: next }, null, 2);
+  const after = next.length > 1 ? {
+    cwd: next[0].cwd, mode: next[0].mode, stages: next[0].stages, seconds: next[0].seconds,
+    commands: next.map(rule => rule.name), patterns: next[0].patterns,
+  } : next[0] ?? null;
+  const detail = JSON.stringify({ project, before: previous ?? null, after }, null, next.length > 1 ? 0 : 2);
   if (!await confirm(detail)) {
     return null;
   }
@@ -147,12 +193,10 @@ export async function projectChecks(profile: string, active: () => string | unde
     if (active() !== project || checkSettingsKey(project) !== identity || readSettings(file).version !== version) {
       invalid("checks.stale");
     }
-    if (next) {
-      validateFolder(project, next.cwd);
-      current.rules[index] = next;
-    } else {
-      current.rules.splice(index, 1);
+    for (const rule of next) {
+      validateFolder(project, rule.cwd);
     }
+    current.rules.splice(index, 1, ...next);
     current.version++;
     writeJson(file, current);
     return current;

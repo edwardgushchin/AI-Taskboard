@@ -1,3 +1,4 @@
+import { previewCheckTool, previewChecks } from "./project-check-runner.ts";
 import { checkSkillEnvironment, skillCommands, skillShell } from "./skill-command.ts";
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -54,7 +55,7 @@ const spaceTool = {
 
 function kimiContextTools(recurring: boolean) {
   const tools = [
-    worklogTool, checkWaitTool, spaceTool, requestTool, executorResultTool, githubReadTool,
+    worklogTool, checkWaitTool, spaceTool, requestTool, executorResultTool, previewCheckTool, githubReadTool,
     milestonesListTool, githubCreateMilestoneTool, githubSetMilestoneDueTool, ...executorExpertTools,
   ];
   if (recurring) tools.push(recurringChildTool);
@@ -145,6 +146,7 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
   const worklog = boardWorklog(project, "executor", task.id, undefined, onActivity);
   const tools = kimiContextTools(Boolean(task.schedule));
   if (hasSkillCommand) tools.push(skillCommandTool);
+  const checkPreview = desktopProfile && previewChecks(desktopProfile, project, task.id);
   const mcp = await openBoardMcp(tools, async (name, args, requestSignal) => {
     if (name === "expert_stage") return worklog.remind(await stages.report(args));
     if (name === "expert_verify_skills") return worklog.remind(await stages.verify(args));
@@ -174,6 +176,10 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
           ...(name === "expert_list" ? { catalogOnly: true } : {}) }));
     }
     if (name === recurringChildTool.name && task.schedule) return worklog.remind(await callCli(project, ["spawn-child", task.id, "--compact"], args));
+    if (name === previewCheckTool.name && checkPreview) {
+      return checkPreview(args,
+        signal ? AbortSignal.any([signal, requestSignal]) : requestSignal);
+    }
     if (name === executorResultTool.name) {
       return recordExecutorResult(project, task.id, args, worklog, desktopProfile,
         signal ? AbortSignal.any([signal, requestSignal]) : requestSignal);

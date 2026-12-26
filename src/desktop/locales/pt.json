@@ -1,6 +1,6 @@
 {
   "checks.title": "Verificações do projeto",
-  "checks.hint": "Os comandos ainda não são executados. As regras não afetam a aceitação.",
+  "checks.extra": "Padrões de entrada adicionais, um por linha",
   "checks.add": "Adicionar verificação",
   "checks.off": "Desativada",
   "checks.advisory": "Recomendada",
@@ -148,6 +148,7 @@
   "draft_discussion.ready": "A tarefa está pronta para aprovação.",
   "draft_discussion.interrupted": "A revisão anterior do rascunho foi interrompida.",
   "draft_discussion.stopped": "O Codex confirmou que o turno foi interrompido.",
+  "ui.waiting_repair_target": "Aguardando a estabilização da branch de destino",
   "ui.resolving_acceptance_conflict": "O executor está resolvendo o conflito",
   "ui.dismiss_notification_9a17797e": "Ignorar notificação",
   "ui.board_refresh_4c949d36": "Atualização do quadro",
