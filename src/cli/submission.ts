@@ -31,7 +31,7 @@ interface SubmitIntent {
   result: NonNullable<Task["result"]>;
 }
 
-function taskCheckout(store: BoardStore, task: Pick<Task, "id" | "git">, entries?: Worktree[]): { path: string; context: TaskGit } {
+export function taskCheckout(store: BoardStore, task: Pick<Task, "id" | "git">, entries?: Worktree[]): { path: string; context: TaskGit } {
   const repo = requireRepository(store.location.repository);
   const context = task.git;
   if (!context || context.branch !== "refs/heads/ai-taskboard/" + task.id) {

@@ -1,0 +1,186 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { fixture } from "./fixtures/integration.ts";
+import { locateBoard, onBoard } from "../src/cli/storage.ts";
+import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
+import { cliProjectChecks, projectChecks } from "../src/desktop/project-check-settings.ts";
+
+const block = { reason: "Docker prohibited", condition: "Verify Windows and WSL" };
+const recovery = "windows-wsl";
+
+test("only explicit executor environment blocks can be armed", async t => {
+  const { cli, setup } = fixture(t);
+  const { id } = await setup(false);
+  const stopped = await cli(["block", id], { ...block, executorStopped: true });
+  await cli(["retry-checks", id], { revision: stopped.revision, recovery }, "INVALID_TRANSITION");
+  await cli(["resume", id], { reason: "Continue" });
+  const failed = await cli(["block", id], { ...block, reason: "test failed" });
+  await cli(["retry-checks", id], { revision: failed.revision, recovery: "windows-wsl " }, "INVALID_INPUT");
+  await cli(["comment", id], { text: "windows-wsl" });
+  await cli(["retry-checks", id], { revision: failed.revision, recovery }, "REVISION_CONFLICT");
+  assert.equal((await cli(["show", id])).blocked.recovery, undefined);
+});
+
+if (process.platform === "win32") {
+  test("five blocks survive partial recovery, duplicate watches and restart with one start per eligible card", async t => {
+    const { project, env, git, setup, cli } = fixture(t);
+    const { id, worktree } = await setup(false);
+    const profile = env.AI_TASKBOARD_CHECK_PROFILE;
+    const mock = new URL("./fixtures/local-rust.mjs", import.meta.url);
+    Object.assign(env, { NODE_OPTIONS: "--import=" + mock.href });
+    const { restore } = await import(mock.href);
+    t.after(restore);
+    const rule = {
+      name: "tests", program: "cargo", args: ["test"], cwd: ".", patterns: ["**/*.rs"],
+      stages: ["review", "merge"], mode: "required", seconds: 30,
+    };
+    await projectChecks(profile, () => project, project, { version: 0, index: 0, rule }, async () => true);
+    await cli(["settings"], { autoMode: true });
+    const qa = join(worktree, ".tasks", "qa");
+    mkdirSync(qa, { recursive: true });
+    const files = Array.from({ length: 19 }, (_, index) => join(qa, index + ".txt"));
+    for (const file of files) {
+      writeFileSync(file, file);
+    }
+    writeFileSync(join(worktree, "main.rs"), "fn snapshot() {}");
+    const head = git("-C", worktree, "rev-parse", "HEAD");
+    const before = await cli(["preview", id, "--compact"]);
+    const legacy = await cli(["block", id], block);
+    const retry = (revision: number) => cli(["retry-checks", id], { revision });
+    const armed = await cli(["retry-checks", id], { revision: legacy.revision, recovery });
+    assert.match(armed.blocked.condition, /not enabled/);
+    assert.equal((await retry(armed.revision)).revision, armed.revision);
+    async function another(title: string, input = {}) {
+      const task = await cli(["create"], plannedDraft({ title }));
+      confirmFixtureDraft(project, task.id);
+      await cli(["approve", task.id]);
+      await cli(["start", task.id], { actor: "user" });
+      return cli(["block", task.id], { ...block, ...input });
+    }
+    const second = await another("Second", { recovery });
+    const held = await another("Held", { recovery });
+    const manual = await another("Race", { recovery });
+    const failed = await another("Test failure", { reason: "test failed" });
+    await cli(["auto-queue"], { revision: 0, paused: true, hold: [held.id] });
+    async function switchMode(version: number, trustedRustWsl: string | null) {
+      const edit = { version, trustedRustWsl };
+      const plan = await cliProjectChecks(profile, project, "preview", edit, async () => false);
+      assert.ok(plan && "token" in plan);
+      await cliProjectChecks(profile, project, "apply", { ...edit, token: plan.token }, async () => true);
+    }
+    await switchMode(1, "Arch");
+    Object.assign(env, { TEST_WSL_MISSING: "1" });
+    const partial = await retry(armed.revision);
+    assert.match(partial.blocked.condition, /rustc.*WSL Arch/);
+    Object.assign(env, { TEST_WSL_MISSING: "" });
+    const paused = await retry(partial.revision);
+    assert.match(paused.blocked.condition, /paused/);
+    await cli(["auto-queue"], { revision: 1, paused: false });
+    const otherProfile = join(env.TEMP, "other-profile");
+    env.AI_TASKBOARD_CHECK_PROFILE = otherProfile;
+    const mismatch = await retry(paused.revision);
+    assert.match(mismatch.blocked.condition, /profile/);
+    env.AI_TASKBOARD_CHECK_PROFILE = profile;
+    await projectChecks(profile, () => project, project, {
+      version: 2, index: 0, rule: { ...rule, patterns: ["other.rs"] },
+    }, async () => true);
+    const replaced = await retry(mismatch.revision);
+    assert.match(replaced.blocked.condition, /mandatory checks/);
+    await projectChecks(profile, () => project, project, { version: 3, index: 0, rule }, async () => true);
+    git("branch", "-m", "main", "renamed");
+    const missing = await retry(replaced.revision);
+    assert.equal(missing.status, "blocked");
+    assert.match(missing.blocked.condition, /target/);
+    git("branch", "-m", "renamed", "main");
+    const location = locateBoard(project);
+    onBoard(location, store => store.save({ ...store.card(id), dependencies: [failed.id] }));
+    const waiting = await retry(missing.revision);
+    assert.ok(waiting.blocked.condition.includes(failed.id));
+    onBoard(location, store => store.save({ ...store.card(id), dependencies: undefined }));
+    await cli(["message", id], { kind: "question", text: "Continue?" });
+    const decision = await retry(waiting.revision);
+    assert.match(decision.blocked.condition, /decision/);
+    const history = (await cli(["show", id])).history;
+    const replyTo = history.findLastIndex((event: { messageKind: string }) => event.messageKind === "question") + 1;
+    await cli(["manager-message", id], { kind: "decision", text: "Continue.", replyTo });
+    const race = await Promise.allSettled([
+      cli(["resume", manual.id], { reason: "Manual", revision: manual.revision }),
+      cli(["retry-checks", manual.id], { revision: manual.revision }),
+    ]);
+    for (const result of race) {
+      if (result.status === "rejected") {
+        assert.match(result.reason.message, /REVISION_CONFLICT/);
+      }
+    }
+    const raced = await cli(["show", manual.id]);
+    assert.equal(raced.history.filter((event: { from: string }) => event.from === "blocked").length, 1);
+
+    await switchMode(4, null);
+    let switched = false;
+    async function watch() {
+      const child = spawn(process.execPath, [fileURLToPath(new URL("../src/cli/main.ts", import.meta.url)),
+        "--project", project, "--json", "watch", "--compact"], { env, windowsHide: true });
+      const closed = once(child, "close");
+      const timeout = setTimeout(() => child.kill(), 30000);
+      const lines = createInterface({ input: child.stdout });
+      let errors = "";
+      child.stderr.on("data", data => {
+        errors += data;
+      });
+      try {
+        for await (const line of lines) {
+          const result = JSON.parse(line);
+          assert.ok(result.ok, result.error?.message);
+          const card = (key: string) => result.data.tasks.find((task: { id: string }) => task.id === key);
+          if (!switched && card(id)?.blocked?.condition.includes("not enabled")) {
+            switched = true;
+            await switchMode(5, "Arch");
+          }
+          if (card(id)?.status === "ready" && card(second.id)?.status === "ready") {
+            return;
+          }
+        }
+        assert.fail(errors);
+      } finally {
+        clearTimeout(timeout);
+        lines.close();
+        child.kill();
+        await closed;
+      }
+    }
+    const results = await Promise.allSettled([watch(), watch()]);
+    assert.equal(switched, true);
+    for (const result of results) {
+      if (result.status === "rejected") {
+        throw result.reason;
+      }
+    }
+    assert.equal((await cli(["show", held.id])).status, "blocked");
+    await cli(["cancel", held.id], { reason: "Cancelled" });
+    await cli(["auto-queue"], { revision: 2, release: [held.id] });
+    await watch();
+    for (const key of [id, second.id]) {
+      const ready = await cli(["show", key]);
+      assert.equal(ready.history.filter((event: { action: string }) => event.action === "unblock").length, 1);
+      const start = { autoMode: true, autoQueueRevision: 3, revision: ready.revision };
+      const launched = await cli(["start", key, "--compact"], start);
+      assert.equal(launched.worktree, ready.git.worktree);
+      await cli(["start", key, "--compact"], start, "REVISION_CONFLICT");
+    }
+    assert.equal((await cli(["show", held.id])).status, "cancelled");
+    assert.equal((await cli(["show", failed.id])).status, "blocked");
+    assert.equal(git("-C", worktree, "rev-parse", "HEAD"), head);
+    assert.equal(readFileSync(join(worktree, "main.rs"), "utf8"), "fn snapshot() {}");
+    for (const file of files) {
+      assert.equal(readFileSync(file, "utf8"), file);
+    }
+    assert.notEqual((await cli(["preview", id, "--compact"])).token, before.token);
+    assert.equal(existsSync(join(env.TEMP, "docker-called")), false);
+  });
+}
