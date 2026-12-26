@@ -431,8 +431,13 @@ def audit():
                 path = str(Path(span["file_name"]).resolve().relative_to(root))
                 if not code or not msg["message"] or not span["line_start"]:
                     raise ValueError("Incomplete lint location")
+                key = str(span["column_start"])
+                if code == "clippy::too_many_arguments" and span["text"]:
+                    declaration = re.search(r"\bfn\s+((?:r#)?\w+)", span["text"][0]["text"])
+                    if declaration:
+                        key += ":" + declaration[1]
                 return dict(lint=code, file=path, line=span["line_start"],
-                            key=str(span["column_start"]), message=msg["message"], severity="error")
+                            key=key, message=msg["message"], severity="error")
             for event in events:
                 if event["reason"] == "compiler-message" and event["message"]["level"] == "warning":
                     report["visible"].append(finding(event["message"]))

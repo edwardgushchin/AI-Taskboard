@@ -11,7 +11,7 @@ type Finding = {
   severity?: string;
 };
 
-// Map only unchanged lines. A deleted occurrence cannot pay for a new one elsewhere.
+// A replaced declaration can match only at the same hunk boundary with a named function key.
 export async function compareLint(project: string, base: string, tree: string, before: Finding[],
   after: Finding[], signal: AbortSignal) {
   const git = async (...args: string[]) => (await execute("git", [
@@ -30,7 +30,7 @@ export async function compareLint(project: string, base: string, tree: string, b
     }
   }
   const hunks = new Map<string, RegExpMatchArray[]>();
-  async function originalLine(file: string, line: number) {
+  async function originalLine(file: string, line: number, namedDeclaration: boolean) {
     const change = changes.get(file);
     if (!change || change.from === change.to) {
       return line;
@@ -45,13 +45,16 @@ export async function compareLint(project: string, base: string, tree: string, b
       hunks.set(file, ranges);
     }
     let offset = 0;
-    for (const [, , removed, start, added] of ranges) {
+    for (const [, oldStart, removed, start, added] of ranges) {
       const count = Number(added ?? 1);
       const first = Number(start) + Number(!count);
       if (line < first) {
         break;
       }
       if (line < first + count) {
+        if (namedDeclaration && line === first && removed !== "0") {
+          return Number(oldStart);
+        }
         return -1;
       }
       offset += Number(removed ?? 1) - count;
@@ -64,12 +67,22 @@ export async function compareLint(project: string, base: string, tree: string, b
     const path = d.file?.replaceAll("\\", "/") ?? "";
     const file = current ? changes.get(path)?.old ?? path : path;
     const whole = d.lint === "long-file";
-    const line = whole ? null : current && path && d.line ? await originalLine(path, d.line) : d.line;
+    let line = whole ? null : d.line;
+    if (current && path && line) {
+      const named = d.lint === "clippy::too_many_arguments" && d.key.includes(":");
+      line = await originalLine(path, line, named);
+    }
     const normalize = (value: string) => path ? value.replaceAll(path, "<file>") : value;
     const message = normalize(d.message);
-    const metric = whole && /it has (\d+) lines/.exec(message);
-    const key = JSON.stringify([d.lint, file, line, normalize(d.key), d.severity,
-      metric ? message.replace(metric[0], "it has # lines") : message]);
+    let metric;
+    if (whole) {
+      metric = /it has (\d+) lines/.exec(message);
+    } else if (d.lint === "clippy::too_many_arguments" || d.lint === "clippy::too_many_lines") {
+      metric = /\((\d+)\/\d+\)$/.exec(message);
+    }
+    // Ignore only the measured count. A different threshold must never match.
+    const template = metric ? message.replace(metric[0], metric[0].replace(metric[1], "#")) : message;
+    const key = JSON.stringify([d.lint, file, line, normalize(d.key), d.severity, template]);
     return { key, value: metric ? Number(metric[1]) : 0 };
   }
   for (const item of before) {

@@ -206,7 +206,11 @@ async function remove(docker: Docker, id: string) {
   }
 }
 
-async function run(project: string, file: string, report: Result, signal?: AbortSignal, baseline = false) {
+type Manifest = Awaited<ReturnType<typeof manifest>>;
+const clippyConfig = ([path]: Manifest[number]) => /(?:^|\/)\.?clippy\.toml$/.test(path);
+
+async function run(project: string, file: string, report: Result, signal?: AbortSignal, baselineConfig?: Manifest) {
+  let config: Manifest = [];
   const { rule, id, environment } = report;
   const name = "taskboard-" + id;
   const output: Buffer[] = [];
@@ -276,7 +280,13 @@ async function run(project: string, file: string, report: Result, signal?: Abort
   async function runContainer() {
     const client = await localDocker();
     environment.endpoint = client.endpoint;
-    const files = await manifest(project, report.snapshot);
+    let files = await manifest(project, report.snapshot);
+    if (baselineConfig) {
+      // Replace the entire set, including nested additions, renames and deletions.
+      files = files.filter(entry => !clippyConfig(entry)).concat(baselineConfig);
+    } else if (clippy(rule)) {
+      config = files.filter(clippyConfig);
+    }
     const previous = clippy(rule) ? await manifest(project, {
       ...report.snapshot, tree: lintBase(report.snapshot),
     }, true) : [];
@@ -339,7 +349,6 @@ async function run(project: string, file: string, report: Result, signal?: Abort
     }
   }
   report.outcome = stopped ?? (signal?.aborted ? "cancelled" : report.outcome);
-  report.durationMs = Date.now() - report.started;
   report.truncated ||= size > limit;
   report.output ||= redactSecrets(stripVTControlCharacters(Buffer.concat(output).toString()).replace(/[^\P{Cc}\n\t]/gu, ""));
   if (rule.program === "cargo" && report.outcome === "failed" && !report.output.includes("test result: FAILED")) {
@@ -353,9 +362,11 @@ async function run(project: string, file: string, report: Result, signal?: Abort
     report.truncated ||= report.output.length > limit;
     report.output = report.output.slice(0, limit);
   }
-  if (clippy(rule) && !baseline && !report.truncated && report.exitCode === 101) {
+  if (clippy(rule) && !baselineConfig && !report.truncated && report.outcome === "failed" && report.exitCode === 101) {
     try {
-      await compareClippy(project, file, report, controller.signal);
+      // The first container has released its abort listener. Follow the caller through the second run.
+      await compareClippy(project, file, report, signal ?? controller.signal, config);
+      signal?.throwIfAborted();
     } catch (error) {
       report.outcome = signal?.aborted ? "cancelled" : "start-error";
       report.output = redactSecrets(String(error));
@@ -364,6 +375,7 @@ async function run(project: string, file: string, report: Result, signal?: Abort
   if (clippy(rule) && !report.output.startsWith('{"normal":')) {
     report.output = JSON.stringify({ complete: false, suppressed: null, unavailable: report.output });
   }
+  report.durationMs = Date.now() - report.started;
   report.sha256 = digest(report.output);
   report.pending = false;
   writeJson(file, report);
@@ -371,7 +383,7 @@ async function run(project: string, file: string, report: Result, signal?: Abort
   return report;
 }
 
-async function compareClippy(project: string, file: string, report: Result, signal: AbortSignal) {
+async function compareClippy(project: string, file: string, report: Result, signal: AbortSignal, config: Manifest) {
   const current = JSON.parse(report.output);
   if (!current.complete || current.missing.length || current.strictExit !== 101 || !current.visible.length) {
     return;
@@ -384,7 +396,8 @@ async function compareClippy(project: string, file: string, report: Result, sign
   const path = file.replace(report.id, previous.id);
   running.add(previous.id);
   try {
-    await run(project, path, previous, signal, true);
+    await run(project, path, previous, signal, config);
+    signal.throwIfAborted();
     if (previous.truncated || !isDeepStrictEqual(previous.environment, report.environment) ||
         ![0, 101].includes(previous.exitCode ?? -1)) {
       throw new Error("Cannot verify Clippy baseline: " + previous.output);
@@ -400,6 +413,7 @@ async function compareClippy(project: string, file: string, report: Result, sign
     current.newCount = added.filter(Boolean).length;
     current.technicalDebt = added.length - current.newCount;
     current.base = base;
+    current.configTree = snapshot.tree;
     report.output = JSON.stringify(current);
     report.truncated = report.output.length > limit;
     if (!current.newCount && !report.truncated) {
@@ -722,7 +736,8 @@ export function passedCheck(result: Result) {
         return false;
       }
       if (audit.strictExit === 101) {
-        return audit.base === lintBase(result.snapshot) && audit.newCount === 0 && audit.technicalDebt > 0 &&
+        return audit.base === lintBase(result.snapshot) && audit.configTree === result.snapshot.tree &&
+          audit.newCount === 0 && audit.technicalDebt > 0 &&
           Array.isArray(audit.visible) && audit.visible.length === audit.technicalDebt &&
           audit.visible.every((item: { isNew: boolean }) => item.isNew === false);
       }
