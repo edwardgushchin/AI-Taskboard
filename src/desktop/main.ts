@@ -428,13 +428,24 @@ async function controlDesktop(path: string, name: string, args: unknown[]) {
   const project = projectPath(path);
   const windows = [...windowStates.values()].filter(owner => !owner.closing && !owner.window.isDestroyed());
   return dispatchDesktopAction(name, args, async (channel, ...values) => {
-    if (channel.startsWith("serverBoards:")) return controlServerBoards(channel, values);
-    const welcome = channel === "board:openServer" || channel === "backups:status" || channel === "backups:restore"
-      || (channel === "view:action" && (
-        ["view.state", "view.close", "view.updateLater"].includes(name)
-        || (name === "view.panel" && values[1] === "backups")
-        || (name === "view.menu" && values[1] === "open-recent")
-      ));
+    if (channel.startsWith("serverBoards:")) {
+      return controlServerBoards(channel, values, controlView);
+    }
+    const welcome = [
+      "bootstrap", "backupStatus", "backupRestore", "openServerBoards", "taskLimits",
+      "openRecent", "menuAction", "checkUpdates", "updateState", "downloadUpdate",
+      "discardUpdate", "confirmUpdate", "windowsLogin", "themes", "setLanguage",
+      "setTheme", "setCloseToTray", "providerLimits", "pauseRunningCodex", "quotaResetTime",
+      "setQuotaPlan", "resetCodexLimits", "codexBudget", "defaultBoardBudget", "roleModelChain",
+      "setRoleModelChain", "managerModelChain", "setManagerModelChain", "codexStatus", "setCodexAuth",
+      "executionModels", "chooseCodex", "autoDetectCodex", "setCodexWindowsSandbox", "kimiStatus",
+      "kimiModels", "setKimiAuth", "chooseKimi", "autoDetectKimi", "about.copy",
+      "about.close", "view.state", "view.close", "view.updateDetails", "view.updateLater",
+      "view.dismiss", "openLink",
+    ].includes(name)
+      || (name === "command" && values[0] === "application-usage")
+      || (name === "view.panel" && typeof args[0] === "string" && ["backups", "settings", "statistics", "updates"].includes(args[0]))
+      || (name === "view.menu" && args[0] !== "archive-view" && args[0] !== "board-settings");
     const owner = windows.find(item => item.active.project === project)
       ?? (welcome ? windows.find(item => !item.active.project && !item.active.board && !item.active.loading) : undefined);
     if (channel === "board:open" || channel === "board:create") {

@@ -21,6 +21,7 @@ function source(path: string) {
 
 const desktop = source("src/desktop/main.ts");
 const renderer = source("src/desktop/renderer.js");
+const serverRenderer = source("src/desktop/server-boards.js");
 const main = ts.createSourceFile("main.ts", desktop, ts.ScriptTarget.Latest);
 const statements = main.statements.map(node => node.getText(main));
 
@@ -110,6 +111,7 @@ test("desktop actions match both preload APIs, registered IPC handlers and the C
   }
   const documented = rows("desktop");
   assert.deepEqual([...desktopActions.keys()].sort(), documented);
+  names.push("serverBoards.view");
   assert.deepEqual(names.sort(), documented.filter(name => !name.startsWith("view.")));
   for (const name of documented.filter(name => name.startsWith("view."))) {
     const args = [{ id: "T-0352" }];
@@ -247,12 +249,22 @@ test("UI and CLI tab reordering yield the same visible order without duplicate t
   assert.deepEqual(changes.at(-1), ["a", "b", "c"]);
 });
 
-function rendererControls(text: string) {
+function rendererControls(text: string, server = false) {
   const tree = ts.createSourceFile("renderer.js", text, ts.ScriptTarget.Latest, true);
   const controls: Record<string, string[]> = {};
   function visit(node: ts.Node, owner: string) {
     if (ts.isFunctionDeclaration(node) && node.name) {
       owner = node.name.text;
+    }
+    if (server && ts.isVariableDeclaration(node) && node.name.getText(tree) === "forms" &&
+        node.initializer && ts.isArrayLiteralExpression(node.initializer)) {
+      for (const entry of node.initializer.elements) {
+        assert.ok(ts.isArrayLiteralExpression(entry));
+        (controls.forms ??= []).push(entry.elements[1].getText(tree));
+      }
+    }
+    if (server && ts.isBinaryExpression(node) && node.left.getText(tree).endsWith(".dataset.section")) {
+      (controls[owner] ??= []).push(node.right.getText(tree));
     }
     if (ts.isCallExpression(node)) {
       const fn = node.expression.getText(tree);
@@ -261,16 +273,19 @@ function rendererControls(text: string) {
         const variable = ts.isVariableDeclaration(node.parent) && node.parent.name.getText(tree);
         const label = node.arguments[0].getText(tree);
         control = variable || label.match(/"([\w.-]+)"/)?.[1] || (ts.isIdentifier(node.arguments[0]) ? label : "button");
+      } else if (server && fn === "formField") {
+        control = node.arguments[2].getText(tree);
       } else if (fn.endsWith(".addEventListener")) {
         const type = node.arguments[0];
         const event = ts.isStringLiteral(type) ? type.text : "";
-        if (/^(?:click|keydown|drop|contextmenu|submit|paste|change|input|dblclick)$/.test(event)) {
-          const target = fn.slice(0, -".addEventListener".length).replace(/byId\("(.+)"\)/, "$1");
+        if (/^(?:click|keydown|drop|contextmenu|submit|paste|change|input|dblclick|toggle)$/.test(event)) {
+          const target = fn.slice(0, -".addEventListener".length).replace(/^(?:byId|element)\("(.+)"\)$/, "$1");
           control = target + "." + event;
         }
       }
       // Shared factories and automatic media-query listeners are not user actions.
-      const factory = owner === "button" && control === "item.click" || owner === "form" && control === "form.submit";
+      const factory = owner === "button" && (control === "item.click" || control === "control.click")
+        || owner === "form" && control === "form.submit";
       if (control && !factory && control !== "systemPalette.change" && control !== "reducedMotion.change") {
         (controls[owner] ??= []).push(control);
       }
@@ -293,7 +308,7 @@ test("renderer controls have a registered and documented CLI route", t => {
     ["openSettingsMenu", "view.menu board-settings", "board"],
     ["openSettingsMenu", "view.panel", "statistics backups"],
     ["openSettingsMenu", "openServerBoards", "server"],
-    ["openSettingsMenu", "downloadUpdate", "update"],
+    ["openSettingsMenu", "view.updateDetails", "update"],
     ["openSettingsMenu", "checkUpdates", "check"],
     ["mountAppMenu", "openRecent", "item"],
     ["mountAppMenu", "view.menu open-recent", "empty"],
@@ -335,6 +350,7 @@ test("renderer controls have a registered and documented CLI route", t => {
     ["addFiles", "boardRequest", "remove view"],
     ["taskEditor", "command update", "scheduleMode.change month.change"],
     ["reviewAttemptsDetails", "reviewerChat", "ui.retry_loading_d44dbc69"],
+    ["reviewAttemptsDetails", "command metrics", "details.toggle"],
     ["showTask", "view.task", "retry button task_question.open_dialogue_button"],
     ["showTask", "command milestone", "ui.github_milestone_11d33bfa"],
     ["showTask", "command update", "picker.change ui.resume_schedule ui.edit_c25be9fb"],
@@ -396,6 +412,9 @@ test("renderer controls have a registered and documented CLI route", t => {
     ["root", "command settings", "autoModeSwitch.change"],
     ["root", "command auto-queue-pause", "autoQueuePauseSwitch.change"],
     ["root", "view.menu settings", "app-settings.click app-settings.keydown settings-menu.keydown"],
+    ["root", "view.menu settings", "settings-menu.toggle"],
+    ["root", "view.panel", "git-branches.toggle"],
+    ["root", "openNotification", "notifications.toggle"],
     ["root", "open", "welcome-open.click"],
     ["root", "openServerBoards", "welcome-server.click"],
     ["root", "view.panel", "welcome-restore.click"],
@@ -441,6 +460,43 @@ test("renderer controls have a registered and documented CLI route", t => {
   verify(renderer);
   assert.throws(() => verify(renderer + '\nfunction newFeature() { button("New", run); }'), /newFeature/);
   t.diagnostic(`${Object.values(expected).flat().length} renderer bindings`);
+});
+
+test("server window controls and card sections have documented routes", t => {
+  const bindings = [
+    ["root", "connect", "connection.submit"],
+    ["root", "disconnect", "disconnect.click"],
+    ["root", "view select", "boards.change"],
+    ["root", "view archive", "archive.change"],
+    ["root", "view filter", "card-filter.input"],
+    ["root", "view chat", "control.click"],
+    ["root", "action", "acquire.click shared-chat-permission.submit form.submit"],
+    ["forms", "action", '"create" "transfer" "send" "sharedChatSend"'],
+    ["renderCardHistory", "view history", '"history" history.toggle'],
+    ["renderCard", "view edit", '"edit"'],
+    ["renderCard", "execution", 'start "finish"'],
+    ["renderCard", "action", 'ui.approve_535c27a7 server.cancel "edit" "assign"'],
+    ["formField", "action", "send form.submit"],
+  ];
+  const expected: Record<string, string[]> = {};
+  const actions = rows("serverBoards.view");
+  assert.deepEqual(actions, ["archive", "chat", "edit", "filter", "history", "select", "state"]);
+  const documented = new Set([...rows("desktop"), ...actions.map(name => "serverBoards.view " + name)]);
+  for (const [owner, route, controls] of bindings) {
+    const name = "serverBoards." + route;
+    assert.ok(documented.has(name), name);
+    assert.ok(desktopActions.has(name.split(" ")[0]), name);
+    (expected[owner] ??= []).push(...controls.split(" "));
+  }
+  function verify(text: string) {
+    const actual = rendererControls(text, true);
+    for (const owner of new Set([...Object.keys(actual), ...Object.keys(expected)])) {
+      assert.deepEqual(actual[owner]?.toSorted(), expected[owner]?.toSorted(), "Check server CLI coverage for " + owner);
+    }
+  }
+  verify(serverRenderer);
+  assert.throws(() => verify(serverRenderer + '\nelement("missing").addEventListener("click", run);'), /root/);
+  t.diagnostic(`${Object.values(expected).flat().length} server bindings`);
 });
 
 test("renderer view actions apply filters, browse results and reject stale requests", async () => {
@@ -618,8 +674,16 @@ test("welcome window can open server boards and restore a backup after confirmat
   assert.equal(await call("backupRestore", copy.id), true);
   assert.deepEqual(effects, ["server", "restore copy", join(tmpdir(), copy.id)]);
   await assert.rejects(call("backupCreate"), /activate/i);
-  await assert.rejects(call("view.panel", "settings"), /activate/i);
-  for (const [name, ...args] of [["panel", "backups"], ["menu", "open-recent"], ["updateLater"], ["state"], ["close"]]) {
+  await assert.rejects(call("view.panel", "branches"), /activate/i);
+  await assert.rejects(call("view.menu", "board-settings"), /activate/i);
+  await assert.rejects(call("command", "project-usage"), /activate/i);
+  handlers.set("board:command", (_event, action) => action);
+  assert.equal(await call("command", "application-usage"), "application-usage");
+  const actions = [
+    ["panel", "backups"], ["panel", "settings"], ["panel", "statistics"], ["panel", "updates"],
+    ["menu", "open-recent"], ["menu", "settings"], ["updateDetails"], ["updateLater"], ["state"], ["close"],
+  ];
+  for (const [name, ...args] of actions) {
     assert.deepEqual(await call("view." + name, ...args), { project: undefined, args: [name, ...args] });
   }
 });
@@ -630,7 +694,179 @@ function rendererFunction(name: string) {
   return renderer.slice(renderer.lastIndexOf("\n", start) + 1, renderer.indexOf("\n}", start) + 2);
 }
 
-test("welcome actions reveal both menu levels and defer the update without closing the backup panel", async () => {
+test("server window connects, filters, checks card permissions and resets on selection and disconnect", async () => {
+  class ServerNode {
+    id: string;
+    value = "";
+    hidden = false;
+    checked = false;
+    open = false;
+    dataset: Record<string, string> = {};
+    children: ServerNode[] = [];
+    get options() {
+      return this.children;
+    }
+    constructor(id: string) {
+      this.id = id;
+    }
+    addEventListener() {}
+    toggleAttribute() {}
+    reset() {}
+    setAttribute() {}
+    getAttribute() {
+      return this.id;
+    }
+    append(...children: ServerNode[]) {
+      this.children.push(...children);
+    }
+    replaceChildren(...children: ServerNode[]) {
+      this.children = children;
+    }
+    querySelectorAll(selector: string) {
+      if (selector === "button") {
+        return [new ServerNode("dialogue-view"), new ServerNode("shared-chat-view")];
+      }
+      assert.equal(selector, "article");
+      return this.children.map(item => item.children[0]);
+    }
+    querySelector(selector: string) {
+      if (selector === "button[type=submit]") {
+        return new ServerNode("submit");
+      }
+      return this.children.find(child => child.dataset.section && selector.includes(child.dataset.section));
+    }
+  }
+  const nodes = new Map<string, ServerNode>();
+  function element(id: string) {
+    if (!nodes.has(id)) {
+      nodes.set(id, new ServerNode(id));
+    }
+    return nodes.get(id)!;
+  }
+  const boards = [{ board_id: "one" }, { board_id: "two" }];
+  const fixture = [
+    { id: "A", title: "First", state: "ready", revision: 3 },
+    { id: "B", title: "Second" },
+    { id: "C", title: "Old", archived: true, state: "draft", revision: 1 },
+  ];
+  let confirmed = false;
+  let confirmations = 0;
+  const requests: unknown[] = [];
+  const window = {
+    confirm() {
+      confirmations++;
+      return confirmed;
+    },
+    serverBoards: {
+      onDesktopView(listener: Invoke) {
+        invoke = listener;
+      },
+      connect: (address: string, key: string) => key === "valid" ? { ok: true, address, boards } : { ok: false, status: 401 },
+      disconnect: () => ({ ok: true }),
+      action(...args: unknown[]) {
+        requests.push(structuredClone(args));
+        return { ok: true };
+      },
+    },
+    taskboardLocalization: { text: (key: string) => key },
+    clearTimeout() {},
+    setTimeout() {},
+    addEventListener() {},
+  };
+  let invoke: Invoke = () => assert.fail("Missing server view registration");
+  const document = { getElementById: element, createElement: (tag: string) => new ServerNode(tag) };
+  // Replace only startup and polling. The renderer builds the actual card tree and permission-dependent sections.
+  const refresh = runInNewContext(serverRenderer.slice(0, serverRenderer.lastIndexOf("void bootstrap();")) + `
+    (permissions => {
+      overview = { actor: { user: "me" }, permissions };
+      cards = fixture;
+      renderCards();
+    })`, { document, window, fixture });
+  const server = source("src/desktop/server-boards.ts");
+  const start = server.indexOf("export function controlServerBoards");
+  const code = server.slice(start, server.indexOf("\n}", start) + 2).replace("export ", "");
+  const sender = { isDestroyed: () => false };
+  const control = runInNewContext(stripTypeScriptTypes(code + "\ncontrolServerBoards"), {
+    currentWindow: { webContents: sender },
+    serverWindow() {},
+  });
+  const route = (channel: string, ...args: unknown[]) => control(channel, args,
+    (target: unknown, project: unknown, [action, ...values]: [string, ...unknown[]]) => {
+      assert.equal(target, sender);
+      assert.equal(project, undefined);
+      return invoke(action, ...values);
+    });
+  const call = async (name: string, ...args: unknown[]) =>
+    structuredClone(await dispatchDesktopAction("serverBoards." + name, args, route));
+  const view = (action: string, ...args: unknown[]) => call("view", action, ...args);
+  const state = () => view("state");
+  const articles = () => element("cards").querySelectorAll("article");
+  assert.deepEqual(await call("connect", "address", "bad"), { ok: false, status: 401 });
+  assert.partialDeepStrictEqual(await state(), { connected: false, boards: [] });
+  await call("connect", "address", "valid");
+  assert.equal(element("connection").hidden, true);
+  assert.partialDeepStrictEqual(await state(), { board: "one", boards: ["one", "two"], ready: false });
+  await assert.rejects(view("archive", "one", true), /not ready/i);
+  refresh([]);
+  await assert.rejects(view("edit", "one", "A", true), /unavailable/i);
+  const payload = { id: "A", revision: 3 };
+  const cancel = () => call("action", "one", "cancel", payload);
+  const conflict = { ok: false, status: 409 };
+  assert.deepEqual(await cancel(), conflict);
+  refresh(["card.cancel"]);
+  await assert.rejects(view("cancel", "one", payload));
+  assert.deepEqual(await call("action", "two", "cancel", payload), conflict);
+  assert.deepEqual(await call("action", "one", "cancel", { ...payload, revision: 2 }), conflict);
+  assert.deepEqual(await call("action", "one", "cancel", { id: "C", revision: 1 }), conflict);
+  fixture[0].state = "done";
+  assert.deepEqual(await cancel(), conflict);
+  assert.equal(confirmations, 0);
+  for (const state of ["draft", "in_progress", "blocked", "review", "ready"]) {
+    fixture[0].state = state;
+    assert.deepEqual(await cancel(), { ok: true, cancelled: true });
+  }
+  assert.equal(confirmations, 5);
+  assert.deepEqual(requests, []);
+  confirmed = true;
+  assert.deepEqual(await cancel(), { ok: true });
+  assert.equal(confirmations, 6);
+  assert.deepEqual(requests, [["one", "cancel", payload]]);
+  refresh(["card.edit"]);
+  for (const section of ["history", "edit"]) {
+    const details = articles()[0].children.find(node => node.dataset.section === section);
+    assert.ok(details);
+    for (const open of [true, false]) {
+      await view(section, "one", "A", open);
+      assert.equal(details.open, open);
+    }
+  }
+  await assert.rejects(view("archive", "one", "false"), /invalid/i);
+  await assert.rejects(view("filter", "two", "First"), /changed/i);
+  await assert.rejects(view("chat", "one", "wrong"), /unknown/i);
+  assert.partialDeepStrictEqual(await state(), { visible: ["A", "B"], filter: "", archive: false });
+  assert.partialDeepStrictEqual(await view("filter", "one", "SECOND"), { visible: ["B"] });
+  assert.deepEqual(articles().map(node => node.dataset.cardId), ["B"]);
+  await assert.rejects(view("history", "one", "A", true), /unavailable/i);
+  await view("filter", "one", "");
+  assert.partialDeepStrictEqual(await view("archive", "one", true), { visible: ["C"] });
+  assert.deepEqual(articles().map(node => node.dataset.cardId), ["C"]);
+  await view("chat", "one", "shared-chat-view");
+  assert.equal(element("dialogue-view").hidden, true);
+  assert.equal(element("shared-chat-view").hidden, false);
+  await assert.rejects(view("select", "unknown"), /unknown/i);
+  assert.partialDeepStrictEqual(await view("select", "two"), { board: "two", visible: [], ready: false, chat: "dialogue-view" });
+  assert.equal(element("boards").value, "two");
+  assert.equal(element("shared-chat-view").hidden, true);
+  await call("disconnect");
+  assert.equal(element("connection").hidden, false);
+  assert.partialDeepStrictEqual(await state(), { connected: false, board: null, boards: [], visible: [] });
+  await call("connect", "address", "valid");
+  assert.partialDeepStrictEqual(await state(), { connected: true, board: "one", ready: false, visible: [] });
+  await call("disconnect");
+  assert.equal(element("connection").hidden, false);
+});
+
+test("welcome actions reveal both menu levels and open application panels without a board", async () => {
   class Item {
     children: Item[] = [];
     attributes = new Map<string, string>();
@@ -660,20 +896,18 @@ test("welcome actions reveal both menu levels and defer the update without closi
   const bar = new Item();
   const frame = { recentBoards: [{ path: "first", name: "First" }] };
   const sheet = { open: false };
-  const updateDialog = {
-    open: true,
-    close() {
-      this.open = false;
-    },
-  };
-  const code = ["mountAppMenu", "desktopView", "openDesktopPanel", "closeUpdateDialog"].map(rendererFunction);
+  const panels: string[] = [];
+  const code = ["mountAppMenu", "desktopView", "openDesktopPanel"].map(name => rendererFunction(name));
   const view = runInNewContext([...code, "mountAppMenu()", "desktopView"].join("\n"), {
-    frame, sheet, updateDialog, sheetKind: "backups", archiveView: false, lanePreferences: {}, taskInSheet: undefined,
+    frame, sheet, sheetKind: "backups", archiveView: false, lanePreferences: {}, taskInSheet: undefined,
     api: {}, document: new Item(), byId: () => bar, bindLocalized: () => {},
     protect: (action: unknown) => action,
     t: (label: string) => label,
     button: () => new Item(),
     element: (_type: string, label: string) => new Item(label),
+    settings: () => panels.push("settings"),
+    projectStatistics: () => panels.push("statistics"),
+    checkUpdates: () => panels.push("updates"),
     backupSettings() {
       sheet.open = true;
     },
@@ -692,11 +926,64 @@ test("welcome actions reveal both menu levels and defer the update without closi
   frame.recentBoards = [];
   await run("menu", "open-recent");
   assert.equal(popup.children[0].attributes.get("aria-disabled"), "true");
-  await assert.rejects(run("panel", "settings"), /changed/i);
+  await assert.rejects(run("panel", "branches"), /changed/i);
+  await run("menu", "settings");
+  assert.equal(parent.hidden, true);
+  await run("panel", "settings");
+  await run("panel", "statistics");
+  await run("panel", "updates");
+  assert.deepEqual(panels, ["settings", "settings", "statistics", "updates"]);
   await run("panel", "backups");
-  await run("updateLater");
-  assert.equal(updateDialog.open, false);
   assert.equal(sheet.open, true);
+});
+
+test("release details open and close without downloading in both welcome and project windows", async () => {
+  for (const project of [undefined, "board"]) {
+    const frame = { project, board: project && { tasks: [], archived: [] } };
+    const sheet = { open: true };
+    const updateDialog = {
+      open: false,
+      showModal() {
+        this.open = true;
+      },
+      close() {
+        this.open = false;
+      },
+    };
+    const candidate = { version: "1.0.1", notes: "Release notes", url: "https://example.invalid/release" };
+    const appUpdate: { candidate?: typeof candidate, supported: boolean } = { supported: true };
+    const nodes = new Map<string, { textContent?: string, href?: string }>();
+    const code = ["desktopView", "openUpdateDialog", "closeUpdateDialog", "renderAppUpdate"];
+    const view = runInNewContext([...code.map(name => rendererFunction(name)), "desktopView"].join("\n"), {
+      frame, sheet, updateDialog, appUpdate,
+      renderedUpdateNotes: "", updateMarkdown: undefined,
+      controlLabelForIcon() {},
+      syncSettingsUpdateItems() {},
+      t: (key: string, options?: typeof candidate) => options?.version ?? key,
+      byId(id: string) {
+        const node = {
+          textContent: "", href: "", classList: { toggle() {} }, style: { setProperty() {} }, removeAttribute() {},
+        };
+        if (!nodes.has(id)) {
+          nodes.set(id, node);
+        }
+        return nodes.get(id);
+      },
+      api: { downloadUpdate: () => assert.fail("Unexpected download") },
+    });
+    const run = (name: string) => dispatchDesktopAction(name, [], (_, ...values) => view(project, ...values));
+    await assert.rejects(run("view.updateDetails"), /no update/i);
+    assert.equal(updateDialog.open, false);
+    appUpdate.candidate = candidate;
+    assert.partialDeepStrictEqual(structuredClone(await run("view.updateDetails")), { updateOpen: true, version: candidate.version });
+    assert.ok(updateDialog.open);
+    assert.equal(nodes.get("update-notes")?.textContent, candidate.notes);
+    assert.equal(nodes.get("update-release")?.href, candidate.url);
+    assert.equal(nodes.get("update-title")?.textContent, candidate.version);
+    await run("view.updateLater");
+    assert.equal(updateDialog.open, false);
+    assert.equal(sheet.open, true);
+  }
 });
 
 test("Rust and StellarDown templates preview, cancel and save only after confirmation", async t => {
@@ -721,7 +1008,7 @@ test("Rust and StellarDown templates preview, cancel and save only after confirm
     const sheet = { open: false };
     let editor: object | undefined;
     let previews = 0;
-    const code = ["desktopView", "openProjectChecks"].map(rendererFunction);
+    const code = ["desktopView", "openProjectChecks"].map(name => rendererFunction(name));
     const view = runInNewContext([...code, "desktopView"].join("\n"), {
       frame: { project, board: { tasks: [], archived: [] } },
       api: {

@@ -55,6 +55,15 @@ ai-taskboard --json desktop backupStatus
 
 Для восстановления передайте в `backupRestore` идентификатор из списка копий, выберите каталог и подтвердите действие в приложении. Чтобы открыть сам список в окне, передайте `{"args":["backups"]}` в `view.panel`. Здесь также доступны `view.state`, `view.close`, `view.updateLater` и `view.menu` с `{"args":["open-recent"]}`. Последняя команда раскрывает оба уровня меню даже при закрытом меню.
 
+В окне приветствия `view.panel` с `{"args":["settings"]}` открывает настройки приложения, а с `{"args":["statistics"]}` показывает статистику всех проектов. Для получения чисел передайте `{"args":["application-usage"]}` команде `desktop command`. На открытой доске панель статистики сначала показывает текущий проект.
+
+Параметр `updates` запускает проверку обновлений. Если версия уже доступна, откройте её описание и закройте диалог без загрузки.
+
+```sh
+ai-taskboard --json desktop view.updateDetails
+ai-taskboard --json desktop view.updateLater
+```
+
 - В `view.panel` передайте `settings`, `experts`, `backups`, `statistics`, `updates` или `branches`. В общих настройках доступны внешний вид, модели и провайдеры. Поиск по веткам и экспертам можно выполнить над ответами `git-refs` и `experts`.
 - В `view.chat` передайте объект с полями `pinned`, `open`, высотой в пикселях `height` и списком `quotes` из объектов `{source, comment}`. Укажите только изменяемые поля. Пустой список снимает цитаты. Прочитать состояние можно без аргументов.
 - В `boardQueue` используйте `list`, `add`, `add-direct`, `recover`, `edit`, `remove`, `promote`, `move`, `retry` или `repair-attachment`. Для перемещения передайте ID сообщения, ID цели и признак размещения после цели. Перечитайте `list` для проверки порядка и ошибок файлов.
@@ -69,7 +78,7 @@ ai-taskboard --json desktop backupStatus
 | `desktop fileReference` | path | Ссылка на локальный файл | Профиль и проект | `Ответ board:fileLink` |
 | `desktop taskResult` | id, revision, path | Файлы и строки результата | Профиль и проект | `Ответ board:taskResult` |
 | `desktop openFileLink` | link | Открытие ссылки на файл | Профиль и проект | `Ответ board:openFileLink` |
-| `desktop bootstrap` | — | Снимок окна | Профиль и проект | `Ответ board:bootstrap` |
+| `desktop bootstrap` | — | Снимок окна | Доска или приветствие | `Ответ board:bootstrap` |
 | `desktop backupStatus` | — | Состояние копий | Доска или приветствие | `Ответ backups:status` |
 | `desktop backupAutomatic` | enabled | Автокопирование | Профиль и проект | `Ответ backups:automatic` |
 | `desktop backupCreate` | — | Новая резервная копия | Профиль и проект | `Ответ backups:create` |
@@ -87,7 +96,7 @@ ai-taskboard --json desktop backupStatus
 | `desktop boardQueue` | project, action, id, draft, goal, files, reviewModeQuestionId, quotedReferences | Изменение очереди сообщений | Профиль и проект | `Ответ board:queue` |
 | `desktop boardGoal` | kind, objective | Изменение цели | Профиль и проект | `Ответ board:goal` |
 | `desktop answerBoardQuestion` | id, answer | Ответ на вопрос | Профиль и проект | `Ответ board:answerQuestion` |
-| `desktop taskLimits` | limits | Лимиты агентов | Профиль и проект | `Ответ agents:limits` |
+| `desktop taskLimits` | limits | Лимиты агентов | Доска или приветствие | `Ответ agents:limits` |
 | `desktop stopOrchestrator` | — | Остановка менеджера | Профиль и проект | `Ответ board:stopOrchestrator` |
 | `desktop chatModels` | — | Модели чата | Профиль и проект | `Ответ chat:models` |
 | `desktop transcribeVoice` | samples, language | Текст записи | Профиль и проект | `Ответ chat:transcribeVoice` |
@@ -96,19 +105,19 @@ ai-taskboard --json desktop backupStatus
 | `desktop chatSend` | id, request | Отправка сообщения | Профиль и проект | `Ответ chat:send` |
 | `desktop retryDraftDiscussion` | id, unreviewed | Повтор обсуждения | Профиль и проект | `Ответ chat:retry-draft-discussion` |
 | `desktop createBoard` | type | Создание проекта | Профиль и проект | `Ответ board:create` |
-| `desktop openRecent` | path | Недавняя доска | Профиль и проект | `Ответ board:recent` |
+| `desktop openRecent` | path | Недавняя доска | Доска или приветствие | `Ответ board:recent` |
 | `desktop followBoardReference` | project, board | Переход по ссылке проекта | Профиль и проект | `Ответ board:follow-reference` |
 | `desktop selectTab` | project | Выбор вкладки | Профиль и проект | `Ответ board:selectTab` |
 | `desktop reorderTab` | project, target, after | Новый порядок вкладок | Профиль и проект | `Ответ board:reorderTab` |
 | `desktop closeTab` | project | Закрытие вкладки | Профиль и проект | `Ответ board:closeTab` |
-| `desktop menuAction` | action | Действие системного меню | Профиль и проект | `Ответ menu:action` |
+| `desktop menuAction` | action | Действие системного меню | Доска или приветствие | `Ответ menu:action` |
 | `desktop showManagerEditMenu` | canCopy, canQuote | Копирование или цитирование | Профиль и проект | `Ответ menu:manager-edit` |
-| `desktop checkUpdates` | — | Проверка обновлений | Профиль и проект | `updateState` |
-| `desktop updateState` | — | Состояние обновления | Профиль и проект | `Ответ app:updateState` |
-| `desktop downloadUpdate` | version | Загрузка версии | Профиль и проект | `updateState` |
-| `desktop discardUpdate` | version | Отмена обновления | Профиль и проект | `updateState` |
-| `desktop confirmUpdate` | version | Установка версии | Профиль и проект | `updateState` |
-| `desktop command` | action, id, input, project | Операция доски | Профиль и проект | `Ответ board:command` |
+| `desktop checkUpdates` | — | Проверка обновлений | Доска или приветствие | `updateState` |
+| `desktop updateState` | — | Состояние обновления | Доска или приветствие | `Ответ app:updateState` |
+| `desktop downloadUpdate` | version | Загрузка версии | Доска или приветствие | `updateState` |
+| `desktop discardUpdate` | version | Отмена обновления | Доска или приветствие | `updateState` |
+| `desktop confirmUpdate` | version | Установка версии | Доска или приветствие | `updateState` |
+| `desktop command` | action, id, input, project | Операция доски | Для application-usage достаточно окна, иначе нужен проект | `Ответ board:command` |
 | `desktop projectRules` | project, input | Правила проекта | Профиль и проект | `Ответ board:projectRules` |
 | `desktop saveAttachment` | id, file, name | Сохранение вложения | Профиль и проект | `Ответ board:saveAttachment` |
 | `desktop attachmentPreview` | id, file | Просмотр вложения | Профиль и проект | `Ответ board:attachmentPreview` |
@@ -117,45 +126,46 @@ ai-taskboard --json desktop backupStatus
 | `desktop managerImagePreview` | file | Изображение менеджера | Профиль и проект | `Ответ board:managerImagePreview` |
 | `desktop saveManagerImage` | file, name | Сохранение изображения менеджера | Профиль и проект | `Ответ board:saveManagerImage` |
 | `desktop saveRunImage` | id, path, reviewer | Сохранение изображения запуска | Профиль и проект | `Ответ board:saveRunImage` |
-| `desktop openLink` | url | Открытие URL | Профиль и проект | `Ответ chat:openLink` |
+| `desktop openLink` | url | Открытие URL | Доска или приветствие | `Ответ chat:openLink` |
 | `desktop readMarkdown` | id, link, source | Чтение Markdown | Профиль и проект | `Ответ board:readMarkdown` |
 | `desktop openWorktree` | id | Открытие рабочей папки | Профиль и проект | `Ответ board:openWorktree` |
 | `desktop revealArtifact` | id, source, sha256 | Показ артефакта | Профиль и проект | `Ответ board:revealArtifact` |
 | `desktop launchTask` | id, options | Запуск исполнителя | Профиль и проект | `taskRunHistory` |
 | `desktop retryReview` | id | Заявка на повтор ревью | Профиль и проект | `retry-review` |
 | `desktop retryExpertReassessment` | id, revision | Повтор оценки плана | Профиль и проект | `Ответ board:retryExpertReassessment` |
-| `desktop windowsLogin` | enabled | Автозапуск Windows | Профиль и проект | `Ответ app:windowsLogin` |
-| `desktop themes` | — | Список тем | Профиль и проект | `Ответ appearance:themes` |
-| `desktop setLanguage` | language | Язык | Профиль и проект | `Ответ appearance:language` |
-| `desktop setTheme` | theme | Тема | Профиль и проект | `Ответ appearance:theme` |
-| `desktop setCloseToTray` | value | Сворачивание в трей | Профиль и проект | `Ответ app:closeToTray` |
-| `desktop providerLimits` | — | Лимиты провайдеров | Профиль и проект | `Ответ providers:limits` |
-| `desktop pauseRunningCodex` | value | Пауза Codex | Профиль и проект | `Ответ providers:pauseRunningCodex` |
-| `desktop quotaResetTime` | value | Время сброса | Профиль и проект | `Ответ providers:quotaResetTime` |
-| `desktop setQuotaPlan` | provider, enabled | План квот | Профиль и проект | `Ответ providers:quotaPlan` |
-| `desktop resetCodexLimits` | account | Сброс лимитов Codex | Профиль и проект | `Ответ providers:resetCodex` |
-| `desktop codexBudget` | value | Общий бюджет | Профиль и проект | `Ответ providers:commonBudget` |
-| `desktop defaultBoardBudget` | value | Бюджет по умолчанию | Профиль и проект | `Ответ providers:defaultBoardBudget` |
+| `desktop windowsLogin` | enabled | Автозапуск Windows | Доска или приветствие | `Ответ app:windowsLogin` |
+| `desktop themes` | — | Список тем | Доска или приветствие | `Ответ appearance:themes` |
+| `desktop setLanguage` | language | Язык | Доска или приветствие | `Ответ appearance:language` |
+| `desktop setTheme` | theme | Тема | Доска или приветствие | `Ответ appearance:theme` |
+| `desktop setCloseToTray` | value | Сворачивание в трей | Доска или приветствие | `Ответ app:closeToTray` |
+| `desktop providerLimits` | — | Лимиты провайдеров | Доска или приветствие | `Ответ providers:limits` |
+| `desktop pauseRunningCodex` | value | Пауза Codex | Доска или приветствие | `Ответ providers:pauseRunningCodex` |
+| `desktop quotaResetTime` | value | Время сброса | Доска или приветствие | `Ответ providers:quotaResetTime` |
+| `desktop setQuotaPlan` | provider, enabled | План квот | Доска или приветствие | `Ответ providers:quotaPlan` |
+| `desktop resetCodexLimits` | account | Сброс лимитов Codex | Доска или приветствие | `Ответ providers:resetCodex` |
+| `desktop codexBudget` | value | Общий бюджет | Доска или приветствие | `Ответ providers:commonBudget` |
+| `desktop defaultBoardBudget` | value | Бюджет по умолчанию | Доска или приветствие | `Ответ providers:defaultBoardBudget` |
 | `desktop resetCommonBudget` | project | Сброс общего бюджета | Профиль и проект | `Ответ providers:resetCommonBudget` |
 | `desktop resetBoardBudget` | project | Сброс бюджета проекта | Профиль и проект | `Ответ providers:resetBoardBudget` |
-| `desktop roleModelChain` | role | Модели роли | Профиль и проект | `Ответ agents:chain` |
-| `desktop setRoleModelChain` | role, chain | Сохранение моделей роли | Профиль и проект | `Ответ agents:setChain` |
-| `desktop managerModelChain` | — | Модели менеджера | Профиль и проект | `Ответ agents:managerChain` |
-| `desktop setManagerModelChain` | chain | Сохранение моделей менеджера | Профиль и проект | `Ответ agents:setManagerChain` |
-| `desktop codexStatus` | — | Состояние Codex | Профиль и проект | `Ответ codex:status` |
-| `desktop setCodexAuth` | mode, key | Авторизация Codex | Профиль и проект | `Ответ codex:auth` |
-| `desktop executionModels` | — | Модели исполнения | Профиль и проект | `Ответ codex:executionModels` |
+| `desktop roleModelChain` | role | Модели роли | Доска или приветствие | `Ответ agents:chain` |
+| `desktop setRoleModelChain` | role, chain | Сохранение моделей роли | Доска или приветствие | `Ответ agents:setChain` |
+| `desktop managerModelChain` | — | Модели менеджера | Доска или приветствие | `Ответ agents:managerChain` |
+| `desktop setManagerModelChain` | chain | Сохранение моделей менеджера | Доска или приветствие | `Ответ agents:setManagerChain` |
+| `desktop codexStatus` | — | Состояние Codex | Доска или приветствие | `Ответ codex:status` |
+| `desktop setCodexAuth` | mode, key | Авторизация Codex | Доска или приветствие | `Ответ codex:auth` |
+| `desktop executionModels` | — | Модели исполнения | Доска или приветствие | `Ответ codex:executionModels` |
 | `desktop setTaskAccess` | project, id, createdAt, fullAccess | Права исполнителя | Профиль и проект | `Ответ codex:taskAccess` |
 | `desktop projectChecks` | project, необязательный request с version, preset, cwd, extra, save | Проверки проекта | Профиль и проект | `Ответ board:projectChecks` |
 | `desktop setManagerAccess` | project, mode | Доступ менеджера | Профиль и проект | `Ответ codex:managerAccess` |
-| `desktop chooseCodex` | — | Выбор Codex | Профиль и проект | `Ответ codex:choose` |
-| `desktop autoDetectCodex` | — | Поиск Codex | Профиль и проект | `Ответ codex:auto` |
-| `desktop setCodexWindowsSandbox` | mode | Изоляция Windows | Профиль и проект | `Ответ codex:windowsSandbox` |
-| `desktop kimiStatus` | — | Состояние Kimi | Профиль и проект | `Ответ kimi:status` |
-| `desktop kimiModels` | project | Модели Kimi | Профиль и проект | `Ответ kimi:models` |
-| `desktop setKimiAuth` | mode, key | Авторизация Kimi | Профиль и проект | `Ответ kimi:auth` |
-| `desktop chooseKimi` | — | Выбор Kimi | Профиль и проект | `Ответ kimi:choose` |
-| `desktop autoDetectKimi` | — | Поиск Kimi | Профиль и проект | `Ответ kimi:auto` |
+| `desktop chooseCodex` | — | Выбор Codex | Доска или приветствие | `Ответ codex:choose` |
+| `desktop autoDetectCodex` | — | Поиск Codex | Доска или приветствие | `Ответ codex:auto` |
+| `desktop setCodexWindowsSandbox` | mode | Изоляция Windows | Доска или приветствие | `Ответ codex:windowsSandbox` |
+| `desktop kimiStatus` | — | Состояние Kimi | Доска или приветствие | `Ответ kimi:status` |
+| `desktop kimiModels` | project | Модели Kimi | Доска или приветствие | `Ответ kimi:models` |
+| `desktop setKimiAuth` | mode, key | Авторизация Kimi | Доска или приветствие | `Ответ kimi:auth` |
+| `desktop chooseKimi` | — | Выбор Kimi | Доска или приветствие | `Ответ kimi:choose` |
+| `desktop autoDetectKimi` | — | Поиск Kimi | Доска или приветствие | `Ответ kimi:auto` |
+| `desktop serverBoards.view` | action, параметры из таблицы ниже | Представление серверного окна | Серверное окно | Состояние окна |
 | `desktop serverBoards.bootstrap` | — | Начальное состояние сервера | Сервер | `Ответ serverBoards:bootstrap` |
 | `desktop serverBoards.connect` | address, key | Подключение | Сервер | `Ответ serverBoards:connect` |
 | `desktop serverBoards.disconnect` | — | Отключение | Сервер | `Ответ serverBoards:disconnect` |
@@ -165,11 +175,12 @@ ai-taskboard --json desktop backupStatus
 | `desktop about.copy` | — | Копирование версии | Окно сведений | `Ответ about:copy` |
 | `desktop about.close` | — | Закрытие сведений | Окно сведений | `Ответ about:close` |
 | `desktop view.chat` | options | Размер, закрепление и цитаты чата | Доступный редактор | Параметры чата |
-| `desktop view.dismiss` | — | Закрытие уведомления | Активная доска | Уведомление скрыто |
-| `desktop view.panel` | name | Раздел окна | Доска, для backups также приветствие | `view.state` |
+| `desktop view.dismiss` | — | Закрытие уведомления | Доска или приветствие | Уведомление скрыто |
+| `desktop view.panel` | name | Раздел окна | Без доски доступны settings, statistics, backups и updates | `view.state` |
 | `desktop view.template` | rust, stellar или cancel | Открыть шаблон Rust или Rust · StellarDown, отменить редактирование | Доска, для отмены нужен открытый редактор шаблона | Форма или список проверок в project-checks |
+| `desktop view.updateDetails` | — | Показать описание версии без загрузки | Доска или приветствие, есть обновление | updateOpen равно true и указан номер version |
 | `desktop view.updateLater` | — | Отложить обновление, закрыв его диалог | Доска или приветствие | updateOpen равно false |
-| `desktop view.menu` | action | Пункт меню | Доска, для open-recent также приветствие | Ответ, `view.state` |
+| `desktop view.menu` | action | Пункт меню | Окно, для archive-view и board-settings нужна доска | Ответ, `view.state` |
 | `desktop view.filter` | column, options | Фильтр и сворачивание | Активная доска | Ответ, `view.state` |
 | `desktop view.task` | id, dialogue | Карточка или диалог | Активная доска | Ответ, `view.state` |
 | `desktop view.review` | id | Результат ревью | Активная доска | Ответ, `view.state` |
@@ -215,7 +226,27 @@ ai-taskboard --project /work/demo --json desktop projectChecks --input-file args
 | Повтор оценки плана | `retryExpertReassessment`, ID и ревизия | Ожидается пересмотр | Состояние плана в `show` |
 | Смена обложки | `command`, `attachment-cover`, ID, `revision, file` | Изображение карточки обычной доски | Обложка в `show` |
 
-Для серверных досок `serverBoards.action` принимает идентификатор доски, имя действия и объект данных. Операции карточек — `create`, `approve`, `edit`, `assign`, `cancel`. Управление автоматизацией — `acquire`, `transfer`, `renewAutomation`. Для переписки доступны `send`, `sharedChatHistory`, `sharedChatSend`, `sharedChatPermission`, для истории — `history`. Локальное исполнение на серверной доске запускается и завершается через `serverBoards.execution` с `start` и `finish`. Сверяйте результат через `serverBoards.refresh` с правами текущего подключения.
+### Представление серверного окна
+
+Откройте окно через `desktop openServerBoards`. Команда `desktop serverBoards.view` принимает имя операции первым элементом `args`. Например, сохраните `{"args":["state"]}` в `args.json` и прочитайте состояние.
+
+```sh
+ai-taskboard --json desktop serverBoards.view --input-file args.json
+```
+
+После подключения выберите доску из `boards` запросом вида `{"args":["select","team"]}`. Дождитесь `ready: true` в ответе на `state`. В остальных действиях указывайте текущую доску, например `{"args":["filter","team","T-003"]}`. Если пользователь переключился, команда отклоняется. Изменения представления видны сразу и не меняют данные карточек.
+
+| Действие | Аргументы после имени | Условие | Результат и проверка |
+| --- | --- | --- | --- |
+| `serverBoards.view state` | — | Окно открыто | Подключение connected, список boards, выбор board, готовность ready и видимые ID в visible |
+| `serverBoards.view select` | id | Доска в списке | Выбранная доска в board, обновление содержимого при смене |
+| `serverBoards.view archive` | id, true или false | Доска загружена | archive и список visible для архива или текущих карточек |
+| `serverBoards.view filter` | id, строка | Доска загружена | filter и список visible по ID и заголовку, пустая строка сбрасывает поиск |
+| `serverBoards.view chat` | id, dialogue-view или shared-chat-view | Доска загружена | Вкладка chat, сообщения доступны по правам подключения |
+| `serverBoards.view history` | id, ID карточки, true или false | Карточка видима | Раскрытая или закрытая история карточки |
+| `serverBoards.view edit` | id, ID карточки, true или false | Видимая карточка с доступными действиями | Раскрытый или закрытый раздел действий |
+
+Для серверных досок `serverBoards.action` принимает идентификатор доски, имя действия и объект данных. Операции карточек — `create`, `approve`, `edit`, `assign`, `cancel`. Для `cancel` выберите доску, передайте актуальные `id` и `revision` карточки в объекте данных и подтвердите отмену в окне. При отказе ответ содержит `cancelled: true`, карточка сохраняется. Управление автоматизацией — `acquire`, `transfer`, `renewAutomation`. Для переписки доступны `send`, `sharedChatHistory`, `sharedChatSend`, `sharedChatPermission`, для истории — `history`. Локальное исполнение на серверной доске запускается и завершается через `serverBoards.execution` с `start` и `finish`. Сверяйте результат через `serverBoards.refresh` с правами текущего подключения.
 
 ## Действия доски
 
@@ -267,7 +298,7 @@ ai-taskboard --project /work/demo --json desktop projectChecks --input-file args
 | `command tag-assign` | `tag assign` | Пользователь доски | Ответ, `list` или `show` |
 | `command milestones` | `milestones` | Пользователь доски | Ответ, `list` или `show` |
 | `command milestone` | `milestone` | Пользователь доски | Ответ, `list` или `show` |
-| `command application-usage` | `Статистика профиля` | Пользователь доски | Ответ, `list` или `show` |
+| `command application-usage` | `Статистика профиля` | Доска или приветствие | Сводка по проектам |
 | `command auto-queue-pause` | `auto-queue` | Пользователь доски | Ответ, `list` или `show` |
 
 ## Меню и клавиатура
@@ -283,7 +314,7 @@ ai-taskboard --project /work/demo --json desktop projectChecks --input-file args
 | `view.menu close-tab` | W | Окно | Закрытая вкладка |
 | `view.menu close-window` | Shift+W | Окно | Закрытое окно |
 | `view.menu settings` | , | Окно | Настройки приложения |
-| `view.menu board-settings` | — | Окно | Параметры проекта |
+| `view.menu board-settings` | — | Доска | Параметры проекта |
 | `view.menu quit` | — | Окно | Выход из приложения |
 | `view.menu undo` | Z | Окно | Отмена изменения текста |
 | `view.menu redo` | Shift+Z/Y | Окно | Повтор изменения текста |
@@ -291,7 +322,7 @@ ai-taskboard --project /work/demo --json desktop projectChecks --input-file args
 | `view.menu copy` | C | Окно | Выделение скопировано в буфер |
 | `view.menu paste` | V | Окно | Текст вставлен |
 | `view.menu select-all` | A | Окно | Весь текст выделен |
-| `view.menu archive-view` | — | Окно | Архив переключён, проверьте archiveView |
+| `view.menu archive-view` | — | Доска | Архив переключён, проверьте archiveView |
 | `view.menu zoom-in` | + | Окно | Масштаб увеличен |
 | `view.menu zoom-out` | - | Окно | Масштаб уменьшен |
 | `view.menu reset-zoom` | 0 | Окно | Исходный масштаб |

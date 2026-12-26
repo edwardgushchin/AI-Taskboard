@@ -692,8 +692,8 @@ async function desktopView(project, action, ...args) {
     throw new Error("Board changed.");
   }
   const [value, options] = args;
-  if (!frame.board && !["state", "close", "updateLater", "menu"].includes(action)
-      && !(action === "panel" && value === "backups")) {
+  if (!frame.board && !["state", "close", "updateLater", "updateDetails", "dismiss", "menu"].includes(action)
+      && !(action === "panel" && ["backups", "settings", "statistics", "updates"].includes(value))) {
     throw new Error("Board changed.");
   }
   const cards = frame.board ? [...frame.board.tasks, ...frame.board.archived] : [];
@@ -705,6 +705,12 @@ async function desktopView(project, action, ...args) {
         .some(text => text.toLocaleLowerCase().includes(query)))
         .map(({ id, title, status }) => ({ id, title, status }));
     }
+    case "updateDetails":
+      if (!appUpdate?.candidate) {
+        throw new Error("No update available.");
+      }
+      openUpdateDialog();
+      return { project, updateOpen: updateDialog.open, version: appUpdate.candidate.version };
     case "updateLater":
       closeUpdateDialog();
       return { project, updateOpen: updateDialog.open };

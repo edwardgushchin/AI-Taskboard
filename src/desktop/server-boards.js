@@ -242,6 +242,7 @@ function historyRows(entries) {
 
 function renderCardHistory(card) {
   const history = document.createElement("details");
+  history.dataset.section = "history";
   const summary = document.createElement("summary");
   summary.textContent = label("history");
   const imported = Array.isArray(card.payload?.history) ? card.payload.history : [];
@@ -284,6 +285,21 @@ function renderCardHistory(card) {
   return history;
 }
 
+function canCancel(card) {
+  return !card.archived && permissions("card.cancel") && ["draft", "ready", "in_progress", "blocked", "review"].includes(card.state);
+}
+
+async function cancelCard(board, identity) {
+  const card = cards.find(item => item.id === identity?.id);
+  if (!connected || board !== currentBoard || !card || !canCancel(card) || card.revision !== identity.revision) {
+    return { ok: false, status: 409 };
+  }
+  if (!window.confirm(label("confirm_cancel", { id: card.id }))) {
+    return { ok: true, cancelled: true };
+  }
+  return api.action(board, "cancel", { id: card.id, revision: card.revision });
+}
+
 function renderCard(card) {
   const item = document.createElement("li");
   const article = document.createElement("article");
@@ -322,6 +338,7 @@ function renderCard(card) {
   }
   if (permissions("card.edit", "card.assign", "card.cancel") && !card.archived) {
     const edit = document.createElement("details");
+    edit.dataset.section = "edit";
     const summary = document.createElement("summary");
     summary.textContent = label("edit");
     edit.append(summary);
@@ -333,12 +350,8 @@ function renderCard(card) {
       edit.append(formField("assignee", card.assignee, "assign", assignee =>
         submit(() => api.action(currentBoard, "assign", { ...identity, assignee }))));
     }
-    if (permissions("card.cancel") && ["draft", "ready", "in_progress", "blocked", "review"].includes(card.state)) {
-      edit.append(button("server.cancel", () => {
-        if (window.confirm(label("confirm_cancel", { id: card.id }))) {
-          void submit(() => api.action(currentBoard, "cancel", identity));
-        }
-      }));
+    if (canCancel(card)) {
+      edit.append(button("server.cancel", () => submit(() => cancelCard(currentBoard, identity))));
     }
     article.append(heading, details, actions, edit);
   } else {
@@ -350,11 +363,15 @@ function renderCard(card) {
   return item;
 }
 
-function renderCards() {
+function visibleCards() {
   const archive = element("archive").checked;
   const query = element("card-filter").value.trim().toLowerCase();
-  const visible = cards.filter(card => Boolean(card.archived) === archive &&
+  return cards.filter(card => Boolean(card.archived) === archive &&
     (card.id + " " + card.title).toLowerCase().includes(query));
+}
+
+function renderCards() {
+  const visible = visibleCards();
   const key = JSON.stringify([visible, localExecutions, overview?.permissions]);
   if (cardKey === key) return;
   cardKey = key;
@@ -433,6 +450,7 @@ async function submit(action, form, chat = false) {
   try {
     const response = await action();
     if (selection !== selected) return;
+    if (response.cancelled) return;
     if (response.ok) {
       element("connection-status").toggleAttribute("data-action-error", Boolean(response.managerFailed));
       announce(label(response.managerFailed ? "manager_failed" : "connected"), Boolean(response.managerFailed));
@@ -475,34 +493,40 @@ async function bootstrap() {
   }
 }
 
-element("connection").addEventListener("submit", async event => {
-  event.preventDefault();
+async function connectServer(address, key) {
+  if (busy || connected) {
+    return { ok: false, status: 409 };
+  }
   const control = element("connection").querySelector("button[type=submit]");
-  if (busy) return;
   busy = true;
   control.disabled = true;
   try {
-    const response = await api.connect(element("address").value, element("api-key").value);
+    const response = await api.connect(address, key);
     if (!response.ok) {
       announce(explain(response.status), true);
-      return;
+      return response;
     }
     element("api-key").value = "";
+    element("address").value = response.address;
     element("connection").hidden = true;
     element("disconnect").hidden = false;
     connected = true;
     renderBoards(response.boards);
+    return response;
   } catch {
     announce(label("offline"), true);
+    return { ok: false, status: 0 };
   } finally {
     control.disabled = false;
     busy = false;
     schedule(0);
   }
-});
+}
 
-element("disconnect").addEventListener("click", async () => {
-  if (busy) return;
+async function disconnectServer() {
+  if (busy) {
+    return { ok: false, status: 409 };
+  }
   const response = await api.disconnect();
   if (response.ok) {
     connectionForm();
@@ -510,19 +534,106 @@ element("disconnect").addEventListener("click", async () => {
   } else {
     announce(explain(response.status), true);
   }
+  return response;
+}
+
+function selectBoard(id) {
+  if (!connected || !boards.some(board => board.board_id === id)) {
+    throw new Error("Unknown server board.");
+  }
+  if (currentBoard !== id) {
+    resetBoard();
+    currentBoard = id;
+    element("boards").value = id;
+    schedule(0);
+  }
+}
+
+function showChat(id) {
+  if (!chatViews.some(control => control.getAttribute("aria-controls") === id)) {
+    throw new Error("Unknown chat.");
+  }
+  selectChatView(id);
+  if (chatView === "shared-chat-view") {
+    schedule(0);
+  }
+}
+
+function serverView(action, ...args) {
+  const [id, value, open] = args;
+  if (retired) {
+    throw new Error("Server window closed.");
+  }
+  if (action === "select" && args.length === 1) {
+    selectBoard(id);
+  } else if (action !== "state" || args.length) {
+    if (!connected || !currentBoard || currentBoard !== id || !overview) {
+      throw new Error("Server board changed or not ready.");
+    }
+    if (action === "archive" && args.length === 2 && typeof value === "boolean") {
+      element("archive").checked = value;
+      renderCards();
+    } else if (action === "filter" && args.length === 2 && typeof value === "string") {
+      element("card-filter").value = value;
+      renderCards();
+    } else if (action === "chat" && args.length === 2) {
+      showChat(value);
+    } else if (["history", "edit"].includes(action) && args.length === 3 && typeof open === "boolean") {
+      const articles = element("cards").querySelectorAll("article");
+      const article = Array.from(articles).find(node => node.dataset.cardId === value);
+      const section = article?.querySelector(`details[data-section="${action}"]`);
+      if (!section) {
+        throw new Error("Card or action unavailable.");
+      }
+      section.open = open;
+    } else {
+      throw new Error("Invalid server view arguments.");
+    }
+  }
+  return {
+    connected,
+    board: currentBoard,
+    boards: connected ? boards.map(board => board.board_id) : [],
+    ready: Boolean(overview),
+    archive: element("archive").checked,
+    filter: element("card-filter").value,
+    chat: chatView,
+    visible: visibleCards().map(card => card.id),
+  };
+}
+
+api.onDesktopView?.((action, ...args) => {
+  if (action === "connect") {
+    return connectServer(...args);
+  }
+  if (action === "disconnect") {
+    return disconnectServer();
+  }
+  if (action === "cancel") {
+    if (busy) {
+      return { ok: false, status: 409 };
+    }
+    busy = true;
+    return cancelCard(...args).finally(() => {
+      busy = false;
+      schedule(0);
+    });
+  }
+  return serverView(action, ...args);
 });
-element("boards").addEventListener("change", event => {
-  resetBoard();
-  currentBoard = event.target.value;
-  schedule(0);
+
+element("connection").addEventListener("submit", event => {
+  event.preventDefault();
+  return connectServer(element("address").value, element("api-key").value);
 });
+element("disconnect").addEventListener("click", disconnectServer);
+element("boards").addEventListener("change", event => selectBoard(event.target.value));
 element("archive").addEventListener("change", renderCards);
 element("card-filter").addEventListener("input", renderCards);
 element("acquire").addEventListener("click", () => submit(() => api.action(currentBoard, "acquire", {})));
 for (const control of chatViews) {
   control.addEventListener("click", () => {
-    selectChatView(control.getAttribute("aria-controls"));
-    if (chatView === "shared-chat-view") schedule(0);
+    showChat(control.getAttribute("aria-controls"));
   });
 }
 element("shared-chat-permission").addEventListener("submit", event => {
