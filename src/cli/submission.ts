@@ -301,10 +301,60 @@ export async function lintEnvironments(project: string) {
   return environments;
 }
 
+const revisionActions = new Set([
+  "create", "comment", "update", "checklist", "progress", "milestone", "attach", "chat", "cover", "check-environment",
+]);
+
+function supersededCheckFailure(task: Task, attempt: NonNullable<Task["lastCheckAttempt"]>) {
+  const result = task.result;
+  if (!Number.isSafeInteger(attempt.revision) || attempt.revision < 1 || attempt.revision >= task.revision ||
+      !task.git?.submission || !result?.boardChecks?.length) {
+    return false;
+  }
+
+  // Legacy events have no revision. Count only known revision changes up to the
+  // last submission. Log entries and team messages can share a card revision.
+  const submitted = task.history.findLastIndex(event => event.action === "submit");
+  if (task.history[submitted]?.to !== "review") {
+    return false;
+  }
+  let minimumRevision = 0;
+  for (let index = 0; index <= submitted; index++) {
+    const event = task.history[index];
+    if (event.to || revisionActions.has(event.action) || event.action.startsWith("draft-discussion-")) {
+      minimumRevision++;
+    }
+    const reviewRevision = event.expertReviewAttempt?.revision ?? event.reviewNote?.revision ?? event.reviewApproval?.revision;
+    if (reviewRevision !== undefined) {
+      minimumRevision = Math.max(minimumRevision, reviewRevision);
+    }
+  }
+  if (minimumRevision <= attempt.revision) {
+    return false;
+  }
+
+  const required = result.boardChecks.filter(check => check.mode === "required");
+  const passed = new Set<string>();
+  for (const check of required) {
+    if (check.outcome === "merge" || check.outcome === "disabled" || check.outcome === "no-match") {
+      continue;
+    }
+    if (check.outcome !== "passed" || !check.source || !check.sha256 ||
+        !result.reviewArtifacts?.some(file => file.source === check.source && file.sha256 === check.sha256)) {
+      return false;
+    }
+    passed.add(check.name);
+  }
+  const previous = attempt.checks?.filter(check => check.mode === "required" &&
+    !["merge", "disabled", "no-match"].includes(check.outcome));
+  return !!previous?.length && previous.every(check => passed.has(check.name));
+}
+
 export function hasUnresolvedCheckFailure(task: Task) {
   const attempt = task.lastCheckAttempt;
-  return attempt?.priorFailure || attempt?.checks?.some(check =>
+  const failed = attempt?.priorFailure || attempt?.checks?.some(check =>
     check.mode === "required" && (check.outcome === "failed" || check.outcome === "findings"));
+  return !!attempt && !!failed && !supersededCheckFailure(task, attempt);
 }
 
 function verifyChecks(store: BoardStore, task: Task, snapshot: Snapshot, targetHead: string,
