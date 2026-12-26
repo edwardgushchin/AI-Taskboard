@@ -1,123 +1,9 @@
 import assert from "node:assert/strict";
-import { execFile, execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, watch, writeFileSync } from "node:fs";
-import { rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { suite, test, type TestContext } from "node:test";
-import { setTimeout as wait } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
-import { projectChecks } from "../src/desktop/project-check-settings.ts";
-import { deslopBinary } from "../src/desktop/deslop-please.ts";
-import { reports } from "../src/desktop/project-check-runner.ts";
-import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
-
-const entry = fileURLToPath(new URL("../src/cli/main.ts", import.meta.url));
-const options = { encoding: "utf8", windowsHide: true } as const;
-const skip = !existsSync(deslopBinary) && "Install deslop-please 0.3.0";
-const middle = "void 1;\nvoid 2;\nvoid 3;\n";
-const addition = "void 0;\n".repeat(1000);
-
-function fixture(t: TestContext, automatic = false) {
-  const root = mkdtempSync(join(tmpdir(), "merge-check-"));
-  const profile = join(root, "profile");
-  const project = join(root, "board");
-  const runs = new Set<string>();
-  let watcher: ReturnType<typeof watch> | undefined;
-  t.after(async () => {
-    watcher?.close();
-    await rm(root, { recursive: true, force: true, maxRetries: 10 });
-    assert.ok(!existsSync(root));
-  });
-  mkdirSync(profile);
-  mkdirSync(project);
-  const dir = reports(profile, project);
-  watcher = watch(root, (_, file) => {
-    if (file?.startsWith("deslop-")) {
-      runs.add(file);
-    }
-  });
-  const git = (...args: string[]) => execFileSync("git", args, { ...options, cwd: project }).trim();
-  function invoke(args: string[], input = {}) {
-    return new Promise<any>((resolve, reject) => {
-      const child = execFile(process.execPath, [entry, "--project", project, "--json", ...args, "--stdin"], {
-        ...options, env: { ...process.env, TMP: root, TEMP: root, TMPDIR: root, AI_TASKBOARD_CHECK_PROFILE: profile, NODE_COMPILE_CACHE: join(root, "cache") },
-      }, (error, stdout, stderr) => {
-        if (!stdout) {
-          reject(error ?? new Error(stderr));
-          return;
-        }
-        resolve(JSON.parse(stdout));
-      });
-      child.stdin!.end(JSON.stringify(input));
-    });
-  }
-  async function cli(args: string[], input = {}, failure?: string) {
-    const result = await invoke(args, input);
-    assert.equal(result.error?.code, failure, args.join(" ") + " " + JSON.stringify(result.error));
-    return result.data ?? result.error;
-  }
-  let version = 0;
-  async function rule(seconds = 30, stages = ["merge"]) {
-    await projectChecks(profile, () => project, project, { version, index: 0, rule: {
-      name: "Compatibility", program: "deslop-please", args: [],
-      cwd: ".", patterns: [], stages, mode: "required", seconds,
-    } }, async () => true);
-    version++;
-  }
-  async function setup() {
-    git("init", "-b", "main");
-    git("config", "maintenance.auto", "false");
-    git("config", "user.name", "Test");
-    git("config", "user.email", "test@example.invalid");
-    writeFileSync(join(project, "local"), "clean");
-    writeFileSync(join(project, "app.ts"), middle);
-    git("add", ".");
-    git("commit", "-m", "initial");
-    await cli(["init"]);
-    await cli(["settings"], { reviewMode: automatic ? "reviewer" : "human", autoMode: automatic });
-    const { id } = await cli(["create"], plannedDraft({ title: "Integrate" }));
-    confirmFixtureDraft(project, id);
-    await cli(["approve", id]);
-    if (automatic) {
-      await cli(["auto-queue"], { revision: 0, paused: true, hold: [id] });
-    }
-    const { worktree } = await cli(["start", id, "--compact"], { actor: "user" });
-    writeFileSync(join(worktree, "app.ts"), addition + middle);
-    async function submit() {
-      const { token } = await cli(["preview", id, "--compact"]);
-      return cli(["submit", id], { token, message: "fix: integrate", summary: "Updated", checks: ["Checked"] });
-    }
-    return { id, worktree, submit };
-  }
-  function saved() {
-    return readdirSync(dir).filter(name => name.startsWith("merge-")).flatMap(name => {
-      const file = join(dir, name, "results.json");
-      const entries = JSON.parse(readFileSync(file, "utf8"));
-      return entries.map((item: any) => {
-        const { snapshot, exitCode, id } = item.report;
-        t.diagnostic(JSON.stringify({ ...snapshot, exitCode, id }));
-        return { item, entries, file };
-      });
-    });
-  }
-  async function started(count: number) {
-    for (let i = 0; i < 600 && runs.size < count; i++) {
-      await wait(50);
-    }
-    assert.equal(runs.size, count);
-  }
-  function disposed(count: number) {
-    assert.equal(runs.size, count);
-    assert.ok(!readdirSync(dir).some(name => name.endsWith(".pending")));
-    for (const name of runs) {
-      assert.ok(!existsSync(join(root, name)));
-    }
-    assert.ok(!readdirSync(root).some(name => name.startsWith("taskboard-refs-")));
-    t.diagnostic("Analyzer runs=" + runs.size + " remaining=0");
-  }
-  return { setup, project, git, cli, rule, runs, saved, started, disposed };
-}
+import { suite, test } from "node:test";
+import { addition, fixture, middle, skip } from "./fixtures/integration.ts";
+import { execFile } from "node:child_process";
 
 suite("integration checks", { concurrency: true }, () => {
   test("approved merge failure returns once, respects holds, preserves local state and requires new approval", { skip }, async t => {
@@ -228,10 +114,33 @@ suite("integration checks", { concurrency: true }, () => {
   });
 
   test("identical preview and integration environments reuse the checked tree", { skip }, async t => {
-    const { setup, git, cli, rule, saved, disposed } = fixture(t);
+    const { setup, project, env, git, cli, rule, started, saved, disposed } = fixture(t);
     const { id, submit } = await setup();
     await rule(30, ["review", "merge"]);
-    await cli(["preview", id, "--compact"], { runChecks: true });
+    const snapshot = await cli(["preview", id, "--compact"]);
+    const preview = cli(["preview", id, "--compact"], { runChecks: true });
+    await started(1);
+    const concurrent = new Promise<void>((resolve, reject) => {
+      const code = [
+        'import { integrationCheck } from "./src/desktop/project-check-runner.ts";',
+        'import { readProjectChecks } from "./src/desktop/project-check-settings.ts";',
+        'const [profile, project, input] = process.argv.slice(1);',
+        'const { version, rules } = readProjectChecks(profile, project);',
+        'const result = await integrationCheck(profile, project, JSON.parse(input), rules[0], version);',
+        'if (result.exitCode !== 0) throw Error(result.output);',
+      ].join("\n");
+      execFile(process.execPath, [
+        "--input-type=module", "-e", code, env.AI_TASKBOARD_CHECK_PROFILE, project,
+        JSON.stringify({ ...snapshot, taskId: id, stage: "merge" }),
+      ], { windowsHide: true, env }, error => {
+        if (error) {
+          reject(error);
+        } else {
+          resolve();
+        }
+      });
+    });
+    await Promise.all([preview, concurrent]);
     const task = await submit();
     await cli(["accept", id], { revision: task.revision, targetHead: git("rev-parse", "HEAD") });
     assert.equal(git("rev-parse", "HEAD^{tree}"), saved()[0].item.report.snapshot.tree);

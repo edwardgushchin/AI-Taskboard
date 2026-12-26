@@ -4209,7 +4209,7 @@ async function continueAcceptance(project: string, task: Board["tasks"][number])
       result = await callCli(project, ["accept", task.id], { revision: task.revision,
         repairFailure: "The repair process ended before submitting checked results. Inspect its saved activity and worktree before retrying." });
     } else return;
-    if (!returningDrafts.has(key) && !result.ok && !["PROVIDER_QUOTA", "BOARD_CODEX_BUDGET", "BOARD_BUSY", "TARGET_CHANGED", "REVISION_CONFLICT", "CHAT_BUSY", "LAUNCH_IN_PROGRESS", "EXECUTOR_LIMIT", "REVIEWER_LIMIT", "BOARD_REQUEST_IN_PROGRESS", "REVIEW_REQUIRED", "EXPERT_PLAN_STALE"].includes(result.error.code)) {
+    if (!returningDrafts.has(key) && !result.ok && !["AUTO_QUEUE_PAUSED", "AUTO_MODE_DISABLED", "PROVIDER_QUOTA", "BOARD_CODEX_BUDGET", "BOARD_BUSY", "TARGET_CHANGED", "REVISION_CONFLICT", "CHAT_BUSY", "LAUNCH_IN_PROGRESS", "EXECUTOR_LIMIT", "REVIEWER_LIMIT", "BOARD_REQUEST_IN_PROGRESS", "REVIEW_REQUIRED", "EXPERT_PLAN_STALE"].includes(result.error.code)) {
       const current = await callCli<Task>(project, ["show", task.id]);
       if (current.ok && current.data.acceptanceRepair) await callCli(project, ["accept", task.id], {
         revision: current.data.revision, repairFailure: result.error.message });

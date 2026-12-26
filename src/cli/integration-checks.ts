@@ -1,5 +1,4 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { setTimeout as wait } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { checkEnvironment, integrationCheck, passedCheck, type Snapshot } from "../desktop/project-check-runner.ts";
 import { checkProfile, checkSettingsKey, planProjectChecks, submissionSettings } from "../desktop/project-check-settings.ts";
@@ -73,31 +72,36 @@ export async function withIntegrationChecks<T>(attempt: () => T): Promise<T> {
     return attempt();
   } catch (error) {
     if (!(error instanceof ChecksNeeded)) throw error;
-    for (;;) {
-      let decision;
-      try {
-        decision = await evaluate(error.plan);
-      } catch (cause) {
-        if (cause instanceof TaskboardError && cause.code === "BOARD_BUSY") {
-          await wait(250);
-          continue;
-        }
-        throw new TaskboardError("CHECKS_REQUIRED", "Cannot verify integration checks.", {
-          ...error.plan.snapshot, reason: String(cause),
-        });
-      }
-      return checked.run(decision, attempt);
+    let decision;
+    try {
+      decision = await evaluate(error.plan);
+    } catch (cause) {
+      throw new TaskboardError("CHECKS_REQUIRED", "Cannot verify integration checks.", {
+        ...error.plan.snapshot, reason: String(cause),
+      });
     }
+    return checked.run(decision, attempt);
   }
 }
 
 export function requireIntegrationChecks(store: BoardStore, task: Task, targetHead: string, tree: string,
   automatic = false, approvalHead = targetHead) {
+  const mode = taskReviewMode(task, store.index.settings);
+  if (automatic && (!store.index.settings.autoMode || mode !== "reviewer")) {
+    throw new TaskboardError("AUTO_MODE_DISABLED", "Automatic integration is disabled.");
+  }
+  if (automatic && (autoQueuePaused(store.index.settings, task.id) || task.schedule?.paused)) {
+    throw new TaskboardError("AUTO_QUEUE_PAUSED", "The automatic queue or task is paused.");
+  }
+  if (mode === "reviewer" &&
+      currentReviewApproval(task, store.index.settings)?.reviewApproval?.targetHead !== approvalHead) {
+    throw new TaskboardError("REVIEW_REQUIRED", "Review the current target and submission before integration.");
+  }
   const project = store.location.root;
   const settings = submissionSettings(project);
   const decision = checked.getStore();
   if (!decision && !settings.rules.some(rule => rule.mode === "required" && rule.stages.includes("merge"))) {
-    return { version: settings.version, required: false };
+    return { version: settings.version };
   }
   const head = task.git!.submission!.sha;
   const paths = git(project, ["diff", "--no-renames", "--name-only", "-z", targetHead, tree]).split("\0").filter(Boolean);
@@ -105,19 +109,12 @@ export function requireIntegrationChecks(store: BoardStore, task: Task, targetHe
     rule => rule.mode === "required" && rule.stages.includes("merge"));
   const plan: Plan = {
     project, identity: checkSettingsKey(project), revision: task.revision, version: settings.version,
-    mode: taskReviewMode(task, store.index.settings), modeVersion: taskReviewModeVersion(task, store.index.settings),
+    mode, modeVersion: taskReviewModeVersion(task, store.index.settings),
     snapshot: { taskId: task.id, stage: "merge", head, targetHead, tree, paths }, rules, automatic,
   };
-  if (rules.length && automatic && (autoQueuePaused(store.index.settings, task.id) || task.schedule?.paused)) {
-    throw new TaskboardError("AUTO_QUEUE_PAUSED", "The automatic queue or task is paused.");
-  }
-  if (rules.length && plan.mode === "reviewer" &&
-      currentReviewApproval(task, store.index.settings)?.reviewApproval?.targetHead !== approvalHead) {
-    throw new TaskboardError("REVIEW_REQUIRED", "Review the current target and submission before integration.");
-  }
   if (!decision) {
     if (rules.length) throw new ChecksNeeded(plan);
-    return { version: settings.version, required: false };
+    return { version: settings.version };
   }
   if (!isDeepStrictEqual(plan, decision.plan)) {
     throw new TaskboardError("CHECKS_CHANGED", "The integration inputs changed. Review the current target again.");
@@ -130,11 +127,11 @@ export function requireIntegrationChecks(store: BoardStore, task: Task, targetHe
       "run=" + failure.id, failure.output.slice(0, 3000),
     ].join("\n");
     if (decision.mergeOnly && automatic) {
-      return { version: settings.version, required: true, reason };
+      return { version: settings.version, reason };
     }
     throw new TaskboardError("INTEGRATION_CHECK_FAILED", reason, {
       ...plan.snapshot, runId: failure.id, exitCode: failure.exitCode, outcome: failure.outcome,
     });
   }
-  return { version: settings.version, required: true };
+  return { version: settings.version };
 }

@@ -6,6 +6,8 @@ import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { isDeepStrictEqual, promisify, stripVTControlCharacters } from "node:util";
+import { setTimeout as wait } from "node:timers/promises";
+import { TaskboardError } from "../cli/model.ts";
 import { redactSecrets } from "../cli/redact.ts";
 import { directory, readJson, removeFile, withLock, writeJson } from "../cli/storage.ts";
 import { checkSettingsKey, planProjectChecks, projectChecks, readProjectChecks } from "./project-check-settings.ts";
@@ -443,31 +445,55 @@ export async function checkEnvironment(rule: Rule): Promise<Result["environment"
   return dockerEnvironment(await localDocker(), rule);
 }
 
+async function sharedCheck(dir: string, project: string, report: Result, signal?: AbortSignal) {
+  const { id, snapshot, version, rule } = report;
+  const file = resultFile(dir, id);
+  const cache = cacheBucket(dir, snapshot, rule, version);
+  for (;;) {
+    try {
+      return await withLock(cache.folder, async () => {
+        const prior = cache.find();
+        if (prior && !signal?.aborted && isDeepStrictEqual(prior.environment, await checkEnvironment(rule))) {
+          if (snapshot.stage === "merge") {
+            return prior;
+          }
+          const review = { ...prior, id, snapshot };
+          writeJson(file, review);
+          return review;
+        }
+        cache.save();
+        const result = await run(project, file, report, signal);
+        cache.save(result);
+        return result;
+      }, 0);
+    } catch (error) {
+      if (!(error instanceof TaskboardError) || error.code !== "BOARD_BUSY") {
+        throw error;
+      }
+      await wait(100, undefined, { signal });
+    }
+  }
+}
+
+function newReport(snapshot: Snapshot, rule: Rule, version: number): Result {
+  return {
+    id: randomUUID(), snapshot, version, rule,
+    environment: { host: process.platform, image: "", docker: "" },
+    started: Date.now(), durationMs: 0, outcome: "start-error", exitCode: null,
+    output: "", sha256: digest(""), pending: true, truncated: false,
+  };
+}
+
 export async function integrationCheck(profile: string, project: string, snapshot: Snapshot, rule: Rule, version: number) {
   const dir = reports(profile, project);
-  const cache = cacheBucket(dir, snapshot, rule, version);
-  return withLock(cache.folder, async () => {
-    const environment = await checkEnvironment(rule);
-    const prior = cache.find();
-    if (prior && isDeepStrictEqual(prior.environment, environment)) {
-      return prior;
-    }
-    cache.save();
-    const id = randomUUID();
-    const file = resultFile(dir, id);
-    running.add(id);
-    try {
-      const report = await run(project, file, {
-        id, snapshot, rule, version, environment, started: Date.now(), durationMs: 0,
-        outcome: "start-error", exitCode: null, output: "", sha256: digest(""), pending: true, truncated: false,
-      });
-      cache.save(report);
-      return report;
-    } finally {
-      running.delete(id);
-      removeFile(file);
-    }
-  }, 0);
+  const report = newReport(snapshot, rule, version);
+  running.add(report.id);
+  try {
+    return await sharedCheck(dir, project, report);
+  } finally {
+    running.delete(report.id);
+    removeFile(resultFile(dir, report.id));
+  }
 }
 
 export async function runProjectCheck(profile: string, project: string, source: Snapshot, name: string,
@@ -486,29 +512,14 @@ export async function runProjectCheck(profile: string, project: string, source: 
   if (current) {
     return current;
   }
-  const id = randomUUID();
-  const cache = snapshot.stage === "review" && rule.stages.includes("merge")
-    ? cacheBucket(dir, snapshot, rule, settings.version) : undefined;
-  if (cache) {
-    withLock(cache.folder, () => cache.save(), 0);
-  }
+  const report = newReport(snapshot, rule, settings.version);
+  const { id } = report;
   writeJson(latestFile(dir, snapshot, name), { id });
   running.add(id);
-  const result = run(project, resultFile(dir, id), {
-    id, snapshot, version: settings.version, rule,
-    environment: { host: process.platform, image: "", docker: "" },
-    started: Date.now(), durationMs: 0, outcome: "start-error", exitCode: null,
-    output: "", sha256: digest(""), pending: true, truncated: false,
-  }, signal).then(report => {
-    if (cache && passedCheck(report)) {
-      withLock(cache.folder, () => {
-        if (latestCheck(profile, project, snapshot, rule, settings.version)?.id === report.id) {
-          cache.save(report);
-        }
-      }, 0);
-    }
-    return report;
-  }).finally(() => {
+  const check = snapshot.stage === "review" && rule.stages.includes("merge")
+    ? sharedCheck(dir, project, report, signal)
+    : run(project, resultFile(dir, id), report, signal);
+  const result = check.finally(() => {
     running.delete(id);
     active.delete(key);
   });

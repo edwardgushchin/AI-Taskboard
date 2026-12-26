@@ -401,6 +401,7 @@ export interface Task {
   expertStage?: { parentId: string; key: string; inputs: string[]; outputs: string[] };
   expertStages?: { key: string; taskId: string; expertId: string; title: string; inputs: string[]; outputs: string[]; dependsOn: string[] }[];
   acceptanceRepair?: {
+    autoMode?: true;
     phase: "queued" | "running" | "checking" | "failed";
     actor?: "user" | "manager";
     reviewModeVersion?: number;
