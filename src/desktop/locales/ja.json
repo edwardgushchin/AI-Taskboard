@@ -1,6 +1,8 @@
 {
   "checks.title": "プロジェクトのチェック",
-  "checks.hint": "コマンドはまだ実行されません。ルールは承認に影響しません。",
+  "checks.hint": "レビュー前にすべての必須チェックを指摘なしで通過する必要があります。",
+  "checks.timeout": "タイムアウト",
+  "checks.no-match": "一致するファイルがありません",
   "checks.add": "チェックを追加",
   "checks.off": "無効",
   "checks.advisory": "推奨",

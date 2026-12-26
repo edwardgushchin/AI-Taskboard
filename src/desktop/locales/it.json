@@ -1,6 +1,8 @@
 {
   "checks.title": "Controlli del progetto",
-  "checks.hint": "I comandi non vengono ancora eseguiti. Le regole non influiscono sull’accettazione.",
+  "checks.hint": "Prima della revisione, tutti i controlli obbligatori devono passare senza segnalazioni.",
+  "checks.timeout": "Tempo scaduto",
+  "checks.no-match": "Nessun file corrispondente",
   "checks.add": "Aggiungi controllo",
   "checks.off": "Disattivato",
   "checks.advisory": "Consigliato",

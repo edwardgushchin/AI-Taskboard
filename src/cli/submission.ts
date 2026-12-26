@@ -1,3 +1,7 @@
+import { join } from "node:path";
+import { checkProfile, planProjectChecks, readProjectChecks, submissionSettings } from "../desktop/project-check-settings.ts";
+import { latestCheck, passedCheck, reports } from "../desktop/project-check-runner.ts";
+import { redactSecrets } from "./redact.ts";
 import { createHash } from "node:crypto";
 import { git, isAncestor, mergeTree, requireRepository, resolveCommit, skipAutoMaintenance, type Worktree } from "./git.ts";
 import { number, object, record, requireRevision, requireState, strings, TaskboardError, text } from "./model.ts";
@@ -45,6 +49,10 @@ function capture(store: BoardStore, task: Task, path: string, includeDiff: boole
   const snapshot = submissionIndexSnapshot(store, path, task.git?.target, includeDiff);
   const { head, tree, base } = snapshot;
   const identity = [task.id, task.revision, head, tree];
+  const settings = readProjectChecks(checkProfile(), store.location.root);
+  if (settings.version) {
+    identity.push(JSON.stringify(settings), resolveCommit(path, task.git!.target)!);
+  }
   if (base) identity.push(base);
   if (artifactEvidence?.length) identity.push(JSON.stringify(artifactEvidence));
   const token = createHash("sha256").update(JSON.stringify(identity)).digest("hex");
@@ -151,7 +159,7 @@ function withArtifactEvidence(store: BoardStore, task: Task, path: string, input
   const files = [...new Set([...pinned.keys(), ...previous, ...additional])].filter(source => !reuse.has(source));
   const saved = saveArtifacts(store, task.id, path, files, false, pinned);
   const reused = Array.from(reuse, ([source, sha256]) => ({ source, sha256 }));
-  const reviewArtifacts = [...saved, ...reused];
+  const reviewArtifacts = [...result.reviewArtifacts ?? [], ...saved, ...reused];
   const qaArtifacts = task.git ? [
     ...saved.filter(artifact => isQaArtifact(artifact.source)),
     ...reused.map(artifact => ({ ...artifact, reused: true as const })),
@@ -255,6 +263,67 @@ function directorySubmissionSnapshot(task: Task) {
   return { path, artifactEvidence, token: createHash("sha256").update(JSON.stringify(identity)).digest("hex") };
 }
 
+function verifyChecks(store: BoardStore, task: Task, snapshot: Snapshot, targetHead: string,
+  result: SubmitIntent["result"]) {
+  const profile = checkProfile();
+  const project = store.location.root;
+  const { version, rules } = submissionSettings(project);
+  if (!rules.length && !result.boardChecks) return;
+  const plan = planProjectChecks(rules.filter(rule => rule.stages.includes("review")),
+    snapshot.paths.map(path => ({ path })));
+  const checks: NonNullable<typeof result.boardChecks> = [];
+  const failures = [];
+  const files = new Map<string, string>();
+  const { tree, head, paths, token } = snapshot;
+  const preview = { stage: "review" as const, taskId: task.id, tree, head, targetHead, paths, token };
+  for (const rule of rules) {
+    const { name, mode } = rule;
+    const skip = !rule.stages.includes("review") ? "merge" : plan.skipped.find(item => item.name === name)?.reason;
+    if (skip) {
+      checks.push({ name, mode, outcome: skip });
+      continue;
+    }
+    const run = latestCheck(profile, project, preview, rule, version);
+    const passed = run && passedCheck(run);
+    const outcome = !run ? "missing" : run.truncated ? "incomplete" :
+      run.outcome === "passed" && !passed ? "findings" : run.outcome;
+    const report = { name, mode, outcome, cwd: rule.cwd, command: [rule.program, ...rule.args.map(redactSecrets)],
+      expected: "Complete report, exit 0 and no diagnostics", runId: run?.id, output: run?.output,
+      exitCode: run?.exitCode, version, preview };
+    if (!passed && mode === "required") {
+      failures.push(report);
+    }
+    if (!run) {
+      checks.push({ name, mode, outcome });
+      continue;
+    }
+    const source = "check-" + run.id + ".json";
+    const sha256 = createHash("sha256").update(JSON.stringify(report, null, 2) + "\n").digest("hex");
+    checks.push({ name, mode, outcome, source, sha256 });
+    files.set(source, sha256);
+    if (!result.boardChecks) {
+      writeJson(join(reports(profile, project), source), report);
+    }
+  }
+  if (failures.length) {
+    store.save({ ...task, lastCheckAttempt: { revision: task.revision, checks } });
+    throw new TaskboardError("CHECKS_REQUIRED",
+      "Run preview with runChecks: true to retry. " + failures.map(r => r.name + ": " + r.outcome).join(", "),
+      { reports: failures, checks });
+  }
+  if (result.boardChecks) {
+    if (JSON.stringify(result.boardChecks) !== JSON.stringify(checks)) {
+      throw new TaskboardError("STALE_SNAPSHOT", "Check reports changed. Prepare a new submission.");
+    }
+    return;
+  }
+  if (files.size) {
+    const saved = saveArtifacts(store, task.id, reports(profile, project), [...files.keys()], false, files);
+    result.reviewArtifacts = [...result.reviewArtifacts ?? [], ...saved];
+  }
+  result.boardChecks = checks;
+}
+
 export function submitTask(store: BoardStore, task: Task, input: Record<string, unknown>): Task {
   if (task.schedule) throw new TaskboardError("INVALID_TRANSITION", "Record the recurring task result with progress instead of submitting it for review.");
   requireCurrentExpertPlan(task, true);
@@ -278,6 +347,10 @@ export function submitTask(store: BoardStore, task: Task, input: Record<string, 
     if (intent) throw new TaskboardError("PENDING_OPERATION", "This task has an unfinished Git operation.");
     if (input.noChanges !== true || input.message !== undefined) {
       throw new TaskboardError("INVALID_INPUT", "Submit this result with noChanges: true and without a commit message.");
+    }
+    const { rules } = submissionSettings(store.location.root);
+    if (rules.some(rule => rule.stages.includes("review") && rule.mode === "required" && !rule.patterns.length)) {
+      throw new TaskboardError("CHECKS_REQUIRED", "A Git snapshot is required for mandatory project checks.");
     }
     const { path, artifactEvidence, token } = directorySubmissionSnapshot(task);
     if (token !== text(input.token, "token", true)) {
@@ -306,6 +379,8 @@ export function submitTask(store: BoardStore, task: Task, input: Record<string, 
     if (snapshot.token !== text(input.token, "token", true)) {
       throw new TaskboardError("STALE_SNAPSHOT", "The worktree changed. Prepare a new submission.", { paths: snapshot.paths });
     }
+    const targetHead = checkSubmissionMerge(path, context, snapshot);
+    verifyChecks(store, task, snapshot, targetHead, result);
     if (message === null) {
       if (!result.checks.length) {
         throw new TaskboardError("CHECKS_REQUIRED", "Report how you verified the result outside Git.");
@@ -318,7 +393,6 @@ export function submitTask(store: BoardStore, task: Task, input: Record<string, 
         ...task, git: { ...context, submission: undefined }, result: { ...verified, noChanges: { head: snapshot.head } },
       }, "submit", "agent", "review", result.summary));
     }
-    const targetHead = checkSubmissionMerge(path, context, snapshot);
     if (snapshot.commitMessage !== undefined) {
       if (snapshot.commitMessage !== message) {
         throw new TaskboardError("INVALID_COMMIT_MESSAGE", "Confirm the existing Conventional Commit message with this task's trailer.");
@@ -337,7 +411,21 @@ export function submitTask(store: BoardStore, task: Task, input: Record<string, 
     writeJson(pendingPath, intent);
   }
 
+  const verifyIntent = () => {
+    try {
+      const targetHead = resolveCommit(path, context.target);
+      if (!targetHead) throw new TaskboardError("TARGET_UNAVAILABLE", "Restore the target branch.");
+      verifyChecks(store, task, intent!.snapshot, targetHead, intent!.result);
+    } catch (error) {
+      if (head === intent!.snapshot.head && indexTree(path) === intent!.snapshot.tree) {
+        git(path, ["reset", "--mixed", "--quiet", head]);
+      }
+      removeFile(pendingPath);
+      throw error;
+    }
+  };
   if (head === intent.snapshot.head) {
+    verifyIntent();
     const originalTree = git(path, ["show", "-s", "--format=%T", head]).trim();
     const staged = indexTree(path);
     if (staged !== originalTree && staged !== intent.snapshot.tree) {
@@ -371,6 +459,7 @@ export function submitTask(store: BoardStore, task: Task, input: Record<string, 
     removeFile(pendingPath);
     return task;
   }
+  verifyIntent();
   const updated = store.save(record({
     ...task, result: intent.result, git: { ...context, submission: { sha: head, message, base: intent.snapshot.base } },
   }, "submit", "agent", "review", intent.result.summary));

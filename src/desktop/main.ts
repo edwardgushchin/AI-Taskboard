@@ -11571,6 +11571,7 @@ ipcMain.handle("kimi:auto", event => {
   return currentKimiStatus(app.getPath("userData"));
 });
 app.setName(desktopAppName);
+process.env.AI_TASKBOARD_CHECK_PROFILE = app.getPath("userData");
 
 async function shutDownDesktop(restart?: Attempt, shellExit = false) {
   const refuse = (message: string) => {

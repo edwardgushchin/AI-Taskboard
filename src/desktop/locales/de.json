@@ -1,6 +1,8 @@
 {
   "checks.title": "Projektprüfungen",
-  "checks.hint": "Befehle werden noch nicht ausgeführt. Regeln beeinflussen die Annahme nicht.",
+  "checks.hint": "Vor dem Review müssen alle Pflichtprüfungen ohne Befund bestehen.",
+  "checks.timeout": "Zeitlimit überschritten",
+  "checks.no-match": "Keine passenden Dateien",
   "checks.add": "Prüfung hinzufügen",
   "checks.off": "Aus",
   "checks.advisory": "Empfohlen",

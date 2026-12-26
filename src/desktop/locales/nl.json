@@ -1,6 +1,8 @@
 {
   "checks.title": "Projectcontroles",
-  "checks.hint": "Opdrachten worden nog niet uitgevoerd. Regels hebben geen invloed op acceptatie.",
+  "checks.hint": "Alle verplichte controles moeten vóór de beoordeling zonder meldingen slagen.",
+  "checks.timeout": "Time-out",
+  "checks.no-match": "Geen overeenkomende bestanden",
   "checks.add": "Controle toevoegen",
   "checks.off": "Uit",
   "checks.advisory": "Aanbevolen",

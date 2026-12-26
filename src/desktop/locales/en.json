@@ -1,6 +1,8 @@
 {
   "checks.title": "Project checks",
-  "checks.hint": "Commands do not run yet. Rules do not affect acceptance.",
+  "checks.hint": "All required checks must pass without findings before review.",
+  "checks.timeout": "Timed out",
+  "checks.no-match": "No matching files",
   "checks.add": "Add check",
   "checks.off": "Off",
   "checks.advisory": "Advisory",

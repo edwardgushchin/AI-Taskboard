@@ -1,6 +1,8 @@
 {
   "checks.title": "Vérifications du projet",
-  "checks.hint": "Les commandes ne sont pas encore exécutées. Les règles ne modifient pas l’acceptation.",
+  "checks.hint": "Tous les contrôles obligatoires doivent réussir sans anomalie avant la revue.",
+  "checks.timeout": "Délai dépassé",
+  "checks.no-match": "Aucun fichier correspondant",
   "checks.add": "Ajouter une vérification",
   "checks.off": "Désactivée",
   "checks.advisory": "Recommandée",

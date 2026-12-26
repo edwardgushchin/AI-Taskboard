@@ -1,4 +1,5 @@
 import { isManual } from "../cli/manual-board.ts";
+import { beginCheckReview } from "../cli/check-review.ts";
 import { deslopChecks } from "./deslop-please.ts";
 import { CodexRoutingRetry } from "./codex-routing-retry.ts";
 import { readBoardSettings, locateBoard } from "../cli/storage.ts";
@@ -339,7 +340,7 @@ export const boardInstructions = [
   "In goal mode, keep a short rolling plan of active, ready, and dependent slices. Before waiting, identify what can progress now across the whole goal, reuse suitable cards, and create, approve and dispatch independent slices. Treat a legacy card mirroring the whole objective as context. While executors work, refine the next slices and review finished work. Wait only when useful planning, dispatch and review are caught up. Call task_wait once with all outstanding executor IDs, then act on the first available outcome and refill the batch when there is independent work. Routine status checks and rereading active task logs consume time without moving the goal forward. Inspect an active run when there is a concrete blocker or decision to resolve. When postponing a slice for another card, identify the specific behavior, input or verification requirement that forces it to wait. Do not implement changes yourself or end the goal while a relevant executor is still working.",
   "When task_wait is your only pending action and you call it through functions.exec, start the call with // @exec: {\"yield_time_ms\": 60000}. If it returns a running cell, use functions.wait on that cell with yield_time_ms: 60000. Both return early on a result. Avoid short probes of the same cell.",
   reviewInstructions,
-  "Use task_review_artifact to read relevant saved reports from the artifacts listed in task_review.",
+  "Read every page of each required result.boardChecks report with task_review_artifact (format text). Include its exact source filename and assessment in evidence for the corresponding criterion.",
   "After an accepted goal slice, report verified progress and the next step.",
   "On every agent board, work that only waits for another card's result belongs in Ready with a dependency. Find or create a separate prerequisite card if needed. For a draft or Ready card, save the prerequisite ID with task_update and preserve existing dependencies. If a card is blocked solely for that prerequisite, use task_unblock with all dependency IDs. If it is running, ask the executor to record progress and use pause with dependencies. If acceptance is the sole reason for a queue hold, use board_auto_queue replaceHold. Use a manual block or hold for a separate obstacle or decision. With automatic mode enabled, let the queue dispatch after acceptance and when a slot opens. With automatic mode off, use the normal start tools when the card becomes eligible.",
   "On a tool or launch error, inspect the actual card state before retrying. If a wait returns in_progress with no running executor, check the task chat and resume an interrupted run when appropriate. Recover from temporary errors and pick another viable slice when one is blocked. Do not mark a whole goal blocked for a single tool failure or card. Reserve goal completion or blocking for evidence about the whole objective.",
@@ -915,7 +916,7 @@ export function boardActions(project: string, attachments: { path: string; name:
           const snapshot = submitted && data.submissionSequence > 0
             ? JSON.stringify([evidence, reviewerSettings, ...verification])
             : undefined;
-          if (snapshot && prior?.snapshot === snapshot) {
+          if (!data.result?.boardChecks && snapshot && prior?.snapshot === snapshot) {
             return { ok: true, data: { ...data, reviewer: prior.report, executorRunning: isTaskRunning(id), reviewerRunning } };
           }
           const previous = prior && submitted && prior.submitted && prior.description === description &&
@@ -935,7 +936,8 @@ export function boardActions(project: string, attachments: { path: string; name:
             if (!reply.ok && ["REVISION_CONFLICT", "INVALID_TRANSITION"].includes(reply.error.code)) outdated = true;
             return reply;
           };
-          const checks = await deslopChecks(project, data, signal,
+          const checkReview = beginCheckReview(project, data);
+          const checks = data.result?.boardChecks ? [] : await deslopChecks(project, data, signal,
             typeof reviewRunner === "object" ? reviewRunner.profile : undefined);
           const reports = checks.filter(check => "artifact" in check);
           const summaries = checks.map(check => {
@@ -968,7 +970,10 @@ export function boardActions(project: string, attachments: { path: string; name:
               if (page) {
                 return Promise.resolve({ ok: true, data: page });
               }
-              return guardRead(readArtifact(id, data, args));
+              return guardRead(readArtifact(id, data, args)).then(reply => {
+                if (reply.ok) checkReview?.page(args, reply.data);
+                return reply;
+              });
             }
             if (name === "project_sha256" && args?.commit !== undefined &&
                 (args.commit !== submitted && args.commit !== targetHead || typeof args.commit !== "string")) {
@@ -980,6 +985,9 @@ export function boardActions(project: string, attachments: { path: string; name:
           }, signal, data.submissionSequence);
           if (!validReviewReport(reviewer, criteria.length)) throw new Error("The reviewer returned an invalid report.");
           if (outdated) return cliFailure("REVISION_CONFLICT", "The submission changed while the reviewer was reading it.");
+          if (!reviewer.needsHuman && !reviewer.findings.length && !reviewer.evidence.includes(null)) {
+            checkReview?.complete(reviewer.evidence);
+          }
           reviewReports.set(id, { targetHead, submitted, mergeBase, description, criteria, artifacts, snapshot, report: reviewer });
           return { ok: true, data: { ...data, reviewer, executorRunning: isTaskRunning(id), reviewerRunning } };
         } catch (error) {

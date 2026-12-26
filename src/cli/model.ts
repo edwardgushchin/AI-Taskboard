@@ -236,7 +236,9 @@ export interface TaskEvent {
   mergedInto?: { id: string; title: string; transferred: string };
   reviewPolicySubmission?: number;
   messageKind?: "question" | "update" | "decision";
-  reviewApproval?: { reviewModeVersion?: number; revision: number; targetHead: string | null; evidence: string[] };
+  reviewApproval?: {
+    checkReview?: { attempt: string; reads: { source: string; sha256: string; criterion: number }[] };
+    reviewModeVersion?: number; revision: number; targetHead: string | null; evidence: string[] };
   reviewEvidence?: { submitted: string; targetHead: string };
   reviewNote?: {
     evidence?: (string | null)[];
@@ -447,7 +449,9 @@ export interface Task {
   blocked?: { reason: string; condition: string; previousStatus?: "draft" | "ready"; retryExecutor?: true; unconfirmedTurn?: true; executorStopped?: true;
     skillCommand?: Task["skillCommandFailure"];
     turnRequest?: { threadId: string; clientId: string; turnId?: string } };
-  result?: { summary: string; checks: string[]; limitations: string[]; noChanges?: { head: string | null };
+  lastCheckAttempt?: { revision: number; checks: NonNullable<Task["result"]>["boardChecks"] };
+  result?: { boardChecks?: { name: string; mode: string; outcome: string; source?: string; sha256?: string }[];
+    summary: string; checks: string[]; limitations: string[]; noChanges?: { head: string | null };
     artifactEvidence?: { stage: string; output: string; kind: ArtifactKind; source: string; sha256: string }[];
     reviewArtifacts?: { source: string; sha256: string }[];
     qaArtifacts?: { source: string; sha256: string; reused?: true }[] };

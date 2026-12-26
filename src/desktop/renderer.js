@@ -1064,6 +1064,26 @@ function checkCommandLabel(command) {
 
 function showSubmissionResult(result, target = body, task) {
   if (result) section(() => t("ui.result_817dc3f4"), result.summary, target);
+  const checks = task?.status === "in_progress" && task.lastCheckAttempt?.revision === task.revision
+    ? task.lastCheckAttempt.checks : result?.boardChecks;
+  if (checks?.length) {
+    const area = element("section", undefined, "sheet-section task-checks");
+    area.append(element("h3", () => t("checks.review")));
+    for (const { name, mode, outcome } of checks) {
+      const label = () => {
+        const prefix = mode === "off" ? name + " · " : name + " · " + t("checks." + mode) + " · ";
+        if (outcome === "timeout") return prefix + t("checks.timeout");
+        if (outcome === "passed") return prefix + t("ui.passed_68bec83e");
+        if (["disabled", "merge", "no-match"].includes(outcome)) {
+          const reason = outcome === "disabled" ? "off" : outcome;
+          return prefix + t("ui.skipped_8c40ee29") + " · " + t("checks." + reason);
+        }
+        return prefix + t("ui.failed_5f8945bd") + " · " + outcome;
+      };
+      area.append(element("div", label, "task-check"));
+    }
+    target.append(area);
+  }
   if (task) showResultFiles(task, target);
   if (!result) return;
   if (result.checks?.length) {

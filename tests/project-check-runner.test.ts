@@ -112,6 +112,15 @@ test("board runs immutable preview and merge in a private Linux container", asyn
   const profile = join(root, "profile");
   mkdirSync(project);
   mkdirSync(profile);
+  const previousProfile = process.env.AI_TASKBOARD_CHECK_PROFILE;
+  process.env.AI_TASKBOARD_CHECK_PROFILE = profile;
+  t.after(() => {
+    if (previousProfile === undefined) {
+      delete process.env.AI_TASKBOARD_CHECK_PROFILE;
+    } else {
+      process.env.AI_TASKBOARD_CHECK_PROFILE = previousProfile;
+    }
+  });
   const git = (...args: string[]) => execFileSync("git", args, { ...options, cwd: project }).trim();
   function cli(args: string[], input?: unknown) {
     const response = execFileSync(process.execPath, ["--disable-warning=ExperimentalWarning", entry, "--project", project, "--json", ...args,
@@ -163,6 +172,7 @@ test("board runs immutable preview and merge in a private Linux container", asyn
     assert.equal(refused.exitCode, null);
   });
   t.diagnostic("remote context and DOCKER_HOST rejected, zero connections");
+  Object.assign(preview, cli(["preview", id, "--compact"]));
   const check = previewChecks(profile, project, id);
   const listing = await check({});
   assert.deepEqual(listing, { ok: true, data: { token: preview.token, tree: preview.tree, names: ["test"] } });
@@ -259,8 +269,12 @@ test("board runs immutable preview and merge in a private Linux container", asyn
   }
   writeFileSync(edit, "PREVIEW");
   writeFileSync(added, "NEW");
+  await save("sys.exit(0)");
+  const fresh = cli(["preview", id, "--compact"], { runChecks: true });
+  assert.notEqual(fresh.token, preview.token);
+  assert.equal(fresh.checks[0].data.outcome, "passed");
   const submitted = cli(["submit", id, "--compact"], {
-    token: preview.token, message: "test: verify preview", summary: "Check preview", checks: [runId],
+    token: fresh.token, message: "test: verify preview", summary: "Check preview", checks: [runId],
   });
   assert.equal(submitted.status, "review");
   assert.equal(git("-C", worktree, "rev-parse", "HEAD^{tree}"), preview.tree);

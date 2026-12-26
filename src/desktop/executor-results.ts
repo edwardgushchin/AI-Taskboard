@@ -1,6 +1,7 @@
 import { member, object } from "../cli/model.ts";
 import type { boardWorklog } from "./board-worklog.ts";
-import { deslopReview, deslopRules } from "./deslop-please.ts";
+import { readProjectChecks } from "./project-check-settings.ts";
+import { runPreviewChecks } from "./project-check-runner.ts";
 import { callCli, cliFailure, type CliReply } from "./cli.ts";
 
 const actions = ["progress", "checklist", "pause", "block", "message", "submit"] as const;
@@ -16,35 +17,24 @@ export const executorResultTool = {
   }, required: ["action", "input"], additionalProperties: false },
 };
 
-type Preview = { token: string; paths: string[]; tree?: string; targetHead: string | null };
+type Preview = { token: string; paths: string[]; head: string; tree?: string; targetHead: string | null };
 
 async function checkSubmission(project: string, id: string, input: Record<string, unknown>, profile: string,
   signal: AbortSignal): Promise<CliReply | undefined> {
-  const rules = deslopRules(project, profile).filter(rule =>
-    rule.mode === "required" && rule.stages.includes("review"));
-  if (!rules.length) {
-    return;
-  }
+  const { rules } = readProjectChecks(profile, project);
+  if (!rules.some(rule => rule.mode !== "off" && rule.stages.includes("review"))) return;
   const preview = await callCli<Preview>(project, ["preview", id, "--compact"], { reuseArtifacts: input.reuseArtifacts });
   if (!preview.ok) {
+    if (preview.error.code === "PENDING_OPERATION") return;
     return preview;
   }
-  const { token, paths, tree, targetHead } = preview.data;
+  const { head, token, paths, tree, targetHead } = preview.data;
   if (token !== input.token) {
     return cliFailure("STALE_SNAPSHOT", "The worktree changed. Prepare a new submission.");
   }
-  const reports = [];
-  for (const rule of rules) {
-    const result = await deslopReview(project, { id, paths, targetHead, tree, rule }, signal);
-    if (result.blocking) {
-      reports.push("text" in result ? JSON.parse(result.text) : result);
-    }
-  }
-  signal.throwIfAborted();
-  if (reports.length) {
-    const message = reports.map(report => report.name + ": " +
-      (report.complete ? "findings remaining: " + report.total : "incomplete (" + report.status + ")")).join(", ");
-    return { ok: false, error: { code: "DESLOP_REQUIRED", message, details: { reports } } };
+  if (tree && targetHead) {
+    await runPreviewChecks(profile, project, { taskId: id, head, token, paths, tree, targetHead, stage: "review" }, signal);
+    signal.throwIfAborted();
   }
 }
 

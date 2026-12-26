@@ -5,13 +5,13 @@ import { homedir } from "node:os";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
-import { promisify, stripVTControlCharacters } from "node:util";
+import { isDeepStrictEqual, promisify, stripVTControlCharacters } from "node:util";
 import { redactSecrets } from "../cli/redact.ts";
 import { directory, readJson, removeFile, writeJson } from "../cli/storage.ts";
-import { checkSettingsKey, planProjectChecks, projectChecks } from "./project-check-settings.ts";
-import { callCli, cliFailure } from "./cli.ts";
+import { checkSettingsKey, planProjectChecks, projectChecks, readProjectChecks } from "./project-check-settings.ts";
+import { deslopReview } from "./deslop-please.ts";
 
-type Snapshot = {
+export type Snapshot = {
   taskId: string;
   head: string;
   targetHead: string;
@@ -257,7 +257,7 @@ async function run(project: string, file: string, report: Result, signal?: Abort
   return report;
 }
 
-function reports(profile: string, project: string, create = true) {
+export function reports(profile: string, project: string, create = true) {
   const root = join(profile, "check-results");
   directory(root, create);
   const dir = join(root, checkSettingsKey(project));
@@ -318,6 +318,44 @@ async function recoverPending(dir: string) {
   }
 }
 
+function latestFile(dir: string, snapshot: Snapshot, name: string) {
+  return join(dir, digest(JSON.stringify([snapshot.taskId, snapshot.stage, name])) + ".latest");
+}
+
+export function latestCheck(profile: string, project: string, snapshot: Snapshot, rule: Rule, version: number) {
+  const dir = reports(profile, project);
+  const file = latestFile(dir, snapshot, rule.name);
+  if (!existsSync(file)) return;
+  try {
+    const { id } = readJson(file) as { id: string };
+    const result = readProjectCheck(profile, project, id);
+    if (result.pending === false && result.version === version && isDeepStrictEqual(result.rule, rule) &&
+        isDeepStrictEqual(result.snapshot, snapshot)) {
+      return result;
+    }
+  } catch {
+    // An interrupted writer or an invalid report never authorizes submission.
+  }
+}
+
+async function runStatic(project: string, file: string, report: Result, signal = new AbortController().signal) {
+  const { taskId, paths, tree, targetHead } = report.snapshot;
+  const check = await deslopReview(project, { id: taskId, paths, tree, targetHead, rule: report.rule }, signal);
+  const { status } = check;
+  report.output = redactSecrets("text" in check ? check.text : JSON.stringify(check));
+  report.sha256 = digest(report.output);
+  report.pending = false;
+  report.durationMs = Date.now() - report.started;
+  if ("complete" in check && check.complete && "total" in check) {
+    report.outcome = check.total ? "failed" : "passed";
+    report.exitCode = check.total ? 1 : 0;
+  } else if (status === "timeout") {
+    report.outcome = "timeout";
+  }
+  writeJson(file, report);
+  return report;
+}
+
 export async function runProjectCheck(profile: string, project: string, source: Snapshot, name: string,
   signal?: AbortSignal) {
   const snapshot = structuredClone(source);
@@ -337,8 +375,10 @@ export async function runProjectCheck(profile: string, project: string, source: 
     return current;
   }
   const id = randomUUID();
+  writeJson(latestFile(dir, snapshot, name), { id });
   running.add(id);
-  const result = run(project, resultFile(dir, id), {
+  const execute = rule.program === "deslop-please" && snapshot.stage === "review" ? runStatic : run;
+  const result = execute(project, resultFile(dir, id), {
     id, snapshot, version: settings.version, rule,
     environment: { host: process.platform, image: "", docker: "" },
     started: Date.now(), durationMs: 0, outcome: "start-error", exitCode: null,
@@ -349,6 +389,36 @@ export async function runProjectCheck(profile: string, project: string, source: 
   });
   active.set(key, result);
   return result;
+}
+
+export async function runPreviewChecks(profile: string, project: string, snapshot: Snapshot, signal?: AbortSignal) {
+  const { version, rules } = readProjectChecks(profile, project);
+  const plan = planProjectChecks(rules, snapshot.paths.map(path => ({ path })));
+  const results = [];
+  for (const rule of plan.applicable) {
+    if (!rule.stages.includes("review")) continue;
+    signal?.throwIfAborted();
+    const prior = latestCheck(profile, project, snapshot, rule, version);
+    const result = prior && (passedCheck(prior) || signal && rule.mode === "advisory") ? prior : await runProjectCheck(profile, project, snapshot, rule.name, signal);
+    results.push(reviewCheck(profile, project, snapshot.taskId, { runId: result.id }));
+  }
+  return results;
+}
+
+export function passedCheck(result: Result) {
+  if (result.pending !== false || result.truncated !== false || result.outcome !== "passed" || result.exitCode !== 0) {
+    return false;
+  }
+  if (result.rule.program === "deslop-please") {
+    try {
+      const data = JSON.parse(result.output);
+      return data.complete === true && data.total === 0 && data.allFindings?.length === 0;
+    } catch {
+      return false;
+    }
+  }
+  const diagnostic = /\b(?:[1-9]\d* (?:warnings?|errors?)|(?<!0 )warning\b)|"(?:warningCount|errorCount)"\s*:\s*[1-9]/i;
+  return !diagnostic.test(result.output);
 }
 
 export const previewCheckTool = {
@@ -380,13 +450,14 @@ export function reviewCheck(profile: string, project: string, taskId: string, ar
       // Do not expose paths or the existence of another task's report.
     }
   }
-  return cliFailure("NOT_FOUND", "No completed check for this task.");
+  return { ok: false as const, error: { code: "NOT_FOUND", message: "No completed check for this task." } };
 }
 
 export function previewChecks(profile: string, project: string, taskId: string) {
   let recovery: Promise<void> | undefined;
   let saved: Extract<Snapshot, { stage: "review" }> | undefined;
   return async (args: unknown, signal?: AbortSignal) => {
+    const { callCli, cliFailure } = await import("./cli.ts");
     const { name, token } = (args ?? {}) as { name?: unknown; token?: unknown };
     try {
       if (name === undefined) {

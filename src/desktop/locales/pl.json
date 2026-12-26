@@ -1,6 +1,8 @@
 {
   "checks.title": "Kontrole projektu",
-  "checks.hint": "Polecenia nie są jeszcze uruchamiane. Reguły nie wpływają na akceptację.",
+  "checks.hint": "Przed przeglądem wszystkie wymagane kontrole muszą zakończyć się bez uwag.",
+  "checks.timeout": "Przekroczono limit czasu",
+  "checks.no-match": "Brak pasujących plików",
   "checks.add": "Dodaj kontrolę",
   "checks.off": "Wyłączona",
   "checks.advisory": "Zalecana",
