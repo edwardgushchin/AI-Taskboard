@@ -1,3 +1,4 @@
+import { compareLint } from "./lint-comparison.ts";
 import { artifactTextPage } from "../cli/artifacts.ts";
 import { planProjectChecks, readProjectChecks } from "./project-check-settings.ts";
 import { execFile } from "node:child_process";
@@ -63,6 +64,7 @@ type Review = {
   paths?: string[];
   targetHead: string | null;
   submitted?: string;
+  mergeBase?: string;
   tree?: string;
   stage?: "review" | "merge";
   rule?: Rule;
@@ -124,6 +126,9 @@ async function lint(executable: string, cwd: string, language: Language, signal:
     code = error.code;
     return error;
   });
+  if ((code === 1) !== (diagnostics(stdout).length > 0)) {
+    throw new Error("Inconsistent deslop exit code");
+  }
   codes?.push(code);
   return stdout;
 }
@@ -220,7 +225,8 @@ export async function deslopReview(project: string, review: Review, parent: Abor
     try {
       const prefix = rule && rule.cwd !== "." ? rule.cwd + "/" : "";
       const scoped = async (ref: string) => (await tree(project, ref, signal)).filter(file => file.path.startsWith(prefix));
-      const target = await scoped(targetHead);
+      const base = stage === "review" ? review.mergeBase ?? targetHead : targetHead;
+      const target = await scoped(base);
       const submission = await scoped(treeId);
       const languages = required ? allLanguages.filter(language =>
         submission.some(file => sources[language].test(file.path)) ||
@@ -235,18 +241,13 @@ export async function deslopReview(project: string, review: Review, parent: Abor
           analyzeTree(project, root, files, language, executable, signal, scanner);
         try {
           signal.throwIfAborted();
-          const key = (d: Diagnostic) => JSON.stringify([d.lint, d.key, d.file]);
-          const baseline = new Set((await analyze(target, scan)).map(key));
-          const seen = new Set<string>();
-          for (const d of await analyze(submission, capture)) {
-            const fingerprint = key(d);
-            if (seen.has(fingerprint)) {
-              continue;
-            }
-            seen.add(fingerprint);
+          const baseline = await analyze(target, scan);
+          const current = await analyze(submission, capture);
+          const added = await compareLint(project, base, treeId, baseline, current, signal);
+          for (const [index, d] of current.entries()) {
             const { lint, file, line, message } = d;
             const label = language === "typescript" && file && /\.[cm]?jsx?$/i.test(file) ? "javascript" : language;
-            const isNew = !baseline.has(fingerprint);
+            const isNew = added[index];
             allFindings.push({ language: label, lint, key: d.key, file, line, message, isNew });
             if (isNew) {
               if (file && line) {
@@ -266,14 +267,14 @@ export async function deslopReview(project: string, review: Review, parent: Abor
       const complete = !deadline.aborted && completed === languages.length;
       const total = allFindings.length;
       const newCount = findings.length + withoutLocation;
-      const blocking = required && (!complete || total > 0);
+      const blocking = required && (!complete || newCount > 0);
       let status = "informational";
       if (!complete) {
         status = deadline.aborted ? "timeout" : "failed";
       } else if (required) {
-        status = total ? "findings" : "passed";
+        status = newCount ? "findings" : "passed";
       }
-      const summary = { ...identity, tree: treeId, status, exitCodes, complete, blocking, total, newCount, failures };
+      const summary = { ...identity, base, tree: treeId, status, exitCodes, complete, blocking, total, newCount, technicalDebt: total - newCount, failures };
       if (!completed && !complete) {
         return summary;
       }

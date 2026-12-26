@@ -104,7 +104,7 @@ async function cargoFixture(t: TestContext) {
   const base = snapshot({});
   const target = { taskId: "T-0001", head: base, targetHead: base, tree: base, paths: [cwd + "/" + lib] };
   async function check(label: string, changes: Record<string, string>, failures: number[], stage = "review") {
-    const previous = label === "old" || label === "clippy" ? snapshot(changes) : base;
+    const previous = label === "old" || label === "debt" ? snapshot(changes) : base;
     const tree = snapshot(previous === base ? changes : { ...changes, "build.rs": "fn main() {}\n" });
     const source = { ...target, tree, targetHead: previous, paths: previous === base
       ? Object.keys(changes).map(file => cwd + "/" + file)
@@ -168,6 +168,8 @@ suite("isolated Cargo workspace and full deslop gate", {
     const warning = clean[client].replace("library::ANSWER", "library::ANSWER + 0");
     const lint = await check("clippy", { [client]: warning }, [1]);
     assert.match(lint[1], /identity_op|identity-op/);
+    const debt = await check("debt", { [client]: warning }, []);
+    assert.ok(JSON.parse(debt[1]).technicalDebt > 0);
   });
 
   test("reject a stale lock and require a clean merge", async t => {
@@ -177,9 +179,9 @@ suite("isolated Cargo workspace and full deslop gate", {
     await check("fixed", {}, [], "merge");
   });
 
-  test("reject existing findings and unavailable deslop", async t => {
+  test("allow existing findings but reject unavailable deslop", async t => {
     const { profile, project, workspace, target, base, check, lib, clean } = await cargoFixture(t);
-    const old = await check("old", { [lib]: "// line\n".repeat(2001) + clean[lib] }, [3]);
+    const old = await check("old", { [lib]: "// line\n".repeat(2001) + clean[lib] }, []);
     assert.equal(JSON.parse(old[3]).allFindings[0].isNew, false);
 
     await check("installed", {}, []);

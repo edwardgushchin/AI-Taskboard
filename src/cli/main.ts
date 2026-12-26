@@ -36,7 +36,7 @@ import { recordBoardChange } from "./timeline.ts";
 import type { BoardLocation, BoardStore } from "./storage.ts";
 import { discoverRepository, invokeGit, resolveCommit, scheduleGitMaintenance, useWatchGitInvoker, type GitResult } from "./git.ts";
 import { boardGitInfo, changeRepository, createGitHubMilestone, deleteGitHubMilestone, githubMilestones, githubRepository, inspectRepository, manageRepositoryBranches, publishRepository, pushRepositoryBranch, readGitHub, repositoryRefs, setGitHubMilestoneDueDate, updateGitHubMilestone } from "./repository.ts";
-import { isMergeRepair, previewSubmission, previewTask, submitTask } from "./submission.ts";
+import { isMergeRepair, lintEnvironments, previewSubmission, previewTask, submitTask } from "./submission.ts";
 import { boardActor, changeTask, createTask, managerTagReviewId, recordRunLog, requireTaskApproval } from "./tasks.ts";
 import { recordTokenUsage, recordTokenUsageInput, taskMetrics } from "./token-usage.ts";
 import type { ReviewDecisionTiming } from "./token-usage.ts";
@@ -1000,6 +1000,7 @@ function run(
   input: Record<string, unknown>,
   filters: { stdin?: boolean; "input-file"?: string; archived?: boolean; tag?: string; compact?: boolean },
   lockWaitMs: number,
+  environments?: Awaited<ReturnType<typeof lintEnvironments>>,
 ) {
   if (command === "retry-review") {
     if (!id || !taskIdPattern.test(id)) throw new TaskboardError("INVALID_INPUT", "Supply a task ID.");
@@ -1542,7 +1543,7 @@ function run(
     return filters.compact ? { ...taskReceipt(recorded), usageChanged: recorded !== task } : recorded;
   }
   if (command === "submit") {
-    const submitted = submitTask(store, task, input);
+    const submitted = submitTask(store, task, input, environments);
     forgetExecutor(store.location.root, id);
     return filters.compact ? taskReceipt(submitted) : submitted;
   }
@@ -2496,7 +2497,8 @@ async function main() {
           if (input.runChecks === true && "tree" in preview && preview.tree && preview.targetHead) {
             const { head, tree, targetHead, token, paths } = preview;
             const checks = await runPreviewChecks(checkProfile(), location.root,
-              { taskId: id, head, tree, targetHead, token, paths, stage: "review" });
+              { taskId: id, head, tree, targetHead, token, paths, stage: "review",
+                ...(preview.base && { base: preview.base }) });
             data = { ...preview, checks };
           }
           onBoard(location, store => previewTask(store, id, task.revision));
@@ -2558,9 +2560,10 @@ async function main() {
             data = await manageRepositoryBranches(location, action, input);
           } else data = onBoard(location, () => action === "refs" ? repositoryRefs(location) : changeRepository(location, action, input));
         } else {
+          const environments = command === "submit" ? await lintEnvironments(location.root) : undefined;
           data = command === "init" ? initializeBoard(location, store => snapshotBoard(store, values.compact === true), input.boardType,
             input.provider === undefined ? "codex" : member(input.provider, agentProviders, "provider")) :
-            onBoard(location, (store, lockWaitMs) => run(store, command, id, extra, input, values, lockWaitMs),
+            onBoard(location, (store, lockWaitMs) => run(store, command, id, extra, input, values, lockWaitMs, environments),
               command === "approve" ? desktopLockTimeout() :
                 command === "token-usage" && values.compact ? 0 : undefined);
         }

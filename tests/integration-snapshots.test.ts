@@ -7,6 +7,25 @@ import { reports, reviewCheck, runProjectCheck } from "../src/desktop/project-ch
 import { execFile } from "node:child_process";
 
 suite("integration snapshots", { concurrency: true }, () => {
+  test("CLI checks debt before submission and compares the merge with the updated target", { skip }, async t => {
+    const { setup, project, git, cli, rule, saved } = fixture(t);
+    const { id, submit } = await setup();
+    const debt = addition.repeat(3);
+    writeFileSync(join(project, "legacy.ts"), debt);
+    git("add", "legacy.ts");
+    git("commit", "-m", "legacy");
+    await rule(30, ["review", "merge"]);
+    const preview = () => cli(["preview", id, "--compact"], { runChecks: true });
+    const first = await preview();
+    assert.equal(first.checks[0].data.outcome, "passed");
+    assert.equal((await preview()).checks[0].data.runId, first.checks[0].data.runId);
+    const task = await submit();
+    const targetHead = git("rev-parse", "HEAD");
+    await cli(["accept", id], { revision: task.revision, targetHead, actor: "user" });
+    const merge = saved().find(row => row.item.report.snapshot.stage === "merge")!;
+    assert.equal(JSON.parse(merge.item.report.output).technicalDebt, 1);
+  });
+
   test("concurrent CLI requests share one squash check and restart keeps one commit", { skip }, async t => {
     const { setup, git, cli, rule, saved, disposed } = fixture(t);
     const { id, submit } = await setup();
