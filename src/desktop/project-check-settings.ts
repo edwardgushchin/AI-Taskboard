@@ -266,8 +266,12 @@ function diagnostics(project: string, settings: Settings, paths: unknown) {
 
 type Confirmation = (detail: string) => Promise<boolean>;
 
+async function inspectImage(tag: string) {
+  return localImageId(await localDocker(), tag);
+}
+
 export async function cliProjectChecks(profile: string, project: string, action: string,
-  input: Record<string, unknown>, confirm: Confirmation) {
+  input: Record<string, unknown>, confirm: Confirmation, inspect = inspectImage, checkActive?: () => void) {
   const identity = checkSettingsKey(project);
   const file = join(profile, "project-checks", identity + ".json");
   const marker = join(project, ".tasks", "review-checks.json");
@@ -303,12 +307,12 @@ export async function cliProjectChecks(profile: string, project: string, action:
   if (Object.hasOwn(request, "rustImage")) {
     fields(request, "rustImage version");
     if (request.version !== current.version || !Number.isSafeInteger(current.version + 1)) {
-      invalid("checks.stale");
+      throw new TaskboardError("STALE_SNAPSHOT", localization.text("checks.stale"));
     }
     const settings: Settings = { version: current.version + 1, rules: current.rules };
     if (request.rustImage !== null) {
       const tag = imageTag(request.rustImage);
-      settings.rustImage = { tag, id: await localImageId(await localDocker(), tag) };
+      settings.rustImage = { tag, id: await inspect(tag) };
     }
     edit = { settings, changed: [], detail: "" };
   } else {
@@ -318,21 +322,44 @@ export async function cliProjectChecks(profile: string, project: string, action:
   const preview = { before: state, after, effectiveRustImage: after.rustImage ?? { tag: defaultRustImage },
     binding: { identity, fingerprint: reviewFingerprint(identity, after) },
     ...diagnostics(project, after, undefined) };
-  const expected = createHash("sha256").update(JSON.stringify(preview)).digest("hex");
+  const previewToken = (snapshot: typeof preview) => createHash("sha256").update(JSON.stringify(snapshot)).digest("hex");
+  const expected = previewToken(preview);
   if (action === "preview") {
     return { ...preview, token: expected };
   }
   if (token !== expected) {
     throw new TaskboardError("STALE_SNAPSHOT", "Repeat project-checks preview for this project and profile.");
   }
-  if (!await confirm(JSON.stringify(preview, null, 2))) {
+  let detail;
+  let target = after.rustImage;
+  if (checkActive) {
+    if (status !== "bound" && status !== "unconfigured") {
+      throw new TaskboardError("STALE_SNAPSHOT", hint ?? localization.text("checks.stale"));
+    }
+    target ??= { tag: defaultRustImage, id: await inspect(defaultRustImage) };
+    detail = JSON.stringify({
+      project, profile, before: effectiveRustImage, after: target,
+      reset: !after.rustImage, scope: "All tasks in this project (Cargo and rust-architecture)",
+    }, null, 2);
+    checkActive();
+  } else {
+    detail = JSON.stringify(preview, null, 2);
+  }
+  const accepted = await confirm(detail);
+  checkActive?.();
+  if (!accepted) {
     return null;
   }
-  if (after.rustImage) {
-    await localImageId(await localDocker(), after.rustImage.tag, after.rustImage.id);
+  if (target && await inspect(target.tag) !== target.id) {
+    throw new TaskboardError("STALE_SNAPSHOT", "Local image ID changed. Repeat preview.");
+  }
+  checkActive?.();
+  // The lock protects settings and the board binding, but folders can change during the dialog.
+  if (checkActive && input.token !== previewToken({ ...preview, ...diagnostics(project, after, undefined) })) {
+    throw new TaskboardError("STALE_SNAPSHOT", localization.text("checks.stale"));
   }
   if (!existsSync(join(project, ".tasks", "board.json"))) {
-    invalid("checks.stale");
+    throw new TaskboardError("STALE_SNAPSHOT", localization.text("checks.stale"));
   }
   mkdirSync(profile, { recursive: true });
   return commit(profile, project, identity, current, saved, edit);
@@ -340,7 +367,28 @@ export async function cliProjectChecks(profile: string, project: string, action:
 
 // Only the main process supplies the active tab, profile and native confirmation.
 export async function projectChecks(profile: string, active: () => string | undefined, project: unknown,
-  request: unknown, confirm: Confirmation) {
+  request: unknown, confirm: Confirmation, inspect = inspectImage) {
+  if (request && typeof request === "object" && Object.hasOwn(request, "rustImage")) {
+    fields(request, "version rustImage token");
+    if (typeof project !== "string" || !project || typeof request.token !== "string") {
+      invalid();
+    }
+    const checkActive = () => {
+      const selected = active();
+      if (selected === undefined) {
+        throw new TaskboardError("WINDOW_CLOSED", "The project window closed.");
+      }
+      if (selected !== project) {
+        throw new TaskboardError("BOARD_CHANGED", "The active board changed.");
+      }
+    };
+    checkActive();
+    const result = await cliProjectChecks(profile, project, "apply", request, confirm, inspect, checkActive);
+    if (result && "token" in result) {
+      invalid();
+    }
+    return result;
+  }
   if (typeof project !== "string" || !project || active() !== project) {
     invalid();
   }
@@ -443,7 +491,7 @@ function commit(profile: string, project: string, identity: string, current: Set
   function save() {
     if (checkSettingsKey(project) !== identity || !isDeepStrictEqual(readSettings(file), current) ||
         !isDeepStrictEqual(binding(marker), saved)) {
-      invalid("checks.stale");
+      throw new TaskboardError("STALE_SNAPSHOT", localization.text("checks.stale"));
     }
     for (const rule of edit.changed) {
       validateFolder(project, rule.cwd);
