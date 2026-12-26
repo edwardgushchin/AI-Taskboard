@@ -284,15 +284,16 @@ export async function lintEnvironments(project: string) {
   const environments: Environments = new Map();
   const { rules, rustImage } = submissionSettings(project);
   for (const rule of rules) {
-    if (rule.mode === "off" || !rule.stages.includes("review") || environments.has(rule.program) ||
+    const key = rule.localPlatform ? rule.name : rule.program;
+    if (rule.mode === "off" || !rule.stages.includes("review") || environments.has(key) ||
         !(rule.program === "deslop-please" || usesRust(rule))) {
       continue;
     }
     try {
-      environments.set(rule.program, await checkEnvironment(rule, rustImage));
+      environments.set(key, await checkEnvironment(rule, rustImage));
     } catch (error) {
-      if (usesRust(rule) && rustImage && rule.mode === "required" && error instanceof TaskboardError) {
-        environments.set(rule.program, error);
+      if (usesRust(rule) && (rustImage || rule.localPlatform) && rule.mode === "required" && error instanceof TaskboardError) {
+        environments.set(key, error);
       }
       // A missing environment cannot validate a prior success.
     }
@@ -330,7 +331,7 @@ function verifyChecks(store: BoardStore, task: Task, snapshot: Snapshot, targetH
       continue;
     }
     const run = latestCheck(profile, project, preview, rule, version);
-    const environment = environments?.get(rule.program);
+    const environment = environments?.get(rule.localPlatform ? rule.name : rule.program);
     if (environment instanceof TaskboardError && mode === "required") {
       throw environment;
     }

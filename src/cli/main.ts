@@ -86,6 +86,7 @@ const help = [
   "          project-checks [show|preview|request|apply] --project PATH [--profile ABSOLUTE_PATH]",
   "            request --stdin asks the active desktop to confirm a Rust image preview (version, rustImage, token)",
   "            show [--stdin] accepts {paths}. Preview {version,index,rule}, {version,preset,cwd,extra},",
+  "            {version,trustedRustWsl: \"Arch\"} (trusted Windows + WSL) or null to restore Docker,",
   "            {version,rustImage: \"name:tag\"} (pin local ID) or {version,rustImage:null} (default),",
   "            {version,from,to,indices} or {version,rebind:true}. Apply with --input-file, adding token",
   "            from preview. Review the rules and type APPLY in the owner terminal.",
