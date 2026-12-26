@@ -230,7 +230,12 @@ async function run(project: string, file: string, report: Result, signal?: Abort
   try {
     signal?.throwIfAborted();
     if (rule.program === "deslop-please") {
-      if (!environment.image) Object.assign(environment, await checkEnvironment(rule));
+      if (!environment.image) {
+        Object.assign(environment, await checkEnvironment(rule));
+      }
+      if (!environment.image) {
+        throw new Error("deslop-please unavailable");
+      }
       const snapshot = report.snapshot;
       const analysis = await deslopReview(project, {
         id: snapshot.taskId, targetHead: snapshot.targetHead, tree: snapshot.tree,
@@ -485,8 +490,16 @@ function cacheBucket(dir: string, snapshot: Snapshot, rule: Rule, version: numbe
 export async function checkEnvironment(rule: Rule): Promise<Result["environment"]> {
   if (rule.program === "deslop-please") {
     const hash = createHash("sha256");
-    for await (const chunk of createReadStream(deslopBinary)) {
-      hash.update(chunk);
+    try {
+      for await (const chunk of createReadStream(deslopBinary)) {
+        hash.update(chunk);
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        throw error;
+      }
+      // A missing tool invalidates a cached success before the run reports its absence.
+      return { host: process.platform, docker: "", image: "" };
     }
     const image = hash.digest("hex");
     return { host: process.platform, docker: "", image };
