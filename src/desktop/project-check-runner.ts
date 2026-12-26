@@ -34,6 +34,7 @@ type Result = {
   started: number;
   durationMs: number;
   outcome: Outcome;
+  resourceHint?: string;
   exitCode: number | null;
   output: string;
   sha256: string;
@@ -90,6 +91,10 @@ if stream.read(1):
 os.chdir(root / sys.argv[1])
 if sys.argv[2] == "cargo":
     import shutil
+    if sys.argv[3:4] == ["test"]:
+        # A fresh tmpfs cannot reuse incremental builds. Leave room for test binaries.
+        os.environ["CARGO_INCREMENTAL"] = "0"
+        os.environ["CARGO_PROFILE_TEST_DEBUG"] = "0"
     components = {"fmt": ["cargo-fmt", "rustfmt"], "clippy": ["cargo-clippy", "clippy-driver"]}
     for tool in components.get(sys.argv[3] if len(sys.argv) > 3 else "", []):
         if not shutil.which(tool):
@@ -316,6 +321,9 @@ async function run(project: string, file: string, report: Result, signal?: Abort
     clearTimeout(timer);
     if (!stopped && gitCode === 0 && transfer !== false) {
       const state = JSON.parse(await client.command("inspect", "--format", "{{json .State}}", name));
+      if (state.OOMKilled) {
+        report.resourceHint = "Docker reported an out-of-memory kill.";
+      }
       if (state.Status === "exited" && state.ExitCode === code && !state.Error && !state.OOMKilled) {
         report.exitCode = code;
         if (code !== 127) {
@@ -328,6 +336,13 @@ async function run(project: string, file: string, report: Result, signal?: Abort
   report.durationMs = Date.now() - report.started;
   report.truncated ||= size > limit;
   report.output ||= redactSecrets(stripVTControlCharacters(Buffer.concat(output).toString()).replace(/[^\P{Cc}\n\t]/gu, ""));
+  if (rule.program === "cargo" && report.outcome === "failed" && !report.output.includes("test result: FAILED")) {
+    if (report.output.includes("No space left on device")) {
+      report.resourceHint = "Cargo output reports no space left. Check the container tmpfs.";
+    } else if (report.output.includes("ld terminated with signal 7")) {
+      report.resourceHint = "Linker SIGBUS. Check tmpfs usage before diagnosing a test failure.";
+    }
+  }
   if (rule.program !== "deslop-please" || report.snapshot.stage !== "review") {
     report.truncated ||= report.output.length > limit;
     report.output = report.output.slice(0, limit);
