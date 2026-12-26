@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 
 // Intercept both spawn and execFile, including calls made by the CLI subprocess.
 const original = ChildProcess.prototype.spawn;
+export const probes = [];
 export function restore() {
   ChildProcess.prototype.spawn = original;
 }
@@ -24,6 +25,9 @@ ChildProcess.prototype.spawn = function (options) {
     assert.deepEqual(args.slice(1, 7), ["--distribution", "Arch", "--cd", cwd, "--exec", "python3"]);
   }
   if (args.at(-1).includes("json.dumps(versions())")) {
+    if (linux) {
+      probes.push(new WeakRef(this));
+    }
     const host = linux ? "x86_64-unknown-linux-gnu" : "x86_64-pc-windows-msvc";
     const version = linux ? process.env.TEST_WSL_VERSION || "1.92" : "1.92";
     const tools = `
@@ -35,7 +39,27 @@ def version(args, **kwargs):
 subprocess.check_output = version
 `;
     options.file = "python.exe";
-    const probe = linux && process.env.TEST_WSL_MISSING ? "raise SystemExit(1)" : tools + args.at(-1);
+    let probe = tools + args.at(-1);
+    if (linux && process.env.TEST_WSL_MISSING) {
+      probe = "raise SystemExit(1)";
+    } else if (linux && process.env.TEST_WSL_FAULT) {
+      const fault = process.env.TEST_WSL_FAULT;
+      if (fault === "hang") {
+        probe = "import time\ntime.sleep(60)";
+      } else if (fault === "spawn") {
+        options.file = join(cwd, "missing-wsl.exe");
+      } else {
+        if (fault === "once") {
+          delete process.env.TEST_WSL_FAULT;
+        }
+        const stream = fault === "once" ? "stdout" : "stderr";
+        probe = `
+import sys
+sys.${stream}.buffer.write("private-data Wsl/Service/E_UNEXPECTED".encode("utf-16le"))
+raise SystemExit(1)
+`;
+      }
+    }
     options.args = [options.file, "-I", "-X", "utf8", "-c", probe];
   } else {
     assert.deepEqual(args.slice(-3), [".", "cargo", "test"]);

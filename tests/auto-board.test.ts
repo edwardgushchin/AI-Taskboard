@@ -227,6 +227,9 @@ function fixture(mode = "human", readVersion?: () => Promise<string | undefined>
           board.tasks.find((task: any) => task.id === id)?.status !== "done");
         return { ok: true, data: structuredClone(board) };
       }
+      if (args[0] === "auto-queue" && input.checkPublications) {
+        return { ok: true, data: board.settings.autoQueue };
+      }
       if (args[0] === "milestones") {
         if (milestonesError) return fail(milestonesError);
         return { ok: true, data: { repository: "owner/repo", milestones: [{ number: 1, due_on: "2026-11-20T00:00:00Z" }] } };
@@ -1461,6 +1464,29 @@ test("an active goal shares automatic dispatch, integration and exception delive
   assert.equal(events.length, 1);
   assert.match(events[0].error, /CODEX_UNAVAILABLE/);
   assert.equal(f.notices.length, 0, "the goal handles exceptions in its existing context");
+});
+
+test("reopening a board checks publication and resumes once through the normal slot", async () => {
+  const f = fixture();
+  const id = "T-0558";
+  f.add(id, { dependencies: ["T-0722"] });
+  f.add("T-0722", { status: "done" });
+  f.board.settings.autoQueue = {
+    revision: 1, paused: false, order: [], held: [id],
+    conditions: [{ id, publication: { repository: "owner/repo", tag: "v0.2.0-alpha" } }],
+  };
+  const now = Date.now();
+  await f.tick(now);
+  await f.tick(now + 100);
+  assert.equal(f.calls.filter(args => args[0] === "auto-queue").length, 1);
+  assert.deepEqual(f.launches, []);
+  await f.tick(now + 60_001);
+  assert.equal(f.calls.filter(args => args[0] === "auto-queue").length, 2);
+  f.board.settings.autoQueue = { revision: 2, paused: false, order: [], held: [] };
+  await f.tick();
+  await f.tick();
+  assert.deepEqual(f.launches, [id]);
+  f.finish(id);
 });
 
 test("manager queue edits take effect between automatic launches and preserve role limits", async () => {
