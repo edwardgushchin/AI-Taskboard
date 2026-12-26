@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, symlinkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -150,5 +150,58 @@ for (const transport of ["cli", "mcp"]) {
     assert.deepEqual(readBoardProjectRules(root), deleted);
     assert.ok(readFileSync(file, "utf8").startsWith(manual));
     assert.equal((await call("delete", { ...remove, revision: deleted.revision })).error.code, "USER_DIRECTION_REQUIRED");
+  });
+}
+
+for (const action of ["add", "update", "delete"]) {
+  test("manager " + action + " detaches AGENTS.md without changing the linked board", async t => {
+    const folder = mkdtempSync(join(tmpdir(), "taskboard-linked-rules-"));
+    t.after(() => rmSync(folder, { recursive: true }));
+    const root = join(folder, "first");
+    const other = join(folder, "second");
+    mkdirSync(root);
+    mkdirSync(other);
+    initializeBoard(locateBoard(root, true, false, true), () => {}, "manual");
+    const location = locateBoard(other, true, false, true);
+    initializeBoard(location, () => {}, "manual");
+    const target = join(other, "AGENTS.md");
+    const link = join(root, "AGENTS.md");
+    writeFileSync(target, "# Manual notes\n");
+    const original = withProjectRulesLock(location, () => writeBoardProjectRules(other, {
+      revision: readBoardProjectRules(other).revision,
+      rules: [
+        { text: "Run checks.", enabled: true },
+        { text: "Private.", enabled: false },
+      ],
+    }));
+    const bytes = readFileSync(target);
+    const storage = join(other, ".tasks", "project-rules.json");
+    const publication = readFileSync(storage);
+    rmSync(link);
+    try {
+      symlinkSync(target, link, "file");
+    } catch (error) {
+      if (process.platform === "win32" && (error as NodeJS.ErrnoException).code === "EPERM") {
+        t.skip("Windows account cannot create a native file symlink.");
+        return;
+      }
+      throw error;
+    }
+    const authorization = action === "delete" ? "Delete project rule #1" :
+      action === "update" ? "Update project rule #1\n\nRun tests." : "Add project rule\n\nRun tests.";
+    const run = projectRulesAction(root, () => ({ message: authorization, version: 1 }), async () => true);
+    const result = await run({
+      action, authorization, revision: readBoardProjectRules(root).revision,
+      ...(action === "add" ? {} : { index: 1 }),
+    }, new AbortController().signal);
+    assert.ok(result.ok, JSON.stringify(result));
+    assert.deepEqual(readFileSync(target), bytes);
+    assert.deepEqual(readFileSync(storage), publication);
+    assert.deepEqual(readBoardProjectRules(other), original);
+    assert.ok(lstatSync(link).isFile());
+    assert.ok(readFileSync(link, "utf8").startsWith("# Manual notes\n"));
+    const local = readBoardProjectRules(root);
+    assert.deepEqual(result.data, local);
+    assert.equal(local.text, action === "delete" ? "" : action === "update" ? "Run tests." : "Run checks.\n\nRun tests.");
   });
 }

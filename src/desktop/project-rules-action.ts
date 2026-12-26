@@ -91,7 +91,7 @@ export function projectRulesAction(project: string, owner: () => { message: stri
         } else {
           state.rules[change.index - 1].text = change.after;
         }
-        return writeBoardProjectRules(root, { revision: state.revision, rules: state.rules });
+        return writeBoardProjectRules(root, { revision: state.revision, rules: state.rules }, { detachLink: true });
       });
       applied = request.version;
       return { ok: true, data };
