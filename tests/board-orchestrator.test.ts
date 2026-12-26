@@ -723,6 +723,27 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
         tabs: new Set([{ window }]) };
       subscriptions.set(project, watch);
       return {
+        frame: () => runtime.frame({ project, board: watch.board, window }),
+        openByLink: (origin: string) => {
+          const owner = windowStates.get("scheduled-review");
+          owner.active = { project: origin, window };
+          owner.tabs = [owner.active];
+          watch.tabs.clear();
+          subscriptions.delete(project);
+          const functions = main.statements.filter(node => ts.isFunctionDeclaration(node) &&
+            ["bind", "activateTab"].includes(node.name?.text ?? ""));
+          const code = stripTypeScriptTypes(functions.map(node => node.getText(main)).join("\n"));
+          const { bind, activateTab } = runInNewContext(code + "\n({ bind, activateTab })", {
+            subscriptions, subscribe: () => watch, unbind() {}, recoverProjectChecks: async () => {},
+            app: { getPath: () => folder }, observeBoardNotices() {}, rememberBoard() {},
+            scheduleAutoReview: runtime.scheduleAutoReview, send() {}, saveSession() {},
+          });
+          const target = { window };
+          bind(target, board);
+          owner.tabs[0] = target;
+          activateTab(owner, target);
+          return runtime.frame(owner.active);
+        },
         tick: () => runtime.scheduleAutoReview(watch),
         retryReview: (id: string) => handlers.get("board:retryReview")!({ sender }, id),
         addWindow: () => watch.tabs.add({
@@ -6260,27 +6281,53 @@ test("incompatible review data stops admission until reopen without blocking a n
     reviews++;
     return { summary: "Verified", needsHuman: false, findings: [], evidence: ["Checked"] };
   });
-  for (const [path, future, restored, reason] of [
-    [card, futureCard, original, "Invalid token usage"],
-    [rules, compatible.replace("## Project rules", "## Project rules v99"), compatible, "AGENTS.md"],
+  const futureRules = compatible.replace("## Project rules", "## Project rules v99");
+  const renderer = source("renderer.js");
+  const notices = renderer.slice(renderer.indexOf("let displayedBoardError;"), renderer.indexOf("const gitErrorKeys"));
+  for (const [path, future, restored, reason, byLink] of [
+    [card, futureCard, original, "Invalid token usage", true],
+    [rules, futureRules, compatible, "AGENTS.md", true],
+    [card, futureCard, original, "Invalid token usage", false],
+    [rules, futureRules, compatible, "AGENTS.md", false],
   ] as const) {
     await writeFile(path, future);
     const watch = open();
-    const before = f.reviewNotices.length;
-    watch.tick();
+    let frame;
+    if (byLink) {
+      frame = watch.openByLink(neighbor.project);
+    } else {
+      assert.equal(watch.frame().reviewAdmissionError, undefined);
+      watch.tick();
+      frame = watch.frame();
+    }
     watch.tick();
     await watch.done();
-    assert.equal(f.reviewNotices.length, before + 1);
-    const notice = f.reviewNotices[before];
-    assert.equal(notice.id, id);
-    assert.ok(notice.error?.includes(reason), notice.error);
-    assert.match(notice.error ?? "", /update AI Taskboard/i);
+    assert.equal(watch.frame().reviewAdmissionError, frame.reviewAdmissionError);
+    assert.equal(frame.project, f.project);
+    const nodes: Record<string, { hidden?: boolean; textContent?: string }> = {};
+    let renders = 0;
+    const sync = runInNewContext(notices + "\nsyncBoardNotice", {
+      frame, byId: (key: string) => nodes[key] ??= {},
+      controlLabelForIcon() {
+        renders++;
+      },
+      t: (key: string) => localization.text(key, {}, "en"),
+    });
+    sync(true);
+    sync(false);
+    assert.equal(renders, 1);
+    assert.equal(nodes.notice.hidden, false);
+    const message = nodes["notice-message"].textContent ?? "";
+    assert.ok(message.includes(id) && message.includes(reason), message);
+    assert.match(message, /update AI Taskboard/i);
+    assert.equal(f.reviewNotices.length, 0);
     assert.equal(readFileSync(path, "utf8"), future);
     assert.deepEqual(f.agentSlots.entries(f.project), []);
-    if (path === card) {
+    if (byLink && path === card) {
       const other = neighbor.schedule((await neighbor.cli(["list", "--compact"])).data, noManager);
       other.tick();
       await other.done();
+      assert.equal(other.frame().reviewAdmissionError, undefined);
       assert.equal((await neighbor.cli(["show", id])).data.history.at(-1).action, "review-approve");
     }
     await writeFile(path, restored);
@@ -6289,8 +6336,10 @@ test("incompatible review data stops admission until reopen without blocking a n
     assert.equal(reviews, 0);
   }
   const reopened = open();
+  assert.equal(reopened.frame().reviewAdmissionError, undefined);
   const beforeBusy = f.reviewNotices.length;
   onBoard(locateBoard(f.project), () => reopened.tick());
+  assert.equal(reopened.frame().reviewAdmissionError, undefined);
   assert.equal(f.reviewNotices.length, beforeBusy);
   assert.equal(reopened.reviewDone(id), undefined);
   reopened.tick();

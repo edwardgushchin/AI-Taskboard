@@ -265,7 +265,7 @@ interface BoardWatch {
   openingRuntime?: RuntimeEntry[];
   stop: () => void;
   reviewAttempts: Map<string, AutoReviewAttempt>;
-  reviewAdmissionBlocked?: boolean;
+  reviewAdmissionError?: string;
   managerAutoReviewRunning?: boolean;
   shared?: { runtime: string; context?: string; goalRunning: boolean; activity: string; queue: number; history: number;
     binding: number; iteration: number; unread: number };
@@ -786,6 +786,7 @@ function frame(state: ProjectTab) {
         isManualExecutorRequest(queued) || queued.writeProbeRetry || queued.confirmPreviousTurn ||
         queued.routingRetryAt || queued.writerRetryAt !== undefined || queuePauses[task.id] || settings.autoMode;
     }).map(task => task.id),
+    reviewAdmissionError: watch?.reviewAdmissionError,
     reviewingTasks,
     waitingReviewTasks,
     retryingReviewTasks,
@@ -3114,7 +3115,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
     "busy:" + JSON.stringify([task.id, task.revision, taskReviewModeVersion(task, settings),
       task.reviewSubmissionSequence, task.reviewSubmitted, task.reviewDecision]);
   const canIntegrate = (task: Board["tasks"][number], settings: BoardSettings, paused: boolean) =>
-    !watch.reviewAdmissionBlocked && task.status === "review" && taskReviewMode(task, settings) === "reviewer" &&
+    !watch.reviewAdmissionError && task.status === "review" && taskReviewMode(task, settings) === "reviewer" &&
     !task.expertPlanPending && !task.acceptanceRepair && !task.acceptanceWaitUnchanged && task.reviewApproved &&
     !executorBusy(project, task.id) && !watch.reviewerRuns.has(task.id) &&
     (queue.integrations.get(integrationKey(task, settings)) ?? 0) <= now &&
@@ -4087,7 +4088,7 @@ function reserveAgent(project: string, role: AgentRole, task?: string, queuedRev
     return;
   }
   const watch = subscriptions.get(project);
-  if (review && watch?.reviewAdmissionBlocked) return;
+  if (review && watch?.reviewAdmissionError) return;
   const board = watch?.board;
   const reviewTask = review && board?.tasks.find(task => task.id === review.id);
   const reviewPaused = reviewTask && board ? reviewTaskPaused(project, reviewTask, board.settings) : undefined;
@@ -4126,12 +4127,10 @@ function reserveAgent(project: string, role: AgentRole, task?: string, queuedRev
     // A later scheduler tick retries from the saved board.
     if (!review || !watch) throw error;
     if (error instanceof TaskboardError && error.code === "BOARD_BUSY") return;
-    watch.reviewAdmissionBlocked = true;
     const reason = error instanceof TaskboardError ? error.message : String(error);
-    broadcastBoardChat(project, "orchestrator-review-error", {
-      id: review.id,
-      error: review.id + " · " + reason + " " + t("work.review_admission_failed"),
-    });
+    // bind() can schedule a review before the linked tab belongs to its window.
+    watch.reviewAdmissionError = review.id + " · " + reason;
+    publishReviewActivity(project);
     return;
   }
   if (!release) return;
@@ -8264,7 +8263,7 @@ function readyReviews(watch: BoardWatch, display?: (task: Board["tasks"][number]
     if (task.status !== "review" || task.expertPlanPending || task.questionAudience === "owner") return false;
     const mode = taskReviewMode(task, settings);
     const independent = usesIndependentReviewer(mode);
-    if (independent && watch.reviewAdmissionBlocked) return false;
+    if (independent && watch.reviewAdmissionError) return false;
     const pending = independent ? watch.reviewReports.get(task.id)?.pendingDecision : undefined;
     let retry = reviewRetryFor(task, settings, entries);
     if (task.reviewStagePause?.continueStages && !retry?.manual && autoQueuePaused(settings, task.id)) {

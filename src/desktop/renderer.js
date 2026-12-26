@@ -239,25 +239,30 @@ function notice(message, context) {
 }
 
 function syncBoardNotice(projectChanged) {
-  const { project, error, tabs } = frame;
+  const { project, error, tabs, reviewAdmissionError } = frame;
   const migration = frame.board?.worklogMigrationIssue;
   if (Array.isArray(tabs)) {
     for (const path of dismissedBoardErrors.keys()) {
       if (path !== project && !tabs.some(tab => tab.path === path)) dismissedBoardErrors.delete(path);
     }
   }
-  if (!error && !migration) {
+  if (!error && !reviewAdmissionError && !migration) {
     dismissedBoardErrors.delete(project);
     if (projectChanged || displayedBoardError) windowNotice();
     return;
   }
-  const key = JSON.stringify([project, error ?? migration, frame.localization?.locale]);
+  const key = JSON.stringify([project, error ?? reviewAdmissionError ?? migration, frame.localization?.locale]);
   if (key === displayedBoardError) return;
   if (key === dismissedBoardErrors.get(project)) {
     if (projectChanged || displayedBoardError) windowNotice();
     return;
   }
   dismissedBoardErrors.delete(project);
+  if (!error && reviewAdmissionError) {
+    windowNotice(reviewAdmissionError + " " + t("work.review_admission_failed"),
+      [t("ui.automatic_review_was_interrupted_2fded29c"), projectName()].filter(Boolean).join(" · "), key);
+    return;
+  }
   if (!error) {
     const detail = t("worklog.migration_" + migration.reason, migration);
     const message = migration.reason === "failed" && migration.code ? detail + " (" + migration.code + ")" : detail;
