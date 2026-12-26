@@ -248,6 +248,7 @@ export interface TaskEvent {
     targetHead: string | null;
     decision: number;
     missingStages?: { key: string; title: string }[];
+    continueStages?: true;
   };
   replyToMessage?: number;
   attachment?: string;
@@ -396,7 +397,16 @@ export interface Task {
   nextExpertWork?: ExpertPhase;
   expertStage?: { parentId: string; key: string; inputs: string[]; outputs: string[] };
   expertStages?: { key: string; taskId: string; expertId: string; title: string; inputs: string[]; outputs: string[]; dependsOn: string[] }[];
-  acceptanceRepair?: { phase: "queued" | "running" | "checking" | "failed"; actor?: "user" | "manager"; reviewModeVersion?: number; targetHead: string; attempts: number; message: string; reason?: string };
+  acceptanceRepair?: {
+    phase: "queued" | "running" | "checking" | "failed";
+    actor?: "user" | "manager";
+    reviewModeVersion?: number;
+    targetHead: string;
+    attempts: number;
+    message: string;
+    reason?: string;
+    waitingTarget?: { head: string; notBefore: number };
+  };
   acceptanceWait?: {
     fingerprint: string;
     reviewModeVersion?: number;
@@ -518,9 +528,15 @@ export function taskReviewModeVersion(task: Pick<Task, "reviewModeOverride">, se
   return task.reviewModeOverride?.version ?? settings.reviewModeVersion;
 }
 
+export const advancedRepairReason = "The target advanced after repair checks. Verify the new target before accepting.";
+
+export function advancedRepairFailure(repair: Task["acceptanceRepair"]) {
+  return repair?.phase === "failed" && repair.reason === advancedRepairReason;
+}
+
 export function reviewsAcceptanceRepair(task: Pick<Task, "acceptanceRepair" | "reviewModeOverride">, settings: BoardSettings): boolean {
   const mode = taskReviewMode(task, settings);
-  return task.acceptanceRepair?.phase === "checking" && (mode === "reviewer" ||
+  return task.acceptanceRepair?.phase === "checking" && !task.acceptanceRepair.waitingTarget && (mode === "reviewer" ||
     (mode === "reviewer-human" && task.acceptanceRepair.reviewModeVersion === taskReviewModeVersion(task, settings)));
 }
 

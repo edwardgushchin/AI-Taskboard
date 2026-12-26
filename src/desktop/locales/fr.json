@@ -1,8 +1,8 @@
 {
   "checks.title": "Vérifications du projet",
-  "checks.hint": "Tous les contrôles obligatoires doivent réussir sans anomalie avant la revue.",
   "checks.timeout": "Délai dépassé",
   "checks.no-match": "Aucun fichier correspondant",
+  "checks.extra": "Motifs supplémentaires, un par ligne",
   "checks.add": "Ajouter une vérification",
   "checks.off": "Désactivée",
   "checks.advisory": "Recommandée",
@@ -150,6 +150,7 @@
   "draft_discussion.ready": "La tâche est prête à être approuvée.",
   "draft_discussion.interrupted": "L’examen précédent du brouillon a été interrompu.",
   "draft_discussion.stopped": "Codex a confirmé l’arrêt du tour.",
+  "ui.waiting_repair_target": "En attente de stabilisation de la branche cible",
   "ui.resolving_acceptance_conflict": "L’exécuteur résout le conflit",
   "ui.dismiss_notification_9a17797e": "Rejeter la notification",
   "ui.board_refresh_4c949d36": "Actualisation du tableau",

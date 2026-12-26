@@ -77,6 +77,13 @@ for name, oid, mode in json.loads(stream.readline()):
 if stream.read(1):
     sys.exit("Unexpected data")
 os.chdir(root / sys.argv[1])
+if sys.argv[2] == "cargo":
+    import shutil
+    components = {"fmt": ["cargo-fmt", "rustfmt"], "clippy": ["cargo-clippy", "clippy-driver"]}
+    for tool in components.get(sys.argv[3] if len(sys.argv) > 3 else "", []):
+        if not shutil.which(tool):
+            print("Missing Rust component: " + tool, file=sys.stderr)
+            sys.exit(127)
 try:
     os.execvp(sys.argv[2], sys.argv[2:])
 except OSError as error:
@@ -176,6 +183,44 @@ async function run(project: string, file: string, report: Result, signal?: Abort
   signal?.addEventListener("abort", cancel, { once: true });
   try {
     signal?.throwIfAborted();
+    if (rule.program === "deslop-please") {
+      const snapshot = report.snapshot;
+      const analysis = await deslopReview(project, {
+        id: snapshot.taskId, targetHead: snapshot.targetHead, tree: snapshot.tree,
+        paths: snapshot.paths, stage: snapshot.stage, rule,
+      }, controller.signal);
+      const text = "text" in analysis ? analysis.text : JSON.stringify(analysis);
+      if (snapshot.stage === "review" && analysis.blocking) {
+        // Preserve the complete list of outstanding diagnostics for the executor.
+        report.output = redactSecrets(text);
+      } else {
+        collect(Buffer.from(text));
+      }
+      if (analysis.status === "passed" || analysis.status === "informational") {
+        report.outcome = "passed";
+      } else if (analysis.status === "findings") {
+        report.outcome = "failed";
+      } else if (analysis.status === "timeout") {
+        report.outcome = "timeout";
+      }
+      if ("exitCodes" in analysis && analysis.exitCodes.length) {
+        report.exitCode = Math.max(...analysis.exitCodes);
+      }
+    } else {
+      await runContainer();
+    }
+  } catch (error) {
+    const failure = error as Error & { stderr?: string };
+    collect(Buffer.from(failure.stderr || failure.message));
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", cancel);
+    if (docker) {
+      await remove(docker, id);
+    }
+  }
+
+  async function runContainer() {
     const client = await localDocker();
     environment.endpoint = client.endpoint;
     const files = await manifest(project, report.snapshot);
@@ -190,7 +235,9 @@ async function run(project: string, file: string, report: Result, signal?: Abort
     if (!environment.docker.startsWith("linux/")) {
       throw new Error("Linux Docker Engine required");
     }
-    environment.image = await client.command("image", "inspect", "--format", "{{.Id}}", "python:3.12-slim");
+    const cargo = rule.program === "cargo";
+    const image = cargo ? "ai-taskboard-rust:1.92" : "python:3.12-slim";
+    environment.image = await client.command("image", "inspect", "--format", "{{.Id}}", image);
     if (!/^sha256:[0-9a-f]{64}$/.test(environment.image)) {
       throw new Error("Local check image unavailable");
     }
@@ -200,8 +247,10 @@ async function run(project: string, file: string, report: Result, signal?: Abort
     await client.command("create", "-i", "--name", name, "--pull=never", "--network=none", "--read-only",
       "--cap-drop=ALL", "--security-opt=no-new-privileges", "--user=65534:65534", "--log-driver=none",
       "--pids-limit=128", "--memory=1g", "--cpus=2", "--tmpfs=/tmp:rw,exec,nosuid,nodev,size=512m",
-      "--entrypoint=/usr/bin/env", environment.image, "-i", "PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/tmp",
-      "python", "-I", "-c", bootstrap, rule.cwd, rule.program, ...rule.args);
+      "--entrypoint=/usr/bin/env", environment.image, "-i", cargo
+        ? "PATH=/opt/rust-bin:/usr/local/bin:/usr/bin:/bin"
+        : "PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/tmp",
+      cargo ? "python3" : "python", "-I", "-c", bootstrap, rule.cwd, rule.program, ...rule.args);
     controller.signal.throwIfAborted();
     const child = client.start(name, controller.signal);
     const blobs = spawn("git", ["--no-replace-objects", "cat-file", "--batch"], {
@@ -234,22 +283,15 @@ async function run(project: string, file: string, report: Result, signal?: Abort
         }
       }
     }
-  } catch (error) {
-    const failure = error as Error & { stderr?: string };
-    collect(Buffer.from(failure.stderr || failure.message));
-  } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener("abort", cancel);
-    if (docker) {
-      await remove(docker, id);
-    }
   }
   report.outcome = stopped ?? (signal?.aborted ? "cancelled" : report.outcome);
   report.durationMs = Date.now() - report.started;
   report.truncated ||= size > limit;
-  report.output = redactSecrets(stripVTControlCharacters(Buffer.concat(output).toString()).replace(/[^\P{Cc}\n\t]/gu, ""));
-  report.truncated ||= report.output.length > limit;
-  report.output = report.output.slice(0, limit);
+  report.output ||= redactSecrets(stripVTControlCharacters(Buffer.concat(output).toString()).replace(/[^\P{Cc}\n\t]/gu, ""));
+  if (rule.program !== "deslop-please" || report.snapshot.stage !== "review") {
+    report.truncated ||= report.output.length > limit;
+    report.output = report.output.slice(0, limit);
+  }
   report.sha256 = digest(report.output);
   report.pending = false;
   writeJson(file, report);
@@ -338,24 +380,6 @@ export function latestCheck(profile: string, project: string, snapshot: Snapshot
   }
 }
 
-async function runStatic(project: string, file: string, report: Result, signal = new AbortController().signal) {
-  const { taskId, paths, tree, targetHead } = report.snapshot;
-  const check = await deslopReview(project, { id: taskId, paths, tree, targetHead, rule: report.rule }, signal);
-  const { status } = check;
-  report.output = redactSecrets("text" in check ? check.text : JSON.stringify(check));
-  report.sha256 = digest(report.output);
-  report.pending = false;
-  report.durationMs = Date.now() - report.started;
-  if ("complete" in check && check.complete && "total" in check) {
-    report.outcome = check.total ? "failed" : "passed";
-    report.exitCode = check.total ? 1 : 0;
-  } else if (status === "timeout") {
-    report.outcome = "timeout";
-  }
-  writeJson(file, report);
-  return report;
-}
-
 export async function runProjectCheck(profile: string, project: string, source: Snapshot, name: string,
   signal?: AbortSignal) {
   const snapshot = structuredClone(source);
@@ -377,8 +401,7 @@ export async function runProjectCheck(profile: string, project: string, source: 
   const id = randomUUID();
   writeJson(latestFile(dir, snapshot, name), { id });
   running.add(id);
-  const execute = rule.program === "deslop-please" && snapshot.stage === "review" ? runStatic : run;
-  const result = execute(project, resultFile(dir, id), {
+  const result = run(project, resultFile(dir, id), {
     id, snapshot, version: settings.version, rule,
     environment: { host: process.platform, image: "", docker: "" },
     started: Date.now(), durationMs: 0, outcome: "start-error", exitCode: null,
@@ -419,6 +442,20 @@ export function passedCheck(result: Result) {
   }
   const diagnostic = /\b(?:[1-9]\d* (?:warnings?|errors?)|(?<!0 )warning\b)|"(?:warningCount|errorCount)"\s*:\s*[1-9]/i;
   return !diagnostic.test(result.output);
+}
+
+export async function runRequiredChecks(profile: string, project: string, source: Snapshot, signal?: AbortSignal) {
+  const snapshot = structuredClone(source);
+  const settings = readProjectChecks(profile, project);
+  const plan = planProjectChecks(settings.rules, snapshot.paths.map(path => ({ path })));
+  const required = plan.applicable.filter(rule => rule.mode === "required" && rule.stages.includes(snapshot.stage));
+  const results = [];
+  for (const rule of required) {
+    results.push(await runProjectCheck(profile, project, snapshot, rule.name, signal));
+  }
+  const allowed = readProjectChecks(profile, project).version === settings.version &&
+    results.every(result => result.version === settings.version && result.outcome === "passed" && result.exitCode === 0);
+  return { allowed, results };
 }
 
 export const previewCheckTool = {

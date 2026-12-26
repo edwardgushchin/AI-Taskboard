@@ -1,8 +1,8 @@
 {
   "checks.title": "Проверки проекта",
-  "checks.hint": "До ревью все обязательные проверки должны пройти без замечаний.",
   "checks.timeout": "Истекло время ожидания",
   "checks.no-match": "Нет подходящих файлов",
+  "checks.extra": "Дополнительные маски входных файлов, по одной в строке",
   "checks.add": "Добавить проверку",
   "checks.off": "Выключена",
   "checks.advisory": "Рекомендательная",
@@ -321,6 +321,7 @@
   "draft_discussion.ready": "Задача готова к утверждению.",
   "draft_discussion.interrupted": "Предыдущий разбор черновика был прерван.",
   "draft_discussion.stopped": "Codex подтвердил остановку хода.",
+  "ui.waiting_repair_target": "Ждём, пока целевая ветка перестанет меняться",
   "ui.resolving_acceptance_conflict": "Исполнитель разрешает конфликт",
   "ui.dismiss_notification_9a17797e": "Скрыть уведомление",
   "ui.board_refresh_4c949d36": "Обновление доски",

@@ -357,7 +357,7 @@ type ReviewChanges = { paths: string[]; total: number };
 type TaskReview = { revision: number; targetHead: string | null; stale: boolean; criteria: string[]; title: string; description: string;
   questionAudience?: "owner" | "manager";
   reviewNoted?: boolean;
-  reviewStagePause?: { targetHead: string | null; missingStages: { key: string; title: string }[] };
+  reviewStagePause?: { targetHead: string | null; missingStages: { key: string; title: string }[]; continueStages?: true };
   result?: Task["result"];
   reviewerApproval?: NonNullable<Task["history"][number]["reviewApproval"]> & { summary?: string };
   artifacts: Pick<NonNullable<Task["artifacts"]>[number], "source" | "sha256">[];
@@ -948,6 +948,11 @@ export function boardActions(project: string, attachments: { path: string; name:
             return check;
           });
           const context = { ...data, previousReview: previous, deslop: summaries.length === 1 ? summaries[0] : summaries,
+            ...(data.reviewStagePause?.continueStages && data.reviewStagePause.missingStages.length ? {
+              stageContinuation: "Complete the missing stages " +
+                data.reviewStagePause.missingStages.map(stage => "review:" + stage.key).join(", ") +
+                " with expert_stage for the current target and reviewTeam requirements. Verify evidence for this attempt before deciding.",
+            } : {}),
             artifacts: [...artifacts, ...reports.map(report => report.artifact)] };
           const reviewer = await runReview(reviewerSettings, JSON.stringify(context), (name, input) => {
             signal.throwIfAborted();

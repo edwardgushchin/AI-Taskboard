@@ -1,8 +1,8 @@
 {
   "checks.title": "Controlli del progetto",
-  "checks.hint": "Prima della revisione, tutti i controlli obbligatori devono passare senza segnalazioni.",
   "checks.timeout": "Tempo scaduto",
   "checks.no-match": "Nessun file corrispondente",
+  "checks.extra": "Modelli di input aggiuntivi, uno per riga",
   "checks.add": "Aggiungi controllo",
   "checks.off": "Disattivato",
   "checks.advisory": "Consigliato",
@@ -150,6 +150,7 @@
   "draft_discussion.ready": "L’attività è pronta per l’approvazione.",
   "draft_discussion.interrupted": "La revisione precedente della bozza è stata interrotta.",
   "draft_discussion.stopped": "Codex ha confermato l’arresto del turno.",
+  "ui.waiting_repair_target": "In attesa che il ramo di destinazione si stabilizzi",
   "ui.resolving_acceptance_conflict": "L’agente esecutore sta risolvendo il conflitto",
   "ui.dismiss_notification_9a17797e": "Ignora notifica",
   "ui.board_refresh_4c949d36": "Aggiornamento della scheda",

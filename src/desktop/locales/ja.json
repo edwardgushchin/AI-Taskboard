@@ -1,8 +1,8 @@
 {
   "checks.title": "プロジェクトのチェック",
-  "checks.hint": "レビュー前にすべての必須チェックを指摘なしで通過する必要があります。",
   "checks.timeout": "タイムアウト",
   "checks.no-match": "一致するファイルがありません",
+  "checks.extra": "追加の入力パターン（1 行に 1 つ）",
   "checks.add": "チェックを追加",
   "checks.off": "無効",
   "checks.advisory": "推奨",
@@ -150,6 +150,7 @@
   "draft_discussion.ready": "タスクの承認準備ができました。",
   "draft_discussion.interrupted": "前回の下書き確認は中断されました。",
   "draft_discussion.stopped": "Codex がターンの停止を確認しました。",
+  "ui.waiting_repair_target": "対象ブランチが安定するのを待っています",
   "ui.resolving_acceptance_conflict": "実行エージェントが競合を解決中です",
   "ui.dismiss_notification_9a17797e": "通知を閉じる",
   "ui.board_refresh_4c949d36": "ボードのリフレッシュ",
