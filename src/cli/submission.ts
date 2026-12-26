@@ -279,14 +279,41 @@ function directorySubmissionSnapshot(task: Task) {
 
 type Environments = Map<string, Awaited<ReturnType<typeof checkEnvironment>> | TaskboardError>;
 
-// Probe installed tools outside the board lock, including for direct CLI submissions.
-export async function lintEnvironments(project: string) {
+type ReviewRules = ReturnType<typeof submissionSettings>["rules"];
+
+function reviewPlan(rules: ReviewRules, paths: string[]) {
+  return planProjectChecks(rules.filter(rule => rule.stages.includes("review")), paths.map(path => ({ path })));
+}
+
+function needsEnvironment(rule: ReviewRules[number]) {
+  return rule.program === "deslop-please" || usesRust(rule);
+}
+
+// Read the card under the lock, then capture and probe outside it. submitTask
+// rechecks the snapshot and settings before using any results.
+export async function lintEnvironments(project: string, input: Record<string, unknown>,
+  readTask: () => { store: BoardStore; task: Task }) {
   const environments: Environments = new Map();
   const { rules, rustImage } = submissionSettings(project);
-  for (const rule of rules) {
+  if (!rules.some(rule => rule.mode !== "off" && rule.stages.includes("review") && needsEnvironment(rule))) {
+    return environments;
+  }
+  const { store, task } = readTask();
+  if (!task.git) {
+    return environments;
+  }
+  let snapshot = readIntent(store.pendingPath(task.id), task)?.snapshot;
+  if (!snapshot) {
+    const { path } = taskCheckout(store, task);
+    const reuse = reusableQaArtifacts(store, task, path, input);
+    snapshot = capture(store, task, path, false, undefined, reuse);
+    if (snapshot.token !== input.token) {
+      return environments;
+    }
+  }
+  for (const rule of reviewPlan(rules, snapshot.paths).applicable) {
     const key = rule.localPlatform ? rule.name : rule.program;
-    if (rule.mode === "off" || !rule.stages.includes("review") || environments.has(key) ||
-        !(rule.program === "deslop-please" || usesRust(rule))) {
+    if (!needsEnvironment(rule) || environments.has(key)) {
       continue;
     }
     try {
@@ -321,8 +348,7 @@ function verifyChecks(store: BoardStore, task: Task, snapshot: Snapshot, targetH
     verifyDecisionLinks(project, snapshot.tree, result.lintExceptions);
   }
   if (!rules.length && !result.boardChecks && !requests.size) return;
-  const plan = planProjectChecks(rules.filter(rule => rule.stages.includes("review")),
-    snapshot.paths.map(path => ({ path })));
+  const plan = reviewPlan(rules, snapshot.paths);
   const checks: NonNullable<typeof result.boardChecks> = [];
   const failures = [];
   const files = new Map<string, string>();
@@ -341,8 +367,7 @@ function verifyChecks(store: BoardStore, task: Task, snapshot: Snapshot, targetH
     if (environment instanceof TaskboardError && mode === "required") {
       throw environment;
     }
-    const verifyEnvironment = rule.program === "deslop-please" || usesRust(rule);
-    const current = run && (!verifyEnvironment || isDeepStrictEqual(run.environment, environment));
+    const current = run && (!needsEnvironment(rule) || isDeepStrictEqual(run.environment, environment));
     const passed = current && passedCheck(run);
     const candidates = current && !passed ? lintCandidates(run) : [];
     const pending = candidates.length > 0 && candidates.every(item => requests.has(item.id));
