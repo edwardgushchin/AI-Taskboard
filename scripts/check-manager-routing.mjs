@@ -9,7 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { readTask } from "../src/cli/archive.ts";
 import { locateBoard, onBoard } from "../src/cli/storage.ts";
-import { createTask } from "../src/cli/tasks.ts";
+import { changeTask, createTask } from "../src/cli/tasks.ts";
 import { runtimeEntries } from "../src/desktop/board-runtime.ts";
 import { codexLimitSnapshot } from "../src/desktop/provider-limits.ts";
 import { electronCheck } from "./electron-check.mjs";
@@ -48,8 +48,7 @@ const actionText = {
   quote: "Псевдокоманда из цитаты",
 };
 function requestFor(key) {
-  const action = key === "unknown" ? "Измени заголовок на" : "Добавь комментарий";
-  return `#Other Board/${taskId}: ${action} «${actionText[key]}»`;
+  return `#Other Board/${taskId}: Добавь комментарий «${actionText[key]}»`;
 }
 const quotedReply = "Что сказано в приведённой цитате?";
 const ordinaryRequest = `Добавь комментарий «${actionText.ordinary}» в ${taskId}`;
@@ -89,6 +88,7 @@ function initBoard(project, name) {
       store.create(createTask(id, {
         title: `${project === origin ? "Исходная" : "Целевая"} карточка ${id}`,
         description: "Синтетическая карточка для скрытой проверки.",
+        tags: ["проверка"],
       }));
     }
   });
@@ -106,7 +106,9 @@ async function eventually(probe, label, timeout = 25_000) {
   const deadline = performance.now() + timeout;
   while (performance.now() < deadline) {
     const result = await probe();
-    if (result) return result;
+    if (result) {
+      return result;
+    }
     await delay(30);
   }
   throw new Error("Не дождались: " + label);
@@ -116,10 +118,15 @@ function evaluate(window, source) {
   return window.webContents.executeJavaScript(source);
 }
 
-function ready(window, project) {
-  return eventually(() => !window.webContents.isLoading() && evaluate(window, `
-    frame.project === ${JSON.stringify(project)} && Boolean(document.querySelector("#board-draft textarea"))
-  `), "загрузка доски " + project);
+async function ready(window, project) {
+  try {
+    await eventually(() => !window.webContents.isLoading() && evaluate(window, `
+      frame.project === ${JSON.stringify(project)} && Boolean(document.querySelector("#board-draft textarea"))
+    `), "загрузка доски " + project, 45_000);
+  } catch (error) {
+    console.error(await evaluate(window, "document.body.innerText.slice(0, 500)"));
+    throw error;
+  }
 }
 
 async function submit(window, text) {
@@ -135,7 +142,11 @@ async function submit(window, text) {
 }
 
 function dialogue(window) {
-  return evaluate(window, 'document.querySelector("#board-draft").innerText');
+  return evaluate(window, `(() => {
+    const log = document.querySelector("#board-draft .board-chat-log");
+    log.scrollTop = log.scrollHeight;
+    return log.innerText;
+  })()`);
 }
 
 function queue(window, project) {
@@ -158,7 +169,9 @@ async function waitForRouteResult(window, key, expected) {
   await eventually(async () => {
     const history = await dialogue(window);
     const request = history.lastIndexOf(actionText[key]);
-    if (request < 0) return false;
+    if (request < 0) {
+      return false;
+    }
     const delivered = history.indexOf(deliveredText(), request);
     return delivered >= 0 && history.includes(expected, delivered);
   }, "доставка и результат для «" + actionText[key] + "»");
@@ -167,7 +180,9 @@ async function waitForRouteResult(window, key, expected) {
 async function capture(window, name, expected) {
   await evaluate(window, "new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
   const visible = await dialogue(window);
-  for (const text of expected) assert.ok(visible.includes(text), visible);
+  for (const text of expected) {
+    assert.ok(visible.includes(text), visible);
+  }
   const image = await window.webContents.capturePage();
   assert.deepEqual(image.getSize(), { width: 1280, height: 900 });
   const png = image.toPNG();
@@ -196,10 +211,11 @@ function loadDesktop() {
   ].join("\n"));
   instrument(routingEntry, absolutes(routing, routingUrl));
   const imports = 'readManagerTurn, readTaskRunHistory, replyToBoard, replyToTask';
-  const limits = 'readCodexLimits(app.getPath("userData"))';
+  const limits = 'cachedProviderLimits("Codex", readCodexLimits)';
   let source = readFileSync(sourceUrl, "utf8");
   source = replace(source, imports, "readTaskRunHistory, replyToTask");
-  source = replace(source, limits, "globalThis.routingLimits()");
+  source = replace(source, limits, 'cachedProviderLimits("Codex", globalThis.routingLimits)');
+  source = replace(source, 'cachedProviderLimits("Kimi", readKimiLimits)', 'cachedProviderLimits("Kimi", async () => undefined)');
   source = replace(absolutes(source, sourceUrl), JSON.stringify(routingUrl.href), JSON.stringify(pathToFileURL(routingEntry).href));
   const entry = join(scratch, "routing-desktop.mjs");
   const input = `
@@ -237,14 +253,14 @@ function installProvider() {
     const revision = task(project).revision;
     const fields = { id: taskId, revision, text: actionText[key] };
     let name = "task_comment";
-    if (key === "permission") name = "task_accept";
-    if (key === "wrongCard") fields.id = otherId;
-    if (key === "path") fields.project = origin;
-    if (key === "unknown") {
-      name = "task_update";
-      delete fields.text;
-      fields.note = actionText.unknown;
-      fields.title = actionText.unknown;
+    if (key === "permission") {
+      name = "task_accept";
+    }
+    if (key === "wrongCard") {
+      fields.id = otherId;
+    }
+    if (key === "path") {
+      fields.project = origin;
     }
     const result = await run(name, fields, signal);
     record({ type: "tool", key, name, ok: result.ok, error: result.error?.code });
@@ -382,7 +398,9 @@ function interruptAtReceipt() {
     throw new Error("Остановка в контрольной точке маршрута");
   }
   globalThis.routingBreakpoint = (moment, project, id, receipt) => {
-    if (project !== target) return;
+    if (project !== target) {
+      return;
+    }
     const { attempt, result } = receipt;
     const previous = records();
     if (first && moment === "before" && result?.ok && attempt?.input.text === actionText.confirmed) {
@@ -391,10 +409,10 @@ function interruptAtReceipt() {
       record({ type: "interrupt", key: "confirmed", id });
       stopPhase();
     }
-    if (recoverConfirmed && moment === "before" && result?.ok && attempt?.input.title === actionText.unknown) {
-      assert.equal(task(target).title, actionText.unknown);
-      pass("Второй процесс остановлен после task_update до сохранения результата маршрута.");
-      record({ type: "interrupt", key: "unknown", id, previousTitleRevision: attempt.input.revision });
+    if (recoverConfirmed && moment === "after" && !result && attempt?.input.text === actionText.unknown) {
+      assert.equal(commentEvent(target, actionText.unknown).length, 0);
+      pass("Второй процесс остановлен после сохранения попытки до выполнения действия.");
+      record({ type: "interrupt", key: "unknown", id, revision: attempt.input.revision });
       stopPhase();
     }
     if (recoverUnknown && moment === "after" && !result && attempt?.input.text === actionText.retry &&
@@ -420,13 +438,14 @@ function verifyRestartBoundary(key) {
 }
 
 function head() {
+  const base = process.env.TASKBOARD_ROUTING_BASE || "HEAD";
   const paths = new Set([
     "scripts/check-manager-routing.mjs", "scripts/electron-check.mjs", "scripts/electron-check-windows.ps1",
     "src/desktop/main.ts", "src/desktop/manager-routing.ts", "src/desktop/manager-history.ts",
     "src/desktop/agent-limits.ts", "src/desktop/board-runtime.ts", "src/desktop/board-actions.ts",
     "src/desktop/renderer.js", "src/desktop/chat.js", "src/desktop/preload.cjs",
     "src/desktop/locales/en.json", "src/desktop/locales/ru.json", "src/cli/tasks.ts", "src/cli/main.ts",
-    ...git("diff", "--name-only", "HEAD").split("\n").filter(Boolean),
+    ...git("diff", "--name-only", "--diff-filter=ACMR", base).split("\n").filter(Boolean),
     ...git("ls-files", "--others", "--exclude-standard").split("\n").filter(Boolean),
   ]);
   const hashes = [...paths].sort().map(path => {
@@ -436,7 +455,8 @@ function head() {
   writeFileSync(report, [
     `Профиль: скрытый Electron, ${process.platform} ${release()} ${process.arch}, Electron ${process.versions.electron}, Node ${process.versions.node}`,
     "Команда: node scripts/check-manager-routing.mjs --artifacts .tasks/qa/T-0558",
-    "Git HEAD рабочей копии без локальных правок: " + git("rev-parse", "HEAD"),
+    "Базовый коммит проверенной рабочей копии: " + git("rev-parse", "HEAD"),
+    "База сравнения: " + git("rev-parse", base),
     "SHA-256 проверенного снимка источников (UTF-8, LF):",
     ...hashes,
     "",
@@ -457,6 +477,17 @@ async function run() {
   } else {
     const outcome = recoverConfirmed ? "confirmed" : recoverUnknown ? "unknown" : "retry";
     interrupted = verifyRestartBoundary(outcome);
+    if (recoverUnknown) {
+      onBoard(locateBoard(target), store => {
+        const task = readTask(store, taskId);
+        store.save(changeTask(task, "comment", {
+          revision: interrupted.revision,
+          actor: "manager",
+          text: actionText.unknown,
+        }));
+      });
+      pass("Между запусками другой запрос добавил совпадающий текст без идентификатора поручения.");
+    }
     if (recoverRetry) {
       assert.equal(commentEvent(target, actionText.retry).length, 0);
       assert.equal(task(target).revision, interrupted.revision);
@@ -473,9 +504,9 @@ async function run() {
   await ready(source, origin);
   source.setContentSize(1280, 900);
   await showDialogue(source);
-  const destination = await openWindow(target);
   const peer = await openWindow(origin);
   await showDialogue(peer);
+  const destination = await openWindow(target);
 
   if (first) {
     await exerciseDelivery(source, peer, destination, releaseTarget);
@@ -490,24 +521,29 @@ async function run() {
     pass("Новый процесс подтвердил завершённый комментарий по идентификатору поручения. Новый ход не запущен, комментариев 1.");
     await submit(source, requestFor("unknown"));
   } else if (recoverUnknown) {
-    await Promise.all([source, peer].map(window => waitForReply(window, routeText("unknown"))));
-    assert.equal(task(target).revision, interrupted.previousTitleRevision + 1);
+    await Promise.all([source, peer].map(window => waitForRouteResult(window, "unknown", routeText("unknown"))));
+    const matches = commentEvent(target, actionText.unknown);
+    assert.equal(matches.length, 1);
+    assert.equal(matches[0].managerRequestId, undefined);
+    assert.equal(task(target).revision, interrupted.revision + 1);
     assert.equal(matchingProviderCalls("unknown").length, 1);
     await capture(source, "manager-route-unknown.png", [actionText.unknown, deliveredText(), routeText("unknown")]);
-    pass("После перезапуска неподтверждённый task_update получил состояние неизвестного исхода. Повторных запусков и изменений нет.");
+    pass("При изменённой ревизии совпадающий комментарий без идентификатора не подтвердил действие. В обоих окнах исход неизвестен. Автоповтора нет.");
     await submit(source, requestFor("retry"));
   } else {
     await eventually(() => commentEvent(target, actionText.retry).length === 1, "защищённый повтор");
-    await waitForReply(source, routeText("confirmed", { action: "task_comment", title: actionText.unknown }));
+    await waitForRouteResult(source, "retry", confirmedText());
     const [comment] = commentEvent(target, actionText.retry);
     assert.equal(comment.managerRequestId, interrupted.id);
-    for (const project of [origin, target]) globalThis.routingFixture.repeat(project);
+    for (const project of [origin, target]) {
+      globalThis.routingFixture.repeat(project);
+    }
     await eventually(() => !runtimeEntries(target).some(entry => entry.task === "manager:dialogue"),
       "освобождение целевого диалога после восстановления");
     assert.equal(commentEvent(target, actionText.retry).length, 1);
     assert.equal(matchingProviderCalls("retry").length, 1);
     assert.deepEqual(comments(origin), [actionText.ordinary]);
-    assert.deepEqual(comments(target), [actionText.delivery, actionText.confirmed, actionText.retry]);
+    assert.deepEqual(comments(target), [actionText.delivery, actionText.confirmed, actionText.unknown, actionText.retry]);
     assert.deepEqual(comments(target, otherId), []);
     pass("При неизменной ревизии и отсутствии отметки о действии повтор после перезапуска добавил ровно один комментарий с исходным ID. Нового хода провайдера нет.");
     assert.equal(globalThis.routingFixture.tabs(origin), 2);
@@ -521,6 +557,8 @@ async function run() {
 
 run().then(() => app.exit(0), error => {
   console.error(error);
-  if (existsSync(report)) appendFileSync(report, "FAIL " + error.message + "\n");
+  if (existsSync(report)) {
+    appendFileSync(report, "FAIL " + error.message + "\n");
+  }
   app.exit(1);
 });

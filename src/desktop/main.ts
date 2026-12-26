@@ -109,7 +109,7 @@ import { compactStageRunHistory } from "./stage-run-compaction.ts";
 import { completedManagerAnswer, goalActivityItems, goalMessages, hasManagerImageView, hasManagerMessage, managerChatItems, managerHistoryFile, managerUnreadSnapshot, managerWorkItems, readDialogueReference, readManagerHistory, readManagerProviderHistory, readManagerRecovery, saveManagerHistory, sendGoalMessage, stopManagerRecovery } from "./manager-history.ts";
 import type { GoalEditSource } from "./manager-history.ts";
 import { checkRouteAttempt, forgetManagerRoute, managerRoute, pendingManagerRoutes, readRouteReceipt,
-  routeActionAllowed, routedActions, routeScopeFailure, routeSettled, routeTargetMatches, saveManagerRoute, saveRouteReceipt,
+  routeActionAllowed, routedActions, routeKey, routeScopeFailure, routeSettled, routeTargetMatches, saveManagerRoute, saveRouteReceipt,
   type ManagerRoute, type RouteReceipt } from "./manager-routing.ts";
 import { dependsOn, hasUntrackedTurnEffects, ownerDialogueUnblocks, ownerUnblockSteps, readOnlyUnblockTool,
   type UnblockAttempts } from "./manager-unblock-recovery.ts";
@@ -4940,14 +4940,26 @@ function saveRouteDialogue(project: string, message: Pick<QueuedBoardMessage, "i
 
 function queueManagerRoute(project: string, message: QueuedBoardMessage) {
   const address = managerRoute(message.draft);
-  if (!address || message.goal || message.recovery || message.acceptedHistory || message.files.length ||
-      (message.quotedReferences === undefined && /(?:^|\r?\n\r?\n)Quote 1:\r?\n/u.test(message.draft))) return false;
+  if (!address || message.goal || message.recovery || message.acceptedHistory ||
+      (message.quotedReferences === undefined && /(?:^|\r?\n\r?\n)Quote 1:\r?\n/u.test(message.draft))) {
+    return false;
+  }
   const open = [...subscriptions.values()].filter(watch => watch.tabs.size && !watch.unavailable);
   const matches = address.validName ? open.filter(({ board }) =>
     (board.settings.name?.trim() || basename(board.project)) === address.name) : [];
-  if (matches.length === 1 && matches[0]!.board.project === project) return false;
+  if (matches.length === 1 && matches[0]!.board.project === project) {
+    return false;
+  }
   if (matches.length !== 1) {
     saveRouteDialogue(project, message, t("ui.manager_route_choose_board"));
+    return true;
+  }
+  if (message.files.length) {
+    saveRouteDialogue(project, message, t("ui.manager_route_text_only"));
+    return true;
+  }
+  if (!address.validTask) {
+    saveRouteDialogue(project, message, t("ui.manager_route_choose_card", { board: address.name }));
     return true;
   }
   if (!address.action || /^(?:>|\x60{3}|~{3})/u.test(address.action)) {
@@ -4966,15 +4978,25 @@ function syncManagerRoutes(project: string) {
   for (const route of pendingManagerRoutes(project)) {
     const watch = subscriptions.get(route.target);
     if (!watch?.tabs.size || watch.unavailable || !routeTargetMatches(watch.board.project, route) ||
-        projectClosing(route.target) || projectClosing(project)) continue;
-    const result = runtimeTransaction(route.target, () => {
+        projectClosing(route.target) || projectClosing(project)) {
+      continue;
+    }
+    const result = runtimeTransaction(route.target, entries => {
       let receipt = readRouteReceipt(route.target, route.id);
-      if (receipt && routeSettled(receipt)) return receipt;
+      if (receipt && receipt.key !== routeKey(route)) {
+        return { unknown: true } as RouteReceipt;
+      }
+      if (receipt && routeSettled(receipt)) {
+        return receipt;
+      }
+      if (entries.some(entry => entry.queuedMessageId === route.id)) {
+        return;
+      }
       const directory = join(route.target, ".tasks", "manager-queue");
       storageDirectory(directory, true);
       const path = join(directory, route.id + ".json");
       if (!receipt) {
-        receipt = {};
+        receipt = { key: routeKey(route) };
         saveRouteReceipt(route.target, route.id, receipt);
       }
       if (!readQueuedMessage(path)) {
@@ -4985,8 +5007,13 @@ function syncManagerRoutes(project: string) {
     }, 0);
     const delivery = t("ui.manager_route_delivered", { board: route.name, id: route.task });
     if (result === undefined || result === "queued") {
-      if (!hasManagerMessage(project, route.id, route.created)) saveRouteDialogue(project, route, delivery);
-      if (result === "queued") broadcastBoardChat(route.target, "orchestrator-queue");
+      const file = managerHistoryFile(route.created, route.id);
+      if (!existsSync(join(project, ".tasks", "manager-chat", file))) {
+        saveRouteDialogue(project, route, delivery);
+      }
+      if (result === "queued") {
+        broadcastBoardChat(route.target, "orchestrator-queue");
+      }
       continue;
     }
     const reply = result.result;
@@ -5001,14 +5028,25 @@ function syncManagerRoutes(project: string) {
 
 function dispatchRoutedDialogue(watch: BoardWatch) {
   const { project } = watch.board;
-  if (!watch.tabs.size || watch.unavailable || projectClosing(project) || boardRequests.has(projectIdentity(project))) return;
+  if (!watch.tabs.size || watch.unavailable || projectClosing(project) || boardRequests.has(projectIdentity(project))) {
+    return;
+  }
+  if (!existsSync(join(project, ".tasks", "manager-route-receipts"))) {
+    return;
+  }
   const directory = join(project, ".tasks", "manager-queue");
-  if (!existsSync(directory)) return;
+  if (!existsSync(directory)) {
+    return;
+  }
   storageDirectory(directory);
   const next = nextQueuedDialogue(listQueuedMessages(directory), Date.now());
-  if (!next?.route) return;
+  if (!next?.route) {
+    return;
+  }
   const sender = [...watch.tabs].find(tab => !tab.window.isDestroyed())?.window.webContents;
-  if (sender) void runBoardRequest(sender, watch.board, next.draft, [], false, false, next.id).catch(console.error);
+  if (sender) {
+    void runBoardRequest(sender, watch.board, next.draft, [], false, false, next.id).catch(console.error);
+  }
 }
 
 ipcMain.handle("board:queue", async (event, project: string, action: unknown, id?: unknown, draft?: unknown,
@@ -5141,7 +5179,9 @@ ipcMain.handle("board:queue", async (event, project: string, action: unknown, id
         const context = entries.find(entry => entry.task === "manager:dialogue");
         const job = readQueuedMessage(path);
         if (!job) return;
-        if (job.route) return routeScopeFailure();
+        if (job.route) {
+          return routeScopeFailure();
+        }
         if (job.steerPending) return cliFailure("CHAT_DELIVERY_PENDING", t("ui.manager_steer_pending"));
         if (context?.queuedMessageId === id || context?.steeringMessageId === id) {
           if (job.recoveryWait && action === "remove") {
@@ -5183,7 +5223,12 @@ ipcMain.handle("board:queue", async (event, project: string, action: unknown, id
         (question?.reviewModeCardQuestion ? turn?.messages[0]?.text : undefined);
       const displayedReviewModeQuestionId = question && question.id === displayedQuestionId &&
         turn?.messages.length === 1 && reviewRequest && reviewModeReply(draft, reviewRequest) ? question.id : undefined;
-      if (readQueuedMessage(path)?.route) return routeScopeFailure();
+      if (!goal && files.length && managerRoute(draft)) {
+        return cliFailure("ROUTE_SCOPE", t("ui.manager_route_text_only"));
+      }
+      if (readQueuedMessage(path)?.route) {
+        return routeScopeFailure();
+      }
       writeJson(path, { id, draft, quotedReferences, goal, created: Date.now(), displayedReviewModeQuestionId,
         direct: action === "add-direct" ? true : undefined,
         files: files.map(storeQueuedFile) });
@@ -6096,7 +6141,8 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       broadcastBoardChat(project, "orchestrator-queue");
       return { ok: true as const, data: { answer: "", changes: [] } };
     }
-    if (queued?.route && !routeTargetMatches(project, queued.route)) {
+    if (queued?.route && (queued.route.id !== queued.id || queued.route.draft !== queued.draft ||
+        queued.goal || queued.files.length || !routeTargetMatches(project, queued.route))) {
       return cliFailure("ROUTE_SCOPE", "The saved board identity has changed.");
     }
     repairSlot = reviewTask && !(managerReviewKey && returningDrafts.has(managerReviewKey))
@@ -6300,7 +6346,8 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   let original: ReturnType<typeof readManagerRecovery>;
   const unblockSteps = queued && !recovery && !goal && lane === "chat" && !quotedReferences && !queued.files.length
     ? ownerUnblockSteps(ownerDirectRequest) : undefined;
-  const dialogueUnblocks = ownerDialogueUnblocks(ownerDirectRequest);
+  const unblockRequest = route ? managerRoute(route.draft)?.action + " " + route.task : ownerDirectRequest;
+  const dialogueUnblocks = ownerDialogueUnblocks(unblockRequest);
   const edit = queued && !recovery && !goal && lane === "chat" && !quotedReferences && !queued.files.length
     ? ownerManagerEdit(ownerDirectRequest, board.tasks, true) : undefined;
   const savedEdit: SavedManagerEdit | undefined = edit && {
@@ -7312,12 +7359,16 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       }
     };
     let routeReceipt = route && readRouteReceipt(project, route.id);
+    let routeDenied = false;
     const recordRoute = (receipt: RouteReceipt) => {
+      receipt.key = routeKey(route!);
       saveRouteReceipt(project, route!.id, receipt);
       routeReceipt = receipt;
     };
     if (route) {
-      if (!routeReceipt) return routeScopeFailure();
+      if (routeReceipt?.key !== routeKey(route)) {
+        return routeScopeFailure();
+      }
       if (routeReceipt.attempt && !routeSettled(routeReceipt)) {
         const { attempt } = routeReceipt;
         const reconciled = checkRouteAttempt(project, route, attempt);
@@ -7369,8 +7420,14 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       async (name, args, toolSignal) => {
         if (route) {
           if (!routeTargetMatches(project, route) || !routeActionAllowed(route, name, args) ||
-              ![...requestTools, ...mcpTools].some(tool => tool.name === name)) return routeScopeFailure();
-          if (name === "task_show") return run(name, args, toolSignal);
+              ![...requestTools, ...mcpTools].some(tool => tool.name === name)) {
+            routeDenied = true;
+            return routeScopeFailure();
+          }
+          if (name === "task_show") {
+            return run(name, args, toolSignal);
+          }
+          providerActivity = true;
           const pending = pendingAction.then(async () => {
             if (routeReceipt?.attempt) {
               return cliFailure("ROUTE_ACTION_STARTED", "This request already has an action. Report its result.");
@@ -7706,7 +7763,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
           }
         } : undefined,
         readOnly: Boolean(reviewIds || draftNotice || recovery || route),
-        recovery: Boolean(recovery),
+        recovery: Boolean(recovery || route),
         onProviderRetry: lane === "chat" ? reason => { providerRetry = reason.slice(0, 1500); } : undefined,
         onTurnAccepted: automaticManagerReview && reviewThreadPath && managerReviewClientId ? (threadId, turnId) => {
           providerTurn = { threadId, turnId, clientId: managerReviewClientId };
@@ -8057,7 +8114,12 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       return { ok: true as const, data: { answer: "", changes, error: reason, keepQueued: !saved } };
     }
     if (route && routeReceipt && !routeSettled(routeReceipt)) {
-      recordRoute({ clarification: response.text.trim() || t("ui.manager_route_choose_action", { id: route.task }) });
+      const question = response.text.trim();
+      if (routeDenied) {
+        recordRoute({ result: routeScopeFailure() });
+      } else {
+        recordRoute({ clarification: question.endsWith("?") ? question : t("ui.manager_route_choose_action", { id: route.task }) });
+      }
     }
     if (goal === "resume") {
       const watch = subscriptions.get(project);
@@ -12151,8 +12213,14 @@ else {
         const project = watch.board.project;
         try {
           if (watch.tabs.size && !watch.unavailable) {
-            syncManagerRoutes(project);
-            dispatchRoutedDialogue(watch);
+            try {
+              syncManagerRoutes(project);
+              dispatchRoutedDialogue(watch);
+            } catch (error) {
+              if (!(error instanceof TaskboardError && error.code === "BOARD_BUSY")) {
+                console.warn("Manager route unavailable.", error);
+              }
+            }
           }
           if (watch.tabs.size && (watch.nextStageHistoryCompaction ?? 0) <= Date.now()) {
             watch.nextStageHistoryCompaction = Date.now() + 60_000;

@@ -119,6 +119,8 @@
   "ui.manager_attachment_remove": "Remove attachment",
   "ui.manager_history_save_failed": "The message was accepted, but the dialogue history could not be saved. Retry saving from the queue.",
   "ui.manager_recovery_unknown": "The turn has no confirmed result.",
+  "ui.manager_route_choose_card": "Which card on {board}? Use a number such as T-0001.",
+  "ui.manager_route_text_only": "Only text can be sent to another board. Remove the attachments from this request.",
   "ui.manager_route_choose_board": "Which open board should receive this request? Use its unique board name.",
   "ui.manager_route_choose_action": "What action should the manager take on {id}? Add it after the colon as text in your message.",
   "ui.manager_route_delivered": "Delivered to the manager of {board} for {id}.",

@@ -58,6 +58,7 @@ import {
 } from "../src/desktop/manager-history.ts";
 import { backgroundDialogueHistory, backgroundGoalHistory } from "../src/desktop/goal-history-background.ts";
 import { backgroundManagerUnread } from "../src/desktop/manager-unread-background.ts";
+import * as managerRouting from "../src/desktop/manager-routing.ts";
 import { dependsOn, hasUntrackedTurnEffects, ownerDialogueUnblocks, ownerUnblockSteps, readOnlyUnblockTool } from "../src/desktop/manager-unblock-recovery.ts";
 import { allowsSavedEdit, ownerManagerEdit, remainingBoardTagEdits, savedEditTool } from "../src/desktop/manager-saved-edit.ts";
 import { goalActionTools, runGoalAction } from "../src/desktop/goal-actions.ts";
@@ -128,6 +129,7 @@ const handlerDependencies = [
   "const managerNoticeKey =", "const managerRecoveryDelays =", "function nextQueuedDialogue(",
   "function queuedAttachmentError(", "function queuedAttachmentFailure(", "function storeQueuedFile(",
   "function boardImageExtension(",
+  "function queueManagerRoute(", "function saveRouteDialogue(",
   "function reconcileQueuedSteering(", "function managerSteeringTurnEnded(",
   "let ownerNotifications:", "let closeToTray =",
   "let quitPending =", "let restartQuiescing =", "const projectClosing =", "function ownerNotificationStore(", "function publishOwnerNotifications(",
@@ -325,6 +327,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
     MarkdownIt,
     backgroundGoalWorkTurn: async () => goalRecoveryWork,
     readLastTaskTurn: async () => goalRecoveryTurn,
+    ...managerRouting,
     dependsOn, hasUntrackedTurnEffects, ownerDialogueUnblocks, ownerUnblockSteps, readOnlyUnblockTool,
     allowsSavedEdit, ownerManagerEdit, remainingBoardTagEdits, savedEditTool,
     get quotaWait() { return quotaWait; }, quotaPlanView: undefined,

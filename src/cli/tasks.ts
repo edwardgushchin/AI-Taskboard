@@ -323,8 +323,12 @@ export function changeTask(task: Task, action: string, input: Record<string, unk
   if (action === "comment") {
     requireState(task, [...activeStates, "done"]);
     const changed = record(task, action, boardActor(input), task.status, text(input.text, "text", true));
-    if (commentRequest) changed.history.at(-1)!.managerRequestId = commentRequest;
-    if (task.status === "done") changed.closedAt = task.closedAt;
+    if (commentRequest) {
+      changed.history.at(-1)!.managerRequestId = commentRequest;
+    }
+    if (task.status === "done") {
+      changed.closedAt = task.closedAt;
+    }
     return changed;
   }
   requireState(task, activeStates);

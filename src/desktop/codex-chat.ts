@@ -969,8 +969,7 @@ export async function replyToBoard(
     return replyToBoardWithKimi(project, prompt, images, runAction, tools, managerInstructions, signal, session, session.kimiClient);
   }
   let providerAction: ReturnType<typeof providerActions> | undefined;
-  const dispatch: RunAction = (name, args, toolSignal) => !session.recovery && !session.readOnly &&
-    (name === "provider_tools" || name === "task_tool_grant" || name === "task_tool_revoke")
+  const dispatch: RunAction = (name, args, toolSignal) => !session.recovery && (name === "provider_tools" || name === "task_tool_grant" || name === "task_tool_revoke")
     ? providerAction?.(name, args) ?? Promise.resolve(cliFailure("PROVIDER_TOOLS_UNAVAILABLE", "Wait for the provider session to initialize."))
     : runAction(name, args, toolSignal);
   const dialogue = !session.goal && !session.resumeGoal && !session.iterativeGoal && !session.separateTurn;
