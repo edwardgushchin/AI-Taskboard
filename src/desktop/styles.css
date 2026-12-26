@@ -483,6 +483,10 @@ body:has(> .project-tabs:not([hidden]))::before {
 }
 .board-chat-views .button[aria-pressed="true"] { background: var(--bg); color: var(--text); }
 .board-chat-views .board-work-toggle.working { color: var(--blue); }
+.board-chat-bar .board-chat-views { flex-wrap: wrap; }
+.board-background article { display: grid; gap: 8px; overflow-wrap: anywhere; }
+.board-background article + article { border-top: 1px solid var(--border); padding-top: 12px; }
+.board-background header { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 12px; }
 .board-work-timeline { display: grid; gap: 10px; }
 .board-chat-resize {
   grid-column: 2;

@@ -2635,12 +2635,14 @@ function draftComposer() {
     persist();
   });
   const views = element("div", undefined, "board-chat-views");
-  views.hidden = true;
+
   const dialogueToggle = button("", () => showWork(false), "quiet board-dialogue-toggle");
   const workToggle = button("", () => showWork(true), "quiet board-work-toggle");
   dialogueToggle.setAttribute("aria-pressed", "true");
   workToggle.setAttribute("aria-pressed", "false");
-  views.append(dialogueToggle, workToggle);
+  const backgroundToggle = button(() => t("ui.background_work"), () => showWork(false, true), "quiet board-background-toggle");
+  backgroundToggle.setAttribute("aria-pressed", "false");
+  views.append(dialogueToggle, workToggle, backgroundToggle);
   bar.append(views, resize, pin);
   let currentGoal;
   let goalScope;
@@ -3051,21 +3053,165 @@ function draftComposer() {
       }
     }
   }
-  function syncViews() {
-    views.hidden = !(goalRunning || startingWork || goalLogAvailable ||
-      (currentGoal && currentGoal.status !== "complete"));
-    if (views.hidden && !workPanel.hidden) showWork(false);
+  const backgroundLog = element("section", undefined, "board-chat-log board-background");
+  backgroundLog.hidden = true;
+  backgroundLog.tabIndex = 0;
+  bindLocalized(backgroundLog, "aria-label", () => t("ui.background_work"), true);
+  let backgroundPage;
+
+  function releaseBackground() {
+    if (!backgroundPage) return;
+    backgroundPage = undefined;
+    for (const tile of backgroundLog.querySelectorAll(".chat-attachment")) chatPreviews.unobserve(tile);
+    for (const child of backgroundLog.children) releaseLocalizedTree(child);
+    backgroundLog.replaceChildren();
   }
-  function showWork(show) {
-    if (show && views.hidden) return;
-    if (show === !workPanel.hidden) return;
+
+  function renderBackgroundRun(row, run, live) {
+    const reason = {
+      question: "ui.background_question",
+      review: "agentActivity.managerReview",
+      acceptance: "ui.background_acceptance",
+      repair: "agentActivity.acceptanceRepair",
+      automation: "agentActivity.boardAutomation",
+    }[run.background?.reason] ?? "ui.background_work";
+    const status = live ? "ui.in_progress_15929530" : run.outcome?.status === "completed"
+      ? "ui.completed_10b5dce8" : run.outcome ? "experts.stage_interrupted" : "ui.background_unknown";
+    const heading = element("header");
+    heading.append(element("strong", () => t(reason)), element("span", () => t(status)),
+      element("time", new Date(run.startedAt).toLocaleString(), "muted"));
+    const tasks = new Set(run.background?.tasks);
+    for (const item of run.items) {
+      for (const change of item.taskChanges ?? []) tasks.add(change.id);
+      for (const message of item.messages ?? []) tasks.add(message.id);
+    }
+    for (const id of tasks) {
+      heading.append(button(id, () => showTask(id), "quiet board-chat-task"));
+    }
+    const activity = row.querySelector(".chat-run") ?? element("div", undefined, "chat-run");
+    row.replaceChildren(heading, activity);
+    renderActivity(activity, run.items, !live, {
+      managerWork: true, liveIds: new Set(live ? run.items.map(item => item.id) : []),
+    });
+    if (run.outcome?.reason) row.append(element("p", run.outcome.reason, "muted"));
+  }
+
+  function openBackground() {
+    if (backgroundLog.hidden || !canBrowseHistory() || backgroundPage) return;
+    const older = button(() => t("ui.earlier_activity_e8606f75"), () => load(page.cursor), "quiet board-chat-older");
+    older.hidden = true;
+    const status = element("p", () => t("ui.loading_2ad65fd8"), "muted");
+    status.setAttribute("role", "status");
+    const retry = button(() => t("ui.retry_loading_d44dbc69"), () => load(page.failed), "quiet");
+    retry.hidden = true;
+    backgroundLog.append(older, status, retry);
+    const page = { rows: new Map(), load, refresh, version: 0 };
+    backgroundPage = page;
+    const current = () => backgroundPage === page && canBrowseHistory();
+    const atEnd = () => backgroundLog.scrollHeight - backgroundLog.scrollTop - backgroundLog.clientHeight < 24;
+
+    async function load(cursor = null) {
+      if (page.loading) {
+        if (!cursor) page.reload = true;
+        return;
+      }
+      page.loading = older.disabled = retry.disabled = true;
+      try {
+        const result = await api.boardHistory(project, cursor, "background");
+        if (!current()) return;
+        if (!result.ok) throw new Error(boardError(result.error));
+        const follow = !cursor && atEnd();
+        const height = backgroundLog.scrollHeight;
+        const { turns, nextCursor } = result.data;
+        const overlap = turns.some(run => page.rows.has(run.runId));
+        if (cursor || !overlap || !page.olderLoaded) page.cursor = nextCursor;
+        if (cursor) page.olderLoaded = true;
+        older.hidden = !page.cursor;
+        retry.hidden = true;
+        for (const run of turns) {
+          const saved = page.rows.get(run.runId);
+          const live = page.live?.dataset.run === run.runId;
+          // onTurnEnded can write the activity before the answer or error is known.
+          if (live && !run.outcome) continue;
+          if (saved && saved.status === run.outcome?.status && saved.reason === run.outcome?.reason) continue;
+          const row = saved?.row ?? (live ? page.live : element("article"));
+          if (!row.parentNode) {
+            row.dataset.run = run.runId;
+            backgroundLog.insertBefore(row, cursor ? page.first ?? page.live ?? null : page.live ?? null);
+          }
+          renderBackgroundRun(row, run, false);
+          page.rows.set(run.runId, { row, status: run.outcome?.status, reason: run.outcome?.reason });
+          if (live) page.live = undefined;
+        }
+        page.first = backgroundLog.querySelector("article");
+        bindLocalized(status, "textContent", () => t("ui.no_task_work"));
+        status.hidden = Boolean(page.rows.size || page.live);
+        if (cursor) backgroundLog.scrollTop += backgroundLog.scrollHeight - height;
+        if (follow) backgroundLog.scrollTop = backgroundLog.scrollHeight;
+      } catch (error) {
+        if (!current()) return;
+        page.failed = cursor;
+        status.textContent = error.message;
+        status.hidden = retry.hidden = false;
+      } finally {
+        page.loading = older.disabled = retry.disabled = false;
+        if (current() && page.reload) {
+          page.reload = false;
+          void load();
+        }
+      }
+    }
+
+    async function refresh() {
+      const version = ++page.version;
+      const result = await api.boardHistory(project, null, "background-live").catch(() => null);
+      if (!current() || page.version !== version || !result?.ok) return;
+      const run = result.data;
+      if (!run) {
+        if (page.live) void load();
+        return;
+      }
+      const saved = page.rows.get(run.runId);
+      if (saved?.status === "completed" || saved?.status === "interrupted") return;
+      const follow = atEnd();
+      if (page.live?.dataset.run !== run.runId) {
+        if (page.live && !page.rows.has(page.live.dataset.run)) page.live.remove();
+        page.live = saved?.row ?? element("article");
+        if (!saved) {
+          page.live.dataset.run = run.runId;
+          backgroundLog.append(page.live);
+        }
+      }
+      if (retry.hidden) status.hidden = true;
+      renderBackgroundRun(page.live, run, true);
+      if (follow) backgroundLog.scrollTop = backgroundLog.scrollHeight;
+    }
+    void load();
+    void refresh();
+  }
+
+  function syncViews() {
+    workToggle.hidden = !(goalRunning || startingWork || goalLogAvailable ||
+      (currentGoal && currentGoal.status !== "complete"));
+    if (workToggle.hidden && !workPanel.hidden) showWork(false);
+  }
+  function showWork(show, background = false) {
+    if (show && workToggle.hidden) return;
+    if (show === !workPanel.hidden && background === !backgroundLog.hidden) return;
     dialogueViewport.remember();
     workViewport.remember();
     workPanel.hidden = !show;
-    log.hidden = show;
-    savedQuestion.hidden = show || !savedQuestion.hasChildNodes();
-    dialogueToggle.setAttribute("aria-pressed", String(!show));
+    backgroundLog.hidden = !background;
+    log.hidden = show || background;
+    savedQuestion.hidden = log.hidden || !savedQuestion.hasChildNodes();
+    dialogueToggle.setAttribute("aria-pressed", String(!log.hidden));
     workToggle.setAttribute("aria-pressed", String(show));
+    backgroundToggle.setAttribute("aria-pressed", String(background));
+    if (background) {
+      openBackground();
+      return;
+    }
+    releaseBackground();
     if (!show) {
       dialogueViewport.restore();
       dialogueViewport.update(updateUnreadMessages);
@@ -3078,6 +3224,7 @@ function draftComposer() {
     editor.refreshWork();
   }
   editor.invalidateWork = () => {
+    void backgroundPage?.load();
     if (workPanel.hidden) {
       const updateHistoryGoal = historyGoalUpdater();
       void api.boardHistory(project, null, "work").then(result => {
@@ -3090,6 +3237,7 @@ function draftComposer() {
     void loadWork();
   };
   editor.refreshWork = async () => {
+    void backgroundPage?.refresh();
     if (disposed || workPanel.hidden || !editor.matches("[data-open], [data-pinned]")) return;
     if (workLivePending) {
       workLiveDirty = true;
@@ -3147,7 +3295,7 @@ function draftComposer() {
   const queue = element("div", undefined, "board-chat-queue");
   queue.setAttribute("role", "list");
   log.append(olderHistory, greeting);
-  chat.append(bar, goalPanel, savedQuestion, log, workPanel, queue);
+  chat.append(bar, goalPanel, savedQuestion, log, workPanel, backgroundLog, queue);
   const input = element("textarea");
   input.name = "request";
   input.rows = 1;
@@ -3845,6 +3993,7 @@ function draftComposer() {
     messageWidths.disconnect();
     dialogueViewport.dispose();
     workViewport.dispose();
+    releaseBackground();
     editor.closeQuestion();
     editor.cancelDictation();
     queued.length = 0;
@@ -4168,6 +4317,7 @@ function draftComposer() {
     workViewport.resume(() => {
       if (savedWork.length || liveWork.length || pendingWork.size) renderGoalTimeline();
     });
+    openBackground();
     if (!workPanel.hidden) editor.invalidateWork();
   };
   let boardViewSuspended = false;
@@ -4176,6 +4326,7 @@ function draftComposer() {
     boardViewSuspended = true;
     dialogueViewport.suspend();
     workViewport.suspend();
+    releaseBackground();
     clearTimeout(readRetry);
     cancelAnimationFrame(readFrame);
     readFrame = undefined;
@@ -4189,6 +4340,7 @@ function draftComposer() {
     lastScrollTop = log.scrollTop;
     readObserver.observe(log);
     editor.invalidateHistory();
+    openBackground();
     if (!workPanel.hidden) editor.invalidateWork();
   };
   editor.closeChat = () => {
@@ -4220,6 +4372,7 @@ function draftComposer() {
       seenMessages.clear();
       rememberMessages(log);
     });
+    releaseBackground();
     workViewport.suspend(() => {
       for (const node of [...workTimeline.children]) removeHistory(node);
     });

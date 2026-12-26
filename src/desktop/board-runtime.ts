@@ -95,6 +95,7 @@ export interface RuntimeEntry {
     lane?: "chat" | "work" | "maintenance";
     reviewing?: string[];
     item?: Pick<RunActivity, "type" | "title" | "text" | "status">;
+    background?: { reason: "question" | "review" | "acceptance" | "repair" | "automation"; tasks: string[] };
     live?: { sequence: number; items: BoardActivity[] };
     goalRunning?: boolean;
   };
