@@ -3121,19 +3121,21 @@ function draftComposer() {
         older.hidden = !page.cursor;
         retry.hidden = true;
         for (const run of turns) {
-          if (page.rows.has(run.runId)) continue;
-          const row = element("article");
-          row.dataset.run = run.runId;
+          const saved = page.rows.get(run.runId);
+          const live = page.live?.dataset.run === run.runId;
+          // onTurnEnded can write the activity before the answer or error is known.
+          if (live && !run.outcome) continue;
+          if (saved && saved.status === run.outcome?.status && saved.reason === run.outcome?.reason) continue;
+          const row = saved?.row ?? (live ? page.live : element("article"));
+          if (!row.parentNode) {
+            row.dataset.run = run.runId;
+            backgroundLog.insertBefore(row, cursor ? page.first ?? page.live ?? null : page.live ?? null);
+          }
           renderBackgroundRun(row, run, false);
-          page.rows.set(run.runId, row);
-          if (cursor) backgroundLog.insertBefore(row, page.first ?? page.live ?? null);
-          else backgroundLog.insertBefore(row, page.live ?? null);
+          page.rows.set(run.runId, { row, status: run.outcome?.status, reason: run.outcome?.reason });
+          if (live) page.live = undefined;
         }
         page.first = backgroundLog.querySelector("article");
-        if (page.live && page.rows.has(page.live.dataset.run)) {
-          page.live.remove();
-          page.live = undefined;
-        }
         bindLocalized(status, "textContent", () => t("ui.no_task_work"));
         status.hidden = Boolean(page.rows.size || page.live);
         if (cursor) backgroundLog.scrollTop += backgroundLog.scrollHeight - height;
@@ -3157,16 +3159,20 @@ function draftComposer() {
       const result = await api.boardHistory(project, null, "background-live").catch(() => null);
       if (!current() || page.version !== version || !result?.ok) return;
       const run = result.data;
-      if (!run || page.rows.has(run.runId)) {
+      if (!run) {
         if (page.live) void load();
         return;
       }
+      const saved = page.rows.get(run.runId);
+      if (saved?.status === "completed" || saved?.status === "interrupted") return;
       const follow = atEnd();
       if (page.live?.dataset.run !== run.runId) {
-        page.live?.remove();
-        page.live = element("article");
-        page.live.dataset.run = run.runId;
-        backgroundLog.append(page.live);
+        if (page.live && !page.rows.has(page.live.dataset.run)) page.live.remove();
+        page.live = saved?.row ?? element("article");
+        if (!saved) {
+          page.live.dataset.run = run.runId;
+          backgroundLog.append(page.live);
+        }
       }
       if (retry.hidden) status.hidden = true;
       renderBackgroundRun(page.live, run, true);

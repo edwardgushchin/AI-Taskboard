@@ -233,6 +233,7 @@ globalThis.parallelProvider = async (_profile, cwd, prompt, images, action, _too
   if (backgroundResult) {
     assert.ok(runtimeEntries(project).some(entry => entry.task === "manager:background"));
     session.onTurnStarting?.();
+    backgroundResult.endTurn = () => session.onTurnEnded();
     session.onActivity([
       { id: randomUUID(), type: "agentMessage", phase: "commentary", title: "", text: "Проверяю карточку", status: "completed" },
       { id: randomUUID(), type: "mcpToolCall", title: "task_show", text: effectTask, status: "completed" },
@@ -324,6 +325,18 @@ async function checkBackground(wide, other) {
     await until(() => evaluate(wide, feed + ".lastElementChild.innerText.includes(" + JSON.stringify(label) + ")" +
       " && " + feed + ".lastElementChild.innerText.includes('Выполняется')" +
       " && " + feed + ".lastElementChild.innerText.includes('Проверяю карточку')"), "live " + label);
+    // The provider ends the turn before it returns its answer or throws.
+    backgroundResult.endTurn();
+    const runId = await evaluate(wide, feed + ".lastElementChild.dataset.run");
+    const saved = (await history(wide, "background")).data.turns.at(-1);
+    assert.equal(saved.runId, runId);
+    assert.equal(saved.outcome, undefined);
+    await dialogue(wide);
+    await select(wide);
+    const row = feed + ".querySelector('article[data-run=\"" + runId + "\"]')";
+    await until(async () => await contains(wide, "Сдача принята") && await evaluate(wide, "Boolean(" + row + ")"),
+      "intermediate history loaded");
+    await evaluate(wide, "window.pendingBackground = " + row + "; undefined");
     if (review) {
       backgroundResult.reject(new Error("Ошибка проверки"));
     } else {
@@ -333,6 +346,12 @@ async function checkBackground(wide, other) {
     backgroundResult = undefined;
     assert.equal(result.ok, !review, JSON.stringify(result));
     await until(() => contains(wide, review ? "Ошибка проверки" : "Ответ передан"), "background result");
+    assert.ok(await evaluate(wide, row + " === window.pendingBackground"));
+    assert.equal(await evaluate(wide, feed + ".querySelectorAll('article[data-run=\"" + runId + "\"]').length"), 1);
+    const finalStatus = review ? "Остановлен" : "Завершено";
+    assert.equal(await evaluate(wide, row + ".querySelector('header span').textContent"), finalStatus);
+    await evaluate(wide, "delete window.pendingBackground");
+    pass(label + " — промежуточная запись обновилась на месте, итог «" + finalStatus + "», дубликатов нет.");
   }
   assert.ok(await contains(wide, "Приёмка"));
   assert.equal(await evaluate(wide, feed + ".querySelectorAll('article').length"), 3);

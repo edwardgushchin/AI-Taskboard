@@ -789,7 +789,8 @@ export function readManagerHistory(project: string, cursor: string | null = null
           background: run.background,
           items: run.items,
           messages: run.message ? [run.message] : [],
-          outcome: run.outcome ?? (completedManagerAnswer(run.items) ? { status: "completed" } : undefined),
+          // Only legacy runs lack an explicit outcome after completion.
+          outcome: run.outcome ?? (!run.background && completedManagerAnswer(run.items) ? { status: "completed" } : undefined),
         }]);
       }
       consumed++;

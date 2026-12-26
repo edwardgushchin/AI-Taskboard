@@ -722,6 +722,27 @@ test("the receipt worker retries a locked legacy state and keeps new and interru
   assert.deepEqual(managerUnreadSnapshot(project), ["interrupted"]);
 });
 
+test("a background answer can still be followed by a provider error", async t => {
+  const project = fixture(t);
+  const start = Date.now();
+  const id = randomUUID();
+  const run = {
+    lane: "work" as const,
+    background: { reason: "review" as const, tasks: ["T-0001"] },
+    items: [{
+      id: randomUUID(), type: "agentMessage", title: "", text: "Done",
+      status: "completed", phase: "final_answer" as const,
+    }],
+  };
+  saveManagerHistory(project, start, id, run);
+  const pending = await backgroundManagerPage(project, null);
+  assert.deepEqual(pending?.turns.map(turn => [turn.runId, turn.outcome]), [[id, undefined]]);
+  const outcome = { status: "interrupted" as const, reason: "Offline" };
+  saveManagerHistory(project, start, id, { ...run, outcome });
+  const failed = await backgroundManagerPage(project, null);
+  assert.deepEqual(failed?.turns.map(turn => [turn.runId, turn.outcome]), [[id, outcome]]);
+});
+
 test("background pages isolate boards and skip dialogue, goal and notices across page boundaries", async t => {
   const project = fixture(t);
   const other = fixture(t);
