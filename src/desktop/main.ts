@@ -107,7 +107,7 @@ import type { GoalEditSource } from "./manager-history.ts";
 import { dependsOn, hasUntrackedTurnEffects, ownerDialogueUnblocks, ownerUnblockSteps, readOnlyUnblockTool,
   type UnblockAttempts } from "./manager-unblock-recovery.ts";
 import { backgroundManagerUnread } from "./manager-unread-background.ts";
-import { backgroundDialogueHistory, backgroundGoalHistory, backgroundGoalWorkTurn } from "./goal-history-background.ts";
+import { backgroundManagerPage, backgroundDialogueHistory, backgroundGoalHistory, backgroundGoalWorkTurn } from "./goal-history-background.ts";
 import { backgroundTaskDetails } from "./task-details-background.ts";
 import { runGoalAction } from "./goal-actions.ts";
 import { appendRuleTool, goalChatTools, goalWorkTools, managerRequestContext, managerRequestInstructions,
@@ -2895,6 +2895,7 @@ type ManagerQuestion = {
   detail?: string;
 };
 type ManagerRun = {
+  background?: NonNullable<RuntimeEntry["state"]>["background"];
   id: string;
   startedAt: number;
   phase: "starting" | "waiting" | "running";
@@ -3607,7 +3608,10 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
               id: task.id, status: task.status, revision: task.revision,
               reviewSkillActionIssue: task.reviewSkillActionIssue,
             }))) : "");
-        void requestManager(tab.window.webContents, board, prompt, [], false, false, undefined, undefined, undefined, true)
+        void requestManager(tab.window.webContents, board, prompt, [], false, false, undefined, undefined, undefined, {
+          reason: addressed.some(message => message.kind === "question") ? "question" : "automation",
+          tasks: [...new Set([...addressed, ...needsPlan].map(task => task.id))],
+        })
           .then(result => {
             if (!result.ok && ["BOARD_REQUEST_IN_PROGRESS", "MANAGER_LIMIT", "BOARD_BUSY", "AUTO_MODE_DISABLED", "PROVIDER_QUOTA", "BOARD_CODEX_BUDGET"].includes(result.error.code)) {
               for (const notice of noticeKeys) queue.notices.delete(notice);
@@ -4922,17 +4926,31 @@ ipcMain.handle("board:history", async (event, project?: string, cursor: unknown 
     owner?.tabs.find(tab => tab.board?.project === project)?.board;
   if (!board) return cliFailure("BOARD_NOT_FOUND", t("errors.7b7b2fc6a65615f0"));
   if ((cursor !== null && typeof cursor !== "string") ||
-      (view !== "chat" && view !== "work" && view !== "live" && view !== "goal-availability")) {
+      (view !== "chat" && view !== "work" && view !== "live" &&
+       view !== "background" && view !== "background-live" && view !== "goal-availability")) {
     return cliFailure("INVALID_INPUT", t("errors.3dd06744fca3e722"));
   }
   project = board.project;
   try {
+    if (view === "background") {
+      const page = await backgroundManagerPage(project, cursor);
+      return { ok: true, data: page ?? { turns: [], nextCursor: null } };
+    }
     if (view === "goal-availability") {
       const { goalLogAvailable } = await backgroundGoalHistory(project, null, false, true);
       return { ok: true, data: goalLogAvailable };
     }
     const key = projectIdentity(project);
     const entries = agentSlots.entries(project);
+    if (view === "background-live") {
+      const local = backgroundManagerRequests.get(key);
+      const shared = entries.find(entry => entry.task === "manager:background")?.state;
+      const run = local?.managerRun ?? shared;
+      return { ok: true, data: run ? {
+        runId: run.id, startedAt: run.startedAt, background: run.background,
+        items: local?.items ?? shared?.live?.items ?? [],
+      } : null };
+    }
     const shared = entries.find(entry => entry.task === "manager:dialogue")?.state;
     const sharedGoal = entries.find(entry => entry.task === "manager:context")?.state;
     const live = shared?.live?.items ?? [];
@@ -5404,7 +5422,7 @@ ipcMain.handle("board:request", async (event, request: unknown, files: unknown =
 
 async function runBoardRequest(sender: Electron.WebContents, board: Board | undefined, request: unknown, files: unknown = [],
   goal: unknown = false, immediate: unknown = false, messageId?: unknown, reviewIds?: string[], expectedReviewMode?: ReviewMode,
-  notice: boolean | ReturnType<typeof pendingReviewApprovals> | { draftQuestions: ManagerInbox } = false,
+  notice: boolean | { reason: "question" | "automation"; tasks: string[] } | ReturnType<typeof pendingReviewApprovals> | { draftQuestions: ManagerInbox } = false,
   repairTask?: Task, cleanupJob?: MaintenanceJob,
   iteration?: { id: string; waitFor?: string; questions: string[]; due?: number; reasons?: GoalReason[];
     snapshot?: IterativeGoalState; epoch?: number; handled?: IterativeGoalState["handled"]; freeExecutorSlots?: number;
@@ -5412,7 +5430,8 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     confirmedDrafts?: string[] }, goalAccepted?: (goal: BoardGoal, goalId: string) => void) {
   const assigned = typeof notice === "object" && "draftQuestions" in notice ? notice.draftQuestions : undefined;
   const correction = assigned?.length === 1 && assigned[0].draftCommandSkill ? assigned[0] : undefined;
-  const autoNotice = notice === true || Boolean(correction);
+  const automation = typeof notice === "object" && "tasks" in notice ? notice : undefined;
+  const autoNotice = notice === true || Boolean(automation || correction);
   const approvalNotices = Array.isArray(notice) ? notice : undefined;
   const draftNotice = Boolean(assigned && !correction);
   if (board && correction) {
@@ -5761,6 +5780,19 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   const startedAt = Date.now();
   const waitForAcceptance = lane === "chat" && queued && !queued.recovery && !queued.acceptedHistory;
   const managerRun: ManagerRun = { id: runId, phase: "starting", startedAt, lane: cleanupJob ? "maintenance" : lane };
+  if (background && !cleanupJob) {
+    if (repairTask) {
+      managerRun.background = { reason: "repair", tasks: [repairTask.id] };
+    } else if (reviewIds) {
+      managerRun.background = { reason: "review", tasks: reviewIds };
+    } else if (approvalNotices) {
+      managerRun.background = { reason: "acceptance", tasks: approvalNotices.map(task => task.id) };
+    } else {
+      managerRun.background = automation ?? {
+        reason: "question", tasks: [...new Set((assigned ?? []).map(message => message.id))],
+      };
+    }
+  }
   const running: ManagerRequest = { managerRun: waitForAcceptance ? undefined : managerRun };
   const settingsDeliveryController = new AbortController();
   const settingsSignal = AbortSignal.any([signal, settingsDeliveryController.signal]);
@@ -5773,6 +5805,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   let stopAutomation = () => {};
   let takeAutomationErrors = (): { error: string }[] => [];
   const broadcastRun = () => {
+    if (managerRun.background) broadcastBoardChat(project, "orchestrator-work-activity");
     if (!background) broadcastBoardChat(project, "orchestrator-run", goal
       ? { managerWork: running.managerRun ?? null }
       : { managerRun: running.managerRun ?? null, managerBusy: requests.has(projectKey) });
@@ -5927,7 +5960,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       } catch (error) { console.warn("Private maintenance diagnostic could not be saved", error); }
       return;
     }
-    if (!original && !(historyAccepted && historyMessage) && !items.length) return false;
+    if (!managerRun.background && !original && !(historyAccepted && historyMessage) && !items.length) return false;
     const recoveryProviders = original?.recoveryProviders ?? [];
     const record: NonNullable<QueuedBoardMessage["acceptedHistory"]> = {
       startedAt: original?.startedAt ?? startedAt,
@@ -5945,6 +5978,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         durationMs: Date.now() - startedAt,
         lane,
         goalId: goal ? goalId : undefined,
+        background: managerRun.background,
         outcome,
         provider: original ? original.provider : providerTurn,
         recoveryProviders: original && providerTurn ? [...recoveryProviders, providerTurn] : original?.recoveryProviders,
@@ -7544,7 +7578,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         const continuation = deferRecovery(outcome?.reason ?? t("ui.manager_recovery_unknown"));
         if (continuation) return continuation;
       }
-      if (lane === "chat") outcome = { status: "interrupted", reason };
+      if (lane === "chat" || managerRun.background) outcome = { status: "interrupted", reason };
       const keepQueued = Boolean(queuedPath && (!acceptedMessage || !saveAcceptedHistory()));
       return { ok: true as const, data: {
         answer: "", items: lane === "chat" ? managerChatItems(items) : items, changes, error: reason, id: threadId, keepQueued,
@@ -7587,7 +7621,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       items = [...items, { id: managerRun.id, at: new Date().toISOString(), type: "agentMessage", title: "", phase: "final_answer",
         text: answer, status: "completed" }];
     }
-    if (lane === "chat") outcome = { status: "completed" };
+    if (lane === "chat" || managerRun.background) outcome = { status: "completed" };
     if (iteration && response.goalStatus === "active" && currentActiveGoal(project) === iteration.id && response.text.trim()) {
       const state = readIterativeGoal(project, iteration.id);
       reserveCompleted = Boolean(preparesReserve && !iteration.confirmedDrafts?.length && !error);
@@ -7603,6 +7637,9 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     return { ok: true as const, data: { answer, items: lane === "chat" ? managerChatItems(items) : items, changes, model: response.model,
       error: error ?? (keepQueued ? t("ui.manager_history_save_failed") : undefined), id: threadId, keepQueued } };
   } catch (error) {
+    if (managerRun.background) {
+      outcome = { status: "interrupted", reason: (error instanceof Error ? error.message : String(error)).slice(0, 1500) };
+    }
     await pendingAction;
     const restart = signal.reason instanceof DesktopRestartInterruption ? signal.reason : undefined;
     if (restart && goal && !iteration && providerSettled) {
@@ -7778,7 +7815,10 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       try { rmSync(reviewThreadPath, { force: true }); }
       catch (error) { console.warn("Could not remove the completed review thread binding.", error); }
     }
-    if (!deferredRecovery && !waitingForQuota) {
+    if (managerRun.background) {
+      outcome ??= { status: "interrupted" };
+      saveHistory();
+    } else if (!deferredRecovery && !waitingForQuota) {
       if (acceptedMessage && queuedPath) saveAcceptedHistory();
       else saveHistory();
     }
@@ -7860,7 +7900,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         })();
       });
     }
-    if (threadId || historyAccepted || items.length) {
+    if (managerRun.background || threadId || historyAccepted || items.length) {
       broadcastMaintenanceSafe(project, "orchestrator-work-history");
       if (lane === "chat") broadcastMaintenanceSafe(project, "orchestrator-history");
     }
