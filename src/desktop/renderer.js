@@ -1377,7 +1377,7 @@ function renderAgentRunStatus(target, task, { compactQueue = false, meta } = {})
         }
         status = queueLabel();
       }
-    } else if (task.status === "in_progress" && task.codexThreadId) {
+    } else if (boardTask.status === "in_progress" && task.codexThreadId && !frame.refreshingTasks?.includes(task.id)) {
       status = t("ui.board_run_inactive_2a932a2f");
     } else if (hybridReview) {
       status = t(task.reviewApproved ? "ui.awaiting_human_acceptance" : "ui.awaiting_reviewer_approval");
@@ -1472,13 +1472,13 @@ function cardSignature(task, cover) {
   return JSON.stringify([frame.localization?.locale, task.title, task.description,
     task.tags?.map(name => boardTags.get(tagKey(name)) ?? { name }), cover?.file,
     frame.runningTasks?.includes(task.id) ?? false, frame.startingTasks?.includes(task.id), waitsForExecutor,
-    frame.reviewingTasks?.[task.id], waitsForReview, frame.retryingReviewTasks?.includes(task.id),
+    frame.refreshingTasks?.includes(task.id), frame.reviewingTasks?.[task.id], waitsForReview, frame.retryingReviewTasks?.includes(task.id),
     frame.queuePauses?.[task.id], frame.routingRetries?.[task.id],
     frame.budgetPausedTasks?.includes(task.id), task.status, task.mergeRepair, task.acceptanceRepair,
     task.acceptanceWaitUnchanged, task.expertPlanPending, task.expertPlanMissing, task.reviewStagePause, task.reviewStop, Boolean(task.codexThreadId),
     task.reviewModeOverride?.mode ?? frame.board?.settings.reviewMode, task.reviewApproved,
     task.unfinishedDependencies, task.blocked, task.subtasks?.map(entry => entry.done),
-    task.attachments?.length, task.priority, task.dueDate, task.milestone, task.schedule, task.questionAudience,
+    task.attachments?.length, task.priority, task.dueDate, task.milestone, task.schedule, task.questionAudience, task.reviewHandoff,
     !manualBoard() && draftApprovalState(task) === "ready",
     manualColumns().find(c => c.id === task.status)]);
 }
@@ -1557,6 +1557,9 @@ function card(task) {
   const meta = element("span", undefined, "task-meta");
   const id = element("span", task.id, "task-id task-stat");
   meta.append(id);
+  if (task.reviewHandoff) {
+    meta.append(taskStatusBadge("person", "agents.role.reviewer", "task-reviewer"));
+  }
   if (audience) {
     const label = audience === "owner" ? "task_question.needs_answer" : "task_question.waiting_for_manager";
     const question = taskStatusBadge("question", label, "task-question");

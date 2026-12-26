@@ -106,7 +106,9 @@ for (const shell of process.platform === "win32" ? ["powershell.exe", "pwsh.exe"
 
 test("executor MCP uses direct UTF-8 spawn, scopes writes and keeps CLI validation", async t => {
   const f = await fixture(t);
-  const mcp = await openBoardMcp([executorResultTool], (_name, args) => recordExecutorResult(f.root, f.id, args));
+  const submissions: number[] = [];
+  const mcp = await openBoardMcp([executorResultTool], (_name, args) =>
+    recordExecutorResult(f.root, f.id, args, undefined, undefined, undefined, revision => submissions.push(revision)));
   t.after(() => mcp.close());
   const url = mcp.config.match(/http[^" ]+/)![0];
   async function record(action: string, input: unknown, ok = true) {
@@ -127,7 +129,10 @@ test("executor MCP uses direct UTF-8 spawn, scopes writes and keeps CLI validati
   await record("accept", {}, false);
   await record("message", { text: "x".repeat(4001) }, false);
   const preview = await f.cli(["preview", f.id]);
-  await record("submit", { token: preview.token, noChanges: true, ...outcome });
+  assert.deepEqual(submissions, []);
+  const receipt = await record("submit", { token: preview.token, noChanges: true, ...outcome });
+  assert.equal(receipt.data.status, "review");
+  assert.deepEqual(submissions, [receipt.data.revision]);
   await verifySaved(f);
 });
 

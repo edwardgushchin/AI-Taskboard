@@ -208,6 +208,48 @@ export function confirmedOwnerRelay(history: TaskEvent[], event: TaskEvent, inde
     acceptedOwnerAnswer(history, question, index + 1) !== undefined);
 }
 
+function isTargetChange(event: TaskEvent) {
+  return event.action === "coordination" && event.actor === "agent" && !event.expertMessage &&
+    event.messageKind === "question" &&
+    (event.targetChanged || event.text?.startsWith("AI Taskboard integration: TARGET_CHANGED\n"));
+}
+
+export function targetChangeQuestion(task: Task) {
+  if (task.status !== "review") {
+    return;
+  }
+  for (let index = task.history.length - 1; index >= 0; index--) {
+    const event = task.history[index];
+    if (event.action === "submit") {
+      break;
+    }
+    if (isTargetChange(event)) {
+      return index + 1;
+    }
+  }
+}
+
+export function latestTargetResponse(task: Task, includePending = false, through = task.history.length) {
+  const question = targetChangeQuestion(task);
+  if (!question) {
+    return;
+  }
+  for (let index = through - 1; index >= question; index--) {
+    const event = task.history[index];
+    const mail = event.expertMessage;
+    if (event.actor === "manager" && event.replyToMessage === question && event.targetReplyHead) {
+      return { question, sequence: index + 1, targetHead: event.targetReplyHead };
+    }
+    if (mail?.from === "manager" && mail.to === "reviewer" && mail.replyTo === question && mail.targetHead) {
+      if (!includePending && index + 1 > (task.teamMailNotifiedThrough?.reviewer ?? 0)) {
+        // A newer assignment supersedes the earlier one even before delivery.
+        return;
+      }
+      return { question, sequence: index + 1, targetHead: mail.targetHead, responsible: "reviewer" as const };
+    }
+  }
+}
+
 function obsoleteRepairQuestion(task: Task, index: number) {
   const event = task.history[index];
   return event?.text === advancedRepairReason && event.actor === "agent" && event.messageKind === "question" &&
@@ -215,7 +257,7 @@ function obsoleteRepairQuestion(task: Task, index: number) {
     task.history.findLastIndex(item => item.action === "acceptance-target-changed") > index;
 }
 
-export function taskQuestionState(task: Task): {
+export function taskQuestionState(task: Task, targetResponse?: ReturnType<typeof latestTargetResponse>): {
   draftManagerQuestionText?: string;
   questionAudience?: "owner" | "manager";
   openOwnerQuestionSequences: number[];
@@ -226,6 +268,9 @@ export function taskQuestionState(task: Task): {
   let draftManagerQuestionText: string | undefined;
   let waitingForManager = false;
   const answered = new Set<number>();
+  if (targetResponse) {
+    answered.add(targetResponse.question);
+  }
   for (let index = task.history.length - 1; index >= 0; index--) {
     const event = task.history[index];
     const mail = event.expertMessage;
@@ -240,7 +285,12 @@ export function taskQuestionState(task: Task): {
     // Executor messages cannot be answered through the task inbox while the card is a draft.
     if (!mail && task.status === "draft") continue;
     if (event.messageKind === "question") {
-      if (answered.has(index + 1) || obsoleteRepairQuestion(task, index)) continue;
+      if (answered.has(index + 1) || obsoleteRepairQuestion(task, index)) {
+        continue;
+      }
+      if (isTargetChange(event) && index + 1 !== targetChangeQuestion(task)) {
+        continue;
+      }
       if (mail?.to === "owner" && mail.from !== "owner") {
         openOwnerQuestionSequences.push(index + 1);
       }
@@ -250,7 +300,10 @@ export function taskQuestionState(task: Task): {
         if (task.status === "draft") draftManagerQuestionText ??= event.text;
       }
     } else if (event.actor === "manager" && !mail && event.replyToMessage !== undefined) {
-      if (!task.history[event.replyToMessage - 1]?.expertMessage) answered.add(event.replyToMessage);
+      const source = task.history[event.replyToMessage - 1];
+      if (source && !source.expertMessage && !isTargetChange(source)) {
+        answered.add(event.replyToMessage);
+      }
     } else if (mail?.replyTo !== undefined) {
       const question = task.history[mail.replyTo - 1]?.expertMessage;
       if (question?.from === mail.to && question.to === mail.from &&
@@ -885,6 +938,10 @@ export function taskMessages(task: Task, recipient: "manager" | "agent") {
   return task.history.flatMap((event, index) => {
     if (event.expertMessage && (recipient !== "manager" || event.expertMessage.from === "manager" ||
         event.expertMessage.from !== "owner" && !["manager", "owner", "team"].includes(event.expertMessage.to))) return [];
+    const targetChanged = isTargetChange(event);
+    if (targetChanged && index + 1 !== targetChangeQuestion(task)) {
+      return [];
+    }
     if (event.reviewPolicySubmission && (task.status !== "review" || approval ||
         event.reviewPolicySubmission !== latestSubmissionEvent + 1)) return [];
     const notice = stop?.sequence === index + 1 && (stop.kind === "run" || stop.kind === "clarify");
@@ -907,6 +964,7 @@ export function taskMessages(task: Task, recipient: "manager" | "agent") {
     }
     return [{
       id: task.id, title: task.title, sequence: index + 1, at: event.at, status: task.status,
+      ...(targetChanged ? { targetChanged: true as const, previousTargetResponse: latestTargetResponse(task, true)?.sequence } : {}),
       ...(event.expertMessage ? { expertMessage: event.expertMessage } : {}),
       ...(question ? { draftQuestion: true as const, draftCommandSkill: draftCommandSkill(task, index + 1),
         releaseTarget: releaseTarget || handoff?.releaseTarget, releaseVersion: handoff?.releaseVersion,
@@ -930,6 +988,7 @@ export function needsManagerAttention(kind: string) {
 
 export function managerInbox(tasks: Task[]) {
   return tasks.flatMap(task => {
+    const targetQuestion = targetChangeQuestion(task);
     const answered = new Set<number>();
     for (const event of task.history) {
       const mail = event.expertMessage;
@@ -941,8 +1000,10 @@ export function managerInbox(tasks: Task[]) {
     }
     const request = reviewStop(task)?.request;
     return taskMessages(task, "manager").filter(message => {
-      if (message.sequence === request || obsoleteRepairQuestion(task, message.sequence - 1)) return false;
-      if (activeManagerQuestion(task, task.history[message.sequence - 1])) {
+      if (message.sequence === request || obsoleteRepairQuestion(task, message.sequence - 1)) {
+        return false;
+      }
+      if (message.sequence === targetQuestion || activeManagerQuestion(task, task.history[message.sequence - 1])) {
         return !answered.has(message.sequence);
       }
       return message.draftQuestion || message.sequence > (task.managerReadThrough ?? 0);

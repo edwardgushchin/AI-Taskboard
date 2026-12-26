@@ -20,12 +20,16 @@ export const executorResultTool = {
 type Preview = { token: string; paths: string[]; head: string; tree?: string; targetHead: string | null };
 
 async function checkSubmission(project: string, id: string, input: Record<string, unknown>, profile: string,
-  signal: AbortSignal): Promise<CliReply | undefined> {
+  signal: AbortSignal): Promise<Extract<CliReply, { ok: false }> | undefined> {
   const { rules } = readProjectChecks(profile, project);
-  if (!rules.some(rule => rule.mode !== "off" && rule.stages.includes("review"))) return;
+  if (!rules.some(rule => rule.mode !== "off" && rule.stages.includes("review"))) {
+    return;
+  }
   const preview = await callCli<Preview>(project, ["preview", id, "--compact"], { reuseArtifacts: input.reuseArtifacts });
   if (!preview.ok) {
-    if (preview.error.code === "PENDING_OPERATION") return;
+    if (preview.error.code === "PENDING_OPERATION") {
+      return;
+    }
     return preview;
   }
   const { head, token, paths, tree, targetHead } = preview.data;
@@ -39,13 +43,17 @@ async function checkSubmission(project: string, id: string, input: Record<string
 }
 
 export async function recordExecutorResult(project: string, id: string, args: unknown,
-  worklog?: ReturnType<typeof boardWorklog>, profile?: string, signal = new AbortController().signal) {
+  worklog?: ReturnType<typeof boardWorklog>, profile?: string, signal = new AbortController().signal,
+  onSubmitted?: (revision: number) => void) {
   try {
     const value = object(args);
     const action = member(value.action, actions, "action");
     const input = object(value.input);
     const refusal = action === "submit" && profile ? await checkSubmission(project, id, input, profile, signal) : undefined;
-    const reply = refusal ?? await callCli(project, [action, id, "--compact"], input);
+    const reply = refusal ?? await callCli<{ status: string; revision: number }>(project, [action, id, "--compact"], input);
+    if (action === "submit" && reply.ok && reply.data.status === "review") {
+      onSubmitted?.(reply.data.revision);
+    }
     return worklog ? worklog.remind(reply, action) : reply;
   } catch (error) {
     return cliFailure("INVALID_INPUT", (error as Error).message);

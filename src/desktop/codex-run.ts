@@ -262,7 +262,8 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   recoveringThreadId?: string, requireSavedThread = false, onUserMessage?: (clientId: string) => void,
   linkBeforeTools = false, recoverTurnWithoutProbe = false,
   onTurnRequest?: (request: { threadId: string; clientId: string; turnId?: string }) => void,
-  checkTurnQuota?: () => void): Promise<Run> {
+  checkTurnQuota?: () => void,
+  onSubmitted?: (revision: number) => void): Promise<Run> {
   signal?.throwIfAborted();
   const fullAccess = task.fullAccess === true;
   const profile = fullAccess ? ":danger-full-access" : taskProfile;
@@ -344,7 +345,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     }
     if (name === executorResultTool.name) {
       return recordExecutorResult(project, task.id, args, worklog, desktopProfile,
-        signal ? AbortSignal.any([signal, requestSignal]) : requestSignal);
+        signal ? AbortSignal.any([signal, requestSignal]) : requestSignal, onSubmitted);
     }
     if (name === accessTool.name && desktopProfile) {
       const input = args as { reason?: unknown; windowsGui?: unknown } | null;
