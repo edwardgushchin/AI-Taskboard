@@ -1,5 +1,7 @@
 import { verifyReviewDecision } from "./acceptance.ts";
-import { latestTargetResponse, targetChangeQuestion } from "./task-messages.ts";
+import { readBoardProjectRules } from "./board-agents.ts";
+import { draftOwnerQuestions } from "./draft-owner-answer.ts";
+import { latestTargetResponse, targetChangeQuestion, taskQuestionState, confirmedOwnerRelay } from "./task-messages.ts";
 import { recordDelivery } from "./timeline.ts";
 import { alive } from "./maintenance-state.ts";
 import { randomUUID } from "node:crypto";
@@ -986,6 +988,78 @@ export function finishTeamMailNotification(store: BoardStore, taskId: string, ro
   return null;
 }
 
+// Match the obligation or decision itself. An owner can also be just a report recipient.
+const ownerChoicePatterns = [
+  // Reject a negated obligation locally, so a later requirement still applies.
+  /(?<!\p{L}|(?:^|\P{L})не )(?:обязател\p{L}*|требуется|нужен|нужно) (?:ответ|решение|согласие|подтверждение) (?:от )?владельца/iu,
+  /(?:ответ|решение|согласие|подтверждение) (?:от )?владельца (?:обязател\p{L}*|требуется|нужен|нужно)/iu,
+  /(?:решение|выбор) (?:оста[её]тся )?(?:(?:только|исключительно) )?за (?:самим )?владельцем/iu,
+  /(?:решение принимает|принимает решение|решает|выбирает|отвечает|утверждает) (?:(?:только|исключительно|единолично) )?(?:сам )?владелец/iu,
+  /владелец (?:(?:сам|единолично|только|исключительно) )?(?:принимает решение|решает|выбирает|должен (?:ответить|решить|выбрать|подтвердить|утвердить))/iu,
+  /(?:только|исключительно) (?:сам )?владелец(?:[.!?]|$| (?:может |вправе )?(?:ответить|решить|выбрать|принять решение|подтвердить|утвердить))/iu,
+  /\bowner(?: must| can| may)? (?:decides?|answer|choose|approve|confirm|make the decision)\b/iu,
+  /\bowner(?:'s)? (?:answer|decision|approval|confirmation) (?:is )?(?:required|mandatory)\b/iu,
+  /\b(?:reserved for the owner|owner-only|owner only(?=[.!?]|$| (?:decision|choice|approval)))\b/iu,
+];
+
+function reservesOwnerChoice(text: string) {
+  const phrase = text.replace(/\s+/gu, " ");
+  return ownerChoicePatterns.some(pattern => pattern.test(phrase));
+}
+
+function resolveOwnerQuestion(store: BoardStore, task: Task, input: Record<string, unknown>, message: string) {
+  requireRevision(task, input.revision, true);
+  const question = number(input.replyTo, "replyTo");
+  const method = member(input.resolution, ["delegated", "withdraw"], "resolution");
+  const basis = text(input.basis, "basis", true);
+  const source = task.history[question - 1];
+  const draft = task.status === "draft";
+  const pending = draft ? draftOwnerQuestions(task).questions : undefined;
+  const chatQuestion = draft && task.awaitingOwnerAnswer && pending?.has(question);
+  const open = chatQuestion || (source?.expertMessage?.from === task.id &&
+    taskQuestionState(task).openOwnerQuestionSequences.includes(question));
+  if (!open || !source?.text || source.actor !== "agent" || task.closedAt || isManual(store.index.settings) ||
+      (draft && (task.draftDiscussion?.phase === "running" || task.draftDiscussion?.phase === "recovering")) ||
+      task.history.some((event, index) => index >= question && event.actor === "user" &&
+        event.action === "chat" && (draft || matchesOwnerAnswer(task.history, question, index + 1, task.history.length + 1)))) {
+    throw new TaskboardError("INVALID_INPUT", "Select an unanswered executor question on the current card.");
+  }
+
+  const requiresChoice = draft && task.history[(task.draftManagerReplyThrough ?? 0) - 1]?.draftDependencyRequiresChoice;
+  if (requiresChoice || [task.title, task.description, ...task.criteria, ...task.questions, source.text].some(reservesOwnerChoice)) {
+    throw new TaskboardError("INVALID_INPUT", "This choice is reserved for the owner.");
+  }
+  if (method === "delegated") {
+    const rules = readBoardProjectRules(store.location.root).rules;
+    if (!["Delegate to manager: ", "Менеджер решает: "].some(prefix => basis === prefix + source.text) ||
+        !rules.some(rule => rule.enabled && rule.text === basis)) {
+      throw new TaskboardError("INVALID_INPUT", "An active project rule must delegate this exact question.");
+    }
+  } else {
+    const proposal = /^(?:(?:Can we |May we )?relax criterion|(?:Можно ли |Предлагаю )?ослабить критерий) №?([1-9]\d*)\?$/iu.exec(source.text);
+    if (!proposal || task.criteria[Number(proposal[1]) - 1] !== basis) {
+      throw new TaskboardError("INVALID_INPUT", "Only withdraw a relaxation proposal with its unchanged criterion.");
+    }
+  }
+
+  const sequence = task.history.length + 1;
+  const event: TaskEvent = {
+    at: new Date().toISOString(), actor: "manager", action: "coordination", messageKind: "decision",
+    text: message, expertMessage: { from: "manager", to: task.id, replyTo: question },
+    managerResolution: { question, method, basis },
+  };
+  const updated = { ...task, history: [...task.history, event] };
+  if (chatQuestion && pending?.size === 1) {
+    updated.awaitingAnswer = false;
+    updated.awaitingOwnerAnswer = false;
+  }
+  if (draft && taskQuestionAudience(updated) !== "owner") {
+    updated.draftDiscussion = { phase: "queued", managerReply: sequence };
+  }
+  store.save(updated);
+  return { parentId: task.id, sequence, at: event.at };
+}
+
 export function sendTeamMessage(store: BoardStore, taskId: string, sender: string, input: Record<string, unknown>,
   dependency?: { parent: Task; id?: string; requiresChoice?: true }) {
   let parent = dependency?.parent ?? teamRoot(store, taskId);
@@ -1002,6 +1076,13 @@ export function sendTeamMessage(store: BoardStore, taskId: string, sender: strin
   const kind = input.kind ?? "update";
   if (!["update", "question", "decision"].includes(kind as string)) throw new TaskboardError("INVALID_INPUT", "Invalid message kind.");
   const replyTo = input.replyTo === undefined ? undefined : number(input.replyTo, "replyTo");
+  if (input.resolution !== undefined || input.basis !== undefined) {
+    if (sender !== "manager" || to !== parent.id || kind !== "decision" || input.ownerAnswerSequence !== undefined ||
+        input.reviewEvidence !== undefined || input.targetHead !== undefined || input.expertPlanQuestion !== undefined) {
+      throw new TaskboardError("INVALID_INPUT", "Use a separate manager decision addressed to the task.");
+    }
+    return resolveOwnerQuestion(store, parent, input, message);
+  }
   let reviewEvidence: TaskEvent["reviewEvidence"];
   if (input.reviewEvidence !== undefined) {
     const { submitted, targetHead } = object(input.reviewEvidence);
@@ -1122,6 +1203,11 @@ export function sendTeamMessage(store: BoardStore, taskId: string, sender: strin
       ...(ownerAnswerSequence === undefined ? {} : { ownerAnswerSequence }) },
     ...(dependency?.id ? { draftDependencyId: dependency.id } : {}),
     ...(dependency?.requiresChoice ? { draftDependencyRequiresChoice: true } : {}) };
+  // Old history can contain text-only attestations. New mail must cite a real answer.
+  if (relayQuestion !== undefined && ownerAnswerSequence === undefined &&
+      confirmedOwnerRelay(parent.history, event, parent.history.length)) {
+    throw new TaskboardError("INVALID_INPUT", "Provide the saved owner answer sequence.");
+  }
   store.save({
     ...parent,
     ...(planReview ? { expertPlanReview: { ...planReview, question: sequence } } : {}),

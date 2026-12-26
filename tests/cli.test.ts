@@ -15,7 +15,7 @@ import type { TestContext } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { nextScheduledRun, record, taskAgentSettings } from "../src/cli/model.ts";
 import { locateBoard, onBoard, writeAtomic } from "../src/cli/storage.ts";
-import { writeBoardProjectRules } from "../src/cli/board-agents.ts";
+import { readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-agents.ts";
 import { applyDesktopAcceptance } from "../src/cli/acceptance.ts";
 import { isMergeRepair } from "../src/cli/submission.ts";
 import { currentReviewApproval } from "../src/cli/task-messages.ts";
@@ -829,6 +829,109 @@ test("manual boards move tasks without draft discussion", t => {
   const moved = cli(root, ["manual-move", card.id], { actor: "user", revision: card.revision, to: second.id });
   assert.equal(moved.status, second.id);
   assert.equal(moved.draftDiscussion, undefined);
+});
+
+for (const description of [
+  "Решение принимает исключительно владелец.",
+  "Решение остаётся только за владельцем.",
+  "Для замера не требуется согласие владельца. Для изменения критерия требуется согласие владельца.",
+  "Ответ владельца обязателен.",
+  "Обязателен ответ владельца.",
+]) {
+  test("owner question rejects both manager resolutions — " + description, t => {
+    const root = fixture(t);
+    cli(root, ["init"], { git: false });
+    const criterion = "Проверить оба режима.";
+    const question = "Ослабить критерий 1?";
+    const rule = "Менеджер решает: " + question;
+    writeBoardProjectRules(root, { revision: readBoardProjectRules(root).revision, text: rule });
+    const { id } = cli(root, ["create"], {
+      title: "Проверка режимов",
+      description,
+      criteria: [criterion],
+      workingDirectory: root,
+    });
+    approveFixture(root, ["approve", id]);
+    cli(root, ["start", id]);
+    const { sequence } = cli(root, ["expert-message", id], {
+      actor: "agent", to: "owner", kind: "question", text: question,
+    });
+    const before = cli(root, ["show", id]);
+    for (const [resolution, basis] of [["withdraw", criterion], ["delegated", rule]]) {
+      const error = cli(root, ["expert-message", id], {
+        actor: "manager", to: id, kind: "decision", revision: before.revision,
+        replyTo: sequence, resolution, basis, text: "Сохраняем оба режима.",
+      }, "INVALID_INPUT");
+      assert.match(error.message, /reserved for the owner/);
+      const saved = cli(root, ["show", id]);
+      assert.deepEqual(saved.history, before.history);
+      assert.equal(saved.questionAudience, "owner");
+      assert.deepEqual(saved.openOwnerQuestionSequences, [sequence]);
+    }
+  });
+}
+
+test("owner answer and proposal withdrawal serialize across CLI processes", async t => {
+  const root = fixture(t);
+  cli(root, ["init"], { git: false });
+  const basis = "Keep both checks";
+  const { id } = cli(root, ["create"], {
+    title: "Verify report", criteria: [basis], workingDirectory: root,
+  });
+  approveFixture(root, ["approve", id]);
+  cli(root, ["start", id]);
+  const run = async (command: string, input: object) => {
+    const child = spawn(process.execPath, commandArgs(root, [command, id], input), { env, windowsHide: true });
+    let output = "";
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", chunk => {
+      output += chunk;
+    });
+    child.stdin.end(JSON.stringify(input));
+    await once(child, "close");
+    return JSON.parse(output);
+  };
+  for (const order of ["owner", "manager", "race"]) {
+    const { sequence } = cli(root, ["expert-message", id], {
+      actor: "agent", to: "owner", kind: "question", text: "Ослабить критерий 1?",
+    });
+    const before = cli(root, ["show", id]);
+    const decision = {
+      actor: "manager", to: id, kind: "decision", revision: before.revision,
+      replyTo: sequence, resolution: "withdraw", basis, text: "Keep the checks.",
+    };
+    if (order === "owner") {
+      const forged = await run("expert-message", {
+        actor: "manager", to: id, kind: "decision", replyTo: sequence, text: "The owner confirmed: relax it.",
+      });
+      assert.equal(forged.error.code, "INVALID_INPUT");
+      const unauthorized = await run("expert-message", { ...decision, actor: "agent" });
+      assert.equal(unauthorized.error.code, "INVALID_INPUT");
+    }
+    const owner = () => run("chat", {
+      actor: "user", model: "fixture", effort: "low", ownerQuestionSequence: sequence, text: "Both required.",
+    });
+    const manager = () => run("expert-message", decision);
+    let answer;
+    let withdrawal;
+    if (order === "race") {
+      [answer, withdrawal] = await Promise.all([owner(), manager()]);
+    } else if (order === "owner") {
+      answer = await owner();
+      withdrawal = await manager();
+      assert.ok(answer.ok);
+    } else {
+      withdrawal = await manager();
+      answer = await owner();
+      assert.ok(withdrawal.ok);
+    }
+    const saved = cli(root, ["show", id]);
+    assert.equal(Number(answer.ok) + Number(withdrawal.ok), 1, JSON.stringify([answer.error, withdrawal.error]));
+    assert.equal(saved.history.length, before.history.length + 1);
+    assert.equal(saved.history.at(-1).actor, answer.ok ? "user" : "manager");
+    assert.equal(saved.history.at(-1).expertMessage.replyTo, sequence);
+    assert.deepEqual(saved.openOwnerQuestionSequences, []);
+  }
 });
 
 test("a draft reply survives a brief change and a manager decision preserves the owner question", t => {
