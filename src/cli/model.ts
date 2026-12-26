@@ -197,6 +197,9 @@ export interface TaskEvent {
     attempt: 1 | 2;
   };
   ownerQuestion?: true;
+  deferredQuestion?: number;
+  reviewDeferredQuestion?: number;
+  reopenedQuestion?: number;
   managerResolution?: { question: number; method: "delegated" | "withdraw"; basis: string };
   ownerQuestionsResolved?: true;
   ownerBriefSource?: number;
@@ -370,6 +373,7 @@ export type DraftDiscussion = (
 export interface Task {
   awaitingAnswer?: boolean;
   awaitingOwnerAnswer?: boolean;
+  deferredOwnerQuestions?: { question: number; review?: number }[];
   draftConfirmed?: boolean;
   draftBriefRevision?: number;
   reviewModeOverride?: { mode: ReviewMode; version: number };
@@ -647,7 +651,7 @@ export function requireState(task: Task, allowed: readonly TaskState[]): void {
 }
 
 export function hasDraftConfirmation(task: Task): boolean {
-  return task.awaitingAnswer === false && task.draftConfirmed !== false && !task.draftDiscussion;
+  return !task.deferredOwnerQuestions?.length && task.awaitingAnswer === false && task.draftConfirmed !== false && !task.draftDiscussion;
 }
 
 export function invalidateDraftDiscussion(task: Task): Task {

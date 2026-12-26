@@ -276,7 +276,7 @@ export function managerTagReviewId(input: Record<string, unknown>) {
 export function requireTaskApproval(task: Task, actor: Task["history"][number]["actor"]) {
   requireState(task, ["draft"]);
   const questionAudience = taskQuestionAudience(task);
-  if (task.awaitingAnswer === true || questionAudience) {
+  if (task.deferredOwnerQuestions?.length || task.awaitingAnswer === true || questionAudience) {
     throw new TaskboardError("TASK_AWAITING_ANSWER", "Finish the clarification in the task dialogue before approving the draft.", {
       questionAudience,
     });

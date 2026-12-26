@@ -518,7 +518,8 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
       if (current.expertPlanReview && (awaitingExpertPlan || current.expertPlanReview.awaitingDraftDiscussion)) {
         current.expertPlanReview = { ...current.expertPlanReview, awaitingDraftDiscussion: awaitingExpertPlan };
       }
-      current.draftConfirmed = !preserveOwnerQuestion && (confirmsDraft || (!draftDiscussion && awaitingAnswer === false &&
+      current.draftConfirmed = !current.deferredOwnerQuestions?.length && !preserveOwnerQuestion &&
+        (confirmsDraft || (!draftDiscussion && awaitingAnswer === false &&
         current.draftConfirmed === true));
       if (draftDiscussion) {
         current.draftDiscussion = pendingManagerReply === managerReply

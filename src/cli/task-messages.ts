@@ -7,6 +7,7 @@ export type TaskNotice = { kind: "done" | "taskQuestion"; sequence: number };
 export function taskNoticeHistory(task: Pick<Task, "history">): TaskNotice[] {
   const closed = new Set<number>();
   for (const event of task.history) {
+    if (event.deferredQuestion) closed.add(event.deferredQuestion);
     if (event.managerResolution) closed.add(event.managerResolution.question);
   }
   return task.history.flatMap((event, index): TaskNotice[] => {
@@ -133,7 +134,7 @@ export function activeManagerQuestion(task: Task, event: TaskEvent | undefined) 
 }
 
 export function linkedDraftManagerReply(task: Task, event: TaskEvent | undefined) {
-  if (!event || event.action !== "coordination" || event.messageKind === "question") return;
+  if (!event || event.action !== "coordination" || event.messageKind === "question" || event.reopenedQuestion) return;
   const mail = event.expertMessage;
   if (task.status === "draft" && event.managerResolution && mail?.from === "manager" &&
       mail.replyTo === event.managerResolution.question && mail.to === task.id) {

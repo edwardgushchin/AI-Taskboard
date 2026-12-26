@@ -1,4 +1,7 @@
 import { readDialogueReference } from "../desktop/manager-history.ts";
+import { number, record, requireRevision, TaskboardError, text } from "./model.ts";
+import type { BoardStore } from "./storage.ts";
+import { isManual } from "./manual-board.ts";
 import type { Task, TaskEvent } from "./model.ts";
 import { taskQuestionState } from "./task-messages.ts";
 
@@ -33,6 +36,8 @@ export function draftOwnerQuestions(task: Task) {
   const seen = new Set<string>();
   const duplicates = new Set<string>();
   for (const [index, event] of history.entries()) {
+    if (event.deferredQuestion) questions.delete(event.deferredQuestion);
+    if (event.reopenedQuestion) questions.set(index + 1, event);
     if (event.managerResolution) questions.delete(event.managerResolution.question);
     const confirmed = event.action === "chat" && event.actor === "agent" && event.ownerQuestionsResolved === true;
     if (event.to === "draft" || confirmed) {
@@ -40,7 +45,7 @@ export function draftOwnerQuestions(task: Task) {
       seen.clear();
       duplicates.clear();
     }
-    if (event.ownerQuestion && event.text) {
+    if (event.ownerQuestion && event.text && !event.reopenedQuestion) {
       const source = event.text.replaceAll("\r\n", "\n");
       if (seen.has(source)) duplicates.add(source);
       seen.add(source);
@@ -51,6 +56,48 @@ export function draftOwnerQuestions(task: Task) {
     }
   }
   return { questions, duplicates };
+}
+
+export function deferOwnerQuestion(store: BoardStore, id: string, input: Record<string, unknown>) {
+  const task = store.card(id);
+  requireRevision(task, input.revision, true);
+  const question = number(input.question, "question");
+  const reason = text(input.reason, "reason", true);
+  const pending = draftOwnerQuestions(task).questions;
+  if (input.actor !== "manager" || task.status !== "draft" || task.closedAt || isManual(store.index.settings) ||
+      !store.index.settings.autoQueue?.held.includes(id) || !task.awaitingOwnerAnswer || !task.awaitingAnswer ||
+      task.draftDiscussion || !pending.get(question)?.text || reason.length > 4000 ||
+      task.history.some((event, index) => index >= question && event.actor === "user" && event.action === "chat") ||
+      draftOwnerAnswers(store.location.root, task).answers.some(answer => answer.question === question)) {
+    throw new TaskboardError("INVALID_INPUT", "Select an unanswered dialogue question in a held draft as manager.");
+  }
+  const updated = record(task, "defer-owner-question", "manager", "draft", reason);
+  updated.history.at(-1)!.deferredQuestion = question;
+  updated.deferredOwnerQuestions = [...task.deferredOwnerQuestions ?? [], { question }];
+  updated.draftConfirmed = false;
+  updated.awaitingOwnerAnswer = pending.size > 1;
+  updated.awaitingAnswer = updated.awaitingOwnerAnswer;
+  const audience = taskQuestionState(updated).questionAudience;
+  updated.awaitingAnswer = audience !== undefined;
+  updated.awaitingOwnerAnswer = audience === "owner";
+  return store.save(updated);
+}
+
+export function reviewDeferredQuestions(task: Task) {
+  if (task.status !== "draft" || !task.deferredOwnerQuestions?.some(item => !item.review)) return task;
+  const deferred = task.deferredOwnerQuestions.map(item => {
+    if (item.review) return item;
+    const message = "Проверьте актуальность вопроса №" + item.question + " и действующие полномочия. " +
+      "Ответьте через team_message с kind decision, revision и resolution delegated или withdraw при наличии основания. " +
+      "Если нужен владелец, выберите resolution reopen.\n" + task.history[item.question - 1].text;
+    task = record(task, "coordination", "agent", "draft", message);
+    const event = task.history.at(-1)!;
+    event.reviewDeferredQuestion = item.question;
+    event.messageKind = "question";
+    event.expertMessage = { from: task.id, to: "manager" };
+    return { question: item.question, review: task.history.length };
+  });
+  return { ...task, deferredOwnerQuestions: deferred, awaitingAnswer: true };
 }
 
 // Match the complete saved quotation, owner comment and decision in the brief.

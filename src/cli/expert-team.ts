@@ -1009,22 +1009,47 @@ function reservesOwnerChoice(text: string) {
 
 function resolveOwnerQuestion(store: BoardStore, task: Task, input: Record<string, unknown>, message: string) {
   requireRevision(task, input.revision, true);
-  const question = number(input.replyTo, "replyTo");
-  const method = member(input.resolution, ["delegated", "withdraw"], "resolution");
-  const basis = text(input.basis, "basis", true);
+  const replyTo = number(input.replyTo, "replyTo");
+  const review = task.deferredOwnerQuestions?.find(item => item.review === replyTo);
+  const question = review?.question ?? replyTo;
+  if (task.history[replyTo - 1]?.reviewDeferredQuestion &&
+      (!review || task.status !== "draft" || store.index.settings.autoQueue?.held.includes(task.id))) {
+    throw new TaskboardError("INVALID_INPUT", "Select a pending review after releasing the draft.");
+  }
   const source = task.history[question - 1];
   const draft = task.status === "draft";
   const pending = draft ? draftOwnerQuestions(task).questions : undefined;
   const chatQuestion = draft && task.awaitingOwnerAnswer && pending?.has(question);
-  const open = chatQuestion || (source?.expertMessage?.from === task.id &&
+  const open = review || chatQuestion || (source?.expertMessage?.from === task.id &&
     taskQuestionState(task).openOwnerQuestionSequences.includes(question));
-  if (!open || !source?.text || source.actor !== "agent" || task.closedAt || isManual(store.index.settings) ||
+  const reopen = review && input.resolution === "reopen" && input.basis === undefined;
+  if (!open || !source?.text || (source.actor !== "agent" && !source.reopenedQuestion) ||
+      task.closedAt || isManual(store.index.settings) ||
       (draft && (task.draftDiscussion?.phase === "running" || task.draftDiscussion?.phase === "recovering")) ||
-      task.history.some((event, index) => index >= question && event.actor === "user" &&
-        event.action === "chat" && (draft || matchesOwnerAnswer(task.history, question, index + 1, task.history.length + 1)))) {
+      (!reopen && task.history.some((event, index) => index >= question && event.actor === "user" &&
+        event.action === "chat" && (draft || matchesOwnerAnswer(task.history, question, index + 1, task.history.length + 1))))) {
     throw new TaskboardError("INVALID_INPUT", "Select an unanswered executor question on the current card.");
   }
 
+  if (review) {
+    const remaining = task.deferredOwnerQuestions?.filter(item => item !== review);
+    task = { ...task, deferredOwnerQuestions: remaining?.length ? remaining : undefined };
+    if (reopen) {
+      const reopened = record(task, "coordination", "manager", "draft", source.text);
+      const event = reopened.history.at(-1)!;
+      event.expertMessage = { from: "manager", to: task.id, replyTo };
+      event.reopenedQuestion = question;
+      event.ownerQuestion = true;
+      event.messageKind = "decision";
+      reopened.awaitingAnswer = true;
+      reopened.awaitingOwnerAnswer = true;
+      reopened.draftConfirmed = false;
+      store.save(reopened);
+      return { parentId: task.id, sequence: reopened.history.length, at: event.at };
+    }
+  }
+  const method = member(input.resolution, ["delegated", "withdraw"], "resolution");
+  const basis = text(input.basis, "basis", true);
   const requiresChoice = draft && task.history[(task.draftManagerReplyThrough ?? 0) - 1]?.draftDependencyRequiresChoice;
   if (requiresChoice || [task.title, task.description, ...task.criteria, ...task.questions, source.text].some(reservesOwnerChoice)) {
     throw new TaskboardError("INVALID_INPUT", "This choice is reserved for the owner.");
@@ -1045,15 +1070,20 @@ function resolveOwnerQuestion(store: BoardStore, task: Task, input: Record<strin
   const sequence = task.history.length + 1;
   const event: TaskEvent = {
     at: new Date().toISOString(), actor: "manager", action: "coordination", messageKind: "decision",
-    text: message, expertMessage: { from: "manager", to: task.id, replyTo: question },
+    text: message, expertMessage: { from: "manager", to: task.id, replyTo },
     managerResolution: { question, method, basis },
   };
   const updated = { ...task, history: [...task.history, event] };
+  if (review) {
+    updated.revision++;
+    updated.updatedAt = event.at;
+    updated.awaitingAnswer = taskQuestionAudience(updated) !== undefined;
+  }
   if (chatQuestion && pending?.size === 1) {
     updated.awaitingAnswer = false;
     updated.awaitingOwnerAnswer = false;
   }
-  if (draft && taskQuestionAudience(updated) !== "owner") {
+  if (draft && !updated.deferredOwnerQuestions?.length && taskQuestionAudience(updated) !== "owner") {
     updated.draftDiscussion = { phase: "queued", managerReply: sequence };
   }
   store.save(updated);
@@ -1082,6 +1112,9 @@ export function sendTeamMessage(store: BoardStore, taskId: string, sender: strin
       throw new TaskboardError("INVALID_INPUT", "Use a separate manager decision addressed to the task.");
     }
     return resolveOwnerQuestion(store, parent, input, message);
+  }
+  if (replyTo && parent.history[replyTo - 1]?.reviewDeferredQuestion) {
+    throw new TaskboardError("INVALID_INPUT", "Use a checked manager resolution or reopen the owner question.");
   }
   let reviewEvidence: TaskEvent["reviewEvidence"];
   if (input.reviewEvidence !== undefined) {
