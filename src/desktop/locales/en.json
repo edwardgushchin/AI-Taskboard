@@ -124,6 +124,7 @@
   "ui.manager_route_choose_board": "Which open board should receive this request? Use its unique board name.",
   "ui.manager_route_choose_action": "What action should the manager take on {id}? Add it after the colon as text in your message.",
   "ui.manager_route_delivered": "Delivered the request for {card} to the manager.",
+  "ui.manager_route_read": "Status of {card} — {status}, revision {revision}.",
   "ui.manager_route_confirmed": "The target board confirmed {action} for {card}.",
   "ui.manager_route_target_queued": "The target board confirmed that the executor request is queued.",
   "ui.manager_route_unknown": "The outcome is unknown after checking the target board. Automatic retry is stopped.",

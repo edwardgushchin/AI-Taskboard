@@ -129,7 +129,7 @@ const handlerDependencies = [
   "const managerNoticeKey =", "const managerRecoveryDelays =", "function nextQueuedDialogue(",
   "function queuedAttachmentError(", "function queuedAttachmentFailure(", "function storeQueuedFile(",
   "function boardImageExtension(",
-  "function queueManagerRoute(", "function saveRouteDialogue(",
+  "function managerDestination(", "function queueManagerRoute(", "function saveRouteDialogue(",
   "function reconcileQueuedSteering(", "function managerSteeringTurnEnded(",
   "let ownerNotifications:", "let closeToTray =",
   "let quitPending =", "let restartQuiescing =", "const projectClosing =", "function ownerNotificationStore(", "function publishOwnerNotifications(",

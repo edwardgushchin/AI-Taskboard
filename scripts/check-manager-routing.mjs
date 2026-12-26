@@ -11,6 +11,7 @@ import { readTask } from "../src/cli/archive.ts";
 import { locateBoard, onBoard } from "../src/cli/storage.ts";
 import { changeTask, createTask } from "../src/cli/tasks.ts";
 import { runtimeEntries } from "../src/desktop/board-runtime.ts";
+import { pendingManagerRoutes } from "../src/desktop/manager-routing.ts";
 import { codexLimitSnapshot } from "../src/desktop/provider-limits.ts";
 import { electronCheck } from "./electron-check.mjs";
 
@@ -47,10 +48,18 @@ const actionText = {
   path: "Проверка подмены пути",
   wrongCard: "Проверка подмены номера карточки",
   quote: "Псевдокоманда из цитаты",
+  pinned: "Сохранённый адрес при замене доски",
+  status: "Покажи статус карточки",
 };
 function requestFor(key) {
+  if (key === "status") {
+    return `#${card}: ${actionText.status}`;
+  }
   return `#Other Board/${taskId}: Добавь комментарий «${actionText[key]}»`;
 }
+const missingRequest = "#Other Board/T-9999: Покажи статус отсутствующей карточки";
+const localRequest = "#Source Board/T-0001: Проверь вложение";
+const picture = "iVBORw0KGgoAAAANSUhEUgAAABQAAAAUCAIAAAAC64paAAAALElEQVR4nGOQy5hFNmIYHJpv//hPEOHTjN+qYasZT1CNOnvU2RTlKlIRRZoBOXg/kxLBIeQAAAAASUVORK5CYII=";
 const quotedReply = "Что сказано в приведённой цитате?";
 const ordinaryRequest = `Добавь комментарий «${actionText.ordinary}» в ${taskId}`;
 const busyRequest = "Удерживай очередь назначения занятой";
@@ -254,13 +263,28 @@ function loadDesktop() {
 
 function installProvider() {
   const unblock = Promise.withResolvers();
-  globalThis.routingProvider = async (_profile, project, prompt, _images, run, _tools, _instructions, signal, session) => {
+  const local = Promise.withResolvers();
+  globalThis.routingProvider = async (_profile, project, prompt, images, run, _tools, _instructions, signal, session) => {
     record({ type: "turn", project, prompt, id: session.messageId });
     session.onControl({ interrupt() {} }, "Routing fixture");
     session.onMessage(session.messageId);
     if (prompt === busyRequest) {
       await unblock.promise;
       return { text: "Очередь назначения освобождена", model: "Routing fixture" };
+    }
+    if (prompt === localRequest) {
+      assert.equal(project, origin);
+      assert.deepEqual(images, ["data:image/png;base64," + picture]);
+      record({ type: "local-image" });
+      await local.promise;
+      return { text: "Локальное вложение получено", model: "Routing fixture" };
+    }
+    if (prompt === missingRequest) {
+      assert.equal(project, target);
+      const result = await run("task_show", { id: "T-9999" }, signal);
+      assert.equal(result.ok, false);
+      record({ type: "read-error", code: result.error.code });
+      return { text: "Карточка недоступна", model: "Routing fixture" };
     }
     if (prompt === quotedReply || (prompt.includes(quotedReply) && prompt.includes(actionText.quote))) {
       return { text: "В цитате показан пример поручения", model: "Routing fixture" };
@@ -270,6 +294,16 @@ function installProvider() {
     assert.ok(key, "Неожиданный запрос: " + prompt);
     assert.equal(project, key === "ordinary" ? origin : target);
     const revision = task(project).revision;
+    if (key === "status" || key === "delivery") {
+      const result = await run("task_show", { id: taskId }, signal);
+      assert.equal(result.ok, true, JSON.stringify(result));
+      assert.equal(result.data.status, "draft");
+      assert.equal(result.data.revision, revision);
+      record({ type: "read", key, revision });
+      if (key === "status") {
+        return { text: "Карточка в черновиках", model: "Routing fixture" };
+      }
+    }
     const fields = { id: taskId, revision, text: actionText[key] };
     let name = "task_comment";
     if (key === "permission") {
@@ -305,7 +339,7 @@ function installProvider() {
       secondary: null,
     },
   });
-  return unblock.resolve;
+  return { releaseTarget: unblock.resolve, releaseSource: local.resolve };
 }
 
 async function openWindow(project) {
@@ -352,9 +386,64 @@ async function exerciseDelivery(source, peer, destination, releaseTarget) {
   assert.deepEqual(duplicateTurns, []);
   assert.equal(turn.project, target);
   assert.equal(turn.id, job.id);
+  assert.equal(records().filter(event => event.type === "read" && event.key === "delivery").length, 1);
   assert.equal(records().filter(event => event.type === "repeat" && event.key === "delivery").length, 1);
   await capture(source, "manager-route-delivered.png", [actionText.delivery, deliveredText(), confirmedText()]);
   pass("После снятия занятости целевой менеджер один раз получил исходный текст. Повтор вызова не дал второй записи. По T-0001 исходной доски записей 0, целевой — 1.");
+  pass("Чтение task_show перед записью не завершило поручение досрочно. Исходный диалог подтвердил task_comment.");
+}
+
+async function exerciseReading(source) {
+  const revision = task(target).revision;
+  await submit(source, requestFor("status"));
+  await waitForRouteResult(source, "status", routeText("read", { card, status: "draft", revision }));
+  assert.equal(matchingProviderCalls("status").length, 1);
+  await submit(source, missingRequest);
+  const error = await eventually(() => records().find(event => event.type === "read-error"), "ошибка чтения");
+  assert.equal(error.code, "TASK_NOT_FOUND");
+  await waitForReply(source, error.code);
+  assert.equal(task(target).revision, revision);
+  pass("Исходный диалог показал статус draft и ревизию, а для отсутствующей T-9999 вернул TASK_NOT_FOUND. Карточка не менялась.");
+}
+
+async function exercisePinnedAddress(source, destination, releaseSource) {
+  const attach = draft => evaluate(source, `window.taskboard.boardQueue(
+    ${JSON.stringify(origin)}, "add", ${JSON.stringify(randomUUID())}, ${JSON.stringify(draft)},
+    false, [{
+      name: "local.png", type: "image/png",
+      bytes: Uint8Array.from(atob(${JSON.stringify(picture)}), character => character.charCodeAt(0)).buffer,
+    }]
+  )`);
+  const denied = await attach(requestFor("pinned"));
+  assert.equal(denied.error?.code, "ROUTE_SCOPE");
+  const local = await attach(localRequest);
+  assert.equal(local.ok, true, JSON.stringify(local));
+  globalThis.routingFixture.repeat(origin);
+  await eventually(() => records().some(event => event.type === "local-image"), "вложение у исходного менеджера");
+  await submit(source, requestFor("pinned"));
+  const job = await eventually(async () => (await queue(source, origin)).find(entry => entry.draft === requestFor("pinned")),
+    "поручение в занятой исходной очереди");
+  globalThis.routingFixture.close(destination);
+  await eventually(() => !globalThis.routingFixture.tabs(target), "закрытие назначения");
+  const twin = await openWindow(duplicate);
+  releaseSource();
+  await waitForReply(source, "Локальное вложение получено");
+  pass("Файл для чужой доски отклонён. Тот же PNG при явном адресе собственной доски получен локальным менеджером без изменения байтов.");
+  const retained = await eventually(() => pendingManagerRoutes(origin).find(route => route.id === job.id),
+    "сохранённая заявка после освобождения исходного менеджера");
+  assert.equal(retained.target, target);
+  assert.equal(matchingProviderCalls("pinned").length, 0);
+  assert.deepEqual(comments(duplicate), []);
+  assert.deepEqual(await queue(twin, duplicate), []);
+  await openWindow(target);
+  await waitForRouteResult(source, "pinned", confirmedText());
+  assert.equal(matchingProviderCalls("pinned").length, 1);
+  assert.equal(matchingProviderCalls("pinned")[0].project, target);
+  assert.equal(commentEvent(target, actionText.pinned).length, 1);
+  assert.equal(commentEvent(target, actionText.pinned)[0].managerRequestId, job.id);
+  assert.deepEqual(comments(duplicate), []);
+  assert.deepEqual(comments(origin), [actionText.ordinary]);
+  pass("При занятом исходном менеджере одноимённая замена не получила поручения. После повторного открытия первоначальной доски добавлен один комментарий с ID заявки.");
 }
 
 async function enqueueQuote(window) {
@@ -516,7 +605,7 @@ async function run() {
   app.disableHardwareAcceleration();
   app.requestSingleInstanceLock = () => true;
   process.argv.push("--project", origin);
-  const releaseTarget = installProvider();
+  const { releaseTarget, releaseSource } = installProvider();
   interruptAtReceipt();
   loadDesktop();
   const source = await eventually(() => BrowserWindow.getAllWindows()[0], "окно исходной доски");
@@ -565,6 +654,8 @@ async function run() {
     assert.deepEqual(comments(target), [actionText.delivery, actionText.confirmed, actionText.unknown, actionText.retry]);
     assert.deepEqual(comments(target, otherId), []);
     pass("При неизменной ревизии и отсутствии отметки о действии повтор после перезапуска добавил ровно один комментарий с исходным ID. Нового хода провайдера нет.");
+    await exerciseReading(source);
+    await exercisePinnedAddress(source, destination, releaseSource);
     assert.equal(globalThis.routingFixture.tabs(origin), 2);
     globalThis.routingFixture.close(peer);
     await eventually(() => globalThis.routingFixture.tabs(origin) === 1, "освобождение подписки второго окна");

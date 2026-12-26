@@ -124,6 +124,7 @@
   "ui.manager_route_choose_board": "Какой открытой доске передать поручение? Укажи её уникальное имя.",
   "ui.manager_route_choose_action": "Какое действие нужно выполнить для {id}? Напиши его после двоеточия в тексте сообщения.",
   "ui.manager_route_delivered": "Поручение для {card} доставлено менеджеру.",
+  "ui.manager_route_read": "Статус {card} — {status}, ревизия {revision}.",
   "ui.manager_route_confirmed": "Целевая доска подтвердила выполнение {action} для {card}.",
   "ui.manager_route_target_queued": "Целевая доска подтвердила, что запуск исполнителя поставлен в очередь.",
   "ui.manager_route_unknown": "После сверки с целевой доской исход неизвестен. Автоматического повтора не будет.",

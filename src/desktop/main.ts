@@ -4822,6 +4822,7 @@ type QueuedBoardMessage = {
   id: string; draft: string; goal: boolean; created: number; failed?: boolean;
   direct?: true;
   route?: ManagerRoute;
+  destination?: Pick<ManagerRoute, "name" | "target" | "targetIdentity"> | "local" | "unresolved";
   steerPending?: true;
   steerNext?: true;
   recovery?: string;
@@ -4938,19 +4939,38 @@ function saveRouteDialogue(project: string, message: Pick<QueuedBoardMessage, "i
   broadcastBoardChat(project, "orchestrator-history");
 }
 
+function managerDestination(project: string, draft: string, previous?: QueuedBoardMessage): QueuedBoardMessage["destination"] {
+  const address = managerRoute(draft);
+  if (!address) {
+    return;
+  }
+  if (previous?.destination && previous.destination !== "unresolved" &&
+      managerRoute(previous.draft)?.name === address.name) {
+    return previous.destination;
+  }
+  const matches = address.validName ? [...subscriptions.values()].filter(({ tabs, unavailable, board }) =>
+    tabs.size && !unavailable && (board.settings.name?.trim() || basename(board.project)) === address.name) : [];
+  if (matches.length !== 1) {
+    return "unresolved";
+  }
+  const target = matches[0]!.board.project;
+  if (target === project) {
+    return "local";
+  }
+  return { name: address.name, target, targetIdentity: projectIdentity(target) };
+}
+
 function queueManagerRoute(project: string, message: QueuedBoardMessage) {
   const address = managerRoute(message.draft);
   if (!address || message.goal || message.recovery || message.acceptedHistory ||
       (message.quotedReferences === undefined && /(?:^|\r?\n\r?\n)Quote 1:\r?\n/u.test(message.draft))) {
     return false;
   }
-  const open = [...subscriptions.values()].filter(watch => watch.tabs.size && !watch.unavailable);
-  const matches = address.validName ? open.filter(({ board }) =>
-    (board.settings.name?.trim() || basename(board.project)) === address.name) : [];
-  if (matches.length === 1 && matches[0]!.board.project === project) {
+  const destination = message.destination;
+  if (destination === "local") {
     return false;
   }
-  if (matches.length !== 1) {
+  if (!destination || destination === "unresolved" || destination.name !== address.name) {
     saveRouteDialogue(project, message, t("ui.manager_route_choose_board"));
     return true;
   }
@@ -4966,10 +4986,12 @@ function queueManagerRoute(project: string, message: QueuedBoardMessage) {
     saveRouteDialogue(project, message, t("ui.manager_route_choose_action", { id: address.task }));
     return true;
   }
-  const target = matches[0]!.board.project;
   saveManagerRoute(project, {
-    id: message.id, draft: message.draft, created: message.created, name: address.name, task: address.task,
-    target, targetIdentity: projectIdentity(target),
+    ...destination,
+    id: message.id,
+    draft: message.draft,
+    created: message.created,
+    task: address.task,
   });
   return true;
 }
@@ -5019,11 +5041,20 @@ function syncManagerRoutes(project: string) {
       continue;
     }
     const reply = result.result;
-    const details = reply?.ok ? reply.data as { queued?: boolean } : undefined;
-    const confirmed = details?.queued ? t("ui.manager_route_target_queued") :
-      t("ui.manager_route_confirmed", { action: result.attempt?.name ?? "", card });
-    saveRouteDialogue(project, route, delivery, result.unknown ? t("ui.manager_route_unknown") :
-      result.clarification ?? (reply?.ok ? confirmed : reply?.error.message));
+    let answer = result.clarification ?? t("ui.manager_route_unknown");
+    if (reply?.ok) {
+      const details = reply.data as { queued?: boolean; status: string; revision: number };
+      if (!result.attempt) {
+        answer = t("ui.manager_route_read", { card, status: details.status, revision: details.revision });
+      } else if (details.queued) {
+        answer = t("ui.manager_route_target_queued");
+      } else {
+        answer = t("ui.manager_route_confirmed", { action: result.attempt.name, card });
+      }
+    } else if (reply) {
+      answer = reply.error.code + " — " + reply.error.message;
+    }
+    saveRouteDialogue(project, route, delivery, answer);
     forgetManagerRoute(project, route.id);
   }
 }
@@ -5208,7 +5239,11 @@ ipcMain.handle("board:queue", async (event, project: string, action: unknown, id
         if (!(draft as string).trim() && !job.quotedReferences && (job.goal || !job.files.length)) {
           return cliFailure("INVALID_INPUT", t("errors.e10b22707db91d58"));
         }
-        writeJson(path, { ...job, draft, providerWait: undefined,
+        const destination = job.goal ? undefined : managerDestination(project, draft as string, job);
+        if (job.files.length && destination && destination !== "local") {
+          return cliFailure("ROUTE_SCOPE", t("ui.manager_route_text_only"));
+        }
+        writeJson(path, { ...job, draft, destination, providerWait: undefined,
           displayedReviewModeQuestionId: job.draft === draft ? job.displayedReviewModeQuestionId : undefined,
         });
       });
@@ -5225,13 +5260,15 @@ ipcMain.handle("board:queue", async (event, project: string, action: unknown, id
         (question?.reviewModeCardQuestion ? turn?.messages[0]?.text : undefined);
       const displayedReviewModeQuestionId = question && question.id === displayedQuestionId &&
         turn?.messages.length === 1 && reviewRequest && reviewModeReply(draft, reviewRequest) ? question.id : undefined;
-      if (!goal && files.length && managerRoute(draft)) {
-        return cliFailure("ROUTE_SCOPE", t("ui.manager_route_text_only"));
-      }
-      if (readQueuedMessage(path)?.route) {
+      const previous = readQueuedMessage(path);
+      if (previous?.route) {
         return routeScopeFailure();
       }
-      writeJson(path, { id, draft, quotedReferences, goal, created: Date.now(), displayedReviewModeQuestionId,
+      const destination = goal ? undefined : managerDestination(project, draft, previous);
+      if (files.length && destination && destination !== "local") {
+        return cliFailure("ROUTE_SCOPE", t("ui.manager_route_text_only"));
+      }
+      writeJson(path, { id, draft, destination, quotedReferences, goal, created: Date.now(), displayedReviewModeQuestionId,
         direct: action === "add-direct" ? true : undefined,
         files: files.map(storeQueuedFile) });
     } else return cliFailure("INVALID_INPUT", t("errors.ef091a00af0e1a46"));
@@ -7362,6 +7399,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     };
     let routeReceipt = route && readRouteReceipt(project, route.id);
     let routeDenied = false;
+    let routeRead: CliReply<{ status: string; revision: number }> | undefined;
     const recordRoute = (receipt: RouteReceipt) => {
       receipt.key = routeKey(route!);
       saveRouteReceipt(project, route!.id, receipt);
@@ -7427,7 +7465,14 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
             return routeScopeFailure();
           }
           if (name === "task_show") {
-            return run(name, args, toolSignal);
+            const result = await run(name, args, toolSignal);
+            if (result.ok) {
+              const { status, revision } = result.data as Task;
+              routeRead = { ok: true, data: { status, revision } };
+            } else {
+              routeRead = result;
+            }
+            return result;
           }
           providerActivity = true;
           const pending = pendingAction.then(async () => {
@@ -8119,6 +8164,8 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       const question = response.text.trim();
       if (routeDenied) {
         recordRoute({ result: routeScopeFailure() });
+      } else if (routeRead && (!routeRead.ok || !question.endsWith("?"))) {
+        recordRoute({ result: routeRead });
       } else {
         recordRoute({ clarification: question.endsWith("?") ? question : t("ui.manager_route_choose_action", { id: route.task }) });
       }
