@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { readdir } from "node:fs/promises";
-import { stripTypeScriptTypes } from "node:module";
+import { createRequire, stripTypeScriptTypes } from "node:module";
 import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import { isRuntimeRecord, type RuntimeEntry } from "../src/desktop/board-runtime.ts";
@@ -17,6 +19,27 @@ const bytes = Buffer.from("MZ test NSIS fixture");
 const digest = createHash("sha256").update(bytes).digest("hex");
 const signal = () => new AbortController().signal;
 const updateDirectories = async () => (await readdir(tmpdir())).filter(name => name.startsWith("ai-taskboard-update-")).sort();
+
+test("windows shortcut repair preserves user choices in an isolated NSIS profile", {
+  skip: process.platform !== "win32",
+}, async () => {
+  const require = createRequire(import.meta.url);
+  const { getMakeNsisPath, getNsisPluginsPath } = require("app-builder-lib/out/toolsets/windows.js");
+  const compiler = await getMakeNsisPath(undefined);
+  const plugins = await getNsisPluginsPath(undefined);
+  const builder = dirname(require.resolve("app-builder-lib/package.json"));
+  const root = mkdtempSync(join(tmpdir(), "taskboard shortcuts "));
+  try {
+    execFileSync("powershell.exe", [
+      "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
+      "tests/fixtures/windows-shortcut.ps1", root, join(builder, "templates", "nsis"),
+      compiler.path, join(plugins, "x86-unicode"),
+    ], { windowsHide: true, stdio: "inherit", env: { ...process.env, ...compiler.env } });
+  } finally {
+    rmSync(root, { recursive: true, maxRetries: 5 });
+    assert.equal(existsSync(root), false);
+  }
+});
 
 test("background checks refresh the offer and preserve the active package through confirmation", async context => {
   const current = "0.1.0-alpha";
@@ -465,15 +488,18 @@ test("quit can retry a locked package and handles vetoes of a confirmed installa
   context.mock.method(globalThis, "fetch", async () => Response.json([{ tag_name: candidate.tag }]));
   const scenarios = [
     "locked installer", "window closing", "confirmation declined", "busy", "busy after close confirmation",
-    "session failed", "launch failed", "success", "restart request",
+    "session failed", "launch failed", "success", "shell exit", "shell exit with locked package",
   ];
   for (const scenario of scenarios) {
+    const shellExit = scenario.startsWith("shell exit");
+    const lockedPackage = scenario === "locked installer" || scenario === "shell exit with locked package";
     let cleaned = 0;
     let launched = 0;
     let quits = 0;
     let confirmCalls = 0;
     let usageCollections = 0;
     let usageFlushes = 0;
+    let sessionSaves = 0;
     const closeGuards = new Set<number>();
     const messages: string[] = [];
     const applicationUpdates = new ApplicationUpdates({
@@ -490,22 +516,29 @@ test("quit can retry a locked package and handles vetoes of a confirmed installa
         },
         cancel: async () => {
           cleaned++;
-          if (scenario === "locked installer" && cleaned === 1) throw new Error("EBUSY");
+          if (lockedPackage && cleaned === 1) throw new Error("EBUSY");
         },
       }),
     });
     await applicationUpdates.check();
-    if (scenario === "locked installer") {
+    if (lockedPackage) {
       await applicationUpdates.download(version);
-    } else if (scenario !== "restart request") {
+    } else if (!shellExit) {
       assert.equal((await applicationUpdates.install(version, signal())).ok, true);
     }
     let beforeQuit: (() => void) | undefined;
-    runInNewContext(lifecycle, {
+    let secondInstance: ((event: unknown, argv: string[], cwd: string, data: unknown) => void) | undefined;
+    const startSecond = source.indexOf('  app.on("second-instance"');
+    const endSecond = source.indexOf("  let restoreFailed", startSecond);
+    assert.ok(startSecond >= 0 && endSecond > startSecond);
+    runInNewContext(lifecycle + stripTypeScriptTypes(source.slice(startSecond, endSecond)), {
       app: {
-        on(name: string, handler: (event: { preventDefault(): void }) => void) {
-          assert.equal(name, "before-quit");
-          beforeQuit = () => handler({ preventDefault() {} });
+        on(name: string, handler: (...args: any[]) => void) {
+          if (name === "second-instance") secondInstance = handler;
+          else {
+            assert.equal(name, "before-quit");
+            beforeQuit = () => handler({ preventDefault() {} });
+          }
         },
         quit() {
           quits++;
@@ -519,18 +552,23 @@ test("quit can retry a locked package and handles vetoes of a confirmed installa
       quitting: false,
       quitPending: false,
       restartQuiescing: false,
-      quitForRestart: scenario === "restart request",
+      restoringSession: false,
+      scheduleAgentWork() {},
+      console: { error: (error: unknown) => {
+        assert.equal(scenario, "shell exit with locked package");
+        assert.match(String(error), /EBUSY/);
+      } },
       boardUsage: new Map([["first", { flush: () => { usageFlushes++; } }]]),
       collectClosingProjectUsage: async () => {
         usageCollections++;
-        assert.equal(closeGuards.size, scenario === "restart request" ? 1 : 2);
+        assert.equal(closeGuards.size, 2);
       },
       clearTimeout,
       commonBudgetPublication: undefined,
       updateBusy: () => scenario === "busy" || (scenario === "busy after close confirmation" && confirmCalls > 0),
       confirmProjectClose: async (state: unknown, tabs: { project: string }[], settleTimeoutMs?: number) => {
-        assert.equal(settleTimeoutMs, scenario === "restart request" ? 8_000 : undefined);
-        if (scenario === "restart request") {
+        assert.equal(settleTimeoutMs, shellExit ? 8_000 : undefined);
+        if (shellExit) {
           assert.equal(state, undefined);
           assert.deepEqual(Array.from(tabs, tab => tab.project), ["first", "second"]);
         }
@@ -539,14 +577,19 @@ test("quit can retry a locked package and handles vetoes of a confirmed installa
         closeGuards.add(id);
         return () => { closeGuards.delete(id); };
       },
-      saveSession: () => scenario !== "session failed",
+      saveSession: () => {
+        sessionSaves++;
+        return scenario !== "session failed";
+      },
       t: (key: string, { reason }: { reason: string }) => key + ": " + reason,
       dialog: {
         showMessageBox: async ({ message }: { message: string }) => { messages.push(message); },
       },
     });
     assert.ok(beforeQuit);
-    beforeQuit();
+    assert.ok(secondInstance);
+    if (shellExit) secondInstance({}, [], "", { shutdownForRestart: true });
+    else beforeQuit();
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(closeGuards.size, 0, scenario);
 
@@ -560,15 +603,17 @@ test("quit can retry a locked package and handles vetoes of a confirmed installa
       assert.equal(closeGuards.size, 0, scenario);
       assert.equal(quits, 1);
       assert.equal(cleaned, 2);
+      assert.equal(usageCollections, 2);
       assert.equal(launched, 0);
       assert.equal(applicationUpdates.state.phase, "available");
       continue;
     }
-    if (scenario === "restart request") {
-      assert.equal(quits, 1);
+    if (shellExit) {
+      assert.equal(quits, lockedPackage ? 0 : 1);
       assert.equal(confirmCalls, 1);
       assert.equal(usageCollections, 0);
-      assert.equal(usageFlushes, 1);
+      assert.equal(sessionSaves, 1);
+      assert.equal(usageFlushes, lockedPackage ? 0 : 1);
       assert.equal(launched, 0);
       assert.deepEqual(messages, []);
       continue;

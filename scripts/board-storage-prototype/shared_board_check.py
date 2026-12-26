@@ -59,7 +59,7 @@ def local_fixture(root):
     cli(project, "init")
     cli(project, "settings", data={"name": "Original board", "archiveAfterDays": None})
     lead = {"lead": "qa-engineer", "reason": "Exercise server import.", "stages": []}
-    brief = {"criteria": ["Preserve the card."], "expertTeam": {"work": lead, "review": lead}}
+    brief = {"actor": "user", "criteria": ["Preserve the card."], "expertTeam": {"work": lead, "review": lead}}
     first = cli(project, "create", data={**brief, "title": "Первое", "description": "Содержимое"})
     other = cli(project, "create", data={**brief, "title": "Dependency", "description": "Wait for the first card.",
                                         "dependencies": [first["id"]]})

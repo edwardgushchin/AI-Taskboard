@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { electronCheck, localizationFixture } from "./electron-check.mjs";
+import { checkCatalogDelivery } from "./localization-delivery.mjs";
 
 const script = fileURLToPath(import.meta.url);
 const root = resolve(dirname(script), "..");
@@ -25,10 +26,12 @@ app.whenReady().then(async () => {
   window.webContents.on("console-message", event => { if (event.level === "error") console.error(event.message); });
   const html = read("index.html").replace(/<script\b[^>]*>[\s\S]*?<\/script>/g, "")
     .replace(/<link\b[^>]*>/g, "").replace(/<meta http-equiv="Content-Security-Policy"[^>]*>/, "");
-  await window.loadURL("data:text/html;charset=utf-8," + encodeURIComponent(html));
+  const url = "data:text/html;charset=utf-8," + encodeURIComponent(html);
+  await window.loadURL(url);
   const iconFont = readFileSync(join(root, "src/desktop/vendor/codicons/codicon.ttf")).toString("base64");
   const iconStyles = read("vendor/codicons/codicon.css").replace("./codicon.ttf", "data:font/ttf;base64," + iconFont);
-  await window.webContents.insertCSS(read("themes.css") + "\n" + iconStyles + "\n" + read("styles.css"));
+  const css = read("themes.css") + "\n" + iconStyles + "\n" + read("styles.css");
+  await window.webContents.insertCSS(css);
   const evaluate = code => window.webContents.executeJavaScript(code);
   await evaluate(`document.fonts.load('16px codicon')`);
   const hover = async selector => {
@@ -66,12 +69,16 @@ app.whenReady().then(async () => {
       boardHistory: async (_project, _cursor, view) => ({ ok: true, data: view === 'live'
         ? { work: [], chat: [] } : { turns: [], model: "gpt-board-test" } }),
       taskLimits: async () => ({ ok: true, data: { executor: 3, manager: 1, reviewer: 1 } }),
-      codexBudget: async () => ({ ok: false }),
+      codexBudget: async () => ({ ok: true, data: null }),
+      defaultBoardBudget: async () => ({ ok: true, data: null }),
+      quotaResetTime: async () => ({ ok: true, data: "00:00" }),
+      kimiStatus: async () => ({ state: "unavailable" }),
+      kimiModels: async () => ({ ok: true, data: [] }),
       boardQueue: async (project, action, id, draft, goal, files) => {
         const jobs = savedQueue.get(project) ?? new Map();
         savedQueue.set(project, jobs);
         if (action === 'list') return { ok: true, data: [...jobs.values()] };
-        if (action === 'add') {
+        if (action === 'add' || action === 'add-direct') {
           id = 'message-' + (jobs.size + 1) + '-' + Math.random();
           jobs.set(id, { id, draft, goal, files });
         } else if (action === 'edit') jobs.get(id).draft = draft;
@@ -135,7 +142,10 @@ app.whenReady().then(async () => {
     window.composer = byId('board-composer').firstChild;
     window.input = composer.querySelector('.draft-input textarea');
     input.value = 'User content Save Русский 日本語'; input.dispatchEvent(new Event('input',{bubbles:true}));
-    api.boardRequest = () => new Promise(() => {});
+    api.boardRequest = (_text, _files, _project, _goal, _steer, id) => {
+      composer.acceptDialogue(id);
+      return new Promise(() => {});
+    };
     input.value = 'Active request'; composer.dispatchEvent(new Event('submit', {bubbles:true,cancelable:true}));
 
     void 0;
@@ -202,6 +212,8 @@ app.whenReady().then(async () => {
   await capture('task-ja-dark.png');
   await evaluate(`sheet.close(); changeLanguage('en'); void 0`);
   await check(`input.value === 'User content Save Русский 日本語'`, 'task open/close and repeated switches retain unsent text');
+  const board = await evaluate("fixture.board");
+  await checkCatalogDelivery({ read, url, css, artifacts, board });
   const report = {checks, electron:process.versions.electron, chromium:process.versions.chrome, locales:10, themes:2, width:720};
   writeFileSync(join(artifacts,'result.json'),JSON.stringify(report,null,2));
   console.log('Localization Chromium checks passed: '+checks);

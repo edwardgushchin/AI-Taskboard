@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
-import { delimiter, dirname, isAbsolute, join } from "node:path";
+import { delimiter, isAbsolute, join } from "node:path";
 import { homedir } from "node:os";
 import { promisify } from "node:util";
 import { directory, readJson, writeJson } from "../cli/storage.ts";
@@ -13,8 +13,12 @@ interface Launch {
   env?: NodeJS.ProcessEnv;
 }
 
+export type KimiAuthMode = "profile" | "api";
+
 export interface KimiClient extends Launch {
   version: string;
+  authMode?: KimiAuthMode;
+  apiKey?: string;
 }
 
 export interface KimiStatus {
@@ -22,6 +26,7 @@ export interface KimiStatus {
   selectedPath?: string;
   clientPath?: string;
   clientVersion?: string;
+  authMode?: KimiAuthMode;
   error?: string;
 }
 
@@ -37,9 +42,18 @@ function isFile(path: string): boolean {
 
 function preferences(dataDirectory: string) {
   const path = join(dataDirectory, "kimi.json");
-  const value = existsSync(path) ? readJson(path) as { executable?: unknown } : undefined;
+  const value = existsSync(path) ? readJson(path) as { executable?: unknown; authMode?: unknown } : undefined;
   const executable = typeof value?.executable === "string" && isAbsolute(value.executable) ? value.executable : undefined;
-  return { executable };
+  return { executable, authMode: value?.authMode === "api" ? "api" as const : "profile" as const };
+}
+
+export function kimiAuthMode(dataDirectory: string): KimiAuthMode {
+  return preferences(dataDirectory).authMode;
+}
+
+export function setKimiAuthMode(dataDirectory: string, authMode: KimiAuthMode): void {
+  directory(dataDirectory, true);
+  writeJson(join(dataDirectory, "kimi.json"), { ...preferences(dataDirectory), authMode });
 }
 
 export function setKimiExecutable(dataDirectory: string, path?: string): void {
@@ -51,16 +65,18 @@ export function setKimiExecutable(dataDirectory: string, path?: string): void {
   configuredClients.delete(dataDirectory);
 }
 
-function candidates(): Launch[] {
-  const path = pathEntries();
-  if (process.platform === "win32") {
-    return [
-      ...path.flatMap(root => [{ path: join(root, "kimi.exe"), args: [] }, { path: join(root, "kimi.cmd"), args: [] }]),
-    ];
+export function kimiCandidatePaths(platform = process.platform, home = homedir(), path = pathEntries()): string[] {
+  if (platform === "win32") {
+    const npm = join(process.env.APPDATA ?? join(home, "AppData", "Roaming"), "npm");
+    return [...path, join(home, ".kimi-code", "bin"), npm]
+      .flatMap(root => [join(root, "kimi.exe"), join(root, "kimi.cmd")]);
   }
-  const home = homedir();
-  const dirs = [...path, join(home, ".local", "bin"), "/usr/local/bin", "/opt/homebrew/bin"];
-  return dirs.map(root => ({ path: join(root, "kimi"), args: [] }));
+  const dirs = [...path, join(home, ".kimi-code", "bin"), join(home, ".local", "bin"), "/usr/local/bin", "/opt/homebrew/bin"];
+  return dirs.map(root => join(root, "kimi"));
+}
+
+function candidates(): Launch[] {
+  return kimiCandidatePaths().map(path => ({ path, args: [] }));
 }
 
 async function invoke(client: Launch, args: string[], cwd: string): Promise<string> {
@@ -79,8 +95,8 @@ async function invoke(client: Launch, args: string[], cwd: string): Promise<stri
 }
 
 // Windows npm shims are .cmd files that Node cannot spawn directly.
-export function kimiSpawn(client: KimiClient): { command: string; args: string[] } {
-  const args = [...client.args, "acp"];
+export function kimiSpawn(client: KimiClient, command = "acp", commandArgs: string[] = []): { command: string; args: string[] } {
+  const args = [...client.args, command, ...commandArgs];
   if (process.platform === "win32" && /\.(cmd|bat)$/i.test(client.path)) {
     return { command: "cmd.exe", args: ["/d", "/c", "call", client.path, ...args] };
   }
@@ -123,18 +139,24 @@ export function detectedKimi(dataDirectory: string) {
   return client;
 }
 
-export async function configuredKimi(dataDirectory: string) {
-  return await detectedKimi(dataDirectory);
+export async function configuredKimi(dataDirectory: string, apiKey?: string) {
+  const client = await detectedKimi(dataDirectory);
+  if (!client) return undefined;
+  const authMode = kimiAuthMode(dataDirectory);
+  if (authMode === "profile") return { ...client, authMode };
+  if (!apiKey) throw new Error("Add a Kimi API key in AI Taskboard settings.");
+  return { ...client, authMode, apiKey };
 }
 
-export async function kimiStatus(dataDirectory: string): Promise<KimiStatus> {
+export async function kimiStatus(dataDirectory: string, apiKey?: string): Promise<KimiStatus> {
   let selectedPath: string | undefined;
+  let authMode: KimiAuthMode = "profile";
   try {
-    selectedPath = preferences(dataDirectory).executable;
-    const client = await configuredKimi(dataDirectory);
-    if (!client) return { state: "unavailable", selectedPath };
-    return { state: "ready", selectedPath, clientPath: client.path, clientVersion: client.version };
+    ({ executable: selectedPath, authMode } = preferences(dataDirectory));
+    const client = await configuredKimi(dataDirectory, apiKey);
+    if (!client) return { state: "unavailable", selectedPath, authMode };
+    return { state: "ready", selectedPath, clientPath: client.path, clientVersion: client.version, authMode };
   } catch (error) {
-    return { state: "error", selectedPath, error: (error as Error).message };
+    return { state: "error", selectedPath, authMode, error: (error as Error).message };
   }
 }

@@ -15,6 +15,16 @@
       "id": "vercel-labs--agent-browser--skill-data--electron",
       "name": "electron",
       "library": "vercel-labs--agent-browser--skill-data--electron"
+    },
+    {
+      "id": "obra--superpowers--skills--systematic-debugging",
+      "name": "systematic-debugging",
+      "library": "obra--superpowers--skills--systematic-debugging"
+    },
+    {
+      "id": "obra--superpowers--skills--verification-before-completion",
+      "name": "verification-before-completion",
+      "library": "obra--superpowers--skills--verification-before-completion"
     }
   ],
   "requirements": [

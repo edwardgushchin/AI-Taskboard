@@ -2,9 +2,12 @@ import { lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rename
 import { createHash, randomUUID } from "node:crypto";
 import { dirname, join, relative, resolve, sep, toNamespacedPath } from "node:path";
 import { fileURLToPath } from "node:url";
+import { homedir } from "node:os";
+import { boardProjectRulesPrompt } from "./board-agents.ts";
 import { isSea } from "node:sea";
 import { object, number, strings, text, TaskboardError } from "./model.ts";
 import { directory, exists, readJson, writeJson, writeAtomic } from "./storage.ts";
+import type { Task, TaskEvent } from "./model.ts";
 import type { BoardStore } from "./storage.ts";
 
 export interface ExpertSkill { id: string; name: string; content?: string; library?: string }
@@ -70,7 +73,11 @@ function builtinPackage(key: string) {
     if (!skill.file) return skill;
     const file = join(path, skill.file);
     files.set(skill.id, file);
-    return { ...skill, content: readFileSync(file, "utf8") };
+    try {
+      return { ...skill, content: readFileSync(file, "utf8") };
+    } catch (cause) {
+      throw skillLoadError(key, skill.id, cause);
+    }
   });
   const expert = validate({ ...manifest, prompt: readFileSync(join(path, "system.md"), "utf8"), skills });
   return { expert, files };
@@ -129,8 +136,20 @@ const previousBuiltinProfiles = new Map([
   ]],
 ]);
 
-function removePreviousBuiltinProfile(path: string, key: string) {
-  const known = previousBuiltinProfiles.get(key);
+// Stock desktop profiles copied before adding the hidden-check skills.
+// As above, the two digests cover LF and CRLF source checkouts.
+const previousDesktopProfiles = new Map([
+  ["cross-desktop-developer", [
+    "2887843316987e3807b1aa3389c7e1f65f767884ee67939e5f6b46b3873d276a",
+    "88b6b1ed228fcd923c78e3597108fde866bcdd2ae360783ffaf15502d980fb4c",
+  ]],
+  ["desktop-qa", [
+    "ad28cd4e7395e31b58b397ffc2d85330d52ca11d09116d7ed81deaf73a814ddf",
+    "ef795d3ead929939972e974c8002bfd570a8a19e80e14a1b1a99334f1ac8c3a8",
+  ]],
+]);
+
+function removePreviousBuiltinProfile(path: string, known: string[] | undefined) {
   const file = toNamespacedPath(path);
   if (!known || !lstatSync(file, { throwIfNoEntry: false })?.isFile()) return;
   const digest = createHash("sha256").update(readFileSync(file)).digest("hex");
@@ -193,14 +212,20 @@ export function migrateExperts(store: BoardStore) {
     migrateLegacyExperts(store, root);
     writeAtomic(marker, "1\n");
   }
-  const upgrade = join(store.location.directory, "expert-storage-v2");
-  if (exists(upgrade) || !exists(expertRoot(store, true))) return;
+  if (!exists(expertRoot(store, true))) return;
   // v1 compared against the current checkout, so it could preserve a stock
   // profile as an override when the copied profile used other line endings.
-  for (const key of previousBuiltinProfiles.keys()) {
-    removePreviousBuiltinProfile(join(expertFolder(store, key, true), "expert.json"), key);
+  migrateBuiltinOverrides(store, 2, previousBuiltinProfiles);
+  migrateBuiltinOverrides(store, 3, previousDesktopProfiles);
+}
+
+function migrateBuiltinOverrides(store: BoardStore, version: number, profiles: Map<string, string[]>) {
+  const marker = join(store.location.directory, "expert-storage-v" + version);
+  if (exists(marker)) return;
+  for (const [key, digests] of profiles) {
+    removePreviousBuiltinProfile(join(expertFolder(store, key, true), "expert.json"), digests);
   }
-  writeAtomic(upgrade, "2\n");
+  writeAtomic(marker, version + "\n");
 }
 
 function migrateLegacyExperts(store: BoardStore, root: string) {
@@ -235,7 +260,7 @@ function migrateLegacyExperts(store: BoardStore, root: string) {
     pruneLegacySkills(path, [expert, shipped].filter(profile => profile !== undefined), packages);
     if (shipped) {
       removeMatchingFile(profile, Buffer.from(JSON.stringify(shipped, null, 2) + "\n"));
-      removePreviousBuiltinProfile(profile, key);
+      removePreviousBuiltinProfile(profile, previousBuiltinProfiles.get(key) ?? previousDesktopProfiles.get(key));
       if (expert && exists(profile)) {
         const override = join(expertFolder(store, key, true, true), "expert.json");
         if (!exists(override)) renameSync(toNamespacedPath(profile), toNamespacedPath(override));
@@ -252,11 +277,99 @@ function migrateLegacyExperts(store: BoardStore, root: string) {
     }
   }
 }
-export function listExperts(store: BoardStore, query = "") {
+// Only resolve known editorial procedures, never a path supplied by project text.
+export function projectEditingSkills(store: BoardStore, task?: Pick<Task, "title" | "description">, assigned: string[] = []) {
+  const rules = boardProjectRulesPrompt(store.location.root);
+  const selected = new Set<string>();
+  for (const line of rules.split(/\r?\n/)) {
+    if (!/(?:с использованием навыка|обязательные навыки|обязательно используй|^required skills:)/iu.test(line)) {
+      continue;
+    }
+    const names = line.match(/(?<![\w-])humanizer(?:-ru)?(?![\w-])/g) ?? [];
+    const writing = /документ|карточки заданий/iu.test(line);
+    if (task && writing && !names.some(name => assigned.includes(name)) &&
+        !/документ|карточк[аиу] задан|\.md\b|\bdocs?\b|readme/iu.test(task.title + "\n" + task.description)) {
+      continue;
+    }
+    for (const name of names) {
+      selected.add(name);
+    }
+  }
+  return [...selected];
+}
+
+function installedProcedures(requested?: string) {
+  const home = process.env.CODEX_HOME || join(homedir(), ".codex");
+  const found = new Map<string, string>();
+  let failure: unknown;
+  function folders(root: string) {
+    try {
+      if (!lstatSync(root, { throwIfNoEntry: false })?.isDirectory()) {
+        return [];
+      }
+      return readdirSync(root, { withFileTypes: true })
+        .filter(entry => entry.isDirectory())
+        .map(entry => entry.name)
+        .sort();
+    } catch (error) {
+      failure ??= error;
+      return [];
+    }
+  }
+  function collect(root: string) {
+    if (requested && found.has(requested)) {
+      return;
+    }
+    for (const name of folders(root)) {
+      if (!identifier.test(name) || (requested && requested !== name) || found.has(name)) {
+        continue;
+      }
+      const folder = join(root, name);
+      try {
+        const file = lstatSync(join(folder, "SKILL.md"), { throwIfNoEntry: false });
+        if (file?.isFile()) {
+          found.set(name, folder);
+        } else if (file && requested) {
+          failure ??= new Error("Expected a regular SKILL.md file.");
+        }
+      } catch (error) {
+        failure ??= error;
+      }
+    }
+  }
+
+  const local = join(home, "skills");
+  collect(local);
+  collect(join(local, ".system"));
+  const cache = join(home, "plugins", "cache");
+  for (const source of folders(cache)) {
+    for (const plugin of folders(join(cache, source))) {
+      if (requested && found.has(requested)) {
+        return found;
+      }
+      const root = join(cache, source, plugin);
+      const versions = folders(root).sort((a, b) => b.localeCompare(a, "en", { numeric: true }));
+      for (const version of versions) {
+        collect(join(root, version, "skills"));
+      }
+    }
+  }
+  if (requested && !found.has(requested) && failure) {
+    throw new TaskboardError("SKILL_UNAVAILABLE", requested + ": " + String(failure));
+  }
+  return found;
+}
+
+function availableSkills(skills: ExpertSkill[], names: string[]): ExpertSkill[] {
+  return [...skills, ...names.filter(id => !skills.some(skill => skill.id === id)).map(id => ({ id, name: id }))];
+}
+
+export function listExperts(store: BoardStore, query = "", catalogOnly = false) {
   migrateExperts(store);
   const builtins = builtinIds();
   const root = expertRoot(store, false);
   const custom = exists(root) ? readdirSync(root).filter(key => identifier.test(key)) : [];
+  const names = catalogOnly ? [] : [...installedProcedures().keys()];
   const needle = query.toLocaleLowerCase();
   return [...new Set([...builtins, ...custom])].sort().flatMap(key => {
     const builtin = usesBuiltinStorage(store, key, builtins);
@@ -264,7 +377,7 @@ export function listExperts(store: BoardStore, query = "") {
     if (!expert) return [];
     return (expert.id + " " + expert.name + " " + expert.group).toLocaleLowerCase().includes(needle)
       ? [{ id: expert.id, name: expert.name, group: expert.group, enabled: expert.enabled, revision: expert.revision,
-        skills: expert.skills.map(({ id, name, library }) => ({ id, name, ...(library ? { library } : {}) })) }] : [];
+        skills: availableSkills(expert.skills, names).map(({ id, name, library }) => ({ id, name, ...(library ? { library } : {}) })) }] : [];
   });
 }
 function storedProfile(store: BoardStore, key: string, builtin: boolean) {
@@ -318,15 +431,48 @@ function inlineSkillPath(store: BoardStore, expertId: string, skill: ExpertSkill
   return path;
 }
 export function expertSkill(store: BoardStore, expertId: string, skillId: string) {
-  const expert = readExpert(store, expertId);
-  const skill = expert.skills.find(s => s.id === id(skillId));
-  if (!skill) throw new TaskboardError("SKILL_NOT_FOUND", "Skill is not part of this expert.");
+  return readSkill(store, readExpert(store, expertId), skillId);
+}
+
+export function assignedExpertSkills(store: BoardStore, expert: Expert, assigned: string[] = []) {
+  const ids = new Set<string>();
+  if (expert.skills.some(skill => skill.id === "workflow")) ids.add("workflow");
+  for (const skillId of assigned) ids.add(skillId);
+  return [...ids].map(skillId => {
+    try {
+      return readSkill(store, expert, skillId);
+    } catch (cause) {
+      throw skillLoadError(expert.id, skillId, cause);
+    }
+  });
+}
+
+function skillLoadError(expertId: string, skillId: string, cause: unknown) {
+  const code = cause instanceof TaskboardError ? cause.code : "SKILL_UNAVAILABLE";
+  const reason = cause instanceof Error ? cause.message : String(cause);
+  return new TaskboardError(code, "Could not load " + expertId + "/" + skillId + ": " + reason,
+    cause instanceof TaskboardError ? cause.details : undefined);
+}
+
+export function expertSkillReadEvent(skill: ReturnType<typeof expertSkill>, actor: "agent" | "reviewer",
+  source: "plan" | "tool"): TaskEvent {
+  const { expertId, skillId, name } = skill;
+  return { at: new Date().toISOString(), action: "expert-skill", actor, expertSkill: { expertId, skillId, name, source } };
+}
+
+function readSkill(store: BoardStore, expert: Expert, skillId: string) {
+  skillId = id(skillId);
+  const skill = expert.skills.find(item => item.id === skillId);
+  const library = skill && !skill.library ? undefined : skillLibrary();
+  const libraryId = skill?.library ?? skillId;
+  const source = library && Object.hasOwn(library, libraryId) ? library[libraryId] : undefined;
+  if (skill?.library && !source) {
+    throw new TaskboardError("SKILL_NOT_FOUND", "Bundled skill is unavailable.");
+  }
   let path: string;
   let sourceUrl: string | undefined;
   let pluginRoot: string | undefined;
-  if (skill.library) {
-    const source = skillLibrary()[skill.library];
-    if (!source) throw new TaskboardError("SKILL_NOT_FOUND", "Bundled skill is unavailable.");
+  if (source) {
     const repository = join(expertAssets(), "library", repositoryName(source));
     const sourcePath = join(repository, dirname(source.path));
     const child = relative(realpathSync(repository), realpathSync(sourcePath));
@@ -336,10 +482,24 @@ export function expertSkill(store: BoardStore, expertId: string, skillId: string
     sourceUrl = source.url;
     const skillsRoot = source.path.indexOf("/skills/");
     if (skillsRoot >= 0) pluginRoot = join(repository, source.path.slice(0, skillsRoot));
-  } else {
+  } else if (skill) {
     path = inlineSkillPath(store, expert.id, skill);
+  } else {
+    const folder = installedProcedures(skillId).get(skillId);
+    if (!folder) {
+      throw new TaskboardError("SKILL_NOT_FOUND", skillId + ": no SKILL.md in the expert package, bundled library, local skills or plugin cache.");
+    }
+    path = folder;
   }
-  let content = readFileSync(join(path, "SKILL.md"), "utf8");
+  let content: string;
+  try {
+    content = readFileSync(join(path, "SKILL.md"), "utf8");
+  } catch (error) {
+    throw new TaskboardError("SKILL_UNAVAILABLE", skillId + ": " + String(error));
+  }
+  if (!content.trim()) {
+    throw new TaskboardError("SKILL_UNAVAILABLE", skillId + ": empty SKILL.md.");
+  }
   if (sourceUrl) {
     content = content.replaceAll("{baseDir}", path.replaceAll("\\", "/")).replaceAll("%7BbaseDir%7D", path.replaceAll("\\", "/"));
     if (pluginRoot) content = content.replaceAll("${CLAUDE_PLUGIN_ROOT}", pluginRoot.replaceAll("\\", "/"));
@@ -350,10 +510,19 @@ export function expertSkill(store: BoardStore, expertId: string, skillId: string
       return exists(resolve(path, decodeURIComponent(local))) ? match : "](" + new URL(target, sourceUrl).href + ")";
     });
   }
-  return { expertId, expertRevision: expert.revision, skillId, name: skill.name, directory: path, sourceUrl,
+  return { expertId: expert.id, expertRevision: expert.revision, skillId, name: skill?.name ?? skillId, directory: path, sourceUrl,
     content: "Board skill context: board instructions and lifecycle take precedence. Upstream provider plugins, slash commands, hooks and external integrations are not installed. Use only the tools available in this task.\n\n" + content };
 }
-export function expertContext(store: BoardStore, keys: string[]) {
+export function expertContext(store: BoardStore, keys: string[], includeLibrary = false) {
   if (!keys.length || keys.length > 6) throw new TaskboardError("INVALID_INPUT", "Choose between one and six specializations for this phase.");
-  return keys.map(key => readExpert(store, key));
+  const installedSkills = [...installedProcedures().keys()];
+  const librarySkills = includeLibrary ? Object.keys(skillLibrary()) : undefined;
+  return keys.map(key => {
+    const expert = readExpert(store, key);
+    return {
+      ...expert,
+      ...(installedSkills.length ? { installedSkills } : {}),
+      ...(librarySkills ? { librarySkills } : {}),
+    };
+  });
 }

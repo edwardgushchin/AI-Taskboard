@@ -147,14 +147,16 @@ test("shared inherited limits retain a round trip through contention and restart
     store.index.settings.taskLimits = {};
     store.saveIndex();
   });
+  const sharedLimits = { ...inheritedLimits, executor: 3 };
   const slots = createAgentSlots(true);
+  slots.configure(sharedLimits);
   slots.remember(project);
-  syncSettingsNotices(project, inheritedLimits);
+  syncSettingsNotices(project, sharedLimits);
   const reconcile = reconcileSettingsDefaults(project, error => assert.fail(String(error)));
   await withLock(location.directory, async () => {
     slots.configure({ ...inheritedLimits, executor: 7 }, 1);
     reconcile(slots.inherited(project));
-    slots.configure(inheritedLimits, 2);
+    slots.configure(sharedLimits, 2);
     reconcile(slots.inherited(project));
     assert.equal(readSettingsNotices(project).events.length, 0);
   });
@@ -164,6 +166,7 @@ test("shared inherited limits retain a round trip through contention and restart
   const restarted = createAgentSlots(true);
   restarted.remember(project);
   const defaults = restarted.inherited(project);
+  assert.equal(defaults.executor, 3);
   const journal = syncSettingsNotices(project, defaults);
   const label = "Лимит задач в работе";
   assert.deepEqual(journal.events.map(event => [event.previous[label], event.changes[label]]), [[3, 7], [7, 3]]);
@@ -188,9 +191,11 @@ test("CLI journals pending inherited limits before setting or removing an explic
     store.index.settings.taskLimits = {};
     store.saveIndex();
   });
+  const sharedLimits = { ...inheritedLimits, executor: 3 };
   const slots = createAgentSlots(true);
+  slots.configure(sharedLimits);
   slots.remember(project);
-  const initial = syncSettingsNotices(project, inheritedLimits);
+  const initial = syncSettingsNotices(project, sharedLimits);
   const label = "Лимит задач в работе";
   const transitions = (journal: typeof initial) =>
     journal.events.map(event => [event.previous[label], event.changes[label]]);
@@ -198,7 +203,7 @@ test("CLI journals pending inherited limits before setting or removing an explic
   await withLock(location.directory, async () => {
     slots.configure({ ...inheritedLimits, executor: 7 }, 1);
     reconcile(slots.inherited(project));
-    slots.configure(inheritedLimits, 2);
+    slots.configure(sharedLimits, 2);
     reconcile(slots.inherited(project));
   });
   assert.deepEqual(readSettingsNotices(project), initial);

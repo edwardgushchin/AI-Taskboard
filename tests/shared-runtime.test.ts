@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
+import { on, once } from "node:events";
 import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,9 +8,12 @@ import { test } from "node:test";
 import { Worker } from "node:worker_threads";
 import { fileURLToPath } from "node:url";
 import type { Task } from "../src/cli/model.ts";
-import { initializeBoard, locateBoard, onBoard, withLock } from "../src/cli/storage.ts";
-import { cachedTaskLimits, createAgentSlots, readProfileTaskLimits } from "../src/desktop/agent-limits.ts";
+import { createTask } from "../src/cli/tasks.ts";
+import { initializeBoard, locateBoard, onBoard, withLock, withRuntimeLock } from "../src/cli/storage.ts";
+import { cachedTaskLimits, createAgentSlots, defaultAgentLimits, readProfileTaskLimits } from "../src/desktop/agent-limits.ts";
 import { projectIdentity } from "../src/desktop/project-tabs.ts";
+import { runtimeProcessCheck } from "../src/desktop/runtime-processes.ts";
+import { activeRunSummary, enableSharedRuns } from "../src/desktop/active-runs.ts";
 import { beginTurnRecovery, bindRecoveredExecutorTurn, forgetExecutor, matchesQueuedExecutor, prepareQueuedTurn, queueWriteProbeRetry,
   recordTurnRecoveryFailure, recordWriteProbeRetryFailure, rememberExecutorTurn,
   registerRuntime, runtimeEntries, runtimeTransaction, settleCrashedExecutorTurn, turnRecoveryDue,
@@ -17,6 +21,7 @@ import { beginTurnRecovery, bindRecoveredExecutorTurn, forgetExecutor, matchesQu
 import { rolloutStamp } from "../src/desktop/codex-queued-turn.ts";
 import type { BoardWatchWorkerUpdate } from "../src/desktop/board-watch-protocol.ts";
 import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
+import { observedBroker, reviewBoard } from "./fixtures/watch-review.ts";
 
 process.env.GIT_CEILING_DIRECTORIES = realpathSync(tmpdir());
 
@@ -220,6 +225,12 @@ test("unconfirmed recovery backs off, releases the executor slot and rechecks ne
       release();
     }
     assert.deepEqual(runtimeEntries(project).find(entry => entry.kind === "executor-release"), previousRelease);
+    const unconfirmed = slots.acquire(project, "executor", undefined, "T-0002");
+    assert.ok(unconfirmed);
+    unconfirmed.run(() => rememberExecutorTurn(project, "T-0002", { threadId, clientId: "pending-request" }));
+    unconfirmed();
+    assert.deepEqual(runtimeEntries(project).find(entry => entry.kind === "executor-release"), previousRelease);
+    assert.equal(turnRecoveryDue(pending(), pause === undefined ? Number.MAX_SAFE_INTEGER : now + pause - 1), false);
     const other = slots.acquire(project, "executor", undefined, "T-0002");
     assert.ok(other);
     other.run(() => rememberExecutorTurn(project, "T-0002", { threadId, clientId: "other-request", turnId: "other-turn" }));
@@ -646,7 +657,7 @@ test("runtime snapshots and reservations stay responsive during a board transact
   const slots = createAgentSlots(true);
   slots.remember(project);
   withLock(location.directory, () => {
-    assert.equal(slots.available(project, "executor"), 3);
+    assert.equal(slots.available(project, "executor"), defaultAgentLimits.executor);
     const release = slots.acquire(project, "executor", undefined, "T-0001")!;
     assert.ok(release);
     assert.equal(runtimeEntries(project).some(entry => entry.task === "T-0001"), true);
@@ -654,6 +665,105 @@ test("runtime snapshots and reservations stay responsive during a board transact
     assert.equal(runtimeEntries(project).some(entry => entry.task === "T-0001"), false);
   });
 });
+
+test("PID reuse preserves inaccessible providers and reconciles each board once", async t => {
+  const root = mkdtempSync(join(tmpdir(), "taskboard-pid-"));
+  t.after(() => rmSync(root, { recursive: true, maxRetries: 5 }));
+  const projects = ["one", "two"].map(name => {
+    const path = join(root, name);
+    mkdirSync(path);
+    initializeInheritingBoard(path);
+    return { path };
+  });
+  enableSharedRuns();
+  const task = { id: "T-0001", revision: 4, status: "in_progress" as const, codexThreadId: "thread" };
+  const turnRequest = { threadId: task.codexThreadId, clientId: "client", turnId: "sent" };
+  const slots = createAgentSlots(true);
+  for (const { path } of projects) {
+    slots.remember(path);
+    runtimeTransaction(path, entries => {
+      const old = { owner: process.pid, startedAt: 100, role: "executor" as const };
+      entries.push(
+        { ...old, kind: "slot", id: "slot", task: task.id, revision: task.revision,
+          restart: { threadId: task.codexThreadId, cwd: path }, turnRequest },
+        { ...old, kind: "provider", id: "provider", pid: process.ppid, parent: "slot" },
+        { ...old, kind: "turn", id: "turn", parent: "provider" },
+      );
+    });
+  }
+  const path = projects[0].path;
+  let calls = 0;
+  const check = runtimeProcessCheck(path, async pids => {
+    assert.deepEqual(pids, calls === 0 ? [process.pid, process.ppid] : [process.ppid]);
+    calls++;
+    const starts = new Map<number, number>();
+    if (calls === 1) {
+      starts.set(process.pid, 200);
+    }
+    if (calls === 2) {
+      starts.set(process.ppid, 200);
+      // Another writer has acquired a different slot during the OS query.
+      runtimeTransaction(path, entries => {
+        entries.push({ id: "new", kind: "slot", owner: process.ppid, startedAt: 201, role: "reviewer" });
+      });
+    }
+    return starts;
+  });
+  for (let i = 0; i < 100; i++) {
+    await check(runtimeEntries(path), i);
+  }
+  assert.equal(calls, 1);
+  assert.equal(slots.acquire(path, "executor", undefined, task.id), undefined);
+  assert.equal(activeRunSummary(projects).total, 2);
+  await check(runtimeEntries(path), 30_000);
+  assert.equal(calls, 2);
+  const summary = activeRunSummary(projects);
+  assert.equal(summary.total, 1);
+  assert.deepEqual(summary.details.map(board => board.executor.used), [0, 1]);
+  assert.deepEqual(summary.details.map(board => board.operations.map(op => op.kind)), [["review"], ["execution"]]);
+  for (let i = 0; i < 3; i++) {
+    const pending = runtimeEntries(path).filter(entry => matchesQueuedExecutor(entry, task));
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0].revision, task.revision);
+    assert.equal(pending[0].resumeOnReopen, true);
+    assert.deepEqual(pending[0].restart, { threadId: task.codexThreadId, cwd: path });
+    assert.deepEqual(prepareQueuedTurn(path, task, task.codexThreadId),
+      { ...turnRequest, recover: true, requireTerminal: true });
+  }
+  assert.doesNotThrow(() => process.kill(process.ppid, 0));
+  const other = projects[1].path;
+  const verify = runtimeProcessCheck(other, async () => new Map([[process.pid, 200], [process.ppid, 90]]));
+  await verify(runtimeEntries(other));
+  assert.equal(activeRunSummary(projects).total, 1);
+  runtimeTransaction(other, entries => {
+    const index = entries.findIndex(entry => entry.kind === "provider");
+    assert.ok(index >= 0);
+    entries.splice(index, 1);
+  });
+  assert.equal(activeRunSummary(projects).total, 0);
+  assert.equal(runtimeEntries(other).filter(entry => matchesQueuedExecutor(entry, task)).length, 1);
+});
+
+test("Windows releases stale slots across repeated checks without losing live reservations",
+  { skip: process.platform !== "win32" }, async t => {
+    const project = mkdtempSync(join(tmpdir(), "taskboard-pid-cycle-"));
+    t.after(() => rmSync(project, { recursive: true, maxRetries: 5 }));
+    initializeInheritingBoard(project);
+    const check = runtimeProcessCheck(project);
+    for (let cycle = 0; cycle < 8; cycle++) {
+      const release = registerRuntime(project, { kind: "slot", role: "executor" })!;
+      runtimeTransaction(project, entries => {
+        entries.push({ kind: "slot", id: "legacy", owner: process.pid, startedAt: 1 });
+      });
+      const entries = await check(runtimeEntries(project), cycle * 300_000);
+      assert.deepEqual(entries.filter(entry => entry.kind === "slot").map(entry => entry.id), [release.id]);
+      release();
+      assert.equal(runtimeEntries(project).some(entry => entry.kind === "slot"), false);
+      // Node closes the process handle after delivering the execFile callback.
+      await new Promise(resolve => setTimeout(resolve, 20));
+      assert.equal(process.getActiveResourcesInfo().includes("ProcessWrap"), false);
+    }
+  });
 
 test("board watcher publishes queued requests before and during a busy board read", async t => {
   const project = mkdtempSync(join(tmpdir(), "taskboard-runtime-watch-"));
@@ -690,15 +800,267 @@ test("board watcher publishes queued requests before and during a busy board rea
   });
   const queuePublished = (message: BoardWatchWorkerUpdate) =>
     "runtime" in message && message.runtime.some(entry => entry.kind === "queue" && entry.task === expected);
-  await withLock(location.directory, () => waitFor(expected, queuePublished));
+  // Neither reading the task list nor persisting initial defaults can proceed yet.
+  await withLock(location.directory, () =>
+    withRuntimeLock(location.directory, () => waitFor(expected, queuePublished)));
   await waitFor("the board after releasing its lock", message => "snapshot" in message && JSON.parse(message.snapshot).ok);
   await withLock(location.directory, () => {
     expected = "T-0002";
     queue(expected);
     return waitFor(expected, queuePublished);
   });
+  if (process.platform === "win32") {
+    expected = "T-0003";
+    runtimeTransaction(project, entries => {
+      entries.push({ kind: "slot", id: "legacy", role: "executor", task: expected, revision: 1,
+        owner: process.pid, startedAt: 1, restart: { threadId: "saved", cwd: project } });
+    });
+    await waitFor("a continuation after Windows reused a PID", queuePublished);
+    assert.equal(runtimeEntries(project).some(entry => entry.id === "legacy" && entry.kind === "slot"), false);
+  }
 });
 
+
+test("board watcher shares review checks and releases Git and subscriptions on switch", { timeout: 90_000 }, async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "board watch git ")));
+  const broker = observedBroker();
+  const exit = once(broker, "exit");
+  t.after(async () => {
+    if (broker.connected) {
+      broker.disconnect();
+    }
+    await exit;
+    rmSync(root, { recursive: true, maxRetries: 5 });
+  });
+  const messages = on(broker, "message", { signal: t.signal });
+  const running = new Set<number>();
+  const retired = new Set<number>();
+  const commands: string[][] = [];
+  async function next() {
+    const { value } = await messages.next();
+    assert.ok(value);
+    const [update] = value;
+    if (update.command) {
+      commands.push(update.command);
+      running.add(update.pid);
+    }
+    if (update.closed) {
+      running.delete(update.closed);
+    }
+    assert.ok(!retired.has(update.id), "Delivery after unsubscribe");
+    return update;
+  }
+  async function snapshot(id: number) {
+    for (;;) {
+      const update = await next();
+      if (update.id !== id || !update.snapshot) {
+        continue;
+      }
+      const result = JSON.parse(update.snapshot);
+      assert.ok(result.ok, update.snapshot);
+      return result.data;
+    }
+  }
+  for (const id of [1, 2]) {
+    const project = join(root, "board " + id);
+    mkdirSync(project);
+    const { location, git, base } = reviewBoard(project);
+    commands.length = 0;
+    // Handoff suppresses unrelated maintenance while the new worker starts.
+    broker.send({ action: "subscribe", id, project, preparing: true });
+    const first = await snapshot(id);
+    assert.equal(first.project, project);
+    assert.equal(first.tasks[0].reviewApproved, true);
+    assert.equal(first.tasks[1].reviewApproved, true);
+    assert.equal(commands.filter(args => args.includes("refs/heads/main^{commit}")).length, 1);
+    // One discovery at startup and one list shared by the two submissions.
+    assert.equal(commands.filter(args => args[0] === "worktree").length, 2);
+    assert.equal(commands.filter(args => args[0] === "status").length, 2);
+    if (id === 1) {
+      const file = join(project, ".worktrees", "T-0001", "tracked");
+      writeFileSync(file, "edited");
+      let board = await snapshot(id);
+      while (board.tasks[0].reviewApproved) {
+        board = await snapshot(id);
+      }
+      assert.equal(board.tasks[1].reviewApproved, true);
+      writeFileSync(file, "original");
+      while (!board.tasks[0].reviewApproved) {
+        board = await snapshot(id);
+      }
+      git("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "--allow-empty", "-qm", "Advance");
+      const head = git("rev-parse", "HEAD");
+      while (board.tasks[0].reviewTargetHead !== head) {
+        board = await snapshot(id);
+      }
+      assert.equal(board.tasks[0].reviewApproved, false);
+      git("update-ref", "refs/heads/main", base, head);
+      onBoard(location, store => {
+        store.create(createTask(store.allocateId(), { actor: "user", title: "New card" }));
+      });
+      while (!board.tasks[0].reviewApproved || board.tasks.length !== 3) {
+        board = await snapshot(id);
+      }
+      assert.equal(board.tasks[2].title, "New card");
+    }
+    broker.send({ action: "unsubscribe", id });
+    while ((await next()).released !== project) {
+      // Drain in-flight messages until the worker has exited.
+    }
+    retired.add(id);
+    while (running.size) {
+      await next();
+    }
+  }
+  broker.disconnect();
+  assert.deepEqual(await exit, [0, null]);
+});
+
+test("board watcher runtime events skip card scans without losing mixed or missed updates", { timeout: 15_000 }, async t => {
+  const project = mkdtempSync(join(tmpdir(), "taskboard-watch-events-"));
+  let watch: Worker | undefined;
+  t.after(async () => {
+    await watch?.terminate();
+    rmSync(project, { recursive: true, maxRetries: 5 });
+  });
+  initializeBoard(locateBoard(project, true, false, true), () => {}, "manual");
+  const location = locateBoard(project);
+  // Control delivery and the reconciliation clock inside the worker. Counting
+  // published snapshots alone would miss scans discarded by JSON comparison.
+  const preload = `
+    import fs from "node:fs";
+    import { EventEmitter } from "node:events";
+    import { syncBuiltinESMExports } from "node:module";
+    import { basename } from "node:path";
+    import { mock } from "node:test";
+    import { parentPort } from "node:worker_threads";
+    import { BoardStore } from ${JSON.stringify(new URL("../src/cli/storage.ts", import.meta.url).href)};
+    const watchers = new Map();
+    fs.watch = (path, options, listener) => {
+      watchers.set(basename(path), listener);
+      return new EventEmitter();
+    };
+    syncBuiltinESMExports();
+    mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+    let duringRead = false;
+    const indexedCards = BoardStore.prototype.indexedCards;
+    const scans = mock.method(BoardStore.prototype, "indexedCards", function* () {
+      yield* indexedCards.call(this);
+      if (duringRead) {
+        duringRead = false;
+        watchers.get("tasks")("rename", "T-0001.json");
+      }
+    });
+    parentPort.on("message", steps => {
+      scans.mock.resetCalls();
+      for (const step of steps) {
+        if (typeof step === "number") {
+          mock.timers.tick(step);
+        } else if (step === "during-read") {
+          duringRead = true;
+        } else {
+          const directory = step?.startsWith("T-") ? "tasks" : ".tasks";
+          watchers.get(directory)("rename", step);
+        }
+      }
+      parentPort.postMessage({ scans: scans.mock.callCount() });
+    });
+  `;
+  const worker = watch = new Worker(new URL("../src/cli/main.ts", import.meta.url), {
+    workerData: { boardWatchProject: project },
+    execArgv: ["--import=data:text/javascript;base64," + Buffer.from(preload).toString("base64")],
+  });
+  const messages = on(worker, "message", { signal: t.signal });
+  async function next() {
+    const { value } = await messages.next();
+    assert.ok(value, "Board worker stopped before publishing the expected update");
+    return value[0];
+  }
+  let initial = await next();
+  while (!initial.snapshot) {
+    initial = await next();
+  }
+  assert.ok(JSON.parse(initial.snapshot).ok, initial.snapshot);
+
+  // Drain the initial limits notification before registering the first slot.
+  worker.postMessage([]);
+  let ready = await next();
+  while (ready.runtime) {
+    assert.ok(ready.runtime.every((entry: { kind: string }) => entry.kind === "defaults"));
+    ready = await next();
+  }
+  assert.deepEqual(ready, { scans: 0 });
+
+  const slot = registerRuntime(project, { kind: "slot", role: "executor", task: "T-0001" })!;
+  // Windows checks PID creation times asynchronously. The runtime, board and
+  // scan counter can arrive in any order, but each must arrive exactly once.
+  async function refresh(steps: (number | string | null)[], scans: number) {
+    worker.postMessage(steps);
+    const updates = [await next(), await next()];
+    if (scans) {
+      updates.push(await next());
+    }
+    assert.deepEqual(updates.find(update => "scans" in update), { scans });
+    const runtime = updates.find(update => "runtime" in update)?.runtime;
+    assert.ok(Array.isArray(runtime));
+    const snapshot = updates.find(update => "snapshot" in update)?.snapshot;
+    assert.equal(Boolean(snapshot), Boolean(scans));
+    return { runtime, snapshot };
+  }
+  const acquired = await refresh(["runtime.json", "timeline.sqlite", "timeline.sqlite-journal", 20, "runtime.json", 5], 0);
+  assert.ok(acquired.runtime.some(entry => entry.id === slot.id));
+
+  onBoard(location, store => {
+    const task = createTask(store.allocateId(), { actor: "user", title: "Mixed" });
+    task.status = store.index.settings.manualColumns![0].id;
+    store.create(task);
+  });
+  slot();
+  const released = await refresh(["board.json", "T-0001.json", 10, "runtime.json", 15], 1);
+  assert.ok(!released.runtime.some(entry => entry.id === slot.id));
+  const mixed = JSON.parse(released.snapshot).data;
+  assert.equal(mixed.tasks[0].title, "Mixed");
+  assert.notEqual(mixed.cardUsageStamp, JSON.parse(initial.snapshot).data.cardUsageStamp);
+
+  onBoard(location, store => store.save({ ...store.card("T-0001"), title: "Missed" }));
+  const missed = registerRuntime(project, { kind: "task", task: "T-0002" })!;
+  const reconciled = await refresh([1450], 1);
+  assert.ok(reconciled.runtime.some(entry => entry.id === missed.id));
+  assert.equal(JSON.parse(reconciled.snapshot).data.tasks[0].title, "Missed");
+
+  // An event without a filename can include a board change.
+  missed();
+  onBoard(location, store => store.save({ ...store.card("T-0001"), title: "Unknown file" }));
+  const unknown = await refresh(["runtime.json", 10, null, 25], 1);
+  assert.ok(!unknown.runtime.some(entry => entry.id === missed.id));
+  assert.equal(JSON.parse(unknown.snapshot).data.tasks[0].title, "Unknown file");
+
+  // A burst must not keep moving the deadline for the first change.
+  worker.postMessage(["board.json", 20, "T-0001.json", 5]);
+  assert.deepEqual(await next(), { scans: 1 });
+
+  onBoard(location, store => store.save({ ...store.card("T-0001"), title: "Busy" }));
+  await withLock(location.directory, async () => {
+    worker.postMessage(["board.json", 25]);
+    assert.deepEqual(await next(), { scans: 0 });
+  });
+  // No second event, still well before the next periodic scan.
+  worker.postMessage([250]);
+  const retry = await next();
+  assert.ok(retry.snapshot, "missing retry after BOARD_BUSY");
+  assert.equal(JSON.parse(retry.snapshot).data.tasks[0].title, "Busy");
+  assert.deepEqual(await next(), { scans: 1 });
+  worker.postMessage([500]);
+  assert.deepEqual(await next(), { scans: 0 });
+
+  // A notification during enumeration must survive publication of the old snapshot.
+  worker.postMessage(["during-read", "board.json", 25]);
+  assert.deepEqual(await next(), { scans: 1 });
+  onBoard(location, store => store.save({ ...store.card("T-0001"), title: "Latest" }));
+  worker.postMessage([25]);
+  assert.equal(JSON.parse((await next()).snapshot).data.tasks[0].title, "Latest");
+  assert.deepEqual(await next(), { scans: 1 });
+});
 
 test("manager context and reviewer capacity are shared with another process", t => {
   const scratch = mkdtempSync(join(tmpdir(), "taskboard-manager-pool-"));

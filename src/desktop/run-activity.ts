@@ -151,6 +151,7 @@ function commandResult(item: RunActivity, { output, snapshots, exitCode }: Comma
   const renderedExit = exitCode === undefined ? "" : "\nExit code: " + exitCode;
   const details = [output, ...(alternatives ?? [])].join("\n\n--- Provider output snapshot ---\n");
   item.text = limit(details + renderedExit);
+  if (exitCode !== undefined) item.exitCode = exitCode;
   if (exitCode !== undefined && exitCode !== 0) item.status = "failed";
   commandResults.set(item, { output: limit(output), snapshots: alternatives, exitCode });
   return item;

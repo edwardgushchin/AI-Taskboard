@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, safeStorage } from "electron";
+import { app, BrowserWindow, ipcMain as nativeIpc, safeStorage } from "electron";
 import type { IpcMainInvokeEvent } from "electron";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -248,6 +248,41 @@ async function renewExecutions(
   } finally {
     renewing = false;
   }
+}
+
+const handlers = new Map<string, Parameters<typeof nativeIpc.handle>[1]>();
+const ipcMain: Pick<typeof nativeIpc, "handle"> = {
+  handle(channel, handler) {
+    handlers.set(channel, handler);
+    nativeIpc.handle(channel, handler);
+  },
+};
+
+export function controlServerBoards(channel: string, args: unknown[],
+  view: (sender: IpcMainInvokeEvent["sender"], project: undefined, args: unknown[]) => Promise<unknown>) {
+  const sender = currentWindow?.webContents;
+  if (!sender || sender.isDestroyed()) {
+    throw new Error("Open server boards first.");
+  }
+  const event = { sender, senderFrame: sender.mainFrame } as IpcMainInvokeEvent;
+  serverWindow(event);
+  if (channel === "serverBoards:view") {
+    if (args[0] === "connect" || args[0] === "disconnect" || args[0] === "cancel") {
+      throw new Error("Unknown view operation.");
+    }
+    return view(sender, undefined, args);
+  }
+  if (channel === "serverBoards:connect" || channel === "serverBoards:disconnect") {
+    return view(sender, undefined, [channel.split(":")[1], ...args]);
+  }
+  if (channel === "serverBoards:action" && args[1] === "cancel") {
+    return view(sender, undefined, ["cancel", args[0], args[2]]);
+  }
+  const handler = handlers.get(channel);
+  if (!handler) {
+    throw new Error("Unknown server action.");
+  }
+  return handler(event, ...args);
 }
 
 ipcMain.handle("serverBoards:bootstrap", event => {

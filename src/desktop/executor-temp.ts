@@ -1,12 +1,12 @@
 import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rm, statfs, unlink } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, statfs, unlink } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, parse, resolve } from "node:path";
 import { once } from "node:events";
-import { gzipSync } from "node:zlib";
+import { fileURLToPath } from "node:url";
 import { redactSecrets } from "../cli/redact.ts";
 
 const prefix = "ai-taskboard-executor-temp-";
@@ -15,7 +15,6 @@ const receiptOffset = 512;
 const windowsEpoch = 11644473600000n;
 const filetime = (ms: number) => (BigInt(Math.floor(ms)) + windowsEpoch) * 10000n;
 const errorCode = (error: unknown) => (error as NodeJS.ErrnoException).code ?? "UNKNOWN";
-const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
 // The Electron filesystem opens ASAR files while walking a tree, which can lock them on Windows.
 const removeTree: typeof rm = process.versions.electron
   ? (createRequire(import.meta.url)("original-fs") as typeof import("original-fs")).promises.rm
@@ -136,9 +135,17 @@ async function readLaunchReceipt(path: string) {
 }
 
 type RetentionReason = "owner-missing" | "owner-unverified" | "identity-mismatch" | "unsupported-name";
-type Recovery = "removed" | "retry" | "absent" | RetentionReason | { token: string };
 
-async function removeDrained(path: string, gone?: Set<string>, reportFailure = true): Promise<Recovery> {
+async function matchesDirectory(path: string, directory: import("node:fs").BigIntStats,
+  owner: Pick<Owner, "birth" | "fileId" | "volumeId">) {
+  return directory.isDirectory() && directory.ino !== 0n && directory.birthtimeNs.toString() === owner.birth &&
+    directory.ino.toString() === owner.fileId && directory.dev.toString() === owner.volumeId &&
+    await realpath(path) === path;
+}
+
+type Recovery = "drained" | "removed" | "retry" | "absent" | RetentionReason | { token: string };
+
+async function removeDrained(path: string, gone?: Set<string>, reportFailure = true, inspectOnly = false): Promise<Recovery> {
   try {
     const launch = await readLaunchReceipt(path);
     if (!launch) return "owner-unverified";
@@ -147,11 +154,10 @@ async function removeDrained(path: string, gone?: Set<string>, reportFailure = t
       if (errorCode(error) !== "ENOENT") throw error;
     });
     if (directory) {
-      if (!directory.isDirectory() || directory.ino === 0n || directory.birthtimeNs.toString() !== owner.birth ||
-          directory.ino.toString() !== owner.fileId || directory.dev.toString() !== owner.volumeId ||
-          await realpath(path) !== path) return "identity-mismatch";
+      if (!await matchesDirectory(path, directory, owner)) return "identity-mismatch";
     }
     if (receipt.phase === "A" && !gone?.has(owner.token)) return { token: owner.token };
+    if (inspectOnly) return "drained";
     if (directory) {
       // Node retries at each level of the tree. Retry the directory on the next sweep instead.
       await removeTree(path, { recursive: true, force: true });
@@ -172,39 +178,84 @@ async function removeDrained(path: string, gone?: Set<string>, reportFailure = t
   }
 }
 
-let encodedLauncher: Promise<string> | undefined;
-function launcher() {
-  encodedLauncher ??= readFile(new URL("./executor-temp-job.ps1", import.meta.url), "utf8")
-    .then(script => {
-      // UTF-16 plus base64 would push the packaged source past CreateProcess's command-line limit.
-      const compressed = gzipSync(script).toString("base64");
-      const bootstrap = `
-$ErrorActionPreference = 'Stop'
-$bytes = [Convert]::FromBase64String('${compressed}')
-$inputStream = [IO.MemoryStream]::new([byte[]] $bytes, $false)
-$stream = [IO.Compression.GZipStream]::new($inputStream, [IO.Compression.CompressionMode]::Decompress, $false)
-$reader = [IO.StreamReader]::new($stream)
-try { $source = $reader.ReadToEnd() } finally { $reader.Dispose() }
-& ([ScriptBlock]::Create($source))
-exit $LASTEXITCODE
-`;
-      return Buffer.from(bootstrap, "utf16le").toString("base64");
-    }).catch(error => {
-      encodedLauncher = undefined;
+let launcherPath: Promise<string> | undefined;
+
+async function resolveLauncher() {
+  const root = fileURLToPath(new URL("../../", import.meta.url));
+  if (process.versions.electron && root.endsWith("\\app.asar\\")) {
+    return join(root, "..", "executor-temp-job.exe");
+  }
+  const source = fileURLToPath(new URL("./executor-temp-job.cs", import.meta.url));
+  const hash = createHash("sha256").update(await readFile(source)).digest("hex");
+  const directory = join(root, "dist", "executor");
+  const output = join(directory, hash + ".exe");
+  if (process.platform !== "win32") {
+    return output;
+  }
+  try {
+    await lstat(output);
+    return output;
+  } catch (error) {
+    if (errorCode(error) !== "ENOENT") {
       throw error;
-    });
-  return encodedLauncher;
+    }
+  }
+  return buildExecutorJob(output, true);
 }
 
-function spawnLauncher(script: string, cwd: string, env: NodeJS.ProcessEnv) {
-  return spawn(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", script], {
-    cwd, windowsHide: true, stdio: "pipe", env,
+export async function buildExecutorJob(output: string, concurrent = false) {
+  const directory = dirname(output);
+  const source = fileURLToPath(new URL("./executor-temp-job.cs", import.meta.url));
+  const compiler = join(process.env.SystemRoot ?? "C:\\Windows", "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe");
+  const staging = join(directory, randomUUID() + ".exe");
+  try {
+    await mkdir(directory, { recursive: true });
+    const child = spawn(compiler, ["/nologo", "/optimize+", "/utf8output", "/out:" + staging, source], {
+      cwd: directory, windowsHide: true, env: { ...process.env, TEMP: directory, TMP: directory },
+    });
+    let detail = "";
+    for (const stream of [child.stdout, child.stderr]) {
+      stream.setEncoding("utf8").on("data", chunk => {
+        detail = (detail + chunk).slice(-4096);
+      });
+    }
+    const [code] = await once(child, "close");
+    if (code !== 0) {
+      const full = /ENOSPC|not enough (?:free )?space|disk (?:is )?full|недостаточно места/i.test(detail);
+      throw Object.assign(new Error("Windows executor helper compilation failed: " + detail.trim()),
+        { code: full ? "ENOSPC" : "CSC_" + code });
+    }
+    // Concurrent desktop processes may publish the same build. Never expose a partial EXE.
+    try {
+      await rename(staging, output);
+    } catch (error) {
+      if (!concurrent || errorCode(error) !== "EPERM" || !await lstat(output).catch(() => undefined)) {
+        throw error;
+      }
+    }
+    return output;
+  } catch (error) {
+    throw executorSpaceError(error, directory);
+  } finally {
+    await rm(staging, { force: true });
+  }
+}
+
+function executorJobLauncher() {
+  launcherPath ??= resolveLauncher().catch(error => {
+    launcherPath = undefined;
+    throw error;
   });
+  return launcherPath;
+}
+
+function spawnLauncher(path: string, cwd: string, env: NodeJS.ProcessEnv) {
+  return spawn(path, [], { cwd, windowsHide: true, stdio: "pipe", env });
 }
 
 async function goneJobs(tokens: string[], reportFailure = true) {
   try {
-    const child = spawnLauncher(await launcher(), process.cwd(), { ...process.env, TASKBOARD_EXECUTOR_JOB_PROBE: "1" });
+    const child = spawnLauncher(await executorJobLauncher(), process.cwd(), { ...process.env, TASKBOARD_EXECUTOR_JOB_PROBE: "1" });
     const timer = setTimeout(() => child.kill(), 15_000);
     let diagnosticOutput = "";
     child.stderr.setEncoding("utf8").on("data", chunk => { diagnosticOutput = (diagnosticOutput + chunk).slice(-4096); });
@@ -215,10 +266,7 @@ async function goneJobs(tokens: string[], reportFailure = true) {
       child.stdin.end(tokens.join("\n") + "\n");
       const [code] = await once(child, "close");
       if (code !== 0) {
-        const encoded = /^TASKBOARD_EXECUTOR_DIAGNOSTIC ([A-Za-z0-9+/]+={0,2})\r?$/m.exec(diagnosticOutput)?.[1];
-        const detail = encoded && redactSecrets(Buffer.from(encoded, "base64").toString("utf8"))
-          .replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 512);
-        const jobQueryError = detail || "EXIT_" + code;
+        const jobQueryError = redactSecrets(diagnosticOutput).trim().slice(0, 512) || "EXIT_" + code;
         if (reportFailure) console.warn("Executor temporary files: job query failed (%s). %s", "EXIT_" + code, jobQueryError);
         return { gone: new Set<string>(), present: new Set<string>(), jobQueryError };
       }
@@ -229,7 +277,15 @@ async function goneJobs(tokens: string[], reportFailure = true) {
       clearTimeout(timer);
     }
   } catch (error) {
-    if (reportFailure) warn("job query failed", powershell, error);
+    if (errorCode(error) === "ENOSPC" && error instanceof Error) {
+      if (reportFailure) {
+        console.warn("Executor job query failed: %s", error.message);
+      }
+      return { gone: new Set<string>(), present: new Set<string>(), jobQueryError: error.message };
+    }
+    if (reportFailure) {
+      warn("job query failed", "executor-temp-job.exe", error);
+    }
     return { gone: new Set<string>(), present: new Set<string>(), jobQueryError: errorCode(error) };
   }
 }
@@ -275,7 +331,7 @@ async function recoverExecutorTempPaths(candidates: string[], reportFailure = tr
     if (result === "removed") removed.push(path);
     else if (result === "retry") retry.push(path);
     else if (typeof result === "object") pending.set(path, result.token);
-    else if (result !== "absent") retained[path] = result;
+    else if (result !== "absent" && result !== "drained") retained[path] = result;
   }
   if (pending.size) {
     const result = await goneJobs([...pending.values()], reportFailure);
@@ -293,7 +349,7 @@ async function recoverExecutorTempPaths(candidates: string[], reportFailure = tr
       else if (typeof result === "object") {
         waiting.push(path);
         waitingReasons[path] = "job-unverified";
-      } else if (result !== "absent") retained[path] = result;
+      } else if (result !== "absent" && result !== "drained") retained[path] = result;
     }
   }
   return { retained, removed, retry, waiting, waitingReasons, pending: pending.size, ...(jobQueryError && { jobQueryError }) };
@@ -304,6 +360,104 @@ export async function recoverExecutorTemps(roots = executorTempRoots()) {
   const { retained, waiting, waitingReasons, ...result } = await recoverExecutorTempPaths(discovered.candidates);
   const reasons = { ...discovered.retained, ...retained, ...waitingReasons };
   return { ...result, inventory: Object.keys(reasons), reasons };
+}
+
+const proofRequired = "An independent launch log or manifest must link the exact path and current file ID, volume and creation time to a completed attempt and its Job Object token.";
+
+type Completion = Pick<Owner, "birth" | "fileId" | "volumeId" | "token"> & {
+  path: string;
+  status: "completed";
+};
+
+async function treeBytes(path: string): Promise<number> {
+  const stat = await lstat(path);
+  if (!stat.isDirectory()) return stat.isFile() ? stat.size : 0;
+  let bytes = 0;
+  for (const name of await readdir(path)) {
+    bytes += await treeBytes(join(path, name));
+  }
+  return bytes;
+}
+
+type InspectionOptions = {
+  readManifest?: (path: string) => Promise<Completion | undefined>;
+  apply?: boolean;
+};
+
+async function inspectLegacy(path: string, bytes: number | null, options: InspectionOptions) {
+  let previous: Completion | undefined;
+  while (true) {
+    const source = await options.readManifest?.(path);
+    const record = source && { ...source };
+    if (!record || record.status !== "completed" || record.path !== path ||
+        typeof record.token !== "string" ||
+        !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(record.token)) {
+      return "owner-missing";
+    }
+    if (previous && (previous.token !== record.token || previous.birth !== record.birth ||
+        previous.volumeId !== record.volumeId || previous.fileId !== record.fileId)) {
+      return "manifest-changed";
+    }
+    const jobs = await goneJobs([record.token], false);
+    if (!jobs.gone.has(record.token)) {
+      return jobs.present.has(record.token) ? "job-present" : "job-unverified";
+    }
+    const ownerExists = await lstat(path + ".owner").then(() => true, error => errorCode(error) !== "ENOENT");
+    if (ownerExists) {
+      return "owner-unverified";
+    }
+    if (!await matchesDirectory(path, await lstat(path, { bigint: true }), record)) {
+      return "identity-mismatch";
+    }
+    if (bytes === null) {
+      return "size-unavailable";
+    }
+    if (options.apply !== true) {
+      return "eligible";
+    }
+    if (previous) {
+      await removeTree(path, { recursive: true });
+      return "removed";
+    }
+    previous = record;
+  }
+}
+
+// The caller supplies a trusted, independent launch history. Never infer proof from the scan.
+export async function inspectExecutorTemps(roots = executorTempRoots(), options: InspectionOptions = {}) {
+  const { candidates, retained } = await discoverExecutorTemps(roots);
+  const entries: Record<string, { bytes: number | null; reason: string; condition?: string }> = {};
+  let freedBytes = 0;
+  for (const path of [...candidates, ...Object.keys(retained)]) {
+    const entry = {
+      bytes: await treeBytes(path).catch(() => null),
+      reason: String(retained[path] ?? "owner-unverified"),
+      condition: retained[path] ? proofRequired : undefined,
+    };
+    entries[path] = entry;
+    try {
+      if (!retained[path]) {
+        const result = await removeDrained(path, undefined, false, true);
+        if (typeof result === "object") {
+          const jobs = await goneJobs([result.token], false);
+          entry.reason = jobs.present.has(result.token) ? "job-present" :
+            jobs.gone.has(result.token) ? "drained" : "job-unverified";
+        } else {
+          entry.reason = result;
+          if (result === "owner-missing") entry.condition = proofRequired;
+        }
+        continue;
+      }
+      if (entry.reason !== "owner-missing" || process.platform !== "win32") continue;
+      entry.reason = await inspectLegacy(path, entry.bytes, options);
+      if (entry.reason === "removed") {
+        freedBytes += entry.bytes ?? 0;
+      }
+    } catch (error) {
+      entry.reason = errorCode(error);
+    }
+  }
+  return { entries, freedBytes };
 }
 
 const cleanupRetryDelay = 35_000;
@@ -369,6 +523,23 @@ function windowsArgument(value: string) {
   return '"' + value.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1") + '"';
 }
 
+export async function withSkillCommandTemp<T>(
+  root: string | undefined,
+  execute: (env?: Record<string, string>) => Promise<T>,
+) {
+  if (!root) {
+    return execute();
+  }
+  const path = await mkdtemp(join(root, "cmd-"));
+  try {
+    return await execute({ TEMP: path, TMP: path, TMPDIR: path });
+  } finally {
+    // An external timeout can kill the entire tree, including Electron's cleanup supervisor.
+    await removeTree(path, { recursive: true, force: true, maxRetries: 10, retryDelay: 250 })
+      .catch(error => warn("skill command cleanup failed", path, error));
+  }
+}
+
 export async function createExecutorTemp(root = tmpdir()) {
   // Record the current root before any new run can leave files there.
   await startupRegistration;
@@ -388,8 +559,7 @@ export async function createExecutorTemp(root = tmpdir()) {
     }
   }
   try {
-    // Read the packaged script through Node so it also works from an ASAR archive.
-    const script = await launcher();
+    const launcher = await executorJobLauncher();
     const identity = await lstat(path, { bigint: true });
     return {
       path,
@@ -415,7 +585,7 @@ export async function createExecutorTemp(root = tmpdir()) {
         } catch (error) {
           throw executorSpaceError(error, path);
         }
-        const child = spawnLauncher(script, cwd, {
+        const child = spawnLauncher(launcher, cwd, {
           ...env, TEMP: directory, TMP: directory, TMPDIR: directory, TASKBOARD_EXECUTOR_JOB_PROBE: "0",
           TASKBOARD_RUN_TEMP: path, TASKBOARD_RUN_EXE: executable,
           TASKBOARD_RUN_COMMAND: [executable, ...args].map(windowsArgument).join(" "),

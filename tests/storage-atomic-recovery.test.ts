@@ -86,7 +86,7 @@ test("reopening preserves divergent, incomplete and sole compressed journals", a
 test("explicit restoration rechecks the session, snapshot and digest under the writer lock", async t => {
   const { project, board, folder, session, name, source, data } = fixture(t);
   const location = { root: project, directory: board, repository: null };
-  const task = createTask("T-0001", { title: "Recovered activity" });
+  const task = createTask("T-0001", { actor: "user", title: "Recovered activity" });
   task.history.push({ at: new Date().toISOString(), action: "expert-stage", actor: "agent",
     expertStageRun: { phase: "work", key: "verify", state: "done", sessionId: session } });
   initializeBoard(location, store => store.create(task));
@@ -182,7 +182,7 @@ test("recovery leaves a linked history directory outside the board alone", async
   symlinkSync(outside, link, process.platform === "win32" ? "junction" : "dir");
   await compactStageRunHistory(project);
   assert.equal(readFileSync(join(outside, file), "utf8"), data);
-  const task = createTask("T-0001", { title: session });
+  const task = createTask("T-0001", { actor: "user", title: session });
   assert.throws(() => recoverStageJournal({ root: project, directory: board, repository: null }, task,
     { phase: "review", file }), { code: "INVALID_STORAGE_PATH" });
 });

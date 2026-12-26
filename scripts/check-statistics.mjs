@@ -38,8 +38,9 @@ try {
     `);
     assert.equal(await evaluate(`byId('settings-menu-statistics').disabled`), false);
     await evaluate(`
-      byId('settings-menu-backups').focus();
-      document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+      for (let index = 0; index < 3; index++) {
+        document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+      }
       void 0;
     `);
     assert.equal(await evaluate(`document.activeElement.id`), 'settings-menu-statistics');

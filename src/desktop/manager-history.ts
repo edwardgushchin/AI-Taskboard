@@ -76,6 +76,7 @@ type Run = {
   model?: string;
   durationMs?: number;
   lane?: "chat" | "work" | "notice";
+  background?: NonNullable<import("./board-runtime.ts").RuntimeEntry["state"]>["background"];
   goalId?: string;
   outcome?: { status: "running" | "recovering" | "completed" | "interrupted"; reason?: string };
   provider?: ProviderTurn;
@@ -88,7 +89,7 @@ type Run = {
   unblockAttempts?: import("./manager-unblock-recovery.ts").UnblockAttempts;
 };
 type Turn = { messages: Message[]; items: BoardActivity[]; durationMs?: number; lane?: Run["lane"]; goalId?: string;
-  outcome?: Run["outcome"]; recovery?: string };
+  background?: Run["background"]; startedAt?: number; outcome?: Run["outcome"]; recovery?: string; runId?: string };
 // Status sync writes unscoped notices. Goal notices record exchanges with the owner.
 const isStatusNotice = ({ lane, goalId }: Pick<Run, "lane" | "goalId">) => lane === "notice" && !goalId;
 const cursorPrefix = "local:";
@@ -484,6 +485,13 @@ function displayTurns({ message, items, steeredGoalEdits, durationMs, lane, goal
       const completed = outcome?.status === "completed" || Boolean(completedManagerAnswer(current.items));
       turns.push({ ...current, durationMs, outcome: completed ? { status: "completed" } : outcome,
         recovery: completed ? undefined : file });
+      if (completed && file) {
+        // Steering splits a single saved request into several display turns.
+        for (const turn of turns) {
+          turn.runId = file.slice(14, -5);
+          turn.outcome = { status: "completed" };
+        }
+      }
     } else {
       turns.push({ ...current, durationMs });
     }
@@ -560,7 +568,7 @@ export function hasGoalHistory(project: string) {
   });
 }
 
-export function readDialogueReference(project: string) {
+export function readDialogueReference(project: string, ownerSince?: number) {
   directory(join(project, ".tasks"));
   const folder = join(project, ".tasks", "manager-chat");
   const messages: { id: string; author: "user" | "manager"; at: string; text: string }[] = [];
@@ -570,6 +578,7 @@ export function readDialogueReference(project: string) {
   }
   directory(folder);
   for (const name of readdirSync(folder).filter(name => filePattern.test(name)).sort().reverse()) {
+    if (ownerSince !== undefined && Number(name.slice(0, 13)) < ownerSince) break;
     const run = readJson(join(folder, name)) as Run;
     if (run.lane !== "chat" || run.goalId) {
       continue;
@@ -583,12 +592,18 @@ export function readDialogueReference(project: string) {
         .map(item => ({ id: item.id, author: "manager" as const, at: item.at ?? at, text: item.text })),
     ]);
     for (const entry of entries.reverse()) {
+      if (ownerSince !== undefined && (entry.author !== "user" || Date.parse(entry.at) < ownerSince)) {
+        continue;
+      }
       if (!entry.text.trim()) {
         continue;
       }
       const text = entry.text.slice(0, Math.min(2000, remaining));
       if (!text) {
         break;
+      }
+      if (ownerSince !== undefined && text !== entry.text) {
+        return { referenceOnly: true, messages: [] };
       }
       messages.unshift({ ...entry, text });
       remaining -= text.length;
@@ -597,6 +612,7 @@ export function readDialogueReference(project: string) {
       }
     }
     if (messages.length === 40 || remaining === 0) {
+      if (ownerSince !== undefined) return { referenceOnly: true, messages: [] };
       break;
     }
   }
@@ -732,7 +748,7 @@ function goalPage(folder: string, positions: GoalPosition[], before: GoalKey | u
   return { model: selected.find(event => event.model)?.model, turns, nextCursor };
 }
 
-export function readManagerHistory(project: string, cursor: string | null = null, view?: "chat" | "work") {
+export function readManagerHistory(project: string, cursor: string | null = null, view?: "chat" | "work" | "background") {
   if (view === "work") {
     directory(join(project, ".tasks"));
     return new GoalHistoryIndex().readLocal(project, cursor, false).local;
@@ -760,6 +776,23 @@ export function readManagerHistory(project: string, cursor: string | null = null
     const needsConversation = view === "chat" && conversations === 0;
     const run = readJson(path) as Run;
     if (view && (isStatusNotice(run) || (!run.lane && !run.goalId))) {
+      consumed++;
+      continue;
+    }
+    if (view === "background") {
+      if (run.lane === "work" && !run.goalId) {
+        if (exceedsBudget) break;
+        remaining -= size;
+        pages.push([{
+          runId: name.slice(14, -5),
+          startedAt: Number(name.slice(0, 13)),
+          background: run.background,
+          items: run.items,
+          messages: run.message ? [run.message] : [],
+          // Only legacy runs lack an explicit outcome after completion.
+          outcome: run.outcome ?? (!run.background && completedManagerAnswer(run.items) ? { status: "completed" } : undefined),
+        }]);
+      }
       consumed++;
       continue;
     }

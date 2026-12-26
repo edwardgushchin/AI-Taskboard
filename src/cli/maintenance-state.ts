@@ -93,7 +93,7 @@ function transaction<T>(store: BoardStore, update: (jobs: MaintenanceJob[]) => T
   });
 }
 
-function alive(pid?: number): boolean {
+export function alive(pid?: number): boolean {
   if (!Number.isSafeInteger(pid) || !pid || pid < 1 || pid > 2147483647) return false;
   try { process.kill(pid, 0); return true; }
   catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }

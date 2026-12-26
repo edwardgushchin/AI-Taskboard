@@ -1,17 +1,22 @@
 import localization from "../desktop/localization.cjs";
-import { member, number, requireState, taskIdPattern, taskReviewModeVersion, TaskboardError, text } from "./model.ts";
+import { advancedRepairReason, member, number, requireState, taskIdPattern, taskReviewModeVersion, TaskboardError, text } from "./model.ts";
 import type { BoardSettings, Task, TaskEvent } from "./model.ts";
 
 export type TaskNotice = { kind: "done" | "taskQuestion"; sequence: number };
 
 export function taskNoticeHistory(task: Pick<Task, "history">): TaskNotice[] {
+  const closed = new Set<number>();
+  for (const event of task.history) {
+    if (event.deferredQuestion) closed.add(event.deferredQuestion);
+    if (event.managerResolution) closed.add(event.managerResolution.question);
+  }
   return task.history.flatMap((event, index): TaskNotice[] => {
     if (event.to === "done" && event.from !== "done") {
       return [{ kind: "done", sequence: index + 1 }];
     }
     if (event.ownerQuestion || (event.action === "coordination" && event.messageKind === "question" &&
         event.expertMessage?.to === "owner" && event.expertMessage.from !== "owner")) {
-      return [{ kind: "taskQuestion", sequence: index + 1 }];
+      return closed.has(index + 1) ? [] : [{ kind: "taskQuestion", sequence: index + 1 }];
     }
     return [];
   });
@@ -36,8 +41,16 @@ export function executorOutcome(event: TaskEvent | undefined) {
   return event?.actor === "agent" && ["submit", "block", "progress", "pause"].includes(event.action);
 }
 
-function reviewerAcceptance(event: TaskEvent | undefined) {
-  return event?.actor === "reviewer" && event.action === "accept" && event.to === "done";
+function acceptanceNotice(task: Task, event: TaskEvent | undefined) {
+  if (event?.action !== "accept" || event.to !== "done") return;
+  const postMerge = postMergePlan(task);
+  if (event.actor !== "reviewer" && !postMerge) return;
+  return {
+    actor: event.actor,
+    target: task.git?.target,
+    commit: task.git?.accepted,
+    ...(postMerge ? { postMerge } : {}),
+  };
 }
 
 function reviewerReturn(event: TaskEvent | undefined) {
@@ -46,14 +59,70 @@ function reviewerReturn(event: TaskEvent | undefined) {
 
 export function currentReviewApproval(task: Task, settings?: Pick<BoardSettings, "reviewModeVersion">) {
   if (task.status !== "review" || task.expertPlanReview) return;
-  return task.history.findLast(event => event.actor === "reviewer" && event.action === "review-approve" &&
-    event.reviewApproval?.revision === task.revision &&
-    (!settings || event.reviewApproval.reviewModeVersion === taskReviewModeVersion(task, settings)));
+  let revision = task.revision;
+  const repair = task.acceptanceRepair;
+  const head = repair?.waitingTarget?.head ?? repair?.targetHead;
+  let rechecked = false;
+  for (let index = task.history.length - 1; index >= 0; index--) {
+    const event = task.history[index];
+    // The reviewer can include a question in the same revision as the approval.
+    if (event.action === "coordination" && event.actor === "reviewer" && event.messageKind === "question" &&
+        event.expertMessage?.from === "reviewer" && event.expertMessage.to === "owner") {
+      continue;
+    }
+    if (event.action === "chat" && !event.messageKind && !event.chat?.files?.length) {
+      revision--;
+      continue;
+    }
+    // Only the wait and merge check for this exact pair can carry an approval forward.
+    if (repair?.phase === "checking" && event.actor === "agent" &&
+        (event.action === "acceptance-target-changed" || event.action === "acceptance-target-checked") &&
+        event.repairTarget && event.repairTarget.result !== "conflict" &&
+        event.repairTarget.submitted === task.git?.submission?.sha && event.repairTarget.targetHead === head) {
+      rechecked = true;
+      revision--;
+      continue;
+    }
+    if (event.actor === "reviewer" && event.action === "review-approve" &&
+        event.reviewApproval?.revision === revision &&
+        (!rechecked || event.reviewApproval.targetHead === head) &&
+        (!settings || event.reviewApproval.reviewModeVersion === taskReviewModeVersion(task, settings))) {
+      return event;
+    }
+    break;
+  }
+}
+
+// A draft turn can finish without access to team_message. Use its chat sequence
+// as the mail ID so reading either inbox never appends a second question.
+export function withDraftQuestionMail(task: Task): Task {
+  if (task.status !== "draft" || !task.awaitingAnswer || task.awaitingOwnerAnswer !== false ||
+      task.draftConfirmed || task.draftDiscussion) return task;
+  let candidate = -1;
+  for (let index = task.history.length - 1; index >= 0; index--) {
+    const event = task.history[index];
+    if (event.to || event.action === "draft-discussion-running" ||
+        (event.action === "chat" && event.actor === "user")) break;
+    if (event.expertMessage?.to === "manager" && event.messageKind === "question") return task;
+    if (candidate < 0 && event.action === "chat" && event.actor === "agent") {
+      if (event.chat?.dialogueAudience !== "manager" || !event.text?.trim() || event.expertMessage) return task;
+      candidate = index;
+    }
+  }
+  if (candidate < 0) return task;
+  const history = task.history.slice();
+  history[candidate] = {
+    ...history[candidate],
+    messageKind: "question",
+    expertMessage: { from: task.id, to: "manager" },
+  };
+  return { ...task, history };
 }
 
 export function draftManagerQuestion(task: Task, sequence: number | undefined) {
   const event = sequence === undefined ? undefined : task.history[sequence - 1];
-  return task.status === "draft" && event?.action === "coordination" && event.actor === "agent" && event.messageKind === "question" &&
+  return task.status === "draft" && (event?.action === "coordination" || event?.action === "chat") &&
+    event.actor === "agent" && event.messageKind === "question" &&
     event.expertMessage?.to === "manager" ? event.expertMessage : undefined;
 }
 
@@ -65,8 +134,12 @@ export function activeManagerQuestion(task: Task, event: TaskEvent | undefined) 
 }
 
 export function linkedDraftManagerReply(task: Task, event: TaskEvent | undefined) {
-  if (!event || event.action !== "coordination" || event.messageKind === "question") return;
+  if (!event || event.action !== "coordination" || event.messageKind === "question" || event.reopenedQuestion) return;
   const mail = event.expertMessage;
+  if (task.status === "draft" && event.managerResolution && mail?.from === "manager" &&
+      mail.replyTo === event.managerResolution.question && mail.to === task.id) {
+    return { text: event.text, replyTo: mail.replyTo, question: task.history[mail.replyTo - 1].text };
+  }
   if (mail?.from !== "manager" || mail.replyTo === undefined ||
       draftManagerQuestion(task, mail.replyTo)?.from !== mail.to ||
       deferredDependencyReply(task, mail.replyTo, event)) return;
@@ -96,15 +169,24 @@ export function ownerRelayQuestion(history: TaskEvent[], replyTo: number | undef
   if (ownerTeamQuestion(question) && question?.expertMessage?.from === recipient) return replyTo;
 }
 
+// The dialogue stores selected text and its optional comment in separate fenced blocks.
+export function dialogueQuotes(text: string) {
+  const blocks = /^Quote [1-9]\d*:\n(`{3,})\n([\s\S]*?)\n\1$(?:\nUser comment:\n(`{3,})\n([\s\S]*?)\n\3$)?/gm;
+  return Array.from(text.matchAll(blocks));
+}
+
 export function matchesOwnerAnswer(history: TaskEvent[], question: number, source: number, delivery: number) {
   if (!Number.isSafeInteger(source) || source <= question || source >= delivery) return false;
   const answer = history[source - 1];
   if (answer?.action !== "chat" || answer.actor !== "user" || !answer.chat || !answer.text) return false;
 
-  // The dialogue stores selected text and its optional comment in separate fenced blocks.
+  if (answer.expertMessage) {
+    return answer.expertMessage.from === "owner" && answer.expertMessage.replyTo === question &&
+      answer.expertMessage.to === history[question - 1]?.expertMessage?.from;
+  }
+
   const text = answer.text.replaceAll("\r\n", "\n");
-  const blocks = /^Quote [1-9]\d*:\n(`{3,})\n([\s\S]*?)\n\1$(?:\nUser comment:\n(`{3,})\n([\s\S]*?)\n\3$)?/gm;
-  const quotes = Array.from(text.matchAll(blocks));
+  const quotes = dialogueQuotes(text);
   if (!quotes.length) return false;
   const hasReply = Boolean(text.slice(0, quotes[0].index).trim());
 
@@ -136,44 +218,127 @@ export function acceptedOwnerAnswer(history: TaskEvent[], question: number, deli
   return accepted;
 }
 
-export function taskQuestionState(task: Task): {
+// Legacy decisions can attest to an answer without a chat sequence.
+const ownerConfirmation = /^(?:владелец подтвердил(?:а)?(?: ответ)?|ответ владельца подтвержд[её]н|the owner confirmed)(?: через форму ответа AI Taskboard)?[.:]\s+\S/iu;
+
+export function confirmedOwnerRelay(history: TaskEvent[], event: TaskEvent, index: number) {
+  const mail = event.expertMessage;
+  if (event.action !== "coordination" || event.actor !== "manager" || mail?.from !== "manager" ||
+      event.messageKind === "question") return false;
+  const question = ownerRelayQuestion(history, mail.replyTo, mail.to);
+  if (question === undefined || question > index) return false;
+  if (mail.ownerAnswerSequence !== undefined) {
+    return matchesOwnerAnswer(history, question, mail.ownerAnswerSequence, index + 1);
+  }
+  return event.messageKind === "decision" && (ownerConfirmation.test(event.text?.trim() ?? "") ||
+    acceptedOwnerAnswer(history, question, index + 1) !== undefined);
+}
+
+function isTargetChange(event: TaskEvent) {
+  return event.action === "coordination" && event.actor === "agent" && !event.expertMessage &&
+    event.messageKind === "question" &&
+    (event.targetChanged || event.text?.startsWith("AI Taskboard integration: TARGET_CHANGED\n"));
+}
+
+export function targetChangeQuestion(task: Task) {
+  if (task.status !== "review") {
+    return;
+  }
+  for (let index = task.history.length - 1; index >= 0; index--) {
+    const event = task.history[index];
+    if (event.action === "submit") {
+      break;
+    }
+    if (isTargetChange(event)) {
+      return index + 1;
+    }
+  }
+}
+
+export function latestTargetResponse(task: Task, includePending = false, through = task.history.length) {
+  const question = targetChangeQuestion(task);
+  if (!question) {
+    return;
+  }
+  for (let index = through - 1; index >= question; index--) {
+    const event = task.history[index];
+    const mail = event.expertMessage;
+    if (event.actor === "manager" && event.replyToMessage === question && event.targetReplyHead) {
+      return { question, sequence: index + 1, targetHead: event.targetReplyHead };
+    }
+    if (mail?.from === "manager" && mail.to === "reviewer" && mail.replyTo === question && mail.targetHead) {
+      if (!includePending && index + 1 > (task.teamMailNotifiedThrough?.reviewer ?? 0)) {
+        // A newer assignment supersedes the earlier one even before delivery.
+        return;
+      }
+      return { question, sequence: index + 1, targetHead: mail.targetHead, responsible: "reviewer" as const };
+    }
+  }
+}
+
+function obsoleteRepairQuestion(task: Task, index: number) {
+  const event = task.history[index];
+  return event?.text === advancedRepairReason && event.actor === "agent" && event.messageKind === "question" &&
+    task.history[index - 1]?.action === "acceptance-failed" &&
+    task.history.findLastIndex(item => item.action === "acceptance-target-changed") > index;
+}
+
+export function taskQuestionState(task: Task, targetResponse?: ReturnType<typeof latestTargetResponse>): {
+  draftManagerQuestionText?: string;
   questionAudience?: "owner" | "manager";
   openOwnerQuestionSequences: number[];
 } {
   const openOwnerQuestionSequences: number[] = [];
   if (task.status === "cancelled") return { openOwnerQuestionSequences };
-  let waitingForManager = task.status === "draft" && task.draftDiscussion?.managerReply !== undefined;
+  task = withDraftQuestionMail(task);
+  let draftManagerQuestionText: string | undefined;
+  let waitingForManager = false;
   const answered = new Set<number>();
+  if (targetResponse) {
+    answered.add(targetResponse.question);
+  }
   for (let index = task.history.length - 1; index >= 0; index--) {
     const event = task.history[index];
     const mail = event.expertMessage;
-    if (event.action !== "coordination") continue;
+    if (event.action === "chat" && event.actor === "user" && mail?.from === "owner" &&
+        mail.replyTo !== undefined && event.text?.trim()) {
+      const question = task.history[mail.replyTo - 1];
+      if (ownerTeamQuestion(question) && question.expertMessage?.from === mail.to) {
+        answered.add(mail.replyTo);
+      }
+    }
+    if (event.action !== "coordination" && !draftManagerQuestion(task, index + 1)) continue;
     // Executor messages cannot be answered through the task inbox while the card is a draft.
     if (!mail && task.status === "draft") continue;
     if (event.messageKind === "question") {
-      if (answered.has(index + 1)) continue;
+      if (answered.has(index + 1) || obsoleteRepairQuestion(task, index)) {
+        continue;
+      }
+      if (isTargetChange(event) && index + 1 !== targetChangeQuestion(task)) {
+        continue;
+      }
       if (mail?.to === "owner" && mail.from !== "owner") {
         openOwnerQuestionSequences.push(index + 1);
       }
       if ((!mail && event.actor === "agent") ||
           mail?.to === "manager" && (event.actor === "agent" || event.actor === "reviewer")) {
         waitingForManager = true;
+        if (task.status === "draft") draftManagerQuestionText ??= event.text;
       }
     } else if (event.actor === "manager" && !mail && event.replyToMessage !== undefined) {
-      if (!task.history[event.replyToMessage - 1]?.expertMessage) answered.add(event.replyToMessage);
+      const source = task.history[event.replyToMessage - 1];
+      if (source && !source.expertMessage && !isTargetChange(source)) {
+        answered.add(event.replyToMessage);
+      }
     } else if (mail?.replyTo !== undefined) {
       const question = task.history[mail.replyTo - 1]?.expertMessage;
       if (question?.from === mail.to && question.to === mail.from &&
           (mail.from !== "manager" || !deferredDependencyReply(task, mail.replyTo, event))) {
         answered.add(mail.replyTo);
       } else if (mail.from === "manager" && event.actor === "manager" && !answered.has(mail.replyTo)) {
-        const relayQuestion = ownerRelayQuestion(task.history, mail.replyTo, mail.to);
-        if (relayQuestion === undefined) continue;
-        const source = mail.ownerAnswerSequence;
-        const confirmed = source === undefined
-          ? event.messageKind === "decision" && acceptedOwnerAnswer(task.history, relayQuestion, index + 1) !== undefined
-          : matchesOwnerAnswer(task.history, relayQuestion, source, index + 1);
-        if (confirmed) answered.add(relayQuestion);
+        if (event.managerResolution?.question === mail.replyTo || confirmedOwnerRelay(task.history, event, index)) {
+          answered.add(mail.replyTo);
+        }
       }
     }
   }
@@ -182,7 +347,8 @@ export function taskQuestionState(task: Task): {
   }
   if (waitingForManager || (task.status === "draft" && task.awaitingAnswer === true &&
       task.expertPlanReview?.awaitingDraftDiscussion)) {
-    return { questionAudience: "manager", openOwnerQuestionSequences };
+    return { questionAudience: "manager", openOwnerQuestionSequences,
+      ...(draftManagerQuestionText ? { draftManagerQuestionText } : {}) };
   }
   // Older replies recorded one flag for both audiences.
   if (task.awaitingAnswer === true && task.awaitingOwnerAnswer === undefined) {
@@ -279,7 +445,181 @@ export function draftDependencyRequest(task: Task, sequence: number) {
   }
 }
 
+function releaseChangesForbidden(text: string) {
+  if (/до\s+(?:согласования|одобрения)|не\s+выполня(?:ть|й|йте)(?!\p{L})/iu.test(text)) {
+    return true;
+  }
+  const change = /(?:изменить|менять|исправить|развернуть|добавить|убрать|снять|трогать|вносить)(?!\p{L})/iu;
+  if (/нельзя/iu.test(text) && text.split(/[.!?;]/u).some(part => /нельзя/iu.test(part) && change.test(part))) {
+    return true;
+  }
+  return /не\s+(?:(?:(?:из)?меня|исправля|трога|назнача|добавля)(?:й(?:те)?|ть)|вноси(?:те|ть)?)(?!\p{L})/iu.test(text) ||
+    /только\s+проверь|без\s+изменений|\b(?:do not|don't)\b/iu.test(text);
+}
+
+function draftReleaseTarget(id: string, message = "") {
+  if (!/выпуск|релиз|\brelease\b/iu.test(message) || draftDependencySubject(message)) {
+    return;
+  }
+  // Only a direct instruction can bypass the manager. A verb inside a question is not one.
+  const request = message.trimStart();
+  const imperative = /^(?:пожалуйста,?\s+)?(?:(?:исправь|поменяй|разверни)(?:те)?\s+направление зависимости|убери(?:те)?\s+обратную зависимость)(?!\p{L})/iu;
+  const english = /^(?:please\s+)?(?:reverse|fix|correct)\s+(?:the\s+)?(?:release\s+)?dependency\b/iu;
+  const confirmation = /^можешь исправить направление зависимости и подтвердить сохранение\?/iu;
+  const direct = !/[?？]/u.test(request) && (imperative.test(request) || english.test(request));
+  if (!direct && !confirmation.test(request)) {
+    return;
+  }
+  if (releaseChangesForbidden(request)) {
+    return;
+  }
+  const ids = new Set(message.match(/\bT-\d{4,}\b/g));
+  if (ids.delete(id) && ids.size === 1) {
+    return [...ids][0];
+  }
+}
+
+function releaseAccessDenied(reply: string) {
+  return /(?:нет|без)\s+(?:доступа|прав)(?!\p{L})|недоступ|доступ.{0,60}(?<!не\s)ограничен|cannot access|unavailable|permission denied/iu.test(reply) ||
+    /(?:отсутству(?:ет|ют)|нет)\s+(?:инструмент(?:а|ов|ы)?\s+)?[`«"]?task_(?:show|update)(?![\p{L}\p{N}_])/iu.test(reply) ||
+    /(?:отсутству(?:ет|ют)|нет)\s+[`«"]?(?:редактирован|прав[ао]?\s+на запись)/iu.test(reply);
+}
+
+function confirmedReleaseReversal(task: Task, question: string, reply: string) {
+  if (!task.milestone || task.draftConfirmed || task.awaitingOwnerAnswer) {
+    return;
+  }
+  const ids = new Set(question.match(/\bT-\d{4,}\b/g));
+  if (!ids.delete(task.id) || ids.size !== 1) {
+    return;
+  }
+  const [releaseTarget] = ids;
+  const releaseVersion = task.milestone.title;
+  const fix = task.id;
+  const request = question.trim().replace(/#(?=T-\d)/g, "").replace(/\s+/gu, " ");
+  const answer = reply.replace(/#(?=T-\d)/g, "");
+  const remove = `${releaseTarget} из зависимостей ${fix}`;
+  const add = `${fix} в зависимости ${releaseTarget}`;
+  // Only known context may surround the request. A matching fragment can be quoted or conditional.
+  const change = `Исправите направление связи, убрав ${remove} и добавив ${add}?`;
+  const explanation = `У ${fix} указана зависимость от ${releaseTarget}, хотя ${releaseTarget} требует приёмки ` +
+    `всех исправлений ${releaseVersion}, включая ${fix}.`;
+  const consequence = "Иначе проверка выпуска будет ждать исправления, которое сама блокирует.";
+  const followUp = "Можете передать исправление менеджеру с правом редактирования и подтвердить результат после сохранения? " +
+    `В ${fix} всё ещё указана ${releaseTarget}. Нужно подтвердить, что ${fix} больше не ждёт ${releaseTarget}, ` +
+    `а в зависимостях ${releaseTarget} есть ${fix}.`;
+  let proposal = request;
+  if (proposal.startsWith(explanation + " ")) {
+    proposal = proposal.slice(explanation.length + 1);
+  }
+  if (proposal.endsWith(" " + consequence)) {
+    proposal = proposal.slice(0, -consequence.length - 1);
+  }
+  const direct = proposal.replace(/^(?:Можно|Можете|Можешь) /u, "") === `убрать ${remove} и добавить ${add}?`;
+  if (!direct && proposal !== change && proposal !== followUp) {
+    return;
+  }
+  // Consume the whole answer. An unexplained clause may qualify an otherwise valid handoff.
+  const confirmation = /^(?:да,\s*)?подтверждаю\s+(?:именно\s+)?эту\s+правку$/iu;
+  const noWriteAccess = /^(?:нет доступа к (?:записи|редактированию)|нет прав на (?:запись|редактирование)|в доступе к записи отказано)$/iu;
+  const direction = `${fix} — исправление для ${releaseVersion}, поэтому по правилу выпуска проверка ${releaseTarget} должна ждать его приёмки`;
+  const context = new Set([
+    "Связь нужно развернуть",
+    `В ${fix} подтверждена зависимость от ${releaseTarget}`,
+    `Менеджеру с правом редактирования нужно снять её, затем проверить зависимости ${releaseTarget} и добавить ${fix}, если её там нет`,
+    `Прочитать ${releaseTarget} не удалось, связи не менял`,
+    "Передать запрос другому менеджеру и сохранить изменения в этом сеансе нельзя",
+    "Подтвердить результат можно после повторного чтения обеих карточек",
+    "Решение владельца не требуется",
+  ]);
+  let confirmed = false;
+  let denied = false;
+  for (const sentence of answer.trim().split(/(?<=[.!])\s+/u)) {
+    const part = sentence.replace(/[.!]$/u, "");
+    if (noWriteAccess.test(part) || part === "В этом сеансе доступен только ответ по черновику" ||
+        part === `Доступ ограничен ответом по назначенному черновику, чтение ${releaseTarget} отклонено`) {
+      denied = true;
+      continue;
+    }
+    const action = part.replace(/^Менеджеру с правом редактирования /u, "").replace(/^Нужно /u, "нужно ");
+    if (confirmation.test(part) || part === direction || part === `${releaseTarget} должна ждать ${fix}` ||
+        action === `нужно убрать ${remove} и добавить ${add}` ||
+        action === `нужно убрать ${remove}, проверить наличие ${fix} в зависимостях ${releaseTarget} и добавить её при отсутствии`) {
+      confirmed = true;
+      continue;
+    }
+    if (!context.has(part) && part.replace(/^В ревизии \d+ /u, "") !== `${fix} по-прежнему ждёт ${releaseTarget}`) {
+      return;
+    }
+  }
+  if (confirmed && denied) {
+    return { releaseTarget, releaseVersion };
+  }
+}
+
+function releaseHandoff(task: Task, sequence: number, event: TaskEvent) {
+  if ((event.messageKind !== "update" && event.messageKind !== "decision") ||
+      event.actor !== "manager" || event.expertMessage?.from !== "manager" ||
+      event.expertMessage.to !== task.id || event.expertMessage.replyTo !== sequence) {
+    return;
+  }
+  const question = task.history[sequence - 1]?.text ?? "";
+  const reply = event.text ?? "";
+  if (releaseChangesForbidden(question) || releaseChangesForbidden(reply)) {
+    return;
+  }
+  const reversal = confirmedReleaseReversal(task, question, reply);
+  if (reversal) {
+    // A follow-up addressed to this decision supersedes the original request.
+    const decision = task.history.indexOf(event) + 1;
+    if (decision && task.history.some((item, index) => item.expertMessage?.replyTo === decision &&
+        draftManagerQuestion(task, index + 1)?.from === task.id)) {
+      return;
+    }
+    return reversal;
+  }
+  if (event.messageKind !== "update" || !releaseAccessDenied(reply) ||
+      !/по правилу выпуска/iu.test(question) || !/исправлени/iu.test(question) ||
+      !/включена ли|входит ли|добавлена ли/iu.test(question) || !/зависимост/iu.test(question)) {
+    return;
+  }
+  const versions = new Set(question.match(/\b\d+\.\d+(?:\.\d+)?(?:-[\w.-]+\w)?\b/g));
+  const ids = new Set(question.match(/\bT-\d{4,}\b/g));
+  if (!ids.delete(task.id) || ids.size !== 1 || versions.size !== 1) {
+    return;
+  }
+  const [releaseTarget] = ids;
+  const [releaseVersion] = versions;
+  const replyVersions = new Set(event.text?.match(/\b\d+\.\d+(?:\.\d+)?(?:-[\w.-]+\w)?\b/g));
+  const replyIds = new Set(event.text?.match(/\bT-\d{4,}\b/g));
+  replyIds.delete(task.id);
+  if (replyIds.size === 1 && replyIds.has(releaseTarget) && replyVersions.size === 1 && replyVersions.has(releaseVersion)) {
+    return { releaseTarget, releaseVersion };
+  }
+}
+
+export function draftCommandSkill(task: Task, sequence: number) {
+  if (draftManagerQuestion(task, sequence)?.from !== task.id || task.expertPlanReview) return;
+  const request = task.history[sequence - 1].text ?? "";
+  const fields = [...request.matchAll(/\bwork\.skillChecks\.([\w-]+)\.command\b/g)];
+  if (fields.length !== 1 || !/^(?:Исправить команду|Correct command): |(?:сохран|закреп|замен|передать).*expert_plan/iu.test(request)) return;
+  const skill = fields[0][1];
+  const work = task.expertTeam?.work;
+  const check = work?.skillChecks?.[skill];
+  if (work?.skills?.includes(skill) && check && "command" in check) return skill;
+}
+
 function deferredDependencyReply(task: Task, sequence: number, event: TaskEvent) {
+  const reply = event.text ?? "";
+  if (draftCommandSkill(task, sequence) && releaseAccessDenied(reply)) {
+    return true;
+  }
+  if (task.status === "draft" && releaseHandoff(task, sequence, event)) {
+    return true;
+  }
+  if (!event.draftDependencyId && task.status === "draft" && draftReleaseTarget(task.id, task.history[sequence - 1]?.text)) {
+    return !releaseChangesForbidden(reply) && (releaseAccessDenied(reply) || /не могу подтвердить/iu.test(reply));
+  }
   return !event.draftDependencyId && event.text?.includes("ID отдельной карточки неизвестен.") &&
     event.text.includes("В этом сеансе нет инструментов для поиска, создания и связывания карточек.") &&
     draftDependencyRequest(task, sequence)?.legacy === true;
@@ -558,7 +898,67 @@ export function draftDependencyDecision(task: Task, subject: string, legacy = fa
   return { sequence, cancellation, subject: selectedSubject };
 }
 
+export function reviewDecisionSequence(task: Task) {
+  const submission = task.history.findLastIndex(event => event.action === "submit");
+  const latest = task.history.findLastIndex((event, index) =>
+    event.reviewEvidence !== undefined || event.ownerBriefSource !== undefined ||
+    ((event.expertMessage?.to === "reviewer" || event.expertMessage?.to.startsWith("review:")) &&
+      confirmedOwnerRelay(task.history, event, index)) ||
+    (event.messageKind === "decision" && event.expertMessage &&
+    event.expertMessage.from === "owner" &&
+    (["team", "reviewer", "manager"].includes(event.expertMessage.to) || event.expertMessage.to.startsWith("review:"))));
+  return latest > submission ? latest + 1 : 0;
+}
+
+function requestsIndependentRun(sentence: string) {
+  const request = sentence.trim();
+  const russian = /^(?:(?:прошу\s+)?(?:организовать|провести|выполнить|запустить|заказать)|организуй(?:те)?|проведи(?:те)?|прошу|нужен|требуется|запрашиваю)\s+(?:новый\s+)?независимый\s+(?:прогон|запуск)(?!\p{L})/iu;
+  const english = /^(?:please\s+)?(?:arrange|schedule|perform|start|request(?:ing)?|need)\s+(?:(?:an?|the)\s+)?(?:new\s+)?independent (?:re)?run\b/iu;
+  return russian.test(request) || english.test(request);
+}
+
+// Derive the stop from history so notes saved before this field existed also work.
+export function reviewStop(task: Task) {
+  if (task.status !== "review") return;
+  const index = task.history.findLastIndex(event =>
+    event.action === "submit" || event.action === "review-note" || event.action === "review-approve");
+  const event = task.history[index];
+  const note = event?.reviewNote;
+  if (!note || note.missingStages || note.revision !== task.revision || note.decision !== reviewDecisionSequence(task)) return;
+  const sequence = index + 1;
+  const reason = event.text ?? "";
+  if (taskQuestionAudience(task) === "owner") return { sequence, kind: "owner", reason };
+
+  for (let i = index - 1; i >= note.decision; i--) {
+    const mail = task.history[i];
+    if (["submit", "review-note", "review-approve"].includes(mail.action)) break;
+    if (mail.expertMessage?.from !== "reviewer" || mail.expertMessage.to !== "manager" ||
+        mail.messageKind !== "update" || !mail.text) continue;
+    if (mail.text.split(/[.!?\n]/u).some(requestsIndependentRun)) {
+      return { sequence, kind: "run", reason: mail.text, request: i + 1 };
+    }
+  }
+  const missing = task.criteria.flatMap((criterion, i) =>
+    note.evidence?.[i] === null ? [String(i + 1) + ". " + criterion] : []);
+  if (missing.length) return { sequence, kind: "clarify", reason: missing.join("\n") };
+  return { sequence, kind: "note", reason };
+}
+
+function postMergePlan(task: Task) {
+  const afterMerge = /после слияния|after (?:the )?merge|post-merge/iu;
+  const manager = /менеджер|manager/iu;
+  const submission = task.history.findLastIndex(event => event.action === "submit");
+  const clarification = task.history.findLast((event, index) => index > submission && event.text &&
+    (event.ownerBriefSource !== undefined || event.expertMessage?.from === "owner" && event.messageKind === "decision") &&
+    afterMerge.test(event.text) && manager.test(event.text));
+  return clarification?.text ?? task.description.split("\n").find(line =>
+    /^(?:после слияния|after (?:the )?merge|post-merge)/iu.test(line.trim()) && manager.test(line))
+    ?? task.criteria.find(criterion => afterMerge.test(criterion) && manager.test(criterion));
+}
+
 export function taskMessages(task: Task, recipient: "manager" | "agent") {
+  if (recipient === "manager") task = withDraftQuestionMail(task);
+  const stop = recipient === "manager" ? reviewStop(task) : undefined;
   const lifecycle = task.history.findLastIndex(event => event.to !== undefined || executorOutcome(event));
   const approval = recipient === "manager" ? currentReviewApproval(task) : undefined;
   const latestSubmissionEvent = recipient === "manager" && !["done", "cancelled"].includes(task.status)
@@ -566,22 +966,42 @@ export function taskMessages(task: Task, recipient: "manager" | "agent") {
   return task.history.flatMap((event, index) => {
     if (event.expertMessage && (recipient !== "manager" || event.expertMessage.from === "manager" ||
         event.expertMessage.from !== "owner" && !["manager", "owner", "team"].includes(event.expertMessage.to))) return [];
-    const message = event.action === "coordination" && (event.expertMessage ? recipient === "manager" : event.actor === (recipient === "manager" ? "agent" : "manager"));
+    const targetChanged = isTargetChange(event);
+    if (targetChanged && index + 1 !== targetChangeQuestion(task)) {
+      return [];
+    }
+    if (event.reviewPolicySubmission && (task.status !== "review" || approval ||
+        event.reviewPolicySubmission !== latestSubmissionEvent + 1)) return [];
+    const notice = stop?.sequence === index + 1 && (stop.kind === "run" || stop.kind === "clarify");
+    const question = recipient === "manager" ? draftManagerQuestion(task, index + 1) : undefined;
+    const message = question || (event.action === "coordination" &&
+      (event.expertMessage ? recipient === "manager" : event.actor === (recipient === "manager" ? "agent" : "manager")));
     const outcome = recipient === "manager" && index === lifecycle && executorOutcome(event);
-    const accepted = recipient === "manager" && index === lifecycle && reviewerAcceptance(event);
+    const accepted = recipient === "manager" && index === lifecycle && acceptanceNotice(task, event);
     const returned = index === latestSubmissionEvent && reviewerReturn(event);
-    if (!message && !outcome && !accepted && !returned && event !== approval) return [];
+    if (!notice && !message && !outcome && !accepted && !returned && event !== approval) return [];
     if (outcome && event.action === "submit" && approval) return [];
-    const question = message && recipient === "manager" ? draftManagerQuestion(task, index + 1) : undefined;
     if (question && draftManagerReply(task, index + 1, question.from)) return [];
+    const releaseTarget = question && draftReleaseTarget(task.id, event.text);
+    let handoff;
+    if (question && !releaseTarget && question.from === task.id) {
+      for (const item of task.history) {
+        handoff = releaseHandoff(task, index + 1, item);
+        if (handoff) break;
+      }
+    }
     return [{
       id: task.id, title: task.title, sequence: index + 1, at: event.at, status: task.status,
+      ...(targetChanged ? { targetChanged: true as const, previousTargetResponse: latestTargetResponse(task, true)?.sequence } : {}),
       ...(event.expertMessage ? { expertMessage: event.expertMessage } : {}),
-      ...(question ? { draftQuestion: true as const,
+      ...(question ? { draftQuestion: true as const, draftCommandSkill: draftCommandSkill(task, index + 1),
+        releaseTarget: releaseTarget || handoff?.releaseTarget, releaseVersion: handoff?.releaseVersion,
         ...(pendingDraftDependency(task, index + 1) ? { draftDependencyPending: true as const } : {}) } : {}),
-      kind: message ? event.messageKind ?? "update" : event.action, replyTo: event.replyToMessage,
-      text: accepted ? task.result?.summary : event.text, ...(outcome && event.action === "submit" ? { result: task.result } : {}),
-      ...(accepted ? { actor: "reviewer" as const, target: task.git?.target, commit: task.git?.accepted } : {}),
+      ...(notice ? { reviewStop: stop.kind, submitted: task.git?.submission?.sha, targetHead: event.reviewNote?.targetHead } : {}),
+      kind: notice ? "decision" : message ? event.messageKind ?? "update" : event.action, replyTo: event.replyToMessage,
+      text: notice ? (stop.kind === "run" ? "Нужен независимый прогон. " : "Нет одобрения. Уточните критерии. ") + stop.reason
+        : accepted ? task.result?.summary : event.text, ...(outcome && event.action === "submit" ? { result: task.result } : {}),
+      ...(accepted || {}),
       ...(event === approval || returned ? { actor: "reviewer" as const, target: task.git?.target } : {}),
       ...(outcome && event.action === "block" ? { blocked: task.blocked } : {}),
       ...(outcome && event.action === "progress" ? { nextStep: task.nextStep } : {}),
@@ -596,6 +1016,7 @@ export function needsManagerAttention(kind: string) {
 
 export function managerInbox(tasks: Task[]) {
   return tasks.flatMap(task => {
+    const targetQuestion = targetChangeQuestion(task);
     const answered = new Set<number>();
     for (const event of task.history) {
       const mail = event.expertMessage;
@@ -605,8 +1026,12 @@ export function managerInbox(tasks: Task[]) {
         answered.add(mail.replyTo);
       }
     }
+    const request = reviewStop(task)?.request;
     return taskMessages(task, "manager").filter(message => {
-      if (activeManagerQuestion(task, task.history[message.sequence - 1])) {
+      if (message.sequence === request || obsoleteRepairQuestion(task, message.sequence - 1)) {
+        return false;
+      }
+      if (message.sequence === targetQuestion || activeManagerQuestion(task, task.history[message.sequence - 1])) {
         return !answered.has(message.sequence);
       }
       return message.draftQuestion || message.sequence > (task.managerReadThrough ?? 0);
@@ -640,8 +1065,8 @@ export function acknowledgeTaskMessages(task: Task, input: Record<string, unknow
   const through = number(input.through, "through", 1);
   if (through <= (task.managerReadThrough ?? 0)) return task;
   const event = task.history[through - 1];
-  if (!(event?.action === "coordination" && (event.actor === "agent" || event.actor === "reviewer" || event.expertMessage?.from === "owner")) && !executorOutcome(event) && !reviewerAcceptance(event) &&
-      !reviewerReturn(event) && !(event?.action === "review-approve" && event.actor === "reviewer")) {
+  if (!(event?.action === "coordination" && (event.actor === "agent" || event.actor === "reviewer" || event.expertMessage?.from === "owner")) && !executorOutcome(event) && !acceptanceNotice(task, event) &&
+      !reviewerReturn(event) && !event?.reviewNote && !(event?.action === "review-approve" && event.actor === "reviewer")) {
     throw new TaskboardError("INVALID_INPUT", "Acknowledge an existing inbox message.");
   }
   return { ...task, managerReadThrough: through };

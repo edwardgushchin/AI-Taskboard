@@ -22,11 +22,12 @@ import { goalTaskWaitSeconds } from "../src/desktop/board-actions.ts";
 import { discardGoalObjective, finishGoalChange, fullGoalObjective, goalChangeCommitted, prepareGoalObjective,
   readGoalChange, stageGoalChange } from "../src/desktop/goal-objective.ts";
 import { responseLanguageInstructions, boardAgentInstructions, boardCodexArgs, managerCodexArgs, boardWorklog, worklogReminder, worklogTool } from "../src/desktop/board-agent-hooks.ts";
-import { CodexRpcRejection, codexOverload, codexRpc, dailyBudgetInterruption, DesktopRestartInterruption, ProjectClosed, stopCodexProcess, turnControl } from "../src/desktop/codex-rpc.ts";
+import { CodexModelUnavailable, CodexRpcRejection, codexOverload, codexRpc, dailyBudgetInterruption, DesktopRestartInterruption, ProjectClosed, stopCodexProcess, turnControl } from "../src/desktop/codex-rpc.ts";
 import type { AgentControl, RpcMessage } from "../src/desktop/codex-rpc.ts";
 import type { BoardGoal, BoardGoalAction } from "../src/desktop/codex-chat.ts";
 import { CodexTokenUsage } from "../src/desktop/codex-token-usage.ts";
-import { codexThreadPattern, taskIdPattern } from "../src/cli/model.ts";
+import { codexThreadPattern, taskIdPattern, threadAgentProvider } from "../src/cli/model.ts";
+import { withUniversalHistory } from "../src/desktop/universal-session.ts";
 import { runActivity, runLog } from "../src/desktop/run-activity.ts";
 import { russianWriting } from "../src/desktop/russian-writing.ts";
 import { managerCliContext } from "../src/desktop/manager-cli.ts";
@@ -157,7 +158,8 @@ test("an executor access request gets an independent manager decision scoped to 
   let answer = "";
   let calls = 0;
   const request = runInNewContext(stripTypeScriptTypes(source) + "\nreply = managerReply; requestExecutorAccess", {
-    AbortSignal, responseLanguageInstructions, cliFailure: (code: string, message: string) => ({ ok: false, error: { code, message } }),
+    AbortSignal, responseLanguageInstructions, threadAgentProvider, withUniversalHistory,
+    cliFailure: (code: string, message: string) => ({ ok: false, error: { code, message } }),
     callCli: async (_project: string, argv: string[]) => {
       assert.equal(argv[1], task.id);
       return { ok: true, data: task };
@@ -280,10 +282,12 @@ test("board activity extracts actual coordination messages from successful calls
     }
   }
   const inbox = activity(make("manager_inbox", [question]));
+  assert.equal(inbox.messages[0].kind, "question");
   assert.equal(inbox.messages[0].actor, "agent");
   assert.equal(inbox.messages[0].text, question.text);
   assert.equal(inbox.messagesOnly, true);
   const wait = activity(make("task_wait", { inbox: [question, { ...question, sequence: 22, kind: "submit" }] }));
+  assert.equal(wait.messages[0].kind, "question");
   assert.equal(wait.messages.length, 1);
   assert.equal(wait.messagesOnly, false);
   const approval = { ...question, sequence: 22, kind: "review-approve", actor: "reviewer", text: "Сдача согласована." };
@@ -294,11 +298,12 @@ test("board activity extracts actual coordination messages from successful calls
   assert.equal(activity(make("manager_inbox", [returned])).messages[0].kind, "request-changes");
   assert.equal(activity(make("task_wait", { inbox: [returned] })).messages[0].text, returned.text);
   const sent = make("task_message", { id: question.id, sequence: 23, at: question.at, notified: false },
-    { arguments: { id: question.id, text: "Да, сначала CPU." } });
+    { arguments: { id: question.id, replyTo: question.sequence, text: "Да, сначала CPU." } });
   assert.equal(activity(sent).messages[0].actor, "manager");
   assert.equal(activity(sent).messages[0].sequence, 23);
   assert.equal(activity(sent).messages[0].text, "Да, сначала CPU.");
   for (const item of [sent, JSON.parse(JSON.stringify(sent))]) {
+    assert.equal(activity(item).messages[0].replyTo, question.sequence);
     assert.equal(activity(item).messages[0].at, question.at);
   }
   assert.equal(inbox.messages[0].at, question.at);
@@ -307,6 +312,36 @@ test("board activity extracts actual coordination messages from successful calls
   assert.equal(activity(legacy).messages[0].at, undefined);
   assert.equal(activity({ ...sent, status: "failed" }).messages, undefined);
   assert.equal(activity(make("manager_ack", { id: question.id, through: question.sequence })).messagesOnly, true);
+});
+
+test("independent Codex goal requires a matching read and verifies removal before discarding the objective", async () => {
+  const goal = { objective: "r1", status: "paused" };
+  const requests: string[] = [];
+  const discarded: string[] = [];
+  const responses = [goal, goal, goal, goal, undefined, goal, null];
+  const sync = runInNewContext(stripTypeScriptTypes(source) + "\nwithServer = mockServer; readDialogueGoal", {
+    fullGoalObjective: (_project: string, _id: string, text: string) => text,
+    discardGoalObjective: (_project: string, id: string, text: string) => discarded.push(id, text),
+    mockServer: (_profile: string, _project: string, callback: Function) => callback({
+      async request(method: string, params: Record<string, unknown>) {
+        assert.equal(params.threadId, "dialogue");
+        requests.push(method);
+        if (method === "thread/goal/get") return { goal: responses.shift() };
+        assert.equal(method, "thread/goal/clear");
+        assert.equal(params.origin, "user");
+        return { cleared: true };
+      },
+    }),
+  });
+  const clear = (match: boolean) => sync("profile", "project", "dialogue", () => match);
+  assert.equal(await clear(false), goal);
+  assert.deepEqual(requests, ["thread/goal/get"]);
+  assert.equal(await clear(true), goal);
+  await assert.rejects(clear(true), /Invalid Codex goal response/);
+  assert.deepEqual(discarded, []);
+  assert.equal(await clear(true), null);
+  assert.deepEqual(requests.slice(-3), ["thread/goal/get", "thread/goal/clear", "thread/goal/get"]);
+  assert.deepEqual(discarded, ["dialogue", "r1"]);
 });
 
 test("board history recovers a steering message and its attachment in the middle of a turn", async () => {
@@ -416,12 +451,13 @@ test("discussion steering and interruption share the streaming connection, inclu
     });
   `);
   const runtime = runInNewContext(stripTypeScriptTypes(source) + "\nreplyToTask", {
+    boardProjectRulesPrompt,
     spawn: (command: string, args: string[], options: SpawnOptions) => {
       const child = spawn(command, args, { ...options, stdio: ["pipe", "pipe", "pipe"] });
       child.stderr.pipe(process.stderr);
       return child;
     },
-    executorExpertTools, expertCommands, trackActiveRun, trackProvider, claimDiscussion, codexRpc, stopCodexProcess, turnControl, CodexTokenUsage, withBoardMcp, manualContext: () => "", readBoardSettings: () => ({}), locateBoard: (path: string) => path, responseLanguageInstructions, boardAgentInstructions, boardCodexArgs, managerCodexArgs, providerActions, boardWorklog, worklogTool, worklogReminder,
+    executorExpertTools, expertCommands, trackActiveRun, trackProvider, claimDiscussion, codexRpc, stopCodexProcess, turnControl, CodexTokenUsage, withBoardMcp, threadAgentProvider, withUniversalHistory, manualContext: () => "", readBoardSettings: () => ({}), locateBoard: (path: string) => path, responseLanguageInstructions, boardAgentInstructions, boardCodexArgs, managerCodexArgs, providerActions, boardWorklog, worklogTool, worklogReminder,
     githubReadTool, readBoardGitHub: async (project: string, args: unknown) => {
       assert.equal(project, directory);
       assert.deepEqual(args, { view: "run-failed-log", runId: 43816168554 });
@@ -453,9 +489,13 @@ test("discussion steering and interruption share the streaming connection, inclu
 test("board chat keeps a goal streaming across turns and times out only after inactivity", { timeout: 30_000 }, async t => {
   const directory = mkdtempSync(join(tmpdir(), "ai-taskboard-chat-test-"));
   const openProviders = new Set<() => Promise<void>>();
+  let sessions = 0;
+  let stage = "setup";
   t.after(async () => {
+    t.diagnostic(`Goal provider sessions: ${sessions}, last stage: ${stage}, open: ${openProviders.size}`);
     await Promise.all([...openProviders].map(close => close()));
     rmSync(directory, { recursive: true, force: true, maxRetries: 3 });
+    assert.equal(existsSync(directory), false);
   });
   mkdirSync(join(directory, ".tasks"), { recursive: true });
   writeFileSync(join(directory, ".tasks", "board.json"), JSON.stringify({ settings: { boardType: "manual" } }));
@@ -639,7 +679,9 @@ test("board chat keeps a goal streaming across turns and times out only after in
           send({ method: "turn/completed", params: { threadId: "another-thread", turn: { id: params.turnId, status: "interrupted" } } });
           send({ method: "turn/completed", params: { threadId, turn: { id: "older-turn", status: "interrupted" } } });
         }
-        send({ method: "turn/completed", params: { threadId, turn: { id: "continuation", status: "interrupted" } } });
+        send({ method: "turn/completed", params: { threadId, turn: {
+          id: "continuation", status: args[0] === "budget-completed" ? "completed" : "interrupted",
+        } } });
         if (args[0] === "closing") send({ method: "turn/completed", params: { threadId, turn: { id: params.turnId, status: "interrupted" } } });
       } else {
         send({ id, result: {} });
@@ -648,6 +690,7 @@ test("board chat keeps a goal streaming across turns and times out only after in
     createInterface({ input: stdin })
       .on("line", line => {
         const request = JSON.parse(line);
+        recordStage(request.method || "approval reply");
         void handle(request).catch(error => fail(new Error(
           "Provider fixture " + (args[0] || "default") + " / " + (request.method || "approval reply") + ": " + error.message,
           { cause: error })));
@@ -657,6 +700,11 @@ test("board chat keeps a goal streaming across turns and times out only after in
   // Keep the real JSON-RPC streams and HTTP MCP server without paying for a Node
   // startup per goal operation. The discussion test above still uses a child process.
   const spawnProvider = (_command: string, args: string[], options: SpawnOptions) => {
+    const session = ++sessions;
+    const recordStage = (method: string) => {
+      stage = `#${session} ${args[0] || "default"} / ${method}`;
+    };
+    recordStage("startup");
     const stdin = new PassThrough();
     const stdout = new PassThrough();
     const child = Object.assign(new ChildProcess(), { stdin, stdout });
@@ -678,6 +726,7 @@ test("board chat keeps a goal streaming across turns and times out only after in
     };
     openProviders.add(close);
     provider.runInNewContext({
+      recordStage,
       args, stdin, stdout, close, createInterface, assert, cwd: options.cwd, env: options.env ?? process.env,
       fetch: (url: string, init: RequestInit) => fetch(url, { ...init, signal: requests.signal }),
       fail: (error: Error) => {
@@ -703,13 +752,13 @@ test("board chat keeps a goal streaming across turns and times out only after in
   const { replyToBoard: runtime, updateBoardGoal } = runInNewContext(stripTypeScriptTypes(source) + "\n({ replyToBoard, updateBoardGoal })", {
     boardProjectRulesPrompt,
     discardGoalObjective, finishGoalChange, fullGoalObjective, goalChangeCommitted, readGoalChange, stageGoalChange,
-    spawn: spawnProvider, dailyBudgetInterruption, DesktopRestartInterruption, ProjectClosed, stopCodexProcess, turnControl, CodexTokenUsage, codexThreadPattern,
+    spawn: spawnProvider, dailyBudgetInterruption, DesktopRestartInterruption, ProjectClosed, stopCodexProcess, turnControl, CodexTokenUsage, codexThreadPattern, threadAgentProvider, withUniversalHistory,
     AbortSignal, AbortController, Error, process, performance: { now: () => elapsed }, codexOverload, withBoardMcp, goalTaskWaitSeconds,
     openComputerUse: async () => undefined,
     managerCliContext, probeManagerCli: async () => providerMode === "cli-ready"
       ? { gitOptions: ["--no-optional-locks", "-c", "core.fsmonitor=false"] } : {},
     manualContext: () => "", readBoardSettings: () => ({}), locateBoard: (path: string) => path, responseLanguageInstructions, boardAgentInstructions, boardCodexArgs, managerCodexArgs, providerActions, boardWorklog, worklogTool, worklogReminder,
-    trackActiveRun, trackProvider, claimDiscussion, CodexRpcRejection, codexRpc: (
+    trackActiveRun, trackProvider, claimDiscussion, CodexModelUnavailable, CodexRpcRejection, codexRpc: (
       child: Parameters<typeof codexRpc>[0], notify: Parameters<typeof codexRpc>[1],
       onRequest: Parameters<typeof codexRpc>[2], onProgress: Parameters<typeof codexRpc>[3],
     ) =>
@@ -835,11 +884,12 @@ test("board chat keeps a goal streaming across turns and times out only after in
   await assert.rejects(runtime("profile", directory, "Do not send", [image], () => {}, [], "", cancelled.signal, {
     ...session, onWaiting: () => cancelled.abort(),
   }), { name: "AbortError" });
-  // Cancellation may terminate the child before it writes the close record.
+  assert.equal(openProviders.size, 0, "cancelled goal");
   assert.deepEqual(waits, [1000, 2000, 4000, 5000]);
 
   const run = (prompt: string) => runtime("profile", directory, prompt, [], () => ({ ok: true }), [], "", controller.signal, session);
   await assert.rejects(run("Silent"), /Codex did not respond in time/);
+  assert.equal(openProviders.size, 0, "inactive goal");
   assert.equal(accepted, 2);
   assert.equal(elapsed, 960_001);
 
@@ -881,6 +931,23 @@ test("board chat keeps a goal streaming across turns and times out only after in
   ]);
   assert.ok(!budgetRequests.some(({ method, params }: { method: string; params: { status?: string } }) =>
     method === "thread/goal/set" && params.status === "paused"));
+
+  const budgetCompletedStop = new AbortController();
+  const budgetCompletedReceipts: [string, string][] = [];
+  providerMode = "budget-completed";
+  const budgetCompletedResult = await runtime("profile", directory, "Stop", [], () => ({ ok: true }), [], "", budgetCompletedStop.signal, {
+    ...session,
+    onActivity: (items: { text?: string }[]) => {
+      if (items.some(item => item.text === "Stop here")) budgetCompletedStop.abort(dailyBudgetInterruption);
+    },
+    onCloseInterrupted: (turnId: string, status: "interrupted" | "completed") => {
+      budgetCompletedReceipts.push([turnId, status]);
+    },
+  });
+  assert.equal(budgetCompletedResult.interrupted, true);
+  assert.deepEqual(budgetCompletedReceipts, [["continuation", "completed"]],
+    "A budget stop that loses the interrupt race preserves the terminal outcome for reconciliation");
+  providerMode = "";
 
   const close = new AbortController();
   const writeUsage = Promise.withResolvers<void>();
@@ -993,7 +1060,7 @@ test("board chat keeps a goal streaming across turns and times out only after in
 
   await assert.rejects(runtime("profile", directory, "Unsupported effort", [], () => {}, [], "", controller.signal, {
     ...session, settings: { model: "manager-model", effort: "max" },
-  }), /model or reasoning effort is unavailable/);
+  }), /Codex reasoning effort max is unavailable for manager-model/);
 
   providerMode = "";
   const goalControls = Promise.withResolvers<(action: BoardGoalAction) => Promise<BoardGoal | null>>();

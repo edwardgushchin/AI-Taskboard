@@ -12,7 +12,7 @@ import type { LegacyWorklogShift, WorklogBlock } from "./worklog-sqlite.ts";
 
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const dailyName = /^(\d{4}-\d{2}-\d{2})(?:\.part-([2-9]|[1-9]\d+))?\.md$/;
-const sessionName = /^(\d{4}-\d{2}-\d{2})--((?:[01]\d|2[0-3])[0-5]\d[0-5]\d)--([0-9a-f]{12})\.md$/;
+const sessionName = /^(\d{4}-\d{2}-\d{2})--((?:[01]\d|2[0-3])[0-5]\d[0-5]\d)--[\p{L}\p{Nd}]+(?:-[\p{L}\p{Nd}]+)*\.md$/u;
 const dailyMarker = /^<!-- codex-worklog-entry:([0-9a-f]{24}) -->\r?$/gm;
 const dailySessionMarker = /^<!-- codex-worklog-session:[^\s<>]+ turn:[^\s<>]+ -->\r?$/gm;
 const recoverySession = /^<!-- codex-worklog-session:([^\s<>]+) turn:([^\s<>]+) -->\r?$/gm;
@@ -149,7 +149,7 @@ export function legacyWorklogPath(project: string, path: string) {
   return isWorktreeDiary(local);
 }
 
-function validDay(day: string) {
+export function validDay(day: string) {
   return Number.isFinite(Date.parse(day)) && new Date(day).toISOString().slice(0, 10) === day;
 }
 
@@ -233,7 +233,7 @@ function recoverDailyWithLeadingMarker(body: string, markers: RegExpExecArray[],
   return { blocks: confirmed.map(({ block }) => block), incomplete, legacyShifts, shiftedBoundary: separator?.legacy?.id };
 }
 
-function parseDiary(bytes: Buffer, diary: Diary): ParsedDiary {
+export function parseDiary(bytes: Buffer, diary: Diary): ParsedDiary {
   const text = decoder.decode(bytes);
   const header = /^# Codex Worklog — (\d{4}-\d{2}-\d{2})\r?\n/.exec(text);
   const date = header?.[1];
@@ -611,7 +611,9 @@ function migrateLocked(project: string, root: string, selected?: string[]) {
     attempt(path, () => {
       const entry = lstatSync(path, { throwIfNoEntry: false });
       if (entry?.isFile() && entry.size === 0 &&
-          !readdirSync(dirname(path)).some(name => name.startsWith(day) && /\.md$/i.test(name))) {
+          !readdirSync(dirname(path)).some(name =>
+            (name.startsWith(day) && /\.md$/i.test(name)) ||
+            (name.startsWith("." + day) && /\.tmp$/i.test(name)))) {
         removeFile(path);
       }
     });

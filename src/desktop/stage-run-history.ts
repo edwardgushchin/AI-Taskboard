@@ -168,7 +168,8 @@ function readAttempt(file: string, format: JournalFormat): RunActivity[] | undef
   }
 }
 
-export function readStageRunHistory(project: string, id: string) {
+export function readStageRunHistory(project: string, id: string,
+  visit?: (phase: Phase, file: string, items?: RunActivity[]) => void) {
   const history: Record<Phase, RunActivity[]> = { work: [], review: [] };
   if (!taskIdPattern.test(id)) return history;
   const task = join(project, ".tasks", "stage-run-history", id);
@@ -196,7 +197,9 @@ export function readStageRunHistory(project: string, id: string) {
     const attempts: { file: string; start: string; items: RunActivity[] }[] = [];
     for (const [file, format] of saved) {
       const items = readAttempt(file, format);
-      if (items) {
+      if (visit) {
+        visit(phase, file, items);
+      } else if (items) {
         attempts.push({ file, start: items.find(item => item.at)?.at ?? "", items });
       }
     }

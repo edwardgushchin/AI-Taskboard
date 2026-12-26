@@ -1,6 +1,7 @@
 import { fork } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { ensureCliSnapshot, snapshotEndpoint, snapshotFailure } from "./cli-snapshot.ts";
 import { boardWatchHandoffMs, boardWatchRetryMs } from "./board-watch-protocol.ts";
 import type { BoardWatchRequest, BoardWatchUpdate } from "./board-watch-protocol.ts";
 import type { RuntimeEntry } from "./board-runtime.ts";
@@ -23,6 +24,7 @@ export class BoardWatchProcess {
   private successor?: Successor;
   private retry?: NodeJS.Timeout;
   private ready = false;
+  private checking?: symbol;
 
   subscribe(project: string, receive: Listener, profile?: string): () => void {
     const id = ++this.nextId;
@@ -41,6 +43,7 @@ export class BoardWatchProcess {
       }
       clearTimeout(this.retry);
       this.retry = undefined;
+      this.checking = undefined;
       this.ready = false;
       const child = this.child;
       this.child = undefined;
@@ -66,7 +69,8 @@ export class BoardWatchProcess {
     }
   }
 
-  private reconnect() {
+  private reconnect(failure?: string) {
+    this.checking = undefined;
     this.child = undefined;
     this.ready = false;
     this.retry = setTimeout(() => {
@@ -76,7 +80,7 @@ export class BoardWatchProcess {
     // A launch can fail before the first tab is attached. Report it after bind.
     queueMicrotask(() => {
       if (this.child) return;
-      for (const { receive } of this.subscriptions.values()) receive();
+      for (const { receive } of this.subscriptions.values()) receive(failure);
     });
   }
 
@@ -102,10 +106,30 @@ export class BoardWatchProcess {
     if (successor.needsReplacement && this.child === successor.child) this.launch(true);
   }
 
-  private launch(replacing = false) {
+  private async launch(replacing = false) {
+    // The broker itself imports CLI helpers before it can start its workers.
+    if (this.checking) return;
+    const check = ensureCliSnapshot();
+    if (check) {
+      const attempt = Symbol();
+      this.checking = attempt;
+      try {
+        await check;
+      } catch (cause) {
+        if (this.checking === attempt) {
+          const error = { code: "CLI_UNAVAILABLE", message: snapshotFailure(cause) };
+          if (this.child?.connected) this.child.disconnect();
+          this.reconnect(JSON.stringify({ ok: false, error }));
+        }
+        return;
+      }
+      if (this.checking !== attempt) return;
+      this.checking = undefined;
+    }
     let child: ChildProcess;
     try {
-      child = fork(fileURLToPath(new URL("./board-watch-broker.ts", import.meta.url)), [], {
+      const args = snapshotEndpoint ? [snapshotEndpoint] : [];
+      child = fork(fileURLToPath(new URL("./board-watch-broker.ts", import.meta.url)), args, {
         env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
         execArgv: [],
         serialization: "advanced",

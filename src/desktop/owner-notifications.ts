@@ -134,11 +134,17 @@ export class OwnerNotifications {
         }
       }
     }
-    if (!previous || seen.size !== previous.length) {
+    const unread = this.state.unread.filter(notice => {
+      if (notice.project !== project || notice.kind !== "taskQuestion" || !notice.questionSequence) return true;
+      const task = tasks.find(item => item.id === notice.task?.id && item.createdAt === notice.task.createdAt);
+      return !task || task.ownerNoticeHistory?.some(event =>
+        event.kind === "taskQuestion" && event.sequence === notice.questionSequence);
+    });
+    if (!previous || seen.size !== previous.length || unread.length !== this.state.unread.length) {
       this.save({
         ...this.state,
         boards: { ...this.state.boards, [key]: [...seen] },
-        unread: [...added.reverse(), ...this.state.unread],
+        unread: [...added.reverse(), ...unread],
       });
     }
     return added;

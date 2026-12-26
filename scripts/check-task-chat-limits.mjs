@@ -9,8 +9,9 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { plannedDraft } from "../tests/fixtures/planned-draft.ts";
 import { electronCheck } from "./electron-check.mjs";
 
-const { scratch, artifacts } = await electronCheck(import.meta.url, "task-chat-limits", 180_000,
-  [["--before-restart"], ["--after-restart"]]);
+const modelOnly = process.argv.includes("--model-only");
+const { scratch, artifacts } = await electronCheck(import.meta.url, "task-chat-limits", 360_000,
+  modelOnly ? [[]] : [["--before-restart"], ["--after-restart"]]);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow } = require("electron");
 const { transformSync } = require("esbuild");
@@ -33,6 +34,7 @@ const messages = {
   followup: "Диалог: обработать следующее вложение.",
 };
 const calls = [];
+const attempts = [];
 const checks = [];
 const sessionId = "438af716-e741-4385-8a55-f23e82c5db30";
 const updatedDescription = "Сохранять итоговый отчёт в XLSX.";
@@ -90,8 +92,13 @@ globalThis.limitChatFixture = {
     pausedAttachment.started = true;
     return pausedAttachment.release.promise.then(read);
   },
-  async reply(prompt, action, options) {
-    options.beforeStart?.();
+  async reply(prompt, action, options, requireChatModel) {
+    attempts.push(options.settings.model);
+    requireChatModel(options.settings, options.settings.model === settings.model ? {
+      defaultReasoningEffort: settings.effort,
+      supportedReasoningEfforts: [],
+    } : undefined);
+    options.beforeStart?.(sessionId);
     const context = JSON.parse(prompt);
     const request = context.latestUserMessage?.text;
     if (!request) throw new Error("Unexpected initial discussion");
@@ -135,7 +142,7 @@ const savedUsers = id => chat(id).filter(event => event.actor === "user");
 async function open(window, id) {
   await evaluate(window, "showTask(" + JSON.stringify(id) + ", true)");
   await until("enabled composer " + id, () =>
-    evaluate(window, "Boolean(document.querySelector('#task-chat-input:not([readonly])'))"));
+    evaluate(window, "taskInSheet?.id === " + JSON.stringify(id) + " && Boolean(document.querySelector('#task-chat-input:not([readonly])'))"));
 }
 
 async function send(window, message, enter, withFile = true) {
@@ -159,6 +166,8 @@ async function send(window, message, enter, withFile = true) {
       protocol.detach();
     }
   } else {
+    await until("enabled send", () => evaluate(window,
+      "Boolean(document.querySelector('.task-chat .chat-send:not(:disabled)'))"));
     await evaluate(window, "document.querySelector('.task-chat .chat-send').click()");
   }
 }
@@ -193,6 +202,48 @@ async function capture(window, name, message, actor) {
   writeFileSync(join(artifacts, name), image.toPNG());
 }
 
+async function checkUnavailable(first, spend, reset, refresh) {
+  spend();
+  const queue = (title, model) => {
+    const card = cli(["create"], plannedDraft({ title, execution: { provider: "codex", ...settings } }));
+    const path = join(scratch, filename);
+    writeFileSync(path, title);
+    return cli(["chat", card.id], {
+      ...settings, model, text: title, waitForLimit: true, attachmentSources: [{ path, name: filename }],
+    });
+  };
+  const blocked = queue("Недоступная модель", "obsolete");
+  const cancelled = queue("Отмена до сброса", "cancelled");
+  cli(["cancel", cancelled.id], { reason: "Проверка отмены" });
+  const valid = queue("Доступная модель", settings.model);
+  await open(first, blocked.id);
+  attempts.length = 0;
+  calls.length = 0;
+  await reset();
+  await until("valid reply", () => chat(valid.id).some(event => event.actor === "agent"));
+  await until("model error", async () =>
+    (await rows(first, blocked.title))[0]?.includes("уровень рассуждения недоступны"));
+  const retry = "document.querySelector('.chat-retry-reply:not([hidden]):not(:disabled)')";
+  await until("manual retry", () => evaluate(first, "Boolean(" + retry + ")"));
+  await delay(5200);
+  await refresh();
+  assert.deepEqual(attempts, ["obsolete", settings.model]);
+  assert.deepEqual(calls.map(call => call.docs), [[valid.title]]);
+  for (const original of [blocked, cancelled, valid]) {
+    assert.deepEqual(savedUsers(original.id), original.history.filter(event => event.chat));
+    assert.deepEqual(task(original.id).attachments, original.attachments);
+  }
+  assert.equal(task(cancelled.id).pendingLimitChat, undefined);
+  await evaluate(first, retry + ".click()");
+  await until("recovered reply", () => chat(blocked.id).some(event => event.actor === "agent"));
+  assert.equal(task(blocked.id).pendingLimitChat, undefined);
+  assert.equal(task(blocked.id).unavailableChat, undefined);
+  assert.deepEqual(attempts, ["obsolete", settings.model, settings.model]);
+  assert.deepEqual(calls.map(call => call.docs), [[valid.title], [blocked.title]]);
+  pass("Отказ модели остановил повторы. Другая карточка получила один ответ, отменённая сохранила историю. Ручной повтор передал исходный файл с текущими настройками.");
+  calls.length = 0;
+}
+
 async function phase() {
   if (!restarting) {
     mkdirSync(project);
@@ -217,11 +268,12 @@ async function phase() {
   compile(chatSource, chatEntry, value => {
     const target = "reply(profile, project, prompt, images, runAction, { ...options, worklog, mcp: { config, env } })";
     assert.equal(value.split(target).length, 2);
-    return value.replace(target, "globalThis.limitChatFixture.reply(prompt, runAction, options)");
+    return value.replace(target, "globalThis.limitChatFixture.reply(prompt, runAction, options, requireChatModel)");
   });
   compile(source, mainEntry, value => value
     .replace(chatSource.href, pathToFileURL(chatEntry).href)
-    .replace("readCodexLimits(app.getPath(\"userData\"))", "globalThis.limitChatFixture.limits()")
+    .replace('cachedProviderLimits("Codex", readCodexLimits)', 'cachedProviderLimits("Codex", globalThis.limitChatFixture.limits)')
+    .replace('cachedProviderLimits("Kimi", readKimiLimits)', 'cachedProviderLimits("Kimi", async () => undefined)')
     .replace("import { callCli,", "import { callCli as realCallCli,")
     .replace("codexStatus, configuredCodex,", "codexStatus, configuredCodex as realConfiguredCodex,")
     .replace("import { chatModels,", "import { chatModels as realChatModels,") + [
@@ -253,6 +305,10 @@ async function phase() {
   const refresh = () => globalThis.limitChatApp.refresh();
   const spend = () => globalThis.limitChatApp.spend(project, (restarting ? "restored-" : "initial-") + ++budgetTurn);
   const reset = () => evaluate(first, "taskboard.resetBoardBudget(" + JSON.stringify(project) + ")");
+  if (modelOnly) {
+    await checkUnavailable(first, spend, reset, refresh);
+    return;
+  }
   if (!restarting) {
     spend();
     const draft = cli(["create"], plannedDraft({ title: "Черновик отчёта", execution: { provider: "codex", ...settings } }));
@@ -267,7 +323,13 @@ async function phase() {
     await capture(first, "draft-reply.png", "Разбор учёл новый формат CSV.", "agent");
     pass("При дневном лимите Enter сохранил текст и вложение. После сброса разбор черновика получил текст и файл.");
 
-    const existing = cli(["create"], plannedDraft({ title: "Отчёт с существующим диалогом", execution: { provider: "codex", ...settings } }));
+    // Keep the automatic draft discussion out of the seeded dialogue.
+    spend();
+    const existing = cli(["create"], plannedDraft({
+      title: "Отчёт с существующим диалогом",
+      dependencies: [draft.id],
+      execution: { provider: "codex", ...settings },
+    }));
     const seeded = cli(["chat", existing.id], { ...settings, text: "Предыдущий вопрос." });
     cli(["chat", existing.id], {
       ...settings,
@@ -281,6 +343,8 @@ async function phase() {
     assert.equal(cli(["approve", existing.id]).status, "ready");
     await open(first, existing.id);
     await open(second, existing.id);
+    await reset();
+    await until("released fixture writer", () => globalThis.limitChatApp.isIdle(project));
     failWrite = true;
     await send(first, messages.quota, false);
     await until("pending write", () => writeRejected);
@@ -355,6 +419,8 @@ async function phase() {
       }
       return reply;
     };
+    await until("previous message saved in composer", () =>
+      evaluate(first, "document.querySelector('#task-chat-input')?.value === ''"));
     await send(first, message, false);
     await until("saved follow-up attachment in preparation", () => pausedAttachment?.started);
     assert.equal(task(id).pendingLimitChat, undefined);
@@ -436,6 +502,7 @@ async function phase() {
   ]);
   assert.equal(task(id).pendingLimitChat, undefined);
   pass("Квота прервала ход, пока готовилось вложение уже сохранённой следующей реплики. Первый ответ продолжился в том же сеансе с одной правкой, второй получил вложение после него.");
+  await checkUnavailable(first, spend, reset, refresh);
   const files = execFileSync("git", ["diff", "--name-only", "HEAD"], { cwd: root, encoding: "utf8" })
     .trim().split(/\r?\n/).filter(Boolean);
   const tested = [...new Set([
@@ -443,7 +510,7 @@ async function phase() {
     "scripts/check-task-chat-limits.mjs",
   ])];
   const report = {
-    command: "node scripts/check-task-chat-limits.mjs --artifacts .tasks/qa/T-0351",
+    command: "node scripts/check-task-chat-limits.mjs",
     platform: process.platform,
     electron: process.versions.electron,
     chrome: process.versions.chrome,

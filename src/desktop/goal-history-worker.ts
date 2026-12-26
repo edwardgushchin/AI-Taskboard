@@ -1,12 +1,14 @@
 import { parentPort, workerData } from "node:worker_threads";
-import { GoalHistoryIndex, hasGoalHistory, latestGoalWorkTurn, readManagerLocalPage } from "./manager-history.ts";
+import { GoalHistoryIndex, hasGoalHistory, latestGoalWorkTurn, readManagerHistory, readManagerLocalPage } from "./manager-history.ts";
 
 const port = parentPort!;
 const index = workerData === "work" ? new GoalHistoryIndex() : undefined;
-port.on("message", ({ id, project, cursor, hasProvider, availabilityOnly, latestWork }) => {
+port.on("message", ({ id, project, cursor, hasProvider, availabilityOnly, latestWork, background }) => {
   try {
     let result;
-    if (latestWork) {
+    if (background) {
+      result = readManagerHistory(project, cursor, "background");
+    } else if (latestWork) {
       result = latestGoalWorkTurn(project);
     } else if (!index) {
       result = readManagerLocalPage(project, cursor, "chat", hasProvider);

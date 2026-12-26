@@ -95,7 +95,7 @@ if (!restart) {
   });
   const lead = { lead: "qa-engineer", reason: "Check the fixture.", stages: [] };
   const draft = cli(["create"], {
-    title: "Проверка журнала Codex", description: "Журнал сменённого сеанса и адресные сообщения команды.",
+    actor: "user", title: "Проверка журнала Codex", description: "Журнал сменённого сеанса и адресные сообщения команды.",
     criteria: ["Показать события текущего сеанса."], workingDirectory: project,
     expertTeam: { work: { ...lead, stages: [stage("analysis"), stage("verify", ["analysis"])] }, review: lead },
   });

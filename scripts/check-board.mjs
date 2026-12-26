@@ -11,6 +11,7 @@ const script = fileURLToPath(import.meta.url);
 const root = resolve(dirname(script), "..");
 const require = createRequire(import.meta.url);
 const cardSpacingOnly = process.argv.includes("--card-spacing");
+const columnOrderOnly = process.argv.includes("--column-order");
 const multiBoardCheck = process.argv.includes("--multi-board-responsiveness");
 const { scratch, artifacts, keepArtifacts } = await electronCheck(import.meta.url, "board",
   multiBoardCheck || process.argv.includes("--settings-only") ? 300_000 : 180_000);
@@ -41,7 +42,14 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
   window.webContents.on("console-message", event => { if (event.level === "error") console.error(event.message); });
   const html = read("index.html").replace(/<script\b[^>]*>[\s\S]*?<\/script>/g, "")
     .replace(/<link\b[^>]*>/g, "").replace(/<meta http-equiv="Content-Security-Policy"[^>]*>/, "");
-  await window.loadURL("data:text/html;charset=utf-8," + encodeURIComponent(html));
+  if (columnOrderOnly) {
+    // A data URL has no localStorage for previously saved column filters.
+    const page = join(scratch, "board.html");
+    writeFileSync(page, html);
+    await window.loadFile(page);
+  } else {
+    await window.loadURL("data:text/html;charset=utf-8," + encodeURIComponent(html));
+  }
   const iconFont = readFileSync(join(root, "src/desktop/vendor/codicons/codicon.ttf")).toString("base64");
   const iconStyles = read("vendor/codicons/codicon.css").replace("./codicon.ttf", "data:font/ttf;base64," + iconFont);
   await window.webContents.insertCSS(read("themes.css") + "\n" + iconStyles + "\n" + read("styles.css"));
@@ -87,7 +95,7 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
         const jobs = savedQueue.get(project) ?? new Map();
         savedQueue.set(project, jobs);
         if (action === 'list') return { ok: true, data: [...jobs.values()] };
-        if (action === 'add') {
+        if (action === 'add' || action === 'add-direct') {
           id = 'message-' + (jobs.size + 1) + '-' + Math.random();
           jobs.set(id, { id, draft, goal, files });
         } else if (action === 'edit') jobs.get(id).draft = draft;
@@ -135,6 +143,62 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
     window.pushBoard({ russian: true, restoring: true });
     void 0;
   `);
+  if (columnOrderOnly) {
+    window.setContentSize(1920, 900);
+    await evaluate(`
+      const order = () => [...document.querySelectorAll('#lanes .lane')].map(node => node.dataset.state);
+      const expected = 'draft ready in_progress review done blocked cancelled';
+      localStorage.setItem('ai-taskboard:columns:' + fixture.project, JSON.stringify({
+        blocked: { priority: 'high' },
+        done: { priority: 'normal' }
+      }));
+      fixture.board.tasks = [
+        task('T-0001', 'Проверить справку', { status: 'review' }),
+        task('T-0002', 'Обновить подписи', { status: 'done' }),
+        task('T-0003', 'Получить доступ', { status: 'blocked', priority: 'high' }),
+        task('T-0004', 'Уточнить сроки', { status: 'blocked' })
+      ];
+      push();
+      settle()
+    `);
+    await check(`innerWidth === 1920 && order().join(' ') === expected &&
+      order().every(state => lane(state).checkVisibility())`, "all agent columns open in order, including empty ones");
+    await check(`lane('review').contains(findCard('T-0001')) && lane('done').contains(findCard('T-0002')) &&
+      lane('blocked').contains(findCard('T-0003')) && !findCard('T-0004')`, "saved filters apply by status");
+    if (keepArtifacts) {
+      // Let the compositor replace the previous window size before requesting a frame.
+      await new Promise(resolve => setTimeout(resolve, 500));
+      const frame = await new Promise(resolve => {
+        window.webContents.once("paint", (_event, _dirty, image) => resolve(image));
+        window.webContents.invalidate();
+      });
+      writeFileSync(join(artifacts, "column-order.png"), frame.toPNG());
+    }
+    await evaluate(`
+      fixture.board.tasks[3].status = 'done';
+      fixture.board.tasks[3].revision++;
+      push();
+      settle()
+    `);
+    await check(`order().join(' ') === expected && lane('done').contains(findCard('T-0004')) &&
+      lane('done').querySelector('select').value === 'normal' &&
+      lane('blocked').querySelector('select').value === 'high'`, "refresh preserves column order and filters");
+    await evaluate(`
+      fixture.project = 'personal';
+      fixture.board.settings.boardType = 'manual';
+      fixture.board.settings.manualColumns = [
+        { id: 'later', name: 'Позже' },
+        { id: 'first', name: 'Сначала' }
+      ];
+      fixture.board.tasks = [task('T-0005', 'Записать идеи', { status: 'first' })];
+      push();
+      settle()
+    `);
+    await check(`order().join(' ') === 'later first' && lane('first').contains(findCard('T-0005'))`,
+      "personal columns follow the configured order");
+    console.log(`Hidden column order checks passed: ${checks}`);
+    return;
+  }
   if (process.argv.includes("--task-card-busy")) {
     const { checkTaskCardBusy } = await import("./check-task-card-busy.mjs");
     await checkTaskCardBusy({ window, evaluate, check, capture, scratch, artifacts, keepArtifacts, root });
@@ -219,28 +283,61 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
   if (process.argv.includes("--review-loading-only")) {
     assert.equal(window.isVisible(), false);
     await evaluate(`
+      const [other, reviewed] = fixture.board.tasks;
+      reviewed.status = 'review';
+      reviewed.result = { noChanges: false };
       push();
-      const reviewed = { id: 'T-0096', title: 'Waiting on review', status: 'review', revision: 3, criteria: [], attachments: [], history: [] };
       const reviewRequests = [];
-      api.command = (action, id) => {
-        if (action !== 'review' || id !== reviewed.id) throw Error('Unexpected command ' + action);
+      const success = {
+        ok: true,
+        data: { noChanges: true, revision: reviewed.revision, result: {} }
+      };
+      api.command = async (action, id) => {
+        if (action === 'show') {
+          return { ok: true, data: structuredClone(fixture.board.tasks.find(card => card.id === id)) };
+        }
+        if (action !== 'review' || id !== reviewed.id) {
+          throw Error('Unexpected command ' + action);
+        }
         return new Promise(resolve => reviewRequests.push(resolve));
       };
-      const loadReview = () => { void showReview(reviewed); };
+      const loadReview = async () => {
+        await showTask(reviewed.id);
+        const buttons = [...body.querySelectorAll('button')];
+        buttons.find(button => button.textContent === t('ui.review_changes_da4882b7')).click();
+        await Promise.resolve();
+      };
       loadReview();
-      void 0;
     `);
-    await check(`sheet.open && sheetKind === 'review' && body.querySelector('[role=status]')?.textContent === t('ui.loading_2ad65fd8')`,
+    await check(`sheet.open && sheetKind === 'review' && reviewRequests.length === 1 &&
+      body.querySelector('[role=status]')?.innerText === t('ui.loading_2ad65fd8')`,
       "Review displays loading before IPC replies");
-    await evaluate(`sheet.close(); reviewRequests.shift()({ ok: true, data: { noChanges: true, revision: 3, result: {} } }); settle()`);
+    await evaluate(`
+      sheet.close();
+      reviewRequests.shift()(success);
+      settle();
+    `);
     await check(`!sheet.open`, "Late review data does not reopen a dismissed sheet");
-    await evaluate(`loadReview(); reviewRequests.shift()({ ok: false, error: { code: 'IO_ERROR', message: 'Fixture failure' } }); settle()`);
+    await evaluate(`
+      loadReview().then(() => showTask(other.id)).then(() => {
+        reviewRequests.shift()(success);
+        return settle();
+      });
+    `);
+    await check(`sheet.open && sheetKind === 'task' && taskInSheet?.id === other.id`,
+      "Late review data leaves the newly opened task intact");
+    await evaluate(`
+      loadReview().then(() => {
+        reviewRequests.shift()({ ok: false, error: { code: 'IO_ERROR', message: 'Fixture failure' } });
+        return settle();
+      });
+    `);
     await check(`sheet.open && [...body.querySelectorAll('button')].some(button => button.textContent === t('ui.retry_loading_d44dbc69'))`,
       "Failed review loading offers retry");
     await evaluate(`
       [...body.querySelectorAll('button')].find(button => button.textContent === t('ui.retry_loading_d44dbc69')).click();
       waitFor(() => reviewRequests.length > 0).then(() => {
-        reviewRequests.shift()({ ok: true, data: { noChanges: true, revision: 3, result: {} } });
+        reviewRequests.shift()(success);
         return settle();
       });
     `);
@@ -601,7 +698,7 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
       await check(`lane('review').querySelectorAll('.task-card').length === 1 && lane('in_progress').querySelectorAll('.task-card').length === 0`, 'repair remains in review');
       await capture(`repair-${theme}-${phase}.png`);
     }
-    await evaluate(`Object.assign(window.taskboard, { themes: async () => [], codexStatus: async () => ({ state: "unavailable" }), chatModels: async () => ({ ok: true, data: [] }) }); settings(); settle()`);
+    await evaluate(`Object.assign(window.taskboard, { themes: async () => [], codexStatus: async () => ({ state: "unavailable" }), kimiStatus: async () => ({ state: "ready", authMode: "profile" }), chatModels: async () => ({ ok: true, data: [] }) }); settings(); settle()`);
     await check(`!body.querySelector('[name="manager"]') && !!body.querySelector('[name="reviewer"]')`, 'manager has no application limit control');
     await capture('manager-application-settings.png');
     await evaluate(`boardSettings(); settle()`);
@@ -779,42 +876,54 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
       };
       const queueIconSize = runIconSize('.task-queue-indicator');
     `);
-    for (const [key, limit] of [
-      ['quotaWait', {}], ['commonBudget', { reason: 'exhausted' }], ['dailyBudget', { reason: 'exhausted' }],
-    ]) {
-      await evaluate(`fixture.${key} = ${JSON.stringify(limit)}; push(); void 0`);
-      await check(`(() => {
-        const card = findCard('T-0096');
-        const pause = card.querySelector('.task-card-footer .task-budget-pause');
-        return pause?.title === t('task_chat.waiting_for_limit') &&
-          pause.getAttribute('aria-label') === pause.title && !card.querySelector('.task-queue-indicator') &&
-          runIconSize('.task-budget-pause') === queueIconSize;
-      })()`, key + ' replaces an existing queue icon with a same-size pause');
-      await evaluate(`delete fixture.${key}; push(); void 0`);
-      await check(`Boolean(findCard('T-0096').querySelector('.task-queue-indicator'))`,
-        key + ' clearing restores the queue icon');
-    }
-    await evaluate(`fixture.waitingTasks = []; fixture.waitingReviewTasks = ['T-0096'];
-      fixture.commonBudget = { reason: 'exhausted' }; push(); void 0`);
+    await evaluate(`
+      fixture.queuePauses = { 'T-0096': {} };
+      push();
+    `);
+    await check(`(() => {
+      const card = findCard('T-0096');
+      const pause = card.querySelector('.task-card-footer .task-budget-pause');
+      return pause?.title === t('task_chat.waiting_for_limit') &&
+        pause.getAttribute('aria-label') === pause.title && !card.querySelector('.task-queue-indicator') &&
+        runIconSize('.task-budget-pause') === queueIconSize;
+    })()`, 'unknown reset replaces the queue icon with a same-size pause');
+    await evaluate(`
+      fixture.queuePauses['T-0096'].resetsAt = 1900000000000;
+      push();
+    `);
+    await check(`findCard('T-0096').querySelector('.task-budget-pause').title.includes(shortDate(1900000000000))`,
+      'a newly known reset updates the existing pause');
+    await evaluate(`
+      fixture.queuePauses = {};
+      push();
+    `);
+    await check(`Boolean(findCard('T-0096').querySelector('.task-queue-indicator'))`,
+      'clearing the pause restores the queue icon');
+    await evaluate(`
+      fixture.waitingTasks = [];
+      fixture.waitingReviewTasks = ['T-0096'];
+      fixture.queuePauses = { 'T-0096': {} };
+      push();
+    `);
     await check(`Boolean(findCard('T-0096').querySelector('.task-budget-pause'))`,
       'the reviewer queue also pauses at the shared limit');
     await evaluate(`fixture.reviewingTasks = { 'T-0096': 'reviewer' }; push(); void 0`);
     await check(`Boolean(findCard('T-0096').querySelector('.agent-spinner'))`,
       'a still-running review keeps its activity icon during limit exhaustion');
-    await evaluate(`delete fixture.commonBudget; delete fixture.reviewingTasks;
+    await evaluate(`delete fixture.queuePauses; delete fixture.reviewingTasks;
       delete fixture.waitingReviewTasks; fixture.waitingTasks = ['T-0096']; push(); void 0`);
     await evaluate(`fixture.budgetPausedTasks = ['T-0096']; push(); void 0`);
     await check(`(() => {
       const card = findCard('T-0096');
-      const footer = card.querySelector('.task-card-footer');
-      const status = footer?.querySelector('.task-run-status');
-      const pause = status?.querySelector('.codicon-debug-pause');
-      return Boolean(pause) && !status.hidden && !status.textContent &&
-        pause.title === 'Ждёт продолжения' && pause.getAttribute('aria-label') === pause.title &&
-        !card.querySelector('.task-queue-indicator') &&
-        Math.abs(footer.getBoundingClientRect().right - status.getBoundingClientRect().right) <= 1 &&
-        Math.abs(footer.getBoundingClientRect().bottom - status.getBoundingClientRect().bottom) <= 1;
-    })()`, 'confirmed budget interruption shows an accessible pause icon at the bottom right');
+      const badge = card.querySelector('.task-meta .task-resume');
+      return badge?.textContent === 'Ждёт продолжения' &&
+        badge.querySelector('.codicon-debug-pause') &&
+        !card.querySelector('.task-run-status, .task-queue-indicator');
+    })()`, 'confirmed budget interruption shows a resume badge in the metadata only');
+    await evaluate(`fixture.runningTasks = ['T-0096']; push(); void 0`);
+    await check(`!findCard('T-0096').querySelector('.task-resume') && runIconSize('.agent-spinner') === queueIconSize`,
+      'actual execution supersedes a pending budget pause');
+    await evaluate(`fixture.runningTasks = []; push(); void 0`);
     await evaluate(`fixture.budgetPausedTasks = []; fixture.waitingTasks = []; push(); void 0`);
     await check(`!findCard('T-0096').querySelector('.task-queue-indicator, .task-budget-pause') &&
       findCard('T-0096').querySelector('.task-run-status').textContent === 'Запуск с доски не активен'`,
@@ -974,17 +1083,28 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
   if (process.argv.includes("--auto-only")) {
     await evaluate(`
     const queueWrites = [];
+    let delayReply = false;
+    let finishWrite;
+    let failWrite = false;
     window.taskboard.command = async (action, id, input) => {
       if (action === 'settings') { Object.assign(fixture.board.settings, input); push(); return {ok:true,data:fixture.board.settings}; }
       if (action === 'auto-queue-pause') {
         queueWrites.push(input);
+        if (failWrite) {
+          return {ok:false, error:{code:'WRITE_FAILED', message:'Queue write failed'}};
+        }
         const queue = fixture.board.settings.autoQueue;
         if (input.project !== fixture.project || input.revision !== (queue?.revision ?? 0)) {
           return {ok:false,error:{code:'REVISION_CONFLICT',message:'Queue changed'}};
         }
         fixture.board.settings.autoQueue = {...queue,revision:input.revision + 1,paused:input.paused};
-        push();
-        return {ok:true,data:fixture.board.settings.autoQueue};
+        const saved = fixture.board.settings.autoQueue;
+        if (delayReply) {
+          await new Promise(resolve => {
+            finishWrite = resolve;
+          });
+        }
+        return {ok:true, data:saved};
       }
       if (action === 'show') return {ok:true,data:{...fixture.board.tasks.find(task => task.id === id), criteria:[]}};
       if (action === 'update') { Object.assign(fixture.board.tasks.find(task => task.id === id), input); push(); return {ok:true,data:fixture.board.tasks.find(task => task.id === id)}; }
@@ -1004,6 +1124,13 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
     await check(`!byId('auto-queue-pause-switch').checked && byId('status-auto-mode').querySelector('.codicon-sync') &&
       queueWrites[1].revision === 1 && queueWrites[1].paused === false`,
     "resuming uses the updated revision and restores the running glyph");
+    await evaluate(`
+      const stale = structuredClone(fixture);
+      stale.board.settings.autoQueue = {revision:1, paused:true};
+      window.pushBoard(stale);
+    `);
+    await check(`!byId('auto-queue-pause-switch').checked && Boolean(byId('status-auto-mode').querySelector('.codicon-sync'))`,
+      "a stale pause snapshot cannot undo resume");
     await capture('auto-mode-on.png');
     await evaluate(`push(); void 0`);
     await check(`byId('status-auto-mode').dataset.enabled === 'true'`, "a restored board snapshot retains the mode");
@@ -1026,6 +1153,80 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
       fixture.board.settings.autoQueue.paused === false && firstSettings.autoQueue.revision === 2`,
     "resuming the second board edits only its queue");
     await evaluate(`fixture.project = firstProject; fixture.board.settings = firstSettings; push(); void 0`);
+    await evaluate(`
+      fixture.tabs = [{path:firstProject, name:'First'}, {path:'another-board', name:'Second'}];
+      firstSettings.autoMode = true;
+      firstSettings.autoQueue = {revision:3, paused:true};
+      fixture.quotaWait = true;
+      push();
+      failWrite = true;
+      byId('auto-queue-pause-switch').click();
+    `);
+    await check(`queueWrites.at(-1).revision === 3 && byId('auto-queue-pause-switch').checked &&
+      !byId('auto-queue-pause-switch').disabled && byId('status-auto-mode').title === t('autoMode.queuePaused')`,
+      "a failed resume preserves the newer external pause");
+    await evaluate(`
+      failWrite = false;
+      byId('auto-queue-pause-switch').click();
+    `);
+    await check(`!byId('auto-queue-pause-switch').checked && byId('status-auto-mode').querySelector('.codicon-debug-pause') &&
+      byId('status-auto-mode').title === t('autoMode.quota')`, "quota still pauses the resumed queue");
+    await evaluate(`
+      fixture.quotaWait = false;
+      push();
+      delayReply = true;
+      byId('auto-queue-pause-switch').click();
+    `);
+    await check(`typeof finishWrite === 'function' && byId('auto-queue-pause-switch').disabled`,
+      'the pause request is in flight before changing tabs');
+    await evaluate(`
+      fixture.project = 'another-board';
+      fixture.board.settings = secondSettings;
+      push();
+      finishWrite();
+    `);
+    await check(`!byId('auto-queue-pause-switch').checked && Boolean(byId('status-auto-mode').querySelector('.codicon-play'))`,
+      "a late confirmation leaves the selected board alone");
+    await evaluate(`
+      fixture.project = firstProject;
+      fixture.board.settings = firstSettings;
+      const beforePause = structuredClone(fixture);
+      beforePause.board.settings.autoQueue = {revision:4, paused:false};
+      window.pushBoard(beforePause);
+    `);
+    await check(`byId('auto-queue-pause-switch').checked && Boolean(byId('status-auto-mode').querySelector('.codicon-debug-pause'))`,
+      "returning to the original board uses its confirmed pause");
+    await evaluate(`
+      finishWrite = undefined;
+      byId('auto-queue-pause-switch').click();
+    `);
+    await check(`typeof finishWrite === 'function' && queueWrites.at(-1).revision === 5`,
+      "resume uses the confirmation received on another tab");
+    await evaluate(`
+      firstSettings.autoQueue = {revision:7, paused:true};
+      push();
+      finishWrite();
+    `);
+    await check(`!byId('auto-queue-pause-switch').disabled && byId('auto-queue-pause-switch').checked &&
+      byId('status-auto-mode').title === t('autoMode.queuePaused')`,
+      "a newer external pause takes priority over a delayed resume response");
+    await evaluate(`
+      for (let cycle = 0; cycle < 3; cycle++) {
+        push();
+        fixture.tabs.pop();
+        push();
+        if (queuePauses.has('another-board')) {
+          throw new Error('Closed queue retained');
+        }
+        fixture.tabs.push({path:'another-board', name:'Second'});
+        fixture.project = 'another-board';
+        fixture.board.settings = secondSettings;
+        push();
+        fixture.project = firstProject;
+        fixture.board.settings = firstSettings;
+      }
+      push();
+    `);
     await evaluate("byId('auto-mode-panel').hidePopover()");
     await evaluate(`fixture.board.tasks[1].unfinishedDependencies = ['T-0001']; push(); void 0`);
     await check(`lane('ready').contains(findCard('T-0002')) && findCard('T-0002').querySelector('.task-dependency-message').textContent.includes('T-0001')`, "dependency waiting retains the ready column and explanation");
@@ -1408,6 +1609,121 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
     console.log("Updates Chromium checks passed: " + checks);
     return;
   }
+  if (process.argv.includes("--provider-settings-only")) {
+    await evaluate(`
+      const kimiAuthCalls = [];
+      Object.assign(window.taskboard, {
+        themes: async () => [],
+        codexStatus: async () => ({ state: 'ready', windowsSandbox: 'mxc', authMode: 'profile' }),
+        codexBudget: async () => ({ ok: true, data: null }),
+        defaultBoardBudget: async () => ({ ok: true, data: null }),
+        kimiStatus: async () => ({ state: 'ready', authMode: 'profile' }),
+        setKimiAuth: async (mode, key) => {
+          kimiAuthCalls.push([mode, key]);
+          return key ? { outcome: 'verified', status: { state: 'ready', authMode: 'api' } } :
+            { outcome: 'noKey', status: { state: 'ready', authMode: 'profile' } };
+        },
+        roleModelChain: async () => [
+          { provider: 'codex', model: 'gpt-6.2-sol', effort: 'medium' },
+          { provider: 'kimi', model: 'kimi-code/k3.1-pro', effort: 'max' },
+        ],
+        setRoleModelChain: async (role, chain) => { window.savedManagerChain = chain; return chain; },
+        chatModels: async () => ({ ok: true, data: [{ id: 'gpt-6.2-sol', name: 'GPT-6.2-Sol', effort: 'medium', efforts: ['low', 'medium', 'high'] }] }),
+        kimiModels: async () => ({ ok: true, data: [{ id: 'kimi-code/k3.1-pro', name: 'K3.1 Pro', effort: 'high', efforts: ['low', 'high', 'max'] }] }),
+      });
+      settings();
+      const providerPanels = () => [...body.querySelectorAll('.provider-panel')];
+      settle();
+    `);
+    await check(`providerPanels().length === 2 && providerPanels().every(panel => panel.querySelectorAll('button').length === 0) &&
+      providerPanels()[0].querySelectorAll('select').length === 2 && providerPanels()[1].querySelectorAll('select').length === 1 &&
+      !providerPanels().some(panel => /Исполняемый файл|kimi login|Применить способ входа/.test(panel.textContent))`,
+      "provider panels contain only sandbox and sign-in controls");
+    await evaluate(`
+      const mode = providerPanels()[1].querySelector('select');
+      mode.value = 'api';
+      mode.dispatchEvent(new Event('change'));
+      waitFor(() => kimiAuthCalls.length === 1 && !providerPanels()[1].querySelector('input').parentElement.hidden);
+    `);
+    await check(`kimiAuthCalls[0].join('|') === 'api|' && providerPanels()[1].textContent.includes('Введите ключ Kimi API')`,
+      "selecting Kimi API authentication reveals the key input without an apply button");
+    await evaluate(`
+      const input = providerPanels()[1].querySelector('input');
+      input.value = 'sk-test';
+      input.dispatchEvent(new Event('change'));
+      waitFor(() => kimiAuthCalls.length === 2 && providerPanels()[1].textContent.includes('подтвердила'));
+    `);
+    await check(`kimiAuthCalls[1].join('|') === 'api|sk-test' && providerPanels()[1].querySelector('input').value === ''`,
+      "Kimi API key is applied on entry and cleared from the form");
+    await check(`[...document.querySelectorAll('.manager-model-settings')].map(section => section.dataset.role).join('|') === 'manager|executor|reviewer' &&
+      [...document.querySelectorAll('.manager-model-settings')].every(section => section.querySelectorAll('.manager-model-row').length === 2) &&
+      [...document.querySelectorAll('.manager-model-row [name="model"]')].every(model => model.tagName === 'SELECT')`,
+      "each role has an independent model fallback chain and provider model dropdowns");
+    await evaluate(`
+      const handle = document.querySelector('[data-role="manager"] .manager-model-row .board-queue-handle');
+      handle.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+      waitFor(() => savedManagerChain?.[0]?.provider === 'kimi');
+    `);
+    await check(`savedManagerChain.map(entry => entry.provider).join('|') === 'kimi|codex' &&
+      savedManagerChain[0].model === 'kimi-code/k3.1-pro' && savedManagerChain[0].effort === 'max'`,
+      "manager model fallback order is editable with the keyboard and saved automatically");
+    await evaluate(`
+      const rows = [...document.querySelectorAll('[data-role="manager"] .manager-model-row')];
+      const transfer = new DataTransfer();
+      rows[1].querySelector('.board-queue-handle').dispatchEvent(new DragEvent('dragstart', { bubbles: true, dataTransfer: transfer }));
+      rows[0].dispatchEvent(new DragEvent('dragover', { bubbles: true, dataTransfer: transfer, clientY: 0 }));
+      rows[0].dispatchEvent(new DragEvent('drop', { bubbles: true, dataTransfer: transfer, clientY: 0 }));
+      waitFor(() => savedManagerChain?.[0]?.provider === 'codex');
+    `);
+    await check(`savedManagerChain.map(entry => entry.provider).join('|') === 'codex|kimi'`,
+      "manager model fallback order is editable with mouse drag-and-drop");
+    await evaluate(`
+      sheet.close();
+      Object.assign(fixture.board.settings, {
+        manager: { provider: 'codex', model: 'gpt-manager', effort: 'medium' },
+        executor: { provider: 'codex', model: 'gpt-executor', effort: 'medium' },
+        reviewer: { provider: 'codex', model: 'gpt-reviewer', effort: 'medium' },
+      });
+      fixture.board.tasks[0].agents = { executor: { provider: 'kimi', model: 'kimi-code/k3.1-pro', effort: 'high' } };
+      push();
+      openTaskSheet(fixture.board.tasks[0]);
+      void 0;
+    `);
+    await check(`(() => {
+      const text = body.querySelector('.task-agent-assignments').textContent;
+      return text.includes('Менеджер: Codex · gpt-manager · medium') &&
+        text.includes('Исполнитель: Kimi · kimi-code/k3.1-pro · high · переопределено') &&
+        text.includes('Ревьюер: Codex · gpt-reviewer · medium');
+    })()`, "the task window shows resolved role models and the per-card override");
+    await evaluate(`
+      Object.assign(window.taskboard, {
+        chatModels: async () => ({ ok: true, data: [{ id: 'gpt-6.2-sol', name: 'GPT-6.2-Sol', effort: 'medium', efforts: ['low', 'medium', 'high'] }] }),
+        kimiModels: async () => ({ ok: true, data: [{ id: 'kimi-code/k3.1-pro', name: 'K3.1 Pro', effort: 'high', efforts: ['low', 'high', 'max'] }] }),
+      });
+      boardSettings();
+      waitFor(() => [...body.querySelectorAll('.board-agent-settings')].every(group => group.querySelectorAll('select').length < 3 || group.querySelectorAll('select')[1].options.length > 0));
+    `);
+    await check(`[...body.querySelectorAll('.board-agent-settings')].every(group => group.querySelectorAll('select').length < 3 ||
+      [...group.querySelectorAll('select')[0].options].some(option => option.value === 'kimi'))`,
+      "manager, executor and reviewer all offer the Kimi provider");
+    await evaluate(`
+      const manager = body.querySelectorAll('.board-agent-settings')[0];
+      const provider = manager.querySelectorAll('select')[0];
+      provider.value = 'kimi';
+      provider.dispatchEvent(new Event('change'));
+      void 0;
+    `);
+    await check(`(() => {
+      const manager = body.querySelectorAll('.board-agent-settings')[0];
+      const model = manager.querySelectorAll('select')[1];
+      const effort = manager.querySelectorAll('select')[2];
+      return model.tagName === 'SELECT' && model.value === 'kimi-code/k3.1-pro' &&
+        model.options[1].textContent === 'K3.1 Pro' && [...effort.options].some(option => option.value === 'max');
+    })()`, "Kimi models and thinking efforts use the ACP catalog instead of a text input");
+    await capture('provider-settings.png');
+    console.log("Provider settings Chromium checks passed: " + checks);
+    return;
+  }
   if (process.argv.includes("--settings-only")) {
     await evaluate(`
       const projects = [{ path: 'board-fixture', name: 'Первая доска' }, { path: 'other-board', name: 'Вторая доска' }];
@@ -1441,6 +1757,10 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
         taskLimits: async value => ({ ok: true, data: value ? limits = value : limits }),
         themes: async () => [],
         codexStatus,
+        kimiStatus: async () => ({ state: 'ready', authMode: 'profile' }),
+        setKimiAuth: async () => ({ outcome: 'applied' }),
+        roleModelChain: async () => [{ provider: 'codex', model: 'gpt-6.2-sol', effort: 'medium' }],
+        setRoleModelChain: async (role, chain) => chain,
         setCodexWindowsSandbox: async mode => { windowsSandbox = mode; return codexStatus(); },
         chatModels: async () => ({ ok: true, data: [] }),
       });
@@ -1716,7 +2036,25 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
       "naming the first branch does not present the pending name as a source reference");
     await evaluate(`body.querySelector('form input').value = 'main'; body.querySelector('form').requestSubmit(); waitFor(() => !sheet.open)`);
     await check(`byId('status-branch').textContent === 'До первого коммита'`, "renaming the unborn HEAD keeps the empty state");
-    await evaluate(`fixture.board.gitInfo = { branch: 'main', head: '0123456789abcdef' }; push(); void 0`);
+    await evaluate(`
+      fixture.board.gitInfo = { branch: 'main', head: '0123456789abcdef', loading: true };
+      push();
+    `);
+    await check(`byId('status-branch').textContent === 'main' && byId('status-publish').hidden &&
+      byId('status-tracking').disabled && byId('status-tracking').textContent === 'Загрузка…'`,
+      "the branch appears before publication and push are available");
+    await evaluate(`
+      fixture.board.gitInfo = { branch: 'main', head: '0123456789abcdef', gitError: true };
+      push();
+    `);
+    await check(`byId('status-branch').textContent === 'main' && byId('status-publish').hidden &&
+      byId('status-tracking').disabled && byId('status-tracking').textContent === 'Состояние Git недоступно' &&
+      byId('status-tracking').getAttribute('aria-busy') === 'false'`,
+      "a late failure keeps the known branch and stops loading");
+    await evaluate(`
+      fixture.board.gitInfo = { branch: 'main', head: '0123456789abcdef', remotes: [] };
+      push();
+    `);
     await check(`byId('status-branch').textContent === 'main' && !byId('status-publish').hidden && byId('status-tracking').hidden`,
       "a branch without tracking shows the publication control");
     await evaluate(`
@@ -1734,7 +2072,12 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
     await check(`publicationCalls.length === 1 && publicationCalls[0].action === 'git-publish' &&
       publicationCalls[0].input.branch === 'main' && !byId('status-publish').disabled`,
       "publication submits the branch and restores its button without a user element");
-    await evaluate(`fixture.board.gitInfo.tracking = { behind: 0, ahead: 19 }; push(); void 0`);
+    await evaluate(`
+      fixture.board.gitInfo.remotes = ['origin'];
+      fixture.board.gitInfo.pushTarget = { remote: 'origin', remoteRef: 'refs/heads/main' };
+      fixture.board.gitInfo.tracking = { behind: 0, ahead: 19 };
+      push();
+    `);
     await check(`!byId('status-tracking').hidden && byId('status-publish').hidden &&
       byId('status-tracking').textContent === '0↓ 19↑' &&
       byId('status-tracking').getAttribute('aria-label').includes('Опережение 19') &&
@@ -1799,7 +2142,8 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
       byId('notice').textContent.includes('Отправка коммитов')`,
       "a rejected push restores the button and preserves the counts with a contextual error");
     await evaluate(`updateGitRevision({ branch: 'side', head: fixture.board.gitInfo.head }); void 0`);
-    await check(`byId('status-tracking').hidden && byId('status-branch').textContent === 'side'`,
+    await check(`pushButton.disabled && pushButton.getAttribute('aria-busy') === 'true' &&
+      pushButton.textContent === 'Загрузка…' && byId('status-branch').textContent === 'side'`,
       "switching branches clears the previous counts until the watcher refreshes");
     await evaluate(`delete fixture.board.gitInfo.branch; push(); void 0`);
     await check(`byId('status-branch').textContent === '01234567' && byId('status-publish').hidden && byId('status-tracking').hidden`,
@@ -1809,9 +2153,11 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
         window.setContentSize(width, 760);
         await evaluate(`fixture.theme = '${theme}'; void 0`);
         for (const git of [undefined, { branch: 'main' },
-          { branch: 'main', head: '0123456789abcdef' },
+          { branch: 'main', head: '0123456789abcdef', loading: true },
+          { branch: 'main', head: '0123456789abcdef', gitError: true },
+          { branch: 'main', head: '0123456789abcdef', remotes: [] },
           { head: '0123456789abcdef' },
-          { branch: 'main', head: '0123456789abcdef', tracking: { behind: 1, ahead: 2 } }]) {
+          { branch: 'main', head: '0123456789abcdef', remotes: ['origin'], tracking: { behind: 1, ahead: 2 } }]) {
           await evaluate(`
             fixture.board.gitInfo = ${JSON.stringify(git)};
             if (fixture.board.gitInfo) fixture.board.gitInfo.user = 'Developer';
@@ -1822,7 +2168,7 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
           await check(`document.documentElement.dataset.theme === '${theme}' &&
             !byId('status-user') && !document.querySelector('.status-bar .codicon-account') &&
             !document.querySelector('.status-bar').textContent.includes('Developer') &&
-            document.querySelector('.status-activity').previousElementSibling.id === 'git-branches' &&
+            document.querySelector('.status-activity').previousElementSibling.id === 'provider-limits' &&
             (() => {
               const bar = document.querySelector('.status-bar').getBoundingClientRect();
               const group = document.querySelector('.status-repository').getBoundingClientRect();
@@ -1882,15 +2228,50 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
       const activeGoal = { objective: 'Проверить карточки', status: 'active' };
       fixture.managerWork = { id: 'goal-run', phase: 'running', lane: 'work', startedAt: Date.now(),
         item: { type: 'mcpToolCall', title: 'ai_taskboard / task_wait', text: '', status: 'inProgress' } };
+      const coordination = (sequence, at, actor, text, fields) => ({
+        id: 'coordination:T-0036/' + sequence, type: 'mcpToolCall', title: '', text: '',
+        status: 'completed', at, messagesOnly: true,
+        messages: [{ id: 'T-0036', sequence, at, actor, text, ...fields }],
+      });
+      const question117 = coordination(117, '2026-12-08T12:57:39Z', 'agent',
+        'Можно ли выделить тихое окно до 300 с на вход?', { kind: 'question' });
+      const reply118 = coordination(118, '2026-12-08T12:58:31Z', 'manager',
+        'Да, выделяю до 300 с.', { replyTo: 117 });
+      const savedWork = [{ messages: [], items: [question117] }];
+      const liveWork = [];
       window.taskboard.boardHistory = async (_project, _cursor, view) => ({ ok: true, data: view === 'live'
-        ? { work: [], chat: [] } : { turns: [], goal: activeGoal, goalRunning: true } });
+        ? { work: liveWork, chat: [] } : { turns: view === 'work' ? savedWork : [], goal: activeGoal, goalRunning: true } });
       push();
     `);
-    await clickManagerField();
-    await evaluate(`waitFor(() => !document.querySelector('.board-goal').hidden)`);
-    await click(".board-work-toggle");
     await evaluate(`
       const workForm = document.querySelector('#board-draft');
+      workForm.style.setProperty('--board-chat-height', '660px');
+      workForm.querySelector('.draft-input textarea').click();
+      window.pushChat({ project: fixture.project, type: 'orchestrator-goal', goal: activeGoal, goalRunning: true });
+      waitFor(() => !workForm.querySelector('.board-work-toggle').parentElement.hidden);
+    `);
+    await evaluate(`
+      workForm.querySelector('.board-work-toggle').click();
+      const row = sequence => workForm.querySelector('.board-work [data-coordination-key="T-0036/' + sequence + '"]');
+      waitFor(() => row(117));
+    `);
+    await check(`row(117).textContent.includes('Исполнитель → Менеджер') &&
+      row(117).textContent.includes('Служебный вопрос №117 · Ваш ответ не требуется') &&
+      row(117).textContent.includes(question117.messages[0].text) &&
+      workForm.querySelector('.manager-question-trigger').hidden && !document.querySelector('.manager-question[open]')`,
+      "a restored executor question is informational for the owner");
+    await evaluate(`Promise.all(workForm.querySelector('.board-chat').getAnimations().map(animation => animation.finished))`);
+    await evaluate(`
+      liveWork.push(reply118);
+      window.pushChat({ project: fixture.project, type: 'orchestrator-work-activity' });
+      waitFor(() => row(118));
+    `);
+    await check(`row(118).textContent.includes('Менеджер → Исполнитель') &&
+      row(118).textContent.includes('В ответ на №117') && row(118).textContent.includes(reply118.messages[0].text) &&
+      workForm.querySelector('.manager-question-trigger').hidden`,
+      "the live manager reply identifies its original message");
+    await capture("goal-coordination.png");
+    await evaluate(`
       const workSends = [];
       window.taskboard.boardRequest = async (text, _files, project, goal, immediate, id) => {
         workSends.push({ text, goal, immediate, id });
@@ -1919,6 +2300,16 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
     `);
     await check(`document.querySelector('.manager-question[open]')?.textContent.includes(goalQuestion.text)`,
       "a goal question opens an answer form over Work Activity");
+    await evaluate(`
+      document.querySelector('.manager-question[open]').close();
+      settle();
+    `);
+    await click(".board-dialogue-toggle");
+    await click(".board-work-toggle");
+    await click(".manager-question-trigger");
+    await check(`document.querySelector('.manager-question[open]')?.textContent.includes(goalQuestion.text)`,
+      "the same owner question reopens after switching tabs");
+    await capture("goal-owner.png");
     await evaluate(`document.querySelector('.manager-question[open] .manager-question-options button').click(); settle()`);
     await check(`goalAnswer?.id === 'goal-question' && goalAnswer.answer === 'Да' &&
       document.querySelector('.board-work').checkVisibility()`,
@@ -2767,6 +3158,8 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
     Object.assign(window.taskboard, {
       themes: async () => [],
       codexStatus: async () => ({ state: 'unavailable' }),
+      kimiStatus: async () => ({ state: 'ready', authMode: 'profile' }),
+      setKimiAuth: async () => ({ outcome: 'applied' }),
       chooseCodex: async () => ({ state: 'ready', selectedPath: 'codex.exe', clientPath: 'codex.exe', clientVersion: '0.167.1' }),
       autoDetectCodex: async () => ({ state: 'unavailable' }),
       chatModels: async () => ({ ok: true, data: ['manager', 'executor', 'reviewer'].map((id, index) => ({
@@ -2791,17 +3184,14 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
   await check(`previewSetting().checked && previewSetting().labels[0].textContent === 'Показывать превью на карточках'`, "boards without a saved preview preference default to showing covers");
   await evaluate(`
     settings();
-    const providerPanel = () => body.querySelector('.provider-panel');
-    const providerActions = () => Array.from(providerPanel().querySelectorAll('button'));
-    waitFor(() => providerPanel().querySelector('[role="status"]').textContent.includes('не найден'));
+    const providerPanels = () => [...body.querySelectorAll('.provider-panel')];
+    settle();
   `);
-  await check(`providerPanel().querySelector('h3').textContent === 'Провайдер моделей Codex' &&
-    providerActions().map(button => button.textContent).join('|') === 'Выбрать файл…|Найти автоматически|Обновить статус' &&
-    providerActions()[1].hidden`, "provider settings offer executable selection without a plugin setup action");
-  await evaluate(`providerActions()[0].click(); waitFor(() => providerPanel().textContent.includes('0.167.1'))`);
-  await check(`providerPanel().textContent.includes('Исполняемый файл Codex найден.') && !providerActions()[1].hidden`,
-    "the provider panel shows the selected executable and offers to return to automatic detection");
-  await evaluate(`providerActions()[1].click(); waitFor(() => providerActions()[1].hidden)`);
+  await check(`providerPanels().length === 2 && providerPanels().every(panel => panel.querySelectorAll('button').length === 0) &&
+    providerPanels()[0].querySelector('h3').textContent === 'Провайдер моделей Codex' &&
+    providerPanels()[1].querySelector('h3').textContent === 'Провайдер модели Kimi' &&
+    !body.querySelector('.provider-panel').textContent.includes('Исполняемый файл')`,
+    "provider settings keep only the functional sandbox and sign-in controls");
   await evaluate(`
     boardSettings();
     const tagHex = () => byId('tag-settings').querySelector('input[data-tag="UI"]');

@@ -1,5 +1,6 @@
 import localization from "../src/desktop/localization.cjs";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -80,9 +81,13 @@ function cardAttachments(task: Task) {
   return { controls: body.querySelectorAll("button"), previews };
 }
 
-function render(task: Task): Element[] {
+function dialogue(chatSend?: (id: string, input: unknown) => Promise<unknown>) {
   const taskChat = runInNewContext(source + "\ntaskChat", {
     IntersectionObserver: class { observe() {} },
+    ResizeObserver: class {
+      observe() {}
+      disconnect() {}
+    },
     hasDraftConfirmation,
     manualBoard: () => false,
     chatViewport: () => ({
@@ -92,7 +97,8 @@ function render(task: Task): Element[] {
     Option: Element,
     frame: { project: "fixture", russian: true }, lanes: [],
     element: (tag: string, text?: string, className?: string) => new Element(tag, text, className),
-    button: (text: string, _action: unknown, className: string) => new Element("button", text, className),
+    button: (text: string, click: Element["click"], className: string) =>
+      Object.assign(new Element("button", text, className), { click }),
     icon: () => new Element("svg"),
     controlLabelForIcon: () => {},
     isImageAttachment: (file: { name: string }) => /\.(png|jpe?g|webp|gif)$/i.test(file.name),
@@ -101,9 +107,15 @@ function render(task: Task): Element[] {
     shortDate: (value: string) => value,
     chatText: (text: string) => new Element("div", text, "chat-text"),
     renderRunActivity: () => {}, renderChatTurn: () => {}, requestAnimationFrame: () => {},
-    api: { chatModels: async () => ({ ok: true, data: [] }) },
+    sheet: { open: false },
+    boardError: (error: Error) => error.message,
+    api: { chatSend, chatModels: async () => ({ ok: true, data: [] }) },
   }) as (task: Task) => Element;
-  return taskChat(task).children.find(child => child.className === "chat-log task-dialogue")!.children;
+  return taskChat;
+}
+
+function render(task: Task): Element[] {
+  return dialogue()(task).children.find(child => child.className === "chat-log task-dialogue")!.children;
 }
 
 function messages(task: Task) {
@@ -132,7 +144,7 @@ function imageFixture(store: BoardStore) {
 
 test("saved dialogue uses the addressee of a list item or continued request", t => {
   const store = historyFixture(t);
-  let task = store.create(createTask("T-0001", { title: "Sensor slots" }));
+  let task = store.create(createTask("T-0001", { actor: "user", title: "Sensor slots" }));
   const examples = [
     { text: "- Менеджер, подтвердите формат резервного корпуса", visible: false },
     { text: "1. Менеджер, подтвердите формат резервного корпуса", visible: false },
@@ -169,9 +181,85 @@ test("saved dialogue uses the addressee of a list item or continued request", t 
   assert.deepEqual(shown, examples.filter(example => example.visible).map(example => example.text));
 });
 
+test("retry shows the provider error and keeps the saved message available", async t => {
+  const store = historyFixture(t);
+  for (const [provider, model, effort] of [
+    ["kimi", "kimi-code/k3.1-pro", "high"],
+    ["codex", "gpt-6.1-sol", "low"],
+  ]) {
+    const id = provider === "kimi" ? "T-0001" : "T-0002";
+    const task = store.create(createTask(id, { actor: "user", title: "Discussion" }));
+    addChatMessage(store, task, { provider, model, effort, text: request });
+    const reopened = readTask(new BoardStore(store.location), id);
+    const index = reopened.history.length - 1;
+    assert.equal(reopened.history[index].chat?.provider, provider);
+    const reason = provider + " unavailable";
+    const attempts: unknown[] = [];
+    const panel = dialogue(async (_, input) => {
+      attempts.push(structuredClone(input));
+      return { saved: true, result: { ok: false, error: { message: reason } } };
+    });
+    const retry = (view: Element) => view.querySelectorAll("button").find(button => button.text === "Повторить ответ")!;
+    retry(panel(reopened)).click!();
+    await new Promise(resolve => setImmediate(resolve));
+    const view = panel(reopened);
+    const feedback = view.querySelector(".chat-status") as Element & { textContent: string };
+    assert.equal(feedback.hidden, false);
+    assert.equal(feedback.textContent, reason);
+    assert.equal(retry(view).hidden, false);
+    assert.deepEqual(attempts, [{ provider, model, effort, text: "", files: [], retryAt: index, replaceSettings: false }]);
+    assert.deepEqual(messages(reopened), [{ actor: "user", text: request }]);
+  }
+});
+
+test("queued failure survives reopening and retry consumes only the first saved message", async t => {
+  const store = historyFixture(t);
+  let task = store.create(createTask("T-0001", { actor: "user", title: "Queue" }));
+  const original = { provider: "kimi", model: "kimi-code/k3.1-pro", effort: "high" };
+  task = addChatMessage(store, task, { ...original, text: request, waitForLimit: true });
+  const index = task.history.length - 1;
+  task = addChatMessage(store, task, { ...original, text: "Next" });
+  const history = structuredClone(task.history);
+  const chat = (input: object) => {
+    const result = execFileSync(process.execPath, [
+      "--disable-warning=ExperimentalWarning", "src/cli/main.ts", "--project", store.location.root,
+      "--json", "chat", task.id, "--stdin",
+    ], { input: JSON.stringify(input), encoding: "utf8", windowsHide: true });
+    assert.equal(JSON.parse(result).ok, true);
+  };
+  const reason = "Kimi thinking high: unsupported thinking level";
+  chat({ unavailableAt: index, reason });
+  const reopened = readTask(new BoardStore(store.location), task.id);
+  const selected = { provider: "kimi", model: "custom-alias", effort: "low" } as const;
+  reopened.agents = { executor: selected };
+  const attempts: unknown[] = [];
+  const panel = dialogue(async (_, input) => {
+    attempts.push(structuredClone(input));
+    return { saved: true, result: { ok: true } };
+  })(reopened);
+  assert.equal(panel.querySelector(".chat-status")?.text, reason);
+  const retry = panel.querySelectorAll("button").find(button => button.text === "Повторить ответ")!;
+  assert.equal(retry.hidden, false);
+  retry.click!();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(attempts, [{ ...selected, text: "", files: [], retryAt: index, replaceSettings: true }]);
+  assert.throws(() => chat({ ...selected, provider: "kimi1", retryAt: index }));
+  assert.equal(readTask(new BoardStore(store.location), task.id).unavailableChatReason, reason);
+  chat({ ...selected, retryAt: index });
+  const current = new BoardStore(store.location);
+  task = readTask(current, task.id);
+  assert.equal(task.unavailableChatReason, undefined);
+  assert.deepEqual(task.limitChatSettings, { index, ...selected });
+  assert.deepEqual(task.history, history);
+  task = addChatMessage(current, task, { ...selected, actor: "agent", text: "Recovered", replyTo: index });
+  assert.deepEqual(task.pendingLimitChat, [index + 1]);
+  assert.equal(task.limitChatSettings, undefined);
+  assert.deepEqual(task.history.slice(0, -1), history);
+});
+
 test("one request stays one message through an update, reply, and reopening", t => {
   const store = historyFixture(t);
-  let task = store.create(createTask("T-0001", { title: "Discussion" }));
+  let task = store.create(createTask("T-0001", { actor: "user", title: "Discussion" }));
   task = addChatMessage(store, task, { ...settings, text: request });
   const replyTo = task.history.length - 1;
   const original = { actor: "user", text: request };
@@ -194,7 +282,7 @@ test("one request stays one message through an update, reply, and reopening", t 
 
 test("real repeated sends and distinct update notes survive reopening", t => {
   const store = historyFixture(t);
-  let task = store.create(createTask("T-0001", { title: "Discussion" }));
+  let task = store.create(createTask("T-0001", { actor: "user", title: "Discussion" }));
   task = addChatMessage(store, task, { ...settings, text: request });
   const firstRequest = task.history.length - 1;
   task = store.save(changeTask(task, "update", { description: "First revision", note: "Use the new reference." }));
@@ -219,7 +307,7 @@ test("real repeated sends and distinct update notes survive reopening", t => {
 
 test("matching update notes and the cancellation reason survive outside the dialogue", t => {
   const store = historyFixture(t);
-  let task = store.create(createTask("T-0001", { title: "Discussion" }));
+  let task = store.create(createTask("T-0001", { actor: "user", title: "Discussion" }));
   task = addChatMessage(store, task, { ...settings, text: request });
   const replyTo = task.history.length - 1;
   task = store.save(changeTask(task, "update", { actor: "agent", description: "Agent revision", note: request }));
@@ -242,7 +330,7 @@ test("legacy attachment events expose all four saved welcome PNGs in the card pr
   const store = historyFixture(t);
   const path = imageFixture(store);
   const names = ["welcome-dark-1384.png", "welcome-dark-500.png", "welcome-light-1384.png", "welcome-light-500.png"];
-  let task = store.create(createTask("T-0041", { title: "Welcome" }));
+  let task = store.create(createTask("T-0041", { actor: "user", title: "Welcome" }));
   for (const name of names) {
     task = addAttachment(store, task, { path, name });
   }
@@ -279,7 +367,7 @@ test("legacy attachment events expose all four saved welcome PNGs in the card pr
 test("the card and dialogue keep saved namesake attachments separate by ID", t => {
   const store = historyFixture(t);
   const path = imageFixture(store);
-  let task = store.create(createTask("T-0001", { title: "Attachments" }));
+  let task = store.create(createTask("T-0001", { actor: "user", title: "Attachments" }));
   const legacy: TaskEvent[] = [
     { at: task.createdAt, actor: "user", action: "attach", text: "same.png" },
     { at: task.createdAt, actor: "agent", action: "attach", text: "missing.png" },

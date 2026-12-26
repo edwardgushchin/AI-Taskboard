@@ -431,19 +431,52 @@ function repositoryPushTarget(root: string, branch: string) {
   return target;
 }
 
+type GitRevision = { branch?: string; head?: string };
+
 export async function boardGitInfo(location: BoardLocation, signal?: AbortSignal,
-  run: WatchGitRunner = (cwd, args) => startWatchGit(cwd, args, undefined, signal).result) {
+  run: WatchGitRunner = (cwd, args) => startWatchGit(cwd, args, undefined, signal).result,
+  onRevision?: (revision: GitRevision) => void) {
   if (!location.repository || location.repository.bare) return {};
   const root = location.root;
+  const revision = async () => {
+    const [branch, head] = await Promise.all([
+      run(root, ["symbolic-ref", "--quiet", "--short", "HEAD"]),
+      run(root, ["rev-parse", "--verify", "--quiet", "HEAD"]),
+    ]);
+    // Exit 1 means detached HEAD or an unborn branch, respectively.
+    if (![0, 1].includes(branch.code) || ![0, 1].includes(head.code) || (branch.code && head.code)) {
+      throw new Error("Cannot read Git HEAD");
+    }
+    return {
+      branch: branch.code === 0 ? branch.stdout.trim() : undefined,
+      head: head.code === 0 ? head.stdout.trim() : undefined,
+    };
+  };
+  try {
+    let current = await revision();
+    while (!signal?.aborted) {
+      onRevision?.(current);
+      const summary = await gitSummary(root, run, current);
+      const latest = await revision();
+      if (latest.branch === current.branch && latest.head === current.head) {
+        return { ...current, ...summary };
+      }
+      current = latest;
+    }
+  } catch {
+    return { gitError: true };
+  }
+  return {};
+}
+
+async function gitSummary(root: string, run: WatchGitRunner, { branch, head }: GitRevision) {
   try {
     const command = (args: string[]) => run(root, args);
     const value = async (args: string[]) => {
       const { code, stdout } = await command(args);
       return code === 0 ? stdout.trim() || undefined : undefined;
     };
-    const [branch, head, remoteResult, user, merges] = await Promise.all([
-      value(["symbolic-ref", "--quiet", "--short", "HEAD"]),
-      value(["rev-parse", "--verify", "--quiet", "HEAD"]),
+    const [remoteResult, user, merges] = await Promise.all([
       command(["remote"]),
       value(["config", "--get", "user.name"]),
       command(["config", "--null", "--get-regexp", "^branch\\..*\\.merge$"]),
@@ -481,7 +514,7 @@ export async function boardGitInfo(location: BoardLocation, signal?: AbortSignal
       }
     }
     const divergence = /^(\d+)\s+(\d+)$/.exec(counts ?? "");
-    return { branch, head, remotes, pushTarget, pushError,
+    return { remotes, pushTarget, pushError,
       upstream: upstream || undefined, trackingError: Boolean(upstream && head && !divergence),
       tracking: divergence ? { ahead: Number(divergence[1]), behind: Number(divergence[2]) } : undefined,
       user, githubRepository: origin && githubRepositoryFromRemote(origin) };

@@ -8,15 +8,22 @@ import { TaskboardError } from "./model.ts";
 
 // A detached Git directory shares the repository's branch refs without causing
 // Git to add an implicit update for the main worktree's HEAD to a branch transaction.
-export async function withDetachedRefStore<T>(root: string, head: string, use: (args: string[]) => Promise<T>) {
+export function withDetachedRefStore<T>(root: string, head: string, use: (args: string[]) => T): T {
   const common = git(root, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).trimEnd();
   const directory = mkdtempSync(join(tmpdir(), "taskboard-refs-"));
+  const release = () => rmSync(directory, { recursive: true, force: true, maxRetries: 3 });
+  let deferred = false;
   try {
     writeFileSync(join(directory, "commondir"), common + "\n");
     writeFileSync(join(directory, "HEAD"), head + "\n");
-    return await use(["--git-dir", directory]);
+    const result = use(["--git-dir", directory]);
+    if (result instanceof Promise) {
+      deferred = true;
+      return result.finally(release) as T;
+    }
+    return result;
   } finally {
-    rmSync(directory, { recursive: true, force: true, maxRetries: 3 });
+    if (!deferred) release();
   }
 }
 

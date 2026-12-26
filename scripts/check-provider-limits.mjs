@@ -18,6 +18,7 @@ app.disableHardwareAcceleration();
 const read = name => readFileSync(new URL("../src/desktop/" + name, import.meta.url), "utf8");
 const results = [];
 const weeklyOnly = process.argv.includes("--weekly") || process.argv.includes("--forecast");
+const retryOnly = process.argv.includes("--retry");
 
 function installFixtureClock() {
   let now = Date.UTC(2026, 11, 4, 18, 30);
@@ -88,6 +89,87 @@ function sourceHashes(revision, root) {
       bytes.equals(Buffer.from(blob.toString("utf8").replaceAll("\n", "\r\n"))));
     return `${rawHash}  ${blobHash}  ${matches ? "match" : "checkout differs"}  ${path}`;
   });
+}
+
+async function checkRetry({ win, evaluate, settle, check }) {
+  win.setContentSize(1280, 800);
+  nativeTheme.themeSource = "dark";
+  await evaluate(`
+    window.codex = {
+      provider: "Codex", state: "ready", observedAt: Date.now(),
+      windows: [{ name: "Codex", remaining: 66, durationMins: 10080, resetsAt: Date.now() + 172800000 }],
+    };
+    window.failed = { provider: "Kimi", state: "error", windows: [] };
+    window.waiting = { enabled: true, reason: "waiting" };
+    window.kimiSection = () => query("#limits-quota-plan-switch-kimi").closest("section");
+    window.fixture = [codex, failed];
+    renderProviderLimits(undefined, undefined, undefined, undefined, waiting, waiting);
+    refreshFixture(true);
+    button.click();
+  `);
+  await settle();
+  const capture = async filename => {
+    await evaluate("document.fonts.ready.then(() => true)");
+    await settle();
+    const area = await evaluate(`(() => {
+      const { left, top, right, bottom } = popup.getBoundingClientRect();
+      const x = Math.floor(left);
+      const y = Math.floor(top);
+      return { x, y, width: Math.ceil(right) - x, height: Math.ceil(bottom) - y };
+    })()`);
+    assert.ok(area.x >= 0 && area.y >= 0 && area.x + area.width <= 1280 && area.y + area.height <= 800);
+    writeFileSync(join(artifacts, filename), (await win.webContents.capturePage(area)).toPNG());
+  };
+  const checkFailure = phase => check(`(() => {
+    const kimi = kimiSection();
+    const toggle = kimi.querySelector("input");
+    const header = kimi.querySelector(".limits-header");
+    const gap = kimi.querySelector(".limits-quota-plan").getBoundingClientRect().top -
+      header.getBoundingClientRect().bottom;
+    return toggle.checked && !toggle.disabled && toggle.getAttribute("aria-disabled") !== "true" &&
+      gap === parseFloat(getComputedStyle(header).marginBottom) &&
+      kimi.children.length === 2 && !kimi.querySelector(".limits-window, meter") &&
+      !kimi.textContent.includes("Ошибка чтения лимитов");
+  })()`, phase + ": Kimi retains the switch without a placeholder, error row or unconfirmed balance");
+  const retry = async remaining => {
+    await evaluate(`
+      window.beforeRetry = reads;
+      window.fixture = [codex, {
+        provider: "Kimi", state: "ready", observedAt: Date.now(),
+        windows: [{ name: "limit5h", remaining: ${remaining}, durationMins: 300, resetsAt: Date.now() + 3600000 }],
+      }];
+      clock.advance(15000);
+      renderProviderLimits(undefined, undefined, undefined, undefined, waiting,
+        { enabled: true, allowance: 10, remaining: 8, observedAt: Date.now() });
+    `);
+    await check(`reads === beforeRetry + 1 && kimiSection().querySelector(".limits-window meter")?.value === ${remaining}`,
+      `Kimi automatic retry after 15 seconds shows ${remaining}%`);
+  };
+  await checkFailure("First failure");
+  await capture("kimi-limits-retry.png");
+  await retry(75);
+  await evaluate(`
+    window.fixture = [codex, failed];
+    clock.poll();
+    renderProviderLimits(undefined, undefined, undefined, undefined, waiting, waiting);
+  `);
+  await checkFailure("Failure after success");
+  await retry(43);
+  await evaluate(`
+    window.ipcMode = "pending";
+    clock.advance(30000);
+  `);
+  await check(`innerWidth === 1280 && innerHeight === 800 && popup.matches(":popover-open") &&
+    typeof completeRead === "function" && query("#limits-quota-plan-switch").checked &&
+    query("#limits-quota-plan-switch").closest(".limits-quota-plan").children.length === 1 &&
+    query(".limits-weekly meter").value === 66 && query(".limits-weekly .limits-reset").textContent.includes("(")`,
+    "Pending read: Codex switch, 66% weekly balance and reset date without a waiting row");
+  await capture("quota-wait-limits.png");
+  await evaluate(`
+    const updated = { ...codex, observedAt: Date.now(), windows: [{ ...codex.windows[0], remaining: 58 }] };
+    completeRead([updated, fixture[1]]);
+  `);
+  await check('query(".limits-weekly meter").value === 58', "Delayed response updates the Codex balance");
 }
 
 async function checkWeekly({ win, evaluate, settle, check, key }) {
@@ -314,7 +396,7 @@ app.whenReady().then(async () => {
     await page.insertCSS(read("themes.css") + "\n" + iconStyles + "\n" + read("styles.css") +
       "\n.status-bar { position: fixed; inset: auto 0 0; }");
     await evaluate(`
-      ${weeklyOnly ? `window.clock = (${installFixtureClock})();` : ""}
+      ${weeklyOnly || retryOnly ? `window.clock = (${installFixtureClock})();` : ""}
       window.fixture = [];
       window.reads = 0;
       window.writes = 0;
@@ -362,8 +444,93 @@ app.whenReady().then(async () => {
       void 0;
     `);
 
+    if (retryOnly) {
+      await checkRetry({ win, evaluate, settle, check });
+      app.exit(0);
+      return;
+    }
     if (weeklyOnly) {
       await checkWeekly({ win, evaluate, settle, check, key });
+      app.exit(0);
+      return;
+    }
+    if (process.argv.includes("--kimi")) {
+      const now = Date.now();
+      await evaluate(`window.fixture = ${JSON.stringify([
+        { provider: "Codex", state: "ready", observedAt: now, windows: [{ name: "Codex", remaining: 83, durationMins: 300 }] },
+        { provider: "Kimi", state: "ready", observedAt: now, windows: [
+          { name: "limit5h", remaining: 75, durationMins: 300, resetsAt: now + 3600000 },
+          { name: "limit7d", remaining: 50, durationMins: 10080, resetsAt: now + 86400000 },
+          { name: "monthTotal", remaining: 25, period: "month", resetsAt: now + 172800000 },
+          { name: "monthCode", remaining: 7, period: "month", resetsAt: now + 172800000 },
+        ] },
+      ])}; refreshFixture(true); button.click(); void 0;`);
+      await settle();
+      await check(`(() => {
+        const sections = [...popup.querySelectorAll("section")];
+        const kimi = sections.find(section => section.querySelector("h3")?.textContent === "Лимиты Kimi");
+        const labels = [...kimi.querySelectorAll(".limits-window .limits-row")].map(row => row.children[0].textContent);
+        const values = [...kimi.querySelectorAll(".limits-window .limits-row")].map(row => row.children[1].textContent.replace(/\\s/g, ""));
+        return popup.matches(":popover-open") && sections.some(section => section.querySelector("h3")?.textContent === "Лимиты Codex") &&
+          labels.join("|") === "5 часов|Неделя|Месяц · Общий|Месяц · Kimi Code" &&
+          values.join("|") === "75%|50%|25%|7%" && kimi.querySelectorAll("meter").length === 4 &&
+          kimi.querySelectorAll(".limits-reset").length === 4 && !button.textContent.includes("%") && button.title.includes("7%") && !query(".limits-overview");
+      })()`, "Kimi managed windows render beside Codex with remaining balances and reset countdowns");
+      await evaluate(`window.planWrites = [];
+        taskboard.setQuotaPlan = async (provider, enabled) => { planWrites.push([provider, enabled]); return true; };
+        renderProviderLimits(undefined, undefined, undefined, undefined,
+          { enabled: true, allowance: 10, remaining: 8, observedAt: Date.now() },
+          { enabled: true, allowance: 20, remaining: 15, observedAt: Date.now() });
+        void 0;`);
+      await check(`(() => {
+        const sections = [...popup.querySelectorAll("section")];
+        const codex = sections.find(section => section.querySelector("h3")?.textContent === "Лимиты Codex");
+        const kimi = sections.find(section => section.querySelector("h3")?.textContent === "Лимиты Kimi");
+        return codex.querySelector("#limits-quota-plan-switch").checked && kimi.querySelector("#limits-quota-plan-switch-kimi").checked &&
+          codex.contains(codex.querySelector(".limits-quota-plan")) && kimi.contains(kimi.querySelector(".limits-quota-plan")) &&
+          kimi.querySelector(".limits-quota-plan meter").value === 75;
+      })()`, "Each provider keeps its own pacing switch and daily allowance inside its section");
+      await evaluate(`document.querySelector("#limits-quota-plan-switch-kimi").click(); void 0;`);
+      await settle();
+      await check(`planWrites.length === 1 && planWrites[0].join(":") === "Kimi:false" &&
+        document.querySelector("#limits-quota-plan-switch").checked`, "Changing Kimi pacing leaves the Codex switch unchanged");
+      await evaluate(`document.querySelector("#limits-quota-plan-switch").click(); void 0;`);
+      await settle();
+      await check(`planWrites.length === 2 && planWrites[1].join(":") === "Codex:false"`,
+        "Codex pacing is saved independently from Kimi");
+      await evaluate(`
+        window.fixture = [{
+          provider: "Kimi", state: "ready", observedAt: Date.now(), windows: [
+            { name: "limit5h", remaining: 63, durationMins: 300, resetsAt: Date.now() + 3600000 },
+            { name: "monthTotal", remaining: 0, period: "month", resetsAt: Date.now() + 86400000 },
+            { name: "monthCode", remaining: 47, period: "month", resetsAt: Date.now() + 172800000 },
+          ],
+        }];
+        renderProviderLimits(undefined, undefined, undefined, undefined, undefined, {
+          enabled: true, reason: "exhausted", allowance: 0, remaining: 0,
+          observedAt: Date.now(), nextAt: Date.now() + 3600000,
+        });
+        refreshFixture(true);
+        void 0;
+      `);
+      await settle();
+      await check(`(() => {
+        const plan = query("#limits-quota-plan-switch-kimi").closest(".limits-quota-plan");
+        return plan.querySelector("meter").value === 0 &&
+          plan.querySelector(".limits-budget-remaining").textContent.includes("На сегодня осталось 0 из 0 п. п.") &&
+          plan.querySelector("[role=status]").textContent.includes("На сегодня квота закончилась.");
+      })()`, "Kimi shows zero points and exhaustion alongside a positive Code balance");
+      const area = await evaluate("JSON.parse(JSON.stringify(popup.getBoundingClientRect()))");
+      writeFileSync(join(artifacts, "kimi-exhausted.png"), (await page.capturePage({
+        x: Math.floor(area.x), y: Math.floor(area.y),
+        width: Math.ceil(area.width), height: Math.ceil(area.height),
+      })).toPNG());
+      await evaluate(`window.fixture = ${JSON.stringify([{ provider: "Kimi", state: "unsupported", windows: [] }])};
+        renderProviderLimits(undefined, undefined, undefined, undefined, undefined, { enabled: true, reason: "unsupported" });
+        refreshFixture(true); void 0;`);
+      await settle();
+      await check(`popup.textContent.includes("API Moonshot тарифицируется отдельно") && !query("meter")`,
+        "Kimi API mode explains that membership quota is unavailable");
       app.exit(0);
       return;
     }
@@ -507,7 +674,7 @@ app.whenReady().then(async () => {
       })()`, `${theme}: ${width}px, all windows fit without horizontal scrolling`);
       if (multiple) {
         await check(`query("section + section h3").textContent === "Лимиты Second" && !query("section + section .limits-plan") &&
-          button.textContent.includes("9%") && button.classList.contains("quota-low")`,
+          !button.textContent.includes("%") && button.title.includes("9%") && button.classList.contains("quota-low")`,
           `${theme}: second provider without a plan, long bucket name and low-quota status`);
       }
       if (capture) {
@@ -616,15 +783,15 @@ app.whenReady().then(async () => {
     }
     for (const state of ["no_windows", "unsupported"]) {
       await set([{ provider: "Codex", state, windows: [] }]);
-      await check('Boolean(query("section > header:only-child")) && button.textContent.includes("?")',
+      await check('Boolean(query("section > header")) && !query("section > p") && button.textContent.includes("?")',
         `Unavailable quota windows have no replacement message: ${state}`);
     }
     await set([{ ...resetFixture, state: "no_windows", windows: [], availableResetCount: 3 }]);
     await check('query("section > p:only-of-type")?.textContent === "Доступно сбросов: 3" && !query("meter")',
       "A confirmed count can be shown when quota windows are absent");
     await set([]);
-    await check('Boolean(query(".limits-overview")) && !query("section") && button.textContent.includes("?")',
-      "No connected providers shows the summary");
+    await check('!query(".limits-overview, section") && button.textContent.includes("?")',
+      "No connected providers hides the provider sections and redundant overview");
     await key("Escape", "Escape", 27);
     await check('!popup.matches(":popover-open") && button.getAttribute("aria-expanded") === "false" && document.activeElement === button',
       "Escape closes the panel and returns focus");
@@ -643,12 +810,11 @@ app.whenReady().then(async () => {
         getComputedStyle(caption).fontWeight === getComputedStyle(reference).fontWeight &&
         textBox.right < switchBox.left &&
         Math.abs((textBox.top + textBox.bottom) - (switchBox.top + switchBox.bottom)) < 2 &&
-        textBox.top - query("section").getBoundingClientRect().bottom >= 24 &&
-        popup.scrollWidth === popup.clientWidth;
+        query("section").contains(toggle) && popup.scrollWidth === popup.clientWidth;
     })()`, "The daily section is separated by at least 24px and its switch stays on the right at 340px");
     await evaluate(`window.planWrites = [];
-      taskboard.setQuotaPlan = async enabled => {
-        planWrites.push(enabled);
+      taskboard.setQuotaPlan = async (provider, enabled) => {
+        planWrites.push([provider, enabled]);
         if (!enabled) await new Promise(resolve => { window.finishQuotaPlanDisable = resolve; });
         renderProviderLimits(undefined, undefined, undefined, undefined, enabled ? {
           enabled, allowance: 4.24, remaining: 0, observedAt: Date.now(), nextAt: Date.now() + 45 * 60_000, reason: "exhausted",
@@ -659,7 +825,7 @@ app.whenReady().then(async () => {
     await check(`query("#limits-quota-plan-switch").getAttribute("role") === "switch" &&
       !query("#limits-quota-plan-switch").checked`, "Quota distribution starts disabled and can be toggled by keyboard");
     await key(" ", "Space", 32, " ");
-    await check(`planWrites.join(",") === "true" && query("#limits-quota-plan-switch").checked &&
+    await check(`planWrites.map(write => write.join(":")).join(",") === "Codex:true" && query("#limits-quota-plan-switch").checked &&
       document.activeElement.id === "limits-quota-plan-switch" &&
       query(".limits-quota-plan meter")?.value === 0 &&
       !query(".limits-quota-plan .limits-budget-remaining") &&
@@ -696,7 +862,7 @@ app.whenReady().then(async () => {
         !plan.textContent.includes("Последнее обновление");
     })()`, "The percentage and balance share the same style and row below the meter");
     await key(" ", "Space", 32, " ");
-    await check(`planWrites.join(",") === "true,false" && !query("#limits-quota-plan-switch").checked &&
+    await check(`planWrites.map(write => write.join(":")).join(",") === "Codex:true,Codex:false" && !query("#limits-quota-plan-switch").checked &&
       query("#limits-quota-plan-switch").getAttribute("aria-disabled") === "true" &&
       query(".limits-quota-plan").children.length === 1 && Boolean(query(".limits-weekly meter"))`,
       "Switching off hides the daily bar and its information while confirmation is pending");

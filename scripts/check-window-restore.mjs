@@ -1,3 +1,4 @@
+import { plannedDraft } from "../tests/fixtures/planned-draft.ts";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -17,7 +18,10 @@ const pilot = process.argv.includes("--pilot");
 const closeOnly = process.argv.includes("--close-before-response");
 const sampleOption = process.argv.indexOf("--sample");
 const phases = [];
-if (closeOnly) {
+const watchCreate = process.argv.includes("--watch-create");
+if (watchCreate) {
+  phases.push(["current", "2", "0"]);
+} else if (closeOnly) {
   phases.push(["current", "3", "0"]);
 } else if (pilot) {
   phases.push(["current", "1", "0"]);
@@ -54,6 +58,9 @@ app.disableHardwareAcceleration();
 app.requestSingleInstanceLock = () => true;
 
 function cli(project, args, input) {
+  if (watchCreate && args[0] === "create") {
+    input = plannedDraft({ ...input, workingDirectory: project });
+  }
   const child = spawnSync(process.env.TASKBOARD_RESTORE_FIXTURE_NODE, [
     "--disable-warning=ExperimentalWarning", join(root, "src/cli/main.ts"), "--project", project, "--json", ...args, "--stdin",
   ], {
@@ -117,7 +124,7 @@ const bytes = version === "base"
 const hash = createHash("sha256").update(bytes).digest("hex");
 let source = bytes.toString("utf8").replaceAll("\r\n", "\n");
 if (version === "current") source = requiredReplace(source, 'ipcMain.handle("board:history",', 'check.handleHistory(ipcMain,');
-source = requiredReplace(source, "import { callCli,", "import { callCli as realCallCli,");
+source = requiredReplace(source, " callCli,", " callCli as realCallCli,");
 source = requiredReplace(source, 'title: "AI Taskboard",\n    ...(customTitleBar', 'title: "AI Taskboard",\n    show: false,\n    ...(customTitleBar');
 source = requiredReplace(source, "\n  const window = new BrowserWindow({\n    width: 1380", '\n  check.mark("window-start");\n  const window = new BrowserWindow({\n    width: 1380');
 source = requiredReplace(source, '  window.webContents.zoomMode = "isolated";', `
@@ -147,7 +154,8 @@ async function wait(predicate, description) {
   }
 }
 
-const visibleCard = 'Boolean(document.querySelector(".task-card")?.textContent.includes("Startup fixture"))';
+const visibleCard = watchCreate ? 'Boolean(document.querySelector(".lane[data-state=draft] .task-card"))'
+  : 'Boolean(document.querySelector(".task-card")?.textContent.includes("Startup fixture"))';
 async function measure(state, mode) {
   const { window } = state;
   await wait(() => {
@@ -174,15 +182,97 @@ async function measure(state, mode) {
   console.log(JSON.stringify({ version, count: Number(count), repeat: Number(repeat), mode, events }));
 }
 
+const size = 700;
+
+function seed(project) {
+  const directory = join(project, ".tasks");
+  const index = join(directory, "board.json");
+  const board = JSON.parse(readFileSync(index, "utf8"));
+  const task = JSON.parse(readFileSync(join(directory, board.tasks["T-0001"]), "utf8"));
+  for (let i = 2; i <= size; i++) {
+    const id = "T-" + String(i).padStart(4, "0");
+    board.tasks[id] = "tasks/" + id + ".json";
+    writeFileSync(join(directory, board.tasks[id]), JSON.stringify({ ...task, id }));
+  }
+  board.nextId = size + 1;
+  writeFileSync(index, JSON.stringify(board));
+}
+
+async function measureCreate(state, busy) {
+  const api = globalThis.windowRestoreApi;
+  await wait(() => projects.every(project => api.subscriptions.get(project)?.snapshotRevision), "both watchers");
+  const background = projects[0];
+  const { locateBoard, onBoard, withLock } = await import("../src/cli/storage.ts");
+  const { record } = await import("../src/cli/model.ts");
+  const title = busy ? "After lock" : "Single write";
+  const total = size + (busy ? 2 : 1);
+  const dom = (expected, excluded) => state.window.webContents.executeJavaScript(`(() => {
+    const lane = document.querySelector(".lane[data-state=draft]");
+    const cards = [...lane.querySelectorAll(".task-card")];
+    return lane.querySelector(".count").textContent === "${total}" &&
+      cards.filter(card => card.textContent.includes("${expected}")).length === 1 &&
+      cards.every(card => !card.textContent.includes("${excluded}"));
+  })()`);
+  cli(selected, ["create"], { actor: "user", title });
+  const start = performance.now();
+  const watch = api.subscriptions.get(selected);
+  let receivedMs;
+  const received = board => {
+    if (board.tasks.length === total && receivedMs === undefined) {
+      receivedMs = Math.round(performance.now() - start);
+    }
+  };
+  watch.listeners.add(received);
+  if (busy) {
+    withLock(join(selected, ".tasks"), waitMs => {
+      // Keep the lock duration independent of Electron's event loop.
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+      console.log(JSON.stringify({ waitMs, elapsedMs: Math.round(performance.now() - start) }));
+    });
+  }
+  try {
+    await wait(() => dom(title, "Background"), title);
+  } finally {
+    watch.listeners.delete(received);
+  }
+  assert.ok(receivedMs !== undefined);
+  const ms = Math.round(performance.now() - start);
+  console.log(JSON.stringify({ title, total, receivedMs, ms }));
+
+  const other = "Background " + total;
+  const card = cli(background, ["create"], { actor: "user", title: other });
+  onBoard(locateBoard(background), store => {
+    const task = store.card(card.id);
+    const milestone = { repository: "owner/example", number: 5, title: "Release" };
+    store.save(record({ ...task, milestone }, "milestone", "user", task.status, milestone.title));
+  });
+  const current = () => api.subscriptions.get(background).board.tasks.filter(task => task.id === card.id);
+  await wait(() => current()[0]?.milestone?.number === 5, "background milestone");
+  assert.equal(await dom(title, "Background"), true);
+  api.activateTab(state, state.tabs[0]);
+  await wait(() => dom(other, title), "background card and count");
+  await delay(1600);
+  assert.equal(current().length, 1);
+  assert.equal(current()[0].revision, card.revision + 1);
+  assert.equal(await dom(other, title), true);
+  if (!busy) {
+    assert.ok(ms < 1000, title + " took " + ms + " ms");
+  }
+}
+
 async function run() {
   for (const project of projects) {
     mkdirSync(project, { recursive: true });
-    cli(project, ["init"], { git: false, boardType: "manual" });
+    cli(project, ["init"], { git: false, boardType: watchCreate ? "agent" : "manual" });
     cli(project, ["create"], { actor: "user", title: "Startup fixture" });
+    if (watchCreate) {
+      seed(project);
+    }
   }
   writeFileSync(join(profile, "project-tabs.json"), JSON.stringify([{ projects, active: selected }]));
   writeFileSync(entry, transformSync(source, { loader: "ts", format: "esm" }).code);
-  console.log(JSON.stringify({ version, count, repeat, base: baseline, mainSha256: hash,
+  const cliSha256 = createHash("sha256").update(readFileSync(join(root, "src/cli/main.ts"))).digest("hex");
+  console.log(JSON.stringify({ version, count, repeat, base: watchCreate ? undefined : baseline, mainSha256: hash, cliSha256,
     bytes: version === "base" ? "Git blob" : "working-tree file",
     electron: process.versions.electron, node: process.versions.node, platform: process.platform, arch: process.arch, os: release() }));
   epoch = performance.now();
@@ -235,12 +325,18 @@ async function run() {
     return;
   }
   await measure(first, "cold");
+  if (watchCreate) {
+    await measureCreate(first, false);
+  }
   const memory = [await releaseWindow(first, false)];
   for (let cycle = 1; cycle < cycles; cycle++) {
     epoch = performance.now();
     events = [];
     const state = api.createWindow(projects, selected);
     await measure(state, cycle === 1 ? "reopen" : "release-" + cycle);
+    if (watchCreate) {
+      await measureCreate(state, true);
+    }
     memory.push(await releaseWindow(state, true));
   }
   console.log(JSON.stringify({

@@ -13,6 +13,7 @@ const rowKeySource = readFileSync(new URL("../src/desktop/renderer.js", import.m
 assert.ok(rowKeySource);
 const action = (id: string, type = "commandExecution", status = "completed", title = "git status", text = "output"): RunActivity =>
   ({ id, type, status, title, text });
+type RunContext = { dialogue?: boolean; managerWork?: boolean; reviewerAttempt?: string; liveIds?: Set<string> };
 
 // Verify renderer state and content independently of Chromium layout (scripts/check-chat.mjs).
 function fixture(russian = true) {
@@ -58,6 +59,7 @@ function fixture(russian = true) {
   const previews: unknown[][] = [];
   const reads: string[] = [];
   const saves: string[] = [];
+  const outputSaves: Array<[string, string, number]> = [];
   const openedTasks: string[] = [];
   const { renderRunActivity, boardWaitStatus, stageResultMessage } = runInNewContext(
     source + "\n" + rowKeySource + "\n({ renderRunActivity, boardWaitStatus, stageResultMessage })", {
@@ -68,11 +70,19 @@ function fixture(russian = true) {
     button: (text: string, click: () => unknown, className: string) => Object.assign(new Node("button", text, className), { click }),
     openImagePreview: (...args: unknown[]) => previews.push(args),
     showTask: (id: string) => openedTasks.push(id),
-    api: { isWindows: true, runImagePreview: (_id: string, path: string) => reads.push(path), saveRunImage: (_id: string, path: string) => saves.push(path) },
+    api: {
+      isWindows: true,
+      runImagePreview: (_id: string, path: string) => reads.push(path),
+      saveRunImage: (_id: string, path: string) => saves.push(path),
+      saveReviewerCommandOutput: async (id: string, attempt: string, position: number) => {
+        outputSaves.push([id, attempt, position]);
+        return { ok: true };
+      },
+    },
     IntersectionObserver: class { observe() {} },
   }) as {
     renderRunActivity: (container: Node, items: RunActivity[], completed?: boolean, durationMs?: number, taskId?: string,
-      context?: { dialogue?: boolean; managerWork?: boolean; liveIds?: Set<string> }) => void;
+      context?: RunContext) => void;
     boardWaitStatus: (item?: RunActivity) => string | undefined;
     stageResultMessage: (item: RunActivity, attempt: {
       definition?: { artifactOutputs?: Record<string, string> };
@@ -82,13 +92,26 @@ function fixture(russian = true) {
   const container = new Node("li");
   const row = (id: string) => container.querySelectorAll("details").find(node => node.dataset.item === "item:" + id)!;
   return {
-    render: (items: RunActivity[], completed = false, durationMs?: number,
-      context?: { dialogue?: boolean; managerWork?: boolean }) => {
+    render: (items: RunActivity[], completed = false, durationMs?: number, context?: RunContext) => {
       renderRunActivity(container, items, completed, durationMs, "T-0042", context && { ...context, liveIds: new Set<string>() });
     },
-    boardWaitStatus, container, document, row, frame, previews, reads, saves, openedTasks, stageResultMessage,
+    boardWaitStatus, container, document, row, frame, previews, reads, saves, outputSaves, openedTasks, stageResultMessage,
   };
 }
+
+test("reviewer command preview exports only on explicit request", async () => {
+  const { render, row, outputSaves } = fixture();
+  const compact = { ...action("big", "commandExecution", "failed", "check", "start\n[…]\nExit code: 3"),
+    reviewerOutputPosition: 0 };
+  render([compact, action("short")], false, undefined, { reviewerAttempt: "saved-attempt" });
+  assert.equal(row("short").querySelector("button"), undefined);
+  assert.match(row("big").querySelector(".chat-run-output").textContent, /Exit code: 3$/);
+  assert.deepEqual(outputSaves, []);
+  const save = row("big").querySelector("button");
+  assert.equal(save.textContent, "Сохранить полный вывод…");
+  await save.click?.();
+  assert.deepEqual(outputSaves, [["T-0042", "saved-attempt", 0]]);
+});
 
 test("legacy stage results recognize only matching relative artifact paths", () => {
   const { stageResultMessage } = fixture();

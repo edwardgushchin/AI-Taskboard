@@ -15,7 +15,7 @@ import type { Task } from "../src/cli/model.ts";
 import { goalActivityItems, hasManagerImageView, managerChatItems, managerUnread, managerUnreadSnapshot, managerWorkItems, readManagerDialogue, readManagerHistory, readManagerMessages, readManagerProviderHistory, readManagerView, saveManagerHistory } from "../src/desktop/manager-history.ts";
 import { readReviewReports, saveReviewReports } from "../src/desktop/review-history.ts";
 import type { ReviewedSubmission } from "../src/desktop/board-actions.ts";
-import { backgroundDialogueHistory, backgroundGoalHistory } from "../src/desktop/goal-history-background.ts";
+import { backgroundManagerPage, backgroundDialogueHistory, backgroundGoalHistory } from "../src/desktop/goal-history-background.ts";
 import { backgroundManagerUnread } from "../src/desktop/manager-unread-background.ts";
 
 function fixture(t: import("node:test").TestContext) {
@@ -434,7 +434,7 @@ test("saved status notices stay hidden before and after the card is archived", t
   const project = fixture(t);
   const start = Date.now();
   const store = initializeBoard({ root: project, directory: join(project, ".tasks"), repository: null }, store => store);
-  const task = createTask("T-0042", { title: "Release «Client» — preview" });
+  const task = createTask("T-0042", { actor: "user", title: "Release «Client» — preview" });
   const reasons = ["Retry «client» — v2.1.\nCheck access", "Review «previous attempt» — cancelled.",
     "Review «previous attempt» — cancelled."];
   const events: Task["history"] = [];
@@ -720,4 +720,53 @@ test("the receipt worker retries a locked legacy state and keeps new and interru
   writeFileSync(join(board, "manager-chat", "0000000000004-" + randomUUID() + ".json"), "{");
   assert.equal(await backgroundManagerUnread(project, ["arrival"]), true);
   assert.deepEqual(managerUnreadSnapshot(project), ["interrupted"]);
+});
+
+test("a background answer can still be followed by a provider error", async t => {
+  const project = fixture(t);
+  const start = Date.now();
+  const id = randomUUID();
+  const run = {
+    lane: "work" as const,
+    background: { reason: "review" as const, tasks: ["T-0001"] },
+    items: [{
+      id: randomUUID(), type: "agentMessage", title: "", text: "Done",
+      status: "completed", phase: "final_answer" as const,
+    }],
+  };
+  saveManagerHistory(project, start, id, run);
+  const pending = await backgroundManagerPage(project, null);
+  assert.deepEqual(pending?.turns.map(turn => [turn.runId, turn.outcome]), [[id, undefined]]);
+  const outcome = { status: "interrupted" as const, reason: "Offline" };
+  saveManagerHistory(project, start, id, { ...run, outcome });
+  const failed = await backgroundManagerPage(project, null);
+  assert.deepEqual(failed?.turns.map(turn => [turn.runId, turn.outcome]), [[id, outcome]]);
+});
+
+test("background pages isolate boards and skip dialogue, goal and notices across page boundaries", async t => {
+  const project = fixture(t);
+  const other = fixture(t);
+  const start = Date.now();
+  const id = randomUUID();
+  const item: BoardActivity = { id, type: "agentMessage", title: "", text: "Done", status: "completed", phase: "final_answer" };
+  saveManagerHistory(other, start, randomUUID(), { lane: "work", items: [item] });
+  saveManagerHistory(project, start, id, { lane: "work", items: [item] });
+  for (let i = 1; i <= 20; i++) {
+    saveManagerHistory(project, start + i, randomUUID(), {
+      lane: "work", background: { reason: "acceptance", tasks: ["T-0001"] },
+      outcome: { status: "interrupted", reason: "Offline" }, items: [],
+    });
+    saveManagerHistory(project, start + i + 50, randomUUID(), { lane: "work", goalId: "goal", items: [item] });
+  }
+  for (const lane of ["chat", "notice"] as const) {
+    saveManagerHistory(project, start + 100, randomUUID(), { lane, items: [item] });
+  }
+  const first = await backgroundManagerPage(project, null);
+  assert.equal(first?.turns.length, 20);
+  assert.ok(first?.turns.every(turn => turn.background?.reason === "acceptance" && turn.outcome?.reason === "Offline"));
+  assert.ok(first?.nextCursor);
+  const older = await backgroundManagerPage(project, first.nextCursor);
+  assert.deepEqual(older?.turns.map(turn => [turn.runId, turn.startedAt, turn.outcome?.status]), [[id, start, "completed"]]);
+  assert.equal(older?.nextCursor, null);
+  await assert.rejects(backgroundManagerPage(project, "local:../other"), /Invalid manager history cursor/);
 });

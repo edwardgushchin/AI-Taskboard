@@ -2,6 +2,8 @@ import type { ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
 import { debuglog } from "node:util";
 
+import localization from "./localization.cjs";
+
 const traceRpc = debuglog("taskboard-kimi-acp");
 
 export class KimiRpcRejection extends Error {
@@ -12,6 +14,18 @@ export class KimiRpcRejection extends Error {
     super(message);
     if (Number.isSafeInteger(rpcCode)) this.rpcCode = rpcCode;
     if (dataCode !== undefined) this.dataCode = dataCode;
+  }
+}
+
+export function kimiFiveHourMessage(message: string) {
+  return /\byou['’]ve reached your 5-hour usage limit\b/i.test(message);
+}
+
+export class KimiQuotaRejection extends KimiRpcRejection {
+  readonly code = "KIMI_QUOTA";
+
+  constructor(error: KimiRpcRejection) {
+    super(localization.text("limits.kimi.five_hour"), error.rpcCode, error.dataCode);
   }
 }
 
@@ -225,9 +239,17 @@ export interface AcpMcpServerConfig {
   headers?: Record<string, string>;
 }
 
+function acpServers(servers: Record<string, AcpMcpServerConfig>) {
+  return Object.entries(servers).map(([name, { headers, ...config }]) => ({
+    name,
+    ...config,
+    ...(headers && { headers: Object.entries(headers).map(([name, value]) => ({ name, value })) }),
+  }));
+}
+
 export interface AcpNewSessionResult {
   sessionId: string;
-  configOptions?: { configId: string; value: unknown }[];
+  configOptions?: { id: string; currentValue?: unknown; options?: { value: unknown; name?: unknown }[] }[];
   modes?: { modeId: string; name?: string }[];
 }
 
@@ -235,7 +257,7 @@ export async function acpNewSession(rpc: AcpRpc, cwd: string,
   mcpServers: Record<string, AcpMcpServerConfig> = {}): Promise<AcpNewSessionResult> {
   const result = await rpc.request<AcpNewSessionResult>("session/new", {
     cwd,
-    mcpServers: Object.entries(mcpServers).map(([name, config]) => ({ name, ...config })),
+    mcpServers: acpServers(mcpServers),
   });
   if (!result || typeof result.sessionId !== "string" || !result.sessionId) {
     throw new KimiRpcRejection("Kimi did not return a session ID for session/new.");
@@ -243,8 +265,13 @@ export async function acpNewSession(rpc: AcpRpc, cwd: string,
   return result;
 }
 
-export async function acpLoadSession(rpc: AcpRpc, sessionId: string): Promise<void> {
-  await rpc.request("session/load", { sessionId });
+export async function acpLoadSession(rpc: AcpRpc, sessionId: string, cwd: string,
+  mcpServers: Record<string, AcpMcpServerConfig> = {}) {
+  return rpc.request<Pick<AcpNewSessionResult, "configOptions">>("session/load", {
+    sessionId,
+    cwd,
+    mcpServers: acpServers(mcpServers),
+  });
 }
 
 export async function acpResumeSession(rpc: AcpRpc, sessionId: string): Promise<void> {
@@ -260,16 +287,26 @@ export async function acpSetMode(rpc: AcpRpc, sessionId: string, modeId: string)
 }
 
 export async function acpSetModel(rpc: AcpRpc, sessionId: string, model: string): Promise<void> {
-  await rpc.request("session/set_model", { sessionId, model });
+  await rpc.request("session/set_model", { sessionId, modelId: model });
+}
+
+export async function acpSetConfigOption(rpc: AcpRpc, sessionId: string, configId: string, value: string): Promise<void> {
+  await rpc.request("session/set_config_option", { sessionId, configId, value });
 }
 
 export type AcpStopReason = "end_turn" | "max_tokens" | "refusal" | "cancelled" | string;
 
-export async function acpPrompt(rpc: AcpRpc, sessionId: string, text: string): Promise<{ stopReason?: AcpStopReason }> {
-  return await rpc.request<{ stopReason?: AcpStopReason }>("session/prompt", {
-    sessionId,
-    contentBlocks: [{ type: "text", text }],
-  }, 0);
+export async function acpPrompt(rpc: AcpRpc, sessionId: string, text: string | AcpContentBlock[],
+  timeoutMs = 0): Promise<{ stopReason?: AcpStopReason }> {
+  const contentBlocks = typeof text === "string" ? [{ type: "text" as const, text }] : text;
+  try {
+    return await rpc.request<{ stopReason?: AcpStopReason }>("session/prompt", { sessionId, prompt: contentBlocks }, timeoutMs);
+  } catch (error) {
+    if (error instanceof KimiRpcRejection && !(error instanceof KimiAuthRequired) && kimiFiveHourMessage(error.message)) {
+      throw new KimiQuotaRejection(error);
+    }
+    throw error;
+  }
 }
 
 export async function acpCancel(rpc: AcpRpc, sessionId: string): Promise<void> {

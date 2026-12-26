@@ -33,8 +33,10 @@ const boards = [
   history: "Saved work for " + board.name,
   thread: randomUUID(),
   goalId: randomUUID(),
+  turn: randomUUID(),
 }));
 const resumes = new Map();
+const confirmedBudgetTurns = new Set();
 let startupError;
 process.on("unhandledRejection", error => { startupError = error; });
 
@@ -49,22 +51,28 @@ function cli(project, ...args) {
 }
 
 function prepareBoard(board) {
-  const { project, name, objective, goalId, thread, tokens, resetTime, history } = board;
+  const { project, name, objective, goalId, thread, turn, tokens, resetTime, history } = board;
+  const runId = randomUUID();
   mkdirSync(project);
   cli(project, "init", { git: true });
-  cli(project, "settings", { name, autoMode: false, codexDailyTokens: 1_000, codexDailyResetTime: resetTime });
+  cli(project, "settings", { name, autoMode: true, codexDailyTokens: 1_000, codexDailyResetTime: resetTime });
   writeFileSync(managerGoalBinding(project), JSON.stringify({
     provider: "codex", id: thread, history: "local", goalId,
-    goal: { objective, status: "active" }, budgetDeferred: true,
+    goal: { objective, status: "active" }, budgetDeferred: true, resumeRunId: runId,
+    budgetCompletedTurnId: board === boards[0] ? turn : undefined,
   }));
-  saveManagerHistory(project, previous, randomUUID(), {
+  saveManagerHistory(project, previous, runId, {
     lane: "work", goalId,
-    items: [{ id: randomUUID(), type: "agentMessage", title: "", text: history, status: "completed", phase: "final_answer" }],
+    provider: { threadId: thread, turnId: turn, clientId: randomUUID() },
+    items: [{
+      id: randomUUID(), threadId: thread, providerTurnId: turn, type: "agentMessage",
+      title: "", text: history, status: "completed", phase: "final_answer",
+    }],
   });
   assert.ok(recordCodexDailyUsage(project, "manager", {
     id: randomUUID(), sequence: 1,
     records: [{
-      ...emptyTokenCounts(), threadId: thread, turnId: randomUUID(), model: "fixture",
+      ...emptyTokenCounts(), threadId: thread, turnId: turn, model: "fixture",
       incomplete: false, completedAt: previous, dailyTokens: tokens, dailyTokensExcludeCache: true,
     }],
   }));
@@ -95,13 +103,21 @@ function loadDesktop(unrelatedThread) {
   // Use Node from the launcher for source CLI children in the hidden test profile.
   const cliFixture = cliSource
     .replace(command, "const command = packaged ? bundled : process.env.TASKBOARD_CHECK_NODE;")
+    .replace('"./cli-snapshot.ts"', JSON.stringify(new URL("./cli-snapshot.ts", cliUrl).href))
     .replaceAll("import.meta.url", JSON.stringify(cliUrl.href));
   writeFileSync(cliProcess, transformSync(cliFixture, { loader: "ts", format: "esm" }).code);
   let source = readFileSync(sourceUrl, "utf8").replaceAll("\r\n", "\n");
+  globalThis.budgetQuotaFixture = () => ({
+    provider: "Codex",
+    state: "ready",
+    observedAt: Date.now(),
+    windows: [{ name: "Primary", remaining: Date.now() < resetsAt ? 0 : 75 }],
+  });
   // Use the real renderer and scheduler, with no calls to the provider.
   for (const [before, after] of [
     ["readTaskRunHistory, replyToBoard, replyToTask", "readTaskRunHistory, replyToTask"],
-    ['readCodexLimits(app.getPath("userData"))', 'Promise.resolve({ provider: "Codex", state: "unknown", windows: [] })'],
+    ["readLastTaskTurn,", ""],
+    ['readCodexProviderLimits()', 'Promise.resolve(globalThis.budgetQuotaFixture())'],
     ['applicationUpdates.check(true)', 'Promise.resolve()'],
     ['const client = await configuredCodex(profile);\n  if (!client) return false;\n  return await withAccountServer(client, rpc => discoverBudgetBoards',
       'return await globalThis.budgetDiscoveryFixture(rpc => discoverBudgetBoards'],
@@ -127,7 +143,15 @@ function loadDesktop(unrelatedThread) {
     session.onTurnEnded();
     return { text: "Resumed " + board.name, model: "fixture" };
   };
-  source = "const replyToBoard = (...args) => globalThis.resumeFixture(...args);\n" + source
+  globalThis.budgetTurnFixture = async (_profile, project, thread) => {
+    const board = boards.find(item => item.project === project);
+    if (board?.thread !== thread) return;
+    confirmedBudgetTurns.add(project);
+    return { id: board.turn, status: "completed", completedAt: previous / 1000 };
+  };
+  source = "const replyToBoard = (...args) => globalThis.resumeFixture(...args);\n" +
+    "const readLastTaskTurn = (...args) => globalThis.budgetTurnFixture(...args);\n" + source
+    .replace('"markdown-it"', JSON.stringify(import.meta.resolve("markdown-it")))
     .replaceAll("import.meta.url", JSON.stringify(sourceUrl.href))
     .replace(/from "(\.\.?\/[^"\n]+)"/g, (_, path) => {
       const dependency = path === "./cli.ts" ? pathToFileURL(cliProcess) : new URL(path, sourceUrl);
@@ -148,9 +172,20 @@ async function setClock(windows, now) {
     await inWindow(window, `Date.now = () => ${now}; undefined`);
   }
   Date.now = () => now;
+  await inWindow(windows[0], "taskboard.providerLimits()");
+}
+
+async function expectGoalStatus(window, key) {
+  await until("goal status " + key, () => inWindow(window, `(() => {
+    const label = document.querySelector(".board-goal-status");
+    const resume = document.querySelector(".board-goal-actions > button:nth-child(3)");
+    return label?.textContent === globalThis.taskboardLocalization.text("${key}") &&
+      resume?.hidden === ${key !== "ui.goal_awaiting_continuation_27d0b1c3"};
+  })()`));
 }
 
 async function expectBudget(windows, scope, limit, remaining, resetsAt) {
+  const label = scope === "common" ? "limits.common.remaining.other" : "limits.budget_remaining";
   await until(scope + " panel " + JSON.stringify({ limit, remaining, resetsAt }), async () => {
     for (const window of windows) {
       const matches = await inWindow(window, `(() => {
@@ -164,7 +199,7 @@ async function expectBudget(windows, scope, limit, remaining, resetsAt) {
         const format = new Intl.NumberFormat(localization.locale);
         const time = globalThis.providerLimitResetDuration(${resetsAt}, Date.now(), localization.locale);
         return meter.max === ${limit} && meter.value === ${remaining} &&
-          section.querySelector(".limits-budget-remaining").textContent === localization.text("limits.budget_remaining", {
+          section.querySelector(".limits-budget-remaining").textContent === localization.text("${label}", {
             remaining: format.format(${remaining}), limit: format.format(${limit}),
           }) && section.querySelector(".limits-reset").textContent === localization.text("limits.reset_countdown", { time });
       })()`);
@@ -285,6 +320,7 @@ async function run() {
   assert.equal(resumes.size, 0);
   console.log("PASS imported 100 tokens from both boards, despite clipped rollout, before reaching the reset");
   await expectBudget(windows, "common", 100, 0, resetsAt);
+  await expectGoalStatus(window, "limits.common.exhausted");
   const firstReset = dailyWindow(previous, first.resetTime).resetsAt;
   const secondReset = dailyWindow(previous, second.resetTime).resetsAt;
   await expectBudget(localWindows, "board", 1_000, 960, firstReset);
@@ -346,6 +382,7 @@ async function run() {
   await expectBudget(otherWindows, "board", 1_000, 940, secondReset);
   await until("unpaused board resumed at the common reset", () => resumes.get(second.project));
   assert.equal(resumes.get(first.project), undefined, "local limit still gates work after the common reset");
+  await expectGoalStatus(window, "limits.board.exhausted");
   console.log("PASS common budget available after 09:00: spent=0, remaining=100, next reset at local 09:00");
   cli(first.project, "auto-queue", { revision: 0, paused: true });
   cli(first.project, "settings", { autoMode: true });
@@ -366,11 +403,13 @@ async function run() {
       const history = readManagerHistory(board.project, null, "work");
       return history.turns.some(turn => turn.items.some(item => item.text === "Resumed " + board.name));
     });
+    await expectGoalStatus(board === first ? window : otherWindows[0], "ui.goal_awaiting_continuation_27d0b1c3");
     const saved = read(managerGoalBinding(board.project));
     assert.equal(saved.id, board.thread);
     assert.equal(saved.goalId, board.goalId);
     assert.deepEqual(saved.goal, { objective: board.objective, status: "active" });
     assert.equal(saved.budgetDeferred, undefined);
+    assert.equal(saved.budgetCompletedTurnId, undefined);
     const { turns } = readManagerHistory(board.project, null, "work");
     assert.equal(turns.flatMap(turn => turn.items).filter(item => item.text === board.history).length, 1);
     const journalAfter = readFileSync(board.journal);
@@ -383,6 +422,8 @@ async function run() {
   }
   await delay(1_250);
   assert.deepEqual(boards.map(board => resumes.get(board.project)), [1, 1]);
+  assert.deepEqual([...confirmedBudgetTurns], [second.project]);
+  console.log("PASS both completed goal turns resumed once: one from a saved receipt and one after exact provider confirmation");
   for (const hidden of windows) assert.equal(hidden.isVisible(), false);
   console.log("PASS once per board, including after manual pause; hidden throughout; Electron " + process.versions.electron);
 }

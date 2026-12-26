@@ -27,7 +27,7 @@ async function seed() {
   mkdirSync(profile);
   writeFileSync(join(profile, "appearance.json"), JSON.stringify({ language: "ru" }));
   const store = initializeBoard(locateBoard(project, true), store => store);
-  let card = store.create(createTask(id, { title: "Review after restart", criteria: ["Review history survives restart"] }));
+  let card = store.create(createTask(id, { actor: "user", title: "Review after restart", criteria: ["Review history survives restart"] }));
   card = record(card, "submit", "agent", "review", "Submission before review");
   for (const [number, action, summary] of [[1, "review-note", "Need a human decision."], [2, "review-approve", "Review approved."]]) {
     const items = [];
@@ -57,10 +57,10 @@ async function seed() {
       text: JSON.stringify({ summary: "Changes requested.", findings: [reason] }) },
   ]));
   store.save(changeTask(card, "request-changes", { actor: "reviewer", reason }));
-  let fallback = store.create(createTask("T-0002", { title: "Decision without journal" }));
+  let fallback = store.create(createTask("T-0002", { actor: "user", title: "Decision without journal" }));
   fallback = record(fallback, "submit", "agent", "review");
   store.save(record(fallback, "review-note", "reviewer", "review", "Decision from the card history."));
-  let returned = store.create(createTask("T-0003", { title: "Return without journal" }));
+  let returned = store.create(createTask("T-0003", { actor: "user", title: "Return without journal" }));
   returned = record(returned, "submit", "agent", "review");
   store.save(changeTask(returned, "request-changes", {
     actor: "reviewer", reason: "[P1] Criterion 1: Repair the missing evaluation.",

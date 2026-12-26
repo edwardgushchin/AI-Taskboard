@@ -8,13 +8,15 @@ import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { strToU8, zipSync } from "fflate";
 import { runtimeEntries } from "../src/desktop/board-runtime.ts";
+import { saveManagerHistory } from "../src/desktop/manager-history.ts";
 import { locateBoard, onBoard } from "../src/cli/storage.ts";
 import { changeTask, createTask } from "../src/cli/tasks.ts";
-import { plannedDraft } from "../tests/fixtures/planned-draft.ts";
+import { plannedFields } from "../tests/fixtures/planned-draft.ts";
 import { electronCheck } from "./electron-check.mjs";
 
 const baseline = process.argv.includes("--baseline");
 const unblockOnly = process.argv.includes("--unblock");
+const chronology = process.argv.includes("--chronology");
 const phases = baseline || unblockOnly ? [["--first"]] : [["--first"], ["--restart"]];
 const { scratch, artifacts } = await electronCheck(import.meta.url, "manager-recovery", unblockOnly ? 840_000 : 480_000, phases);
 const { app, BrowserWindow, nativeImage } = await import("electron");
@@ -67,6 +69,12 @@ const messages = {
   other: "Ответь в независимой очереди",
   legacy: "Проверь план по T-0001",
   cache: "Проверь оптимизацию кэша",
+  fresh: "Разблокируй T-0013",
+  direct: "Разблокируй T-0012",
+  already: "Разблокируй карточку T-0012",
+  ordinal: "разблокируй 14 таску",
+  quoteOnly: "Цитата «Разблокируй T-0015»",
+  ambiguous: "Разблокируй T-0014 или T-0015",
   unblock: "разблокируй т50",
   stopUnblock: "разблокируй т51",
   liveUnblock: "разблокируй т52",
@@ -108,12 +116,12 @@ const editCases = {
   [messages.recoverPause]: { tool: "board_auto_queue", args: { revision: 0, hold: ["T-0063"] } },
 };
 const title = "Проверка очереди";
-const draft = plannedDraft({
+const draft = plannedFields({
   title, description: "Карточка для проверки повторного действия.", criteria: ["Создана одна карточка."],
   tags: ["проверка"],
 });
 const cacheTitle = "Оптимизация кэша";
-const cacheDraft = plannedDraft({
+const cacheDraft = plannedFields({
   title: cacheTitle, description: "Сравнить варианты кэширования.", criteria: ["Оценены варианты."],
   tags: ["проверка"],
 });
@@ -147,6 +155,7 @@ function provider() {
   let threadId, turnId, clientId, interruptTimer, toolHeartbeat, mutation, prompt, goal;
   let broadBatch = [];
   let broadAttempt;
+  let instructions;
   const send = event => console.log(JSON.stringify(event));
   const record = (event, details = {}) => appendFileSync(log, JSON.stringify({
     event, threadId, turnId, clientId, prompt, pid: process.pid, at: Date.now(), ...details,
@@ -207,6 +216,14 @@ function provider() {
     });
     // The fixture leaves the provider connected while the real Windows CLI command runs.
     toolHeartbeat = setInterval(() => notice("turn/fixture-progress", {}), 2000);
+  }
+  async function boardRpc(method, params) {
+    const flag = flags.find(value => value.includes("ai_taskboard") && value.includes("http"));
+    const response = await fetch(flag.match(/http[^"]+/)[0], {
+      method: "POST", headers: { authorization: "Bearer " + process.env.AI_TASKBOARD_MCP_TOKEN },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    });
+    return (await response.json()).result;
   }
   async function reply(line) {
     const { id, method, params, result: rpcResult } = JSON.parse(line);
@@ -301,6 +318,7 @@ function provider() {
         windowsHide: true, env: { ...process.env, ...params.env } });
       result = { exitCode: check.status, stdout: check.stdout, stderr: check.stderr };
     } else if (method === "thread/start" || method === "thread/resume") {
+      instructions = params.developerInstructions;
       threadId = params.threadId ?? randomUUID();
       record(method, { sandbox: params.sandbox, approvalPolicy: params.approvalPolicy });
       result = { thread: { id: threadId }, approvalPolicy: params.approvalPolicy,
@@ -311,12 +329,7 @@ function provider() {
       result = { data: [{ id: "gpt-6.2-sol", model: "gpt-6.2-sol", isDefault: true,
         defaultReasoningEffort: "medium", supportedReasoningEfforts: [{ reasoningEffort: "medium" }] }], nextCursor: null };
     } else if (method === "mcpServerStatus/list") {
-      const flag = flags.find(value => value.includes("ai_taskboard") && value.includes("http"));
-      const response = await fetch(flag.match(/http[^"]+/)[0], {
-        method: "POST", headers: { authorization: "Bearer " + process.env.AI_TASKBOARD_MCP_TOKEN },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
-      });
-      const { tools } = (await response.json()).result;
+      const { tools } = await boardRpc("tools/list");
       result = { data: [{ name: "ai_taskboard", tools: Object.fromEntries(tools.map(tool => [tool.name, tool])) }] };
     } else if (method === "thread/goal/get") {
       result = { goal: savedGoal(params.threadId) };
@@ -376,6 +389,38 @@ function provider() {
         images: params.input.filter(item => item.type === "image").map(item => item.url),
       });
       send({ id, result: { turn: { id: turnId, status: "inProgress" } } });
+      const target = new Map([
+        [messages.fresh, "T-0013"], [messages.direct, "T-0012"], [messages.ordinal, "T-0014"],
+        [messages.already, "T-0012"],
+      ]).get(prompt);
+      if (target || prompt === messages.quoteOnly || prompt === messages.ambiguous) {
+        const { tools } = await boardRpc("tools/list");
+        const available = tools.some(tool => tool.name === "task_unblock");
+        record("scope", {
+          available,
+          clarify: instructions.includes("ambiguous unblock target, ask once"),
+          refusal: instructions.includes("without asking to repeat the command"),
+        });
+        if (target && available) {
+          const apply = async (card, revision = 2) => {
+            const result = await boardRpc("tools/call", {
+              name: "task_unblock", arguments: { id: card, revision, reason: "Команда владельца" },
+            });
+            return JSON.parse(result.content[0].text);
+          };
+          const denied = await apply("T-0015");
+          const saved = await apply(target, prompt === messages.already ? 3 : 2);
+          const duplicate = saved.ok ? await apply(target) : undefined;
+          record("write", {
+            denied: denied.error?.code, saved: saved.ok, duplicate: duplicate?.ok, reason: saved.error?.message,
+          });
+          final(saved.ok ? "Разблокировка сохранена." : saved.error.message);
+        } else {
+          final(prompt === messages.ambiguous ? "Какую карточку разблокировать?" : "Без изменений.");
+        }
+        done("completed");
+        return;
+      }
       const scenario = unblockCases[prompt];
       if (scenario) {
         if (scenario.live) {
@@ -481,7 +526,7 @@ if (first) {
   }
   if (unblockOnly) {
     onBoard(locateBoard(project), store => {
-      for (let number = 50; number <= 66; number++) {
+      for (const number of [12, 13, 14, 15, ...Array.from({ length: 17 }, (_, index) => 50 + index)]) {
         const id = "T-" + String(number).padStart(4, "0");
         const task = createTask(id, { ...draft, title: "Проверка разблокировки " + id });
         store.create(changeTask(task, "block", {
@@ -556,19 +601,25 @@ function instrument(name, transform) {
 const chat = instrument("codex-chat", code => {
   assert.ok(code.includes("const idleTimeoutMs = 180_000;"));
   const startup = "let timeoutMs = idleTimeoutMs;";
-  const initialTimer = "let timeout = setTimeout(timeoutError, idleTimeoutMs);";
   assert.ok(code.includes(startup));
-  assert.ok(code.includes(initialTimer));
+  assert.ok(code.includes("let timeout = setTimeout(timeoutError, timeoutMs);"));
   return code.replace("configuredCodex, executorFullAccess", "executorFullAccess")
     // Initialization runs the real manager CLI probe. Accelerate only the turn's idle timeout.
     .replace(startup, "let timeoutMs = 30_000;")
-    .replace(initialTimer, "let timeout = setTimeout(timeoutError, timeoutMs);")
     .replace("const idleTimeoutMs = 180_000;", "const idleTimeoutMs = " + (unblockOnly ? "20_000" : "2800") + ";")
     // Fake turns have no provider usage counters. Skip the unrelated stats writer in the focused scenario.
     .replace("onTokenUsage: session.onTokenUsage", unblockOnly ? "onTokenUsage: undefined" : "onTokenUsage: session.onTokenUsage")
     .concat("\nconst configuredCodex = async () => globalThis.managerRecoveryClient;");
 });
+const historyGate = chronology && first ? Promise.withResolvers() : undefined;
+globalThis.managerHistoryGate = historyGate;
 const entry = instrument("main", code => code
+  .replace('const saved = readBoardThread(boardThreadPath(project));', `
+    if (view === "chat" && globalThis.managerHistoryGate) {
+      globalThis.managerHistoryGate.pending = true;
+      await globalThis.managerHistoryGate.promise;
+    }
+    const saved = readBoardThread(boardThreadPath(project));`)
   .replace("const managerRecoveryRecheckMs = 60_000;", "const managerRecoveryRecheckMs = 25_000;")
   .replace("codexStatus, configuredCodex,", "codexStatus,")
   .replace("providerLimitSource, readCodexLimits,", "providerLimitSource,")
@@ -576,7 +627,9 @@ const entry = instrument("main", code => code
   .replace("shell.openPath(verifyFileLink(link))", "globalThis.managerRecoveryCheck.openFile(verifyFileLink(link))")
   .concat(`
 const configuredCodex = async () => globalThis.managerRecoveryClient;
-const readCodexLimits = async () => ({ provider: "Codex", state: "unknown", windows: [] });
+async function readCodexLimits() {
+  return { provider: "Codex", state: "unknown", windows: [] };
+}
 globalThis.managerRecoveryCheck = {
   createWindow,
   hasProjectOperations(project) {
@@ -759,13 +812,24 @@ async function openDocument(window, path, name) {
 async function capture(window, name) {
   await evaluate(window, `(async () => {
     const resize = document.querySelector("#board-draft .board-chat-resize");
-    for (let i = 0; i < 5; i++) {
+    for (let i = 0; i < ${chronology ? 10 : 5}; i++) {
       resize?.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }));
       await new Promise(resolve => setTimeout(resolve, 220));
     }
-    document.querySelector(${JSON.stringify(logSelector)}).scrollTo(0, 1000000);
+    const log = document.querySelector(${JSON.stringify(logSelector)});
+    if (${chronology}) {
+      for (const fold of log.querySelectorAll("details.chat-work")) {
+        fold.open = Boolean(fold.querySelector("[data-item='item:show']"));
+      }
+      log.querySelector("[data-item='item:show']").scrollIntoView({ block: "center" });
+    } else {
+      log.scrollTo(0, 1000000);
+    }
   })()`);
   await wait(120);
+  if (chronology) {
+    assert.ok(await contains(window, "16:07", "task_show", "16:09"));
+  }
   const image = await window.webContents.capturePage();
   assert.deepEqual(image.getSize(), { width: 1440, height: 900 });
   writeFileSync(join(artifacts, name + ".png"), image.toPNG());
@@ -818,6 +882,43 @@ async function checkUnblocks(window) {
     const tags = cli(project, ["list", "--compact"]).tags;
     assert.equal(tags.find(tag => tag.name === "проверка")?.color.toUpperCase(), tagCases[prompt].color);
   }
+  if (!baseline) {
+    for (const [prompt, id] of [
+      [messages.fresh, "T-0013"], [messages.quoteOnly], [messages.direct, "T-0012"],
+      [messages.already, "T-0012"], [messages.ambiguous], [messages.ordinal, "T-0014"],
+    ]) {
+      await send(window, prompt);
+      await until(async () => settled() && replyCount(await outcomes(window), prompt).length === 1, prompt);
+      const event = name => snapshot().find(entry => entry.prompt === prompt && entry.event === name);
+      assert.equal(event("scope")?.available, Boolean(id), prompt);
+      assert.equal(starts(prompt)[0].threadId, starts(messages.fresh)[0].threadId);
+      assert.equal(card("T-0015").status, "blocked");
+      const [answer] = replyCount(await outcomes(window), prompt);
+      if (prompt === messages.ambiguous) {
+        assert.ok(event("scope").clarify);
+        assert.equal(answer.text, "Какую карточку разблокировать?");
+        assert.equal(card("T-0014").status, "blocked");
+      }
+      if (id) {
+        assert.equal(event("write")?.denied, "USER_DIRECTION_REQUIRED");
+        if (prompt === messages.already) {
+          assert.ok(event("scope").refusal);
+          assert.equal(event("write").saved, false);
+          assert.equal(answer.text, event("write").reason);
+          assert.doesNotMatch(answer.text, /повтор|repeat/i);
+        } else {
+          assert.equal(event("write").saved, true);
+          assert.equal(event("write").duplicate, true);
+          assert.equal(answer.text, "Разблокировка сохранена.");
+        }
+        assert.equal(card(id).revision, 3);
+        assert.equal(card(id).status, "draft");
+        assert.equal(unblockEvents(id).length, 1);
+        assert.ok(unblockEvents(id)[0].managerRequestId);
+      }
+    }
+    console.log("Fresh and resumed MCP unblocks passed, including duplicate, foreign ID, quote and ambiguous target.");
+  }
   await send(window, messages.unblock);
   if (baseline) {
     const interrupted = await until(async () => {
@@ -860,6 +961,7 @@ async function checkUnblocks(window) {
   await confirmTagTurn(messages.tagsAfter);
   assert.equal(unblockEvents("T-0050").length, 1);
   assert.equal(replyCount(await outcomes(window), messages.unblock).length, 1);
+  if (process.argv.includes("--direct")) return;
 
   await send(window, messages.stopUnblock);
   await until(() => evaluate(window, stopButton + '?.ariaLabel?.includes("Остановить") && !' + stopButton + ".disabled"),
@@ -1008,11 +1110,116 @@ async function checkUnblocks(window) {
   console.log("Unblock recovery: all cases passed.");
 }
 
+async function checkChronology(window) {
+  const at = minute => new Date(2026, 11, 2, 16, minute).toISOString();
+  const note = {
+    id: "note", type: "agentMessage", phase: "commentary", status: "completed",
+    text: "Проверю состояние карточки.", title: "", at: at(7),
+  };
+  const tool = {
+    id: "show", type: "mcpToolCall", status: "inProgress",
+    title: "ai_taskboard / task_show", text: "", at: at(7),
+  };
+  const answer = {
+    ...note, id: "result", phase: "final_answer", text: "Проверка завершена.", at: at(9),
+  };
+  const update = (type, data) => window.webContents.send("chat:update", { type, project, ...data });
+  const replay = () => update("orchestrator", { items: [note, tool] });
+  const report = join(artifacts, "manager-chronology-check.txt");
+  const rows = [];
+  async function verify(view, stage) {
+    await until(() => contains(view, "Второй ответ."), "saved dialogue");
+    const state = await evaluate(view, `(() => {
+      const log = document.querySelector(${JSON.stringify(logSelector)});
+      for (const fold of log.querySelectorAll("details.chat-work")) fold.open = true;
+      return {
+        order: [...log.querySelectorAll(".board-manager-message, [data-item='item:show']")]
+          .map(node => node.dataset.item),
+        times: [...log.querySelectorAll(".board-manager-message time")].map(time => time.textContent),
+        tool: log.querySelector("[data-item='item:show']")?.dataset.state,
+        active: log.querySelectorAll("[data-state='running'], .chat-thinking:not([hidden])").length,
+        text: log.innerText,
+      };
+    })()`);
+    console.log(stage, JSON.stringify(state));
+    assert.deepEqual(state.order, ["message:note", "item:show", "final:result", "message:next-note", "final:next-result"]);
+    assert.deepEqual(state.times, ["16:07", "16:09", "16:10", "16:11"]);
+    assert.equal(state.tool, "completed");
+    assert.equal(state.active, 0);
+    assert.doesNotMatch(state.text, /Выполняется/);
+    assert.equal(state.text.split(note.text).length - 1, 2);
+    assert.equal(state.text.split(answer.text).length - 1, 1);
+    rows.push(stage + " — " + JSON.stringify(state));
+  }
+  if (first) {
+    await until(() => historyGate.pending, "pending history read");
+    const run = randomUUID();
+    const clientId = randomUUID();
+    rows.push("run " + run + ", clientId " + clientId);
+    update("orchestrator-run", { managerRun: { id: run, phase: "running" } });
+    replay();
+    await until(() => contains(window, note.text), "live commentary");
+    saveManagerHistory(project, Date.parse(at(6)), run, {
+      message: { text: "Проверь карточку", files: [], clientId, at: at(6) },
+      items: [note, tool, answer], lane: "chat", outcome: { status: "completed" },
+    });
+    saveManagerHistory(project, Date.parse(at(10)), randomUUID(), {
+      message: { text: "Проверь ещё раз", files: [], clientId: randomUUID(), at: at(10) },
+      items: [
+        { ...note, id: "next-note", at: at(10) },
+        { ...answer, id: "next-result", text: "Второй ответ.", at: at(11) },
+      ],
+      lane: "chat", outcome: { status: "completed" },
+    });
+    historyGate.resolve();
+    await verify(window, "Завершение при загрузке истории");
+    update("orchestrator", { items: [tool] });
+    await verify(window, "Запоздалое действие");
+    replay();
+    replay();
+    await verify(window, "Повторная доставка, note и show в 16:07");
+    await capture(window, "manager-chronology-live");
+    update("orchestrator-run", { managerRun: null });
+    const reopened = globalThis.managerRecoveryCheck.createWindow([project, other], project).window;
+    await prepare(reopened);
+    await verify(reopened, "Повторное открытие");
+    await capture(reopened, "manager-chronology-reopened");
+    reopened.webContents.send("chat:update", { type: "orchestrator-run", project, managerRun: { id: run, phase: "running" } });
+    reopened.webContents.send("chat:update", { type: "orchestrator", project, items: [tool] });
+    await verify(reopened, "Начало хода получено после истории");
+    writeFileSync(join(scratch, "chronology.json"), JSON.stringify(rows));
+    return;
+  }
+  await verify(window, "Перезапуск Electron");
+  const source = path => readFileSync(new URL("../" + path, import.meta.url));
+  assert.match(source("docs/explanation/architecture.md").toString(), /сохраняет порядок журнала/);
+  const paths = [
+    "scripts/check-manager-recovery.mjs", "scripts/electron-check.mjs", "src/desktop/renderer.js",
+    "src/desktop/main.ts", "src/desktop/chat.js", "src/desktop/manager-history.ts", "docs/explanation/architecture.md",
+  ];
+  writeFileSync(report, [
+    `${process.platform} ${process.arch}, Electron ${process.versions.electron}, Chromium ${process.versions.chrome}, 1440 × 900, zoom 1.`,
+    "node scripts/check-manager-recovery.mjs --chronology --artifacts .tasks/qa/T-0573",
+    "Скрытые окна. Локальная история и события chat:update. Внешний провайдер не запускался для отправки сообщений.",
+    "Журнал completed, show сохранил inProgress. Архитектура подтверждает сохранение порядка журнала.",
+    ...JSON.parse(readFileSync(join(scratch, "chronology.json"), "utf8")), ...rows,
+    "База " + revision + ". SHA-256 байтов рабочего дерева и снимков",
+    ...paths.map(path => createHash("sha256").update(source(path)).digest("hex") + "  " + path),
+    ...["manager-chronology-live.png", "manager-chronology-reopened.png"].map(name =>
+      createHash("sha256").update(readFileSync(join(artifacts, name))).digest("hex") + "  " + name),
+  ].join("\n"));
+}
+
 void app.whenReady().then(async () => {
   console.log(baseline ? "Manager recovery: baseline check." : first
     ? "Manager recovery: live check." : "Manager recovery: restart check.");
   const window = await until(() => BrowserWindow.getAllWindows()[0], "first window");
   await prepare(window);
+  if (chronology) {
+    await checkChronology(window);
+    app.quit();
+    return;
+  }
   if (unblockOnly) {
     try {
       await checkUnblocks(window);
@@ -1460,8 +1667,8 @@ function saveUnblockReport(outcome) {
   writeFileSync(join(artifacts, baseline ? "baseline.md" : "unblock-report.md"), [
     "# Скрытая проверка восстановления разблокировки",
     "",
-    "Проверенный коммит " + revision + ". Ниже SHA-256 сырых Git-блобов, затем SHA-256 сырых байтов Windows checkout.",
-    "Проверка сравнивает байты напрямую. Для текстовых файлов checkout с CRLF сравниваются байты после замены CRLF на LF. Другие преобразования отклоняются.",
+    "База " + revision + ". Ниже SHA-256 базового блоба и проверенных байтов рабочего дерева.",
+    "Для изменённых файлов результат относится к рабочему дереву.",
     process.platform + " " + process.arch + ", Electron " + process.versions.electron + ", Chromium " + process.versions.chrome + ".",
     "",
     "Исход проверки — " + outcome,
@@ -1469,7 +1676,8 @@ function saveUnblockReport(outcome) {
     "Команда",
     "",
     "```powershell",
-    "node scripts/check-manager-recovery.mjs --unblock" + (baseline ? " --baseline" : "") + " --artifacts .tasks/qa/T-0492",
+    "node scripts/check-manager-recovery.mjs --unblock" + (baseline ? " --baseline" : "") +
+      (process.argv.includes("--direct") ? " --direct" : "") + " --artifacts .tasks/qa/unblock",
     "```",
     "",
     ...paths.flatMap(path => {
@@ -1480,8 +1688,8 @@ function saveUnblockReport(outcome) {
         execFileSync("git", ["show", revision + ":" + path], { cwd: fileURLToPath(new URL("..", import.meta.url)) });
       const digest = bytes => createHash("sha256").update(bytes).digest("hex");
       const equal = checkout.equals(blob);
-      if (!equal) assert.ok(Buffer.from(checkout.toString("utf8").replaceAll("\r\n", "\n")).equals(blob), path);
-      const mode = baseline && path === "scripts/check-manager-recovery.mjs" ? "copied test harness" : equal ? "identical" : "CRLF → LF";
+      const normalized = Buffer.from(checkout.toString("utf8").replaceAll("\r\n", "\n"));
+      const mode = equal ? "identical" : normalized.equals(blob) ? "CRLF → LF" : "working tree";
       return ["- `" + path + "` — `" + digest(blob) + "`, `" + digest(checkout) + "` (" + mode + ")"];
     }),
     "",

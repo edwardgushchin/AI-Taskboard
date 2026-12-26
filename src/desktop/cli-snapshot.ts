@@ -1,0 +1,265 @@
+import { randomUUID } from "node:crypto";
+import { lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { lstat, mkdir, readFile, readlink, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
+import { once } from "node:events";
+import { join, relative } from "node:path";
+import { fileURLToPath } from "node:url";
+import { deflateRawSync, inflateRawSync } from "node:zlib";
+
+const root = fileURLToPath(new URL("../../", import.meta.url));
+const dependencyLink = join(root, "node_modules");
+const instructionRoot = join(root, "src", "desktop", "agent-instructions");
+const instructionDirs: string[] = [];
+const instructions = new Map<string, { bytes: Buffer; stamp: string }>();
+const expertLevels: string[][] = [];
+const directories = ["", "src", "src/cli", "src/desktop", "src/desktop/locales"];
+const files = new Map<string, { bytes: Buffer; stamp: string }>();
+let dependencyTarget: string | undefined;
+let pending: Promise<void> | undefined;
+let previous = Promise.resolve();
+export let snapshotEndpoint: string | undefined;
+
+function stamp(stat: import("node:fs").BigIntStats) {
+  return [stat.dev, stat.ino, stat.size, stat.ctimeNs, stat.mtimeNs].join(":");
+}
+
+function captureInstructions(folder: string) {
+  if (!lstatSync(folder).isDirectory()) {
+    throw new Error("Invalid instruction directory: " + folder);
+  }
+  instructionDirs.push(folder);
+  for (const entry of readdirSync(folder, { withFileTypes: true })) {
+    const path = join(folder, entry.name);
+    if (entry.isDirectory()) {
+      captureInstructions(path);
+    } else if (entry.isFile()) {
+      const stat = lstatSync(path, { bigint: true });
+      instructions.set(path, { bytes: readFileSync(path), stamp: stamp(stat) });
+    } else {
+      throw new Error("Invalid instruction source: " + path);
+    }
+  }
+}
+
+// Prompts can be built after the last CLI check. Keep this small tree separate
+// so a CLI scan never races a synchronous repair or blocks unrelated commands.
+export function prepareAgentInstructions() {
+  if (instructionDirs.length) {
+    for (const folder of [root, join(root, "src"), join(root, "src", "desktop"), ...instructionDirs]) {
+      const stat = lstatSync(folder, { throwIfNoEntry: false });
+      if (!stat && instructionDirs.includes(folder)) {
+        mkdirSync(folder);
+      } else if (!stat?.isDirectory()) {
+        throw new Error("Invalid instruction directory: " + folder);
+      }
+    }
+    for (const [path, saved] of instructions) {
+      const stat = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+      if (stat && !stat.isFile()) {
+        throw new Error("Invalid instruction source: " + path);
+      }
+      if (stat && stamp(stat) === saved.stamp) {
+        continue;
+      }
+      const temporary = path + "." + randomUUID();
+      try {
+        writeFileSync(temporary, saved.bytes, { flag: "wx" });
+        renameSync(temporary, path);
+      } finally {
+        rmSync(temporary, { force: true });
+      }
+      const restored = lstatSync(path, { bigint: true });
+      if (!restored.isFile() || !readFileSync(path).equals(saved.bytes)) {
+        throw new Error("Instruction mismatch: " + path);
+      }
+      saved.stamp = stamp(restored);
+    }
+  }
+  return (name: "task-writing" | "executor") => {
+    const path = join(instructionRoot, name + ".md");
+    const bytes = instructionDirs.length ? instructions.get(path)?.bytes : readFileSync(path);
+    const text = bytes?.toString("utf8").trim();
+    if (!text) {
+      throw new Error("Missing agent instructions: " + name);
+    }
+    return text;
+  };
+}
+
+// Only bootstrap calls this, inside the private copy and before importing main.
+// CLI imports desktop modules and locale catalogs and reads bundled expert assets.
+export async function captureCliSnapshot() {
+  if (files.size) throw new Error("CLI snapshot already captured");
+  const paths = [join(root, "package.json")];
+  for (const dir of directories.slice(2)) {
+    for (const name of readdirSync(join(root, dir))) {
+      if (/\.(ts|cjs|json)$/.test(name)) paths.push(join(root, dir, name));
+    }
+  }
+  const captureExperts = (folder: string, depth = 0) => {
+    (expertLevels[depth] ??= []).push(folder);
+    for (const entry of readdirSync(join(root, folder), { withFileTypes: true })) {
+      const path = join(folder, entry.name);
+      if (entry.isDirectory()) {
+        captureExperts(path, depth + 1);
+      } else if (entry.isFile()) {
+        paths.push(join(root, path));
+      } else {
+        throw new Error("Invalid expert source: " + path);
+      }
+    }
+  };
+  captureExperts("src/experts");
+  captureInstructions(instructionRoot);
+  const dependencies = lstatSync(dependencyLink);
+  if (!dependencies.isSymbolicLink()) {
+    throw new Error("Invalid CLI dependency junction");
+  }
+  dependencyTarget = readlinkSync(dependencyLink);
+  for (const path of paths) {
+    const stat = lstatSync(path, { bigint: true });
+    if (!stat.isFile()) throw new Error("Invalid CLI source: " + relative(root, path));
+    const bytes = deflateRawSync(readFileSync(path), { level: 1 });
+    files.set(path, { bytes, stamp: stamp(stat) });
+  }
+
+  // Only the owner can repair the snapshot. Other processes may have read-only
+  // access. A connection requests one check, with no command or path input.
+  const endpoint = process.platform === "win32"
+    ? "\\\\.\\pipe\\ai-taskboard-" + randomUUID()
+    : join(root, "cli.sock");
+  const server = createServer(socket => {
+    socket.on("error", () => socket.destroy());
+    socket.setTimeout(30_000, () => socket.destroy());
+    void ensureCliSnapshot()!.then(
+      () => socket.end("OK"),
+      error => socket.end(snapshotFailure(error)),
+    );
+  });
+  server.listen(endpoint);
+  await once(server, "listening");
+  server.unref();
+  snapshotEndpoint = endpoint;
+  return () => {
+    server.close();
+    files.clear();
+    instructions.clear();
+    instructionDirs.length = 0;
+    snapshotEndpoint = undefined;
+    expertLevels.length = 0;
+    dependencyTarget = undefined;
+  };
+}
+
+export function snapshotFailure(error: unknown) {
+  const reason = error instanceof Error ? error.message : String(error);
+  return "Cannot verify the running CLI version. " + reason;
+}
+
+async function verifyDependencies() {
+  if (!dependencyTarget) {
+    return;
+  }
+  const stat = await lstat(dependencyLink).catch(error => {
+    if (error.code !== "ENOENT") {
+      throw error;
+    }
+    return undefined;
+  });
+  if (stat) {
+    if (!stat.isSymbolicLink()) {
+      throw new Error("Invalid CLI dependency junction");
+    }
+    if (await readlink(dependencyLink) === dependencyTarget) {
+      return;
+    }
+    await unlink(dependencyLink);
+  }
+  await symlink(dependencyTarget, dependencyLink, "junction");
+  const restored = await lstat(dependencyLink);
+  if (!restored.isSymbolicLink() || await readlink(dependencyLink) !== dependencyTarget) {
+    throw new Error("CLI dependency junction mismatch");
+  }
+  console.warn("Restored missing or changed CLI dependency junction from the running version");
+}
+
+async function verify(retryMissingParent = true): Promise<void> {
+  for (const dir of directories) {
+    const stat = await lstat(join(root, dir));
+    if (!stat.isDirectory()) throw new Error("Invalid CLI source directory: " + dir);
+  }
+  await verifyDependencies();
+  // Check each parent before touching its children. Never repair through a junction.
+  for (const level of expertLevels) {
+    // Drain sibling mkdir calls before another scan can touch this level.
+    const results = await Promise.allSettled(level.map(async dir => {
+      const path = join(root, dir);
+      const stat = await lstat(path).catch(error => {
+        if (error.code !== "ENOENT") {
+          throw error;
+        }
+        return undefined;
+      });
+      if (!stat) {
+        await mkdir(path);
+      } else if (!stat.isDirectory()) {
+        throw new Error("Invalid CLI source directory: " + dir);
+      }
+    }));
+    let missingParent = false;
+    for (const result of results) {
+      if (result.status === "rejected") {
+        if (result.reason?.code !== "ENOENT" || !retryMissingParent) {
+          throw result.reason;
+        }
+        missingParent = true;
+      }
+    }
+    if (missingParent) {
+      // Recheck every ancestor before writing through a recreated path.
+      return verify(false);
+    }
+  }
+  const changed: string[] = [];
+  await Promise.all(Array.from(files, async ([path, saved]) => {
+    const stat = await lstat(path, { bigint: true }).catch(error => {
+      if (error.code !== "ENOENT") throw error;
+      return undefined;
+    });
+    if (stat && !stat.isFile()) throw new Error("Invalid CLI source: " + relative(root, path));
+    if (!stat || stamp(stat) !== saved.stamp) changed.push(path);
+  }));
+  for (const path of changed) {
+    const saved = files.get(path)!;
+    const original = inflateRawSync(saved.bytes);
+    const temporary = path + "." + randomUUID();
+    try {
+      await writeFile(temporary, original, { flag: "wx" });
+      await rename(temporary, path);
+    } finally {
+      await rm(temporary, { force: true });
+    }
+    const stat = await lstat(path, { bigint: true });
+    if (!stat.isFile() || !(await readFile(path)).equals(original)) {
+      throw new Error("CLI source mismatch: " + relative(root, path));
+    }
+    saved.stamp = stamp(stat);
+    console.warn("Restored missing or changed CLI source from the running version:", relative(root, path));
+  }
+}
+
+export function ensureCliSnapshot() {
+  if (!files.size) return;
+  // Only share a scan that has not started yet. A request arriving mid-scan
+  // may already be missing a file that was present at the start of that scan.
+  if (!pending) {
+    pending = previous.then(() => {
+      pending = undefined;
+      return verify();
+    });
+    // Report failure to this batch, but allow a later batch to check again.
+    previous = pending.catch(() => {});
+  }
+  return pending;
+}

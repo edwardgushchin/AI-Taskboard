@@ -1,3 +1,4 @@
+import { reviewDeferredQuestions } from "./draft-owner-answer.ts";
 import semver from "semver";
 import type { BoardSettings, Task } from "./model.ts";
 import { requireRevision, TaskboardError, taskIdPattern } from "./model.ts";
@@ -70,7 +71,8 @@ export function updateAutoQueue(store: BoardStore, input: Record<string, unknown
       note: "Replace the automatic queue hold with a dependency on " + dependency + "." });
     validateDependencies(store, updated);
     // Keep the hold if saving the card fails. If saving the queue fails, both gates remain.
-    if (updated !== task) store.save({ ...updated, acceptanceRepair: undefined });
+    const reviewed = reviewDeferredQuestions(updated);
+    if (reviewed !== task) store.save({ ...reviewed, acceptanceRepair: undefined });
     const next = { ...previous, revision: previous.revision + 1, held: previous.held.filter(held => held !== id) };
     store.index.settings.autoQueue = next;
     store.saveIndex();
@@ -104,6 +106,12 @@ export function updateAutoQueue(store: BoardStore, input: Record<string, unknown
     revision: previous.revision + 1, paused: input.paused as boolean | undefined ?? previous.paused,
     order, held: [...new Set([...previous.held, ...hold])].filter(id => !release.includes(id)),
   };
+  for (const id of release) {
+    if (!previous.held.includes(id) || !store.index.tasks[id]) continue;
+    const task = store.card(id);
+    const reviewed = reviewDeferredQuestions(task);
+    if (reviewed !== task) store.save(reviewed);
+  }
   store.index.settings.autoQueue = next;
   store.saveIndex();
   return next;

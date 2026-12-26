@@ -5,8 +5,9 @@
 <p align="center">
   <a href="https://github.com/edwardgushchin/AI-Taskboard/blob/main/package.json"><img src="https://img.shields.io/badge/Node.js-%E2%89%A524.12.0-339933?logo=node.js&amp;logoColor=white" alt="Node.js для запуска из исходников: 24.12.0 или новее"></a>
   <a href="docs/how-to/setup.md#установка-и-подключение-codex">
-    <img src="https://img.shields.io/badge/Codex%20CLI-%D0%BF%D1%80%D0%BE%D0%B2%D0%B5%D1%80%D0%B5%D0%BD%D0%BE%200.170.0-2563eb" alt="Codex CLI: проверена версия 0.170.0">
+    <img src="https://img.shields.io/badge/Codex-0.170.0-2563eb" alt="Codex: 0.170.0">
   </a>
+  <img src="https://img.shields.io/badge/Kimi-2.9.1-2563eb" alt="Kimi: 2.9.1">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue" alt="Лицензия: MIT"></a>
   <a href="https://github.com/edwardgushchin/AI-Taskboard/releases"><img src="https://img.shields.io/github/v/release/edwardgushchin/AI-Taskboard?include_prereleases&amp;label=alpha" alt="Последний опубликованный alpha-выпуск"></a>
 </p>
@@ -72,7 +73,7 @@ npm start
 
 ### Первая задача
 
-1. Для Git-задач установите Git 2.38 или новее. Для запуска агентов установите Codex и войдите в него. Для входа через ChatGPT выполните:
+1. Для Git-задач установите Git 2.38 или новее. В этом примере используется Codex. Установите его и войдите в аккаунт. Для входа через ChatGPT выполните:
 
    ```sh
    codex login
@@ -82,7 +83,7 @@ npm start
 3. Опишите изменение менеджеру, утвердите его черновик и запустите исполнителя из карточки.
 4. Проверьте diff и результаты проверок. В режиме «Человек» нажмите **Принять**, когда результат готов. В режиме «Ревью + человек» подтвердите приёмку после независимого одобрения.
 
-Подробности есть в [руководстве по первой задаче](docs/tutorials/first-task.md) и [инструкции по настройке](docs/how-to/setup.md). В инструкции также описан вход по API-ключу в текущих исходниках.
+Подробности есть в [руководстве по первой задаче](docs/tutorials/first-task.md) и [инструкции по настройке](docs/how-to/setup.md). В инструкции также описан вход в Codex по API-ключу. О чатах карточек с Kimi читайте в [справке по доске](docs/reference/board.md).
 
 <a id="platforms"></a>
 ## Состояние платформ

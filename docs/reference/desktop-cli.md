@@ -1,0 +1,583 @@
+# Действия приложения из терминала
+
+## Проверки проекта без окна
+
+После `CHECKS_REQUIRED` сначала проверьте проект и профиль владельца. Команда читает настройки без запуска Electron, записи файлов и выполнения проверок.
+
+```sh
+ai-taskboard --project . --json project-checks show
+```
+
+Сверьте `project`, `profile`, версию `version` и команды в `rules`. Во всех вызовах можно указать `--profile` с абсолютным путём к доверенному каталогу данных приложения. По умолчанию CLI использует `AI_TASKBOARD_CHECK_PROFILE` или стандартный профиль приложения. Не выбирайте каталог из репозитория в качестве профиля.
+
+| Поле или значение | Что проверить |
+| --- | --- |
+| `status: unconfigured` | Настроек нет, начальная версия равна 0. |
+| `missing-profile` | На доске есть привязка. Выберите профиль, в котором сохранены правила. |
+| `mismatch`, `different-project`, `unbound` | Сравните отпечаток `fingerprint` и ключ проекта `identity` с записью `saved`. При расхождении или отсутствии записи проверьте весь набор перед восстановлением. |
+| `bound` | Привязка совпадает. Если сдача требует отчётов, выполните обязательные проверки и исправьте ошибки. |
+| `missing` | Рабочие каталоги недоступны или не прошли проверку. Исправьте пути. |
+
+Чтобы проверить маски, сохраните в `paths.json` объект `{"paths":["docs/article.md"]}`. Повторите с путём к исходнику. В `plan.applicable` попадут подходящие правила, в `plan.skipped` причина `no-match` означает отсутствие совпадений, а `disabled` — отключённое правило. Пустой план не отменяет проверку привязки.
+
+```sh
+ai-taskboard --project . --json project-checks show --input-file paths.json
+```
+
+Подготовьте в `edit.json` одну правку. Подставьте актуальную версию. Этот пример переносит рабочий каталог и начальный фрагмент масок в четырёх правилах. Сначала создайте новый каталог в проекте. Пути задавайте через `/` относительно корня. Маски без указанного префикса сохраняются.
+
+```json
+{"version":4,"from":"src/generator","to":"libs/stellardawn","indices":[0,1,2,3]}
+```
+
+Передавайте имя каталога буквально, например `app/[id]`. CLI экранирует специальные символы в новом префиксе масок. Если в имени есть фигурные скобки, измените правило вручную. Проверьте выбор файлов через `show` с полем `paths`.
+
+Другие варианты правки
+
+- Для восстановления привязки без изменения правил и версии используйте `{"version":4,"rebind":true}`. Если вы уже применили перенос, он обновил привязку.
+- Чтобы добавить шаблон, укажите `{"version":0,"preset":"stellar","cwd":"libs/stellardawn","extra":[]}`. Вариант `rust` добавляет три команды Cargo, `stellar` добавляет к ним `deslop-please`.
+- Для [проверок AI Taskboard в Node.js](../how-to/development.md#включить-проверки-nodejs) передайте `{"version":0,"preset":"taskboard","cwd":".","extra":[]}`. Замените `0` текущей версией настроек. Шаблон работает только в корне снимка и не принимает дополнительные пути.
+- Индексы начинаются с нуля. Для добавления укажите длину списка, для замены — индекс существующего правила. Пример полного запроса приведён ниже. Для удаления передайте `{"version":1,"index":0,"rule":null}`.
+
+```json
+{
+  "version": 0,
+  "index": 0,
+  "rule": {
+    "name": "Rust tests",
+    "mode": "required",
+    "stages": ["review", "merge"],
+    "cwd": "libs/stellardawn",
+    "program": "cargo",
+    "args": ["test", "--locked"],
+    "seconds": 300,
+    "patterns": ["libs/stellardawn/**/*.rs"]
+  }
+}
+```
+
+Получите предварительный результат без записи.
+
+```sh
+ai-taskboard --project . --json project-checks preview --input-file edit.json
+```
+
+Сравните `data.before`, `data.after` и новую привязку `data.binding`. Добавьте в тот же объект правки поле `token` со строкой из `data.token`. Выполните команду в интерактивном терминале владельца.
+
+```sh
+ai-taskboard --project . --json project-checks apply --input-file edit.json
+```
+
+Проверьте показанные команды и введите `APPLY`. Пустая строка отменяет запись. Подтвердить через канал ввода нельзя. Если проект, профиль, версия или правка изменились, заново запросите настройки и предварительный результат. После сохранения повторите `show` и получите новый предпросмотр сдачи карточки.
+
+### Доверенный проект Rust на Windows
+
+Включайте этот режим только для проекта, в котором доверяете **всем проверяемым изменениям**. Сборочные скрипты, тесты и код из базы сравнения могут обращаться к файлам и сети с правами вашей учётной записи. Для чужого кода оставьте изоляцию Docker.
+
+В Windows нужны `python.exe` и `wsl.exe`, в дистрибутиве WSL нужен `python3`. В обеих средах установите Python 3.11 или новее, Rust, Cargo, rustfmt и Clippy. Для правила `rust-architecture` нужен rustc 1.92.x. Используйте одну версию инструментов в каждой среде для запуска из временной папки и из проекта.
+
+Сохраните правила Cargo или набор StellarDown. Отключите другие контейнерные правила. В файле `edit.json` укажите текущую версию из `show` и зарегистрированное имя дистрибутива, например для Arch Linux.
+
+```json
+{"version": 1, "trustedRustWsl": "Arch"}
+```
+
+Выполните описанные выше `preview` и `apply` в личном терминале. Перед подтверждением проверьте путь проекта и версии обеих сред в `local.platforms`. Если проверка сообщает об отсутствующем инструменте, установите его в указанной среде и повторите просмотр. Включение режима снимает привязку образа. Чтобы вернуться к стандартному образу, повторите процедуру с текущей версией и `"trustedRustWsl": null`.
+
+При изменении параметров сборки, включая `RUSTFLAGS` и `CARGO_BUILD_TARGET`, повторите проверки. Используйте одинаковое окружение при запуске проверок и сдаче. Доска сравнивает отпечатки переменных отдельно для Windows и WSL.
+
+### Возврат в очередь после восстановления Windows и WSL
+
+Если работе в Git мешает только недоступность среды проверок Rust, исполнитель может передать `"recovery":"windows-wsl"` вместе с `reason` и `condition` в `block`. Ошибку теста или ручную остановку так помечать нельзя.
+
+Если обязательная проверка выявила ошибку, доска запрещает автоматическое восстановление до успешной сдачи. Комментарии до и после блокировки, запись прогресса и повторная попытка без отчёта сохраняют запрет. После успешной сдачи и возврата на доработку прежняя ошибка не мешает восстановлению.
+
+Для уже заблокированной карточки менеджер сначала сверяет причину остановки и правила проекта. Пример для PowerShell из корня доски использует текущую ревизию карточки.
+
+```powershell
+$id = 'T-0390'
+$card = (ai-taskboard --project . --json show $id --compact | ConvertFrom-Json).data
+$card.blocked
+ai-taskboard --project . --json project-checks show
+```
+
+Если препятствие одно, сохраните условие и сразу проверьте его.
+
+```powershell
+@{revision=$card.revision; recovery='windows-wsl'} | ConvertTo-Json | ai-taskboard --project . --json retry-checks $id --stdin
+```
+
+Для повторной проверки передайте только свежую `revision`. Повторная передача `recovery` заново фиксирует текущие обязательные правила. Делайте это только после согласованного изменения требований. Команда не даёт разрешение на локальный запуск и не переключает профиль.
+
+В авторежиме открытая доска сама повторяет проверку при старте, изменении привязки профиля и раз в минуту во время ожидания. При неудаче смотрите `blocked.condition` в ответе CLI или условие в карточке. Пауза, удержание, невыполненная зависимость или открытый вопрос задерживают возврат. После восстановления карточка переходит в `ready` и ждёт свободного места. Исполнитель продолжает в сохранённой копии, получает новый `preview` и проверяет актуальные отчёты перед сдачей.
+
+### Локальный образ Rust
+
+#### Подтверждение в открытой доске
+
+Активируйте вкладку проекта. Агент может запросить смену образа через `project-checks request`. Пример для PowerShell 7 передаёт токен из `preview` в том же сеансе. Для сброса замените значение `$tag` на `$null`. Если приложение запущено с отдельным профилем, укажите один и тот же абсолютный путь в `--profile` во всех командах.
+
+```powershell
+$tag = 'demo-checks:1.100.1'
+$state = ai-taskboard --project . --json project-checks show | ConvertFrom-Json
+if (!$state.ok) { throw $state.error.message }
+$edit = @{ version = $state.data.version; rustImage = $tag }
+$plan = $edit | ConvertTo-Json | ai-taskboard --project . --json project-checks preview --stdin | ConvertFrom-Json
+if (!$plan.ok) { throw $plan.error.message }
+$plan.data.effectiveRustImage
+$edit.token = $plan.data.token
+$edit | ConvertTo-Json | ai-taskboard --project . --json project-checks request --stdin
+ai-taskboard --project . --json project-checks show
+```
+
+Владелец сверяет проект, профиль, старый и новый образы и полный ID в диалоге. При сбросе приложение проверяет локальный ID стандартного образа и снимает закрепление. Выбор касается всех карточек проекта с Cargo и rust-architecture. По умолчанию выбрана отмена. Пока владелец не ответил, настройки не меняются.
+
+При сохранении `data` содержит новую версию и прежние правила. При отмене вернётся `{"ok":true,"data":null}`. Повторное применение, изменение версии или подмена ID дают `STALE_SNAPSHOT`. Повторите просмотр. При смене вкладки вернётся `BOARD_CHANGED`, при закрытии окна — `WINDOW_CLOSED`, при отсутствии приложения — `DESKTOP_CONTROL_UNAVAILABLE`.
+
+#### Подтверждение в личном терминале
+
+Запустите команды из корня проекта в терминале владельца. Пример для PowerShell 7 предполагает, что доверенный образ уже есть в локальном Linux Engine. Сверьте полный ID с известным вам ID образа. Проверьте, что инструменты доступны через `/opt/rust-bin` при очищенном окружении.
+
+```powershell
+docker image inspect --format '{{.Id}}' stellardawn-checks:1.100.1-board
+ai-taskboard --project . --json project-checks show
+```
+
+Для назначения и отката используйте одну функцию. Она запрашивает текущую версию и показывает результат до записи.
+
+```powershell
+function Set-ProjectRustImage($tag) {
+    $state = (ai-taskboard --project . --json project-checks show | ConvertFrom-Json).data
+    $edit = @{ version = $state.version; rustImage = $tag }
+    $file = New-TemporaryFile
+    try {
+        $edit | ConvertTo-Json | Set-Content $file -Encoding utf8
+        $plan = ai-taskboard --project . --json project-checks preview --input-file $file | ConvertFrom-Json
+        if (!$plan.ok) {
+            throw $plan.error.message
+        }
+        $plan.data.effectiveRustImage
+        $edit.token = $plan.data.token
+        $edit | ConvertTo-Json | Set-Content $file -Encoding utf8
+        ai-taskboard --project . --json project-checks apply --input-file $file
+    } finally {
+        Remove-Item -LiteralPath $file
+    }
+}
+Set-ProjectRustImage 'stellardawn-checks:1.100.1-board'
+```
+
+Сверьте `effectiveRustImage.tag` и `id`, затем введите `APPLY`. Повторите `show` и сравните ID с `environment.image` нового отчёта. Если образ пропал или ID изменился, восстановите проверенный образ либо подтвердите другой. Доска не скачивает образы. Выбор действует для Cargo и rust-architecture во всех карточках проекта. Команды и обязательность правил сохраняются.
+
+Чтобы вернуть штатный тег `ai-taskboard-rust:1.92`, передайте JSON-значение `null` и снова подтвердите правку. В этом режиме `show` показывает тег без закреплённого ID.
+
+```powershell
+Set-ProjectRustImage $null
+ai-taskboard --project . --json project-checks show
+```
+
+## Повтор ревью
+
+Для независимого ревью и режима с последующей приёмкой человеком прочитайте состояние. Окно приложения можно закрыть.
+
+```sh
+ai-taskboard --project . --json retry-review T-0352
+```
+
+В ответе `revision` обозначает ревизию, `submission` — номер события сдачи в истории, `reason` — причину остановки, `missingStages` — пропущенные этапы. В примере сохраните следующий JSON в `retry.json` только при совпадении обоих чисел.
+
+```json
+{"revision":12,"submission":24}
+```
+
+```sh
+ai-taskboard --project . --json retry-review T-0352 --input-file retry.json
+```
+
+При `REVISION_CONFLICT` перечитайте карточку. При `INVALID_STATE` проверьте режим, решение, ожидание приёмки и наличие остановки. `created` показывает добавление заявки. Повторное чтение без файла различает паузу этапа (`paused`), исчерпание попыток (`exhausted`), отложенный повтор (`waiting`), устаревшую запись (`stale`), заявку (`queued`), занятый слот ревьюера (`running`), решение (`decided`) и отсутствие заявки (`idle`). Запуск проверяйте по `running` и истории `timeline T-0352`. Закрытая доска обработает заявку после открытия. Лимиты и решение остаются за штатной очередью и ревьюером.
+
+## Вызов действий окна
+
+Для работающего профиля можно указать абсолютный путь `--profile`. Список имён доступен и без приложения. Для проектных команд активируйте нужную доску. В Windows, Linux и macOS используйте путь проекта в формате своей ОС. Автозапуск Windows, песочница Windows и системная диктовка зависят от платформы.
+
+```sh
+ai-taskboard --project . --json desktop
+ai-taskboard --project . --json desktop open
+ai-taskboard --project . --json desktop view.state
+```
+
+Аргументы передавайте по порядку через `--stdin` или файл UTF-8. Пропущенный позиционный аргумент обозначьте `null`. Например, для фильтра сохраните в `args.json` следующий объект.
+
+```json
+{"args":["review",{"priority":"high","needsAnswer":false,"tags":[],"collapsed":false}]}
+```
+
+```sh
+ai-taskboard --project . --json desktop view.filter --input-file args.json
+```
+
+Пустой объект настроек сбрасывает фильтр. Для переключения панели используйте `dialogue`, `work` или `background`. Поиск проверяет ID, названия и метки. Операции окна требуют доступа к профилю. При отсутствии соединения CLI возвращает `DESKTOP_CONTROL_UNAVAILABLE`, при смене доски — `BOARD_CHANGED`, при ошибке аргументов — `INVALID_INPUT`. Проверки ролей и нативные подтверждения остаются в обработчиках приложения. Запрос к серверу требует открытого окна серверных досок и прав текущего подключения.
+
+В ответе `data` содержит результат обработчика или `null` для действий без возвращаемого значения. Для проверки изменения перечитайте указанное состояние. Проверяйте запуск по истории, обновление по `updateState`, переписку по `boardHistory`. При ошибке проверяйте `error.code` и код выхода. Не повторяйте отправку сообщения после потери соединения до сверки истории.
+
+## Чат, вложения и панели
+
+Если в профиле открыто окно приветствия, можно выполнить следующие команды без открытия проекта. Приложение сначала ищет активную доску по пути `--project` (по умолчанию текущий каталог), затем первое свободное окно приветствия. Другая доска не подставляется.
+
+```sh
+ai-taskboard --json desktop openServerBoards
+ai-taskboard --json desktop backupStatus
+```
+
+Для восстановления передайте в `backupRestore` идентификатор из списка копий, выберите каталог и подтвердите действие в приложении. Чтобы открыть сам список в окне, передайте `{"args":["backups"]}` в `view.panel`. Здесь также доступны `view.state`, `view.close`, `view.updateLater` и `view.menu` с `{"args":["open-recent"]}`. Последняя команда раскрывает оба уровня меню даже при закрытом меню.
+
+В окне приветствия `view.panel` с `{"args":["settings"]}` открывает настройки приложения, а с `{"args":["statistics"]}` показывает статистику всех проектов. Для получения чисел передайте `{"args":["application-usage"]}` команде `desktop command`. На открытой доске панель статистики сначала показывает текущий проект.
+
+Параметр `updates` запускает проверку обновлений. Если версия уже доступна, откройте её описание и закройте диалог без загрузки.
+
+```sh
+ai-taskboard --json desktop view.updateDetails
+ai-taskboard --json desktop view.updateLater
+```
+
+- Имена панелей для `view.panel` приведены ниже. В общих настройках доступны внешний вид, модели и провайдеры. Поиск по веткам и экспертам можно выполнить над ответами `git-refs` и `experts`.
+- В `view.chat` передайте объект с полями `pinned`, `open`, высотой в пикселях `height` и списком `quotes` из объектов `{source, comment}`. Укажите только изменяемые поля. Пустой список снимает цитаты. Прочитать состояние можно без аргументов.
+- В `boardQueue` используйте `list`, `add`, `add-direct`, `recover`, `edit`, `remove`, `promote`, `move`, `retry` или `repair-attachment`. Для перемещения передайте ID сообщения, ID цели и признак размещения после цели. Перечитайте `list` для проверки порядка и ошибок файлов.
+- В `boardRequest` передайте текст и файлы, для новой цели задайте `goal` равным `true`. Для управления целью используйте `boardGoal` с `edit`, `pause`, `resume`, `clear` или `clearDialogue`.
+- Для `chatSend` передайте ID и объект с полями `model`, `effort`, `text`, `files`. В каждом файле укажите `name`, MIME-тип `type` и `bytes` в Base64 либо `link` из `fileReference`. Для `transcribeVoice` укажите массив числовых отсчётов и язык. Передавайте секреты провайдеров только через защищённый ввод.
+- Для ручного повтора с проверкой версии используйте `retry-review`. Команда `desktop retryReview` повторяет действие кнопки на текущей видимой версии. Проверяйте состояние заявки отдельно.
+
+## Операции и аргументы
+
+| Команда | Аргументы | Результат | Доступ | Проверка |
+|---|---|---|---|---|
+| `desktop fileReference` | path | Ссылка на локальный файл | Профиль и проект | `Ответ board:fileLink` |
+| `desktop taskResult` | id, revision, path | Файлы и строки результата | Профиль и проект | `Ответ board:taskResult` |
+| `desktop openFileLink` | link | Открытие ссылки на файл | Профиль и проект | `Ответ board:openFileLink` |
+| `desktop bootstrap` | — | Снимок окна | Доска или приветствие | `Ответ board:bootstrap` |
+| `desktop backupStatus` | — | Состояние копий | Доска или приветствие | `Ответ backups:status` |
+| `desktop backupAutomatic` | enabled | Автокопирование | Профиль и проект | `Ответ backups:automatic` |
+| `desktop backupCreate` | — | Новая резервная копия | Профиль и проект | `Ответ backups:create` |
+| `desktop backupRestore` | id | Восстановление копии | Доска или приветствие | `Ответ backups:restore` |
+| `desktop open` | — | Открытие или активация проекта | Профиль и проект | `Ответ board:open` |
+| `desktop openServerBoards` | — | Окно серверных досок | Доска или приветствие | `Ответ board:openServer` |
+| `desktop boardRequest` | request, files, project, goal, immediate, id | Запрос менеджеру | Профиль и проект | `Ответ board:request` |
+| `desktop boardHistory` | project, cursor, view | Страница диалога | Профиль и проект | `Ответ board:history` |
+| `desktop readManagerMessages` | project, ids | Отметка о прочтении | Профиль и проект | `Ответ board:readManagerMessages` |
+| `desktop openNotification` | id | Переход к источнику уведомления | Доска или приветствие | `Ответ notifications:open` |
+| `desktop taskRunHistory` | id | История запусков | Профиль и проект | `Ответ board:taskRunHistory` |
+| `desktop stageRunHistory` | id | История этапов | Профиль и проект | `Ответ board:stageRunHistory` |
+| `desktop reviewerChat` | id, before | Чат ревьюера | Профиль и проект | `Ответ board:reviewerChat` |
+| `desktop saveReviewerCommandOutput` | id, attempt, position | Сохранение вывода проверки | Профиль и проект | `Ответ board:saveReviewerCommandOutput` |
+| `desktop boardQueue` | project, action, id, draft, goal, files, reviewModeQuestionId, quotedReferences | Изменение очереди сообщений | Профиль и проект | `Ответ board:queue` |
+| `desktop boardGoal` | kind, objective | Изменение цели | Профиль и проект | `Ответ board:goal` |
+| `desktop answerBoardQuestion` | id, answer | Ответ на вопрос | Профиль и проект | `Ответ board:answerQuestion` |
+| `desktop taskLimits` | limits | Лимиты агентов | Доска или приветствие | `Ответ agents:limits` |
+| `desktop stopOrchestrator` | — | Остановка менеджера | Профиль и проект | `Ответ board:stopOrchestrator` |
+| `desktop chatModels` | — | Модели чата | Профиль и проект | `Ответ chat:models` |
+| `desktop transcribeVoice` | samples, language | Текст записи | Профиль и проект | `Ответ chat:transcribeVoice` |
+| `desktop windowsSpeech` | action, language | Диктовка Windows | Профиль и проект | `Ответ chat:windowsSpeech` |
+| `desktop chatStop` | id | Остановка чата | Профиль и проект | `Ответ chat:stop` |
+| `desktop chatSend` | id, request | Отправка сообщения | Профиль и проект | `Ответ chat:send` |
+| `desktop retryDraftDiscussion` | id, unreviewed | Повтор обсуждения | Профиль и проект | `Ответ chat:retry-draft-discussion` |
+| `desktop createBoard` | type | Создание проекта | Профиль и проект | `Ответ board:create` |
+| `desktop openRecent` | path | Недавняя доска | Доска или приветствие | `Ответ board:recent` |
+| `desktop followBoardReference` | project, board | Переход по ссылке проекта | Профиль и проект | `Ответ board:follow-reference` |
+| `desktop selectTab` | project | Выбор вкладки | Профиль и проект | `Ответ board:selectTab` |
+| `desktop reorderTab` | project, target, after | Новый порядок вкладок | Профиль и проект | `Ответ board:reorderTab` |
+| `desktop closeTab` | project | Закрытие вкладки | Профиль и проект | `Ответ board:closeTab` |
+| `desktop menuAction` | action | Действие системного меню | Доска или приветствие | `Ответ menu:action` |
+| `desktop showManagerEditMenu` | canCopy, canQuote | Копирование или цитирование | Профиль и проект | `Ответ menu:manager-edit` |
+| `desktop checkUpdates` | — | Проверка обновлений | Доска или приветствие | `updateState` |
+| `desktop updateState` | — | Состояние обновления | Доска или приветствие | `Ответ app:updateState` |
+| `desktop downloadUpdate` | version | Загрузка версии | Доска или приветствие | `updateState` |
+| `desktop discardUpdate` | version | Отмена обновления | Доска или приветствие | `updateState` |
+| `desktop confirmUpdate` | version | Установка версии | Доска или приветствие | `updateState` |
+| `desktop command` | action, id, input, project | Операция доски | Для application-usage достаточно окна, иначе нужен проект | `Ответ board:command` |
+| `desktop projectRules` | project, input | Правила проекта | Профиль и проект | `Ответ board:projectRules` |
+| `desktop saveAttachment` | id, file, name | Сохранение вложения | Профиль и проект | `Ответ board:saveAttachment` |
+| `desktop attachmentPreview` | id, file | Просмотр вложения | Профиль и проект | `Ответ board:attachmentPreview` |
+| `desktop artifactPreview` | path | Просмотр артефакта | Профиль и проект | `Ответ board:artifactPreview` |
+| `desktop runImagePreview` | id, path, reviewer | Изображение запуска | Профиль и проект | `Ответ board:runImagePreview` |
+| `desktop managerImagePreview` | file | Изображение менеджера | Профиль и проект | `Ответ board:managerImagePreview` |
+| `desktop saveManagerImage` | file, name | Сохранение изображения менеджера | Профиль и проект | `Ответ board:saveManagerImage` |
+| `desktop saveRunImage` | id, path, reviewer | Сохранение изображения запуска | Профиль и проект | `Ответ board:saveRunImage` |
+| `desktop openLink` | url | Открытие URL | Доска или приветствие | `Ответ chat:openLink` |
+| `desktop readMarkdown` | id, link, source | Чтение Markdown | Профиль и проект | `Ответ board:readMarkdown` |
+| `desktop openWorktree` | id | Открытие рабочей папки | Профиль и проект | `Ответ board:openWorktree` |
+| `desktop revealArtifact` | id, source, sha256 | Показ артефакта | Профиль и проект | `Ответ board:revealArtifact` |
+| `desktop launchTask` | id, options | Запуск исполнителя | Профиль и проект | `taskRunHistory` |
+| `desktop retryReview` | id | Заявка на повтор ревью | Профиль и проект | `retry-review` |
+| `desktop retryExpertReassessment` | id, revision | Повтор оценки плана | Профиль и проект | `Ответ board:retryExpertReassessment` |
+| `desktop windowsLogin` | enabled | Автозапуск Windows | Доска или приветствие | `Ответ app:windowsLogin` |
+| `desktop themes` | — | Список тем | Доска или приветствие | `Ответ appearance:themes` |
+| `desktop setLanguage` | language | Язык | Доска или приветствие | `Ответ appearance:language` |
+| `desktop setTheme` | theme | Тема | Доска или приветствие | `Ответ appearance:theme` |
+| `desktop setCloseToTray` | value | Сворачивание в трей | Доска или приветствие | `Ответ app:closeToTray` |
+| `desktop providerLimits` | — | Лимиты провайдеров | Доска или приветствие | `Ответ providers:limits` |
+| `desktop pauseRunningCodex` | value | Пауза Codex | Доска или приветствие | `Ответ providers:pauseRunningCodex` |
+| `desktop quotaResetTime` | value | Время сброса | Доска или приветствие | `Ответ providers:quotaResetTime` |
+| `desktop setQuotaPlan` | provider, enabled | План квот | Доска или приветствие | `Ответ providers:quotaPlan` |
+| `desktop resetCodexLimits` | account | Сброс лимитов Codex | Доска или приветствие | `Ответ providers:resetCodex` |
+| `desktop codexBudget` | value | Общий бюджет | Доска или приветствие | `Ответ providers:commonBudget` |
+| `desktop defaultBoardBudget` | value | Бюджет по умолчанию | Доска или приветствие | `Ответ providers:defaultBoardBudget` |
+| `desktop resetCommonBudget` | project | Сброс общего бюджета | Профиль и проект | `Ответ providers:resetCommonBudget` |
+| `desktop resetBoardBudget` | project | Сброс бюджета проекта | Профиль и проект | `Ответ providers:resetBoardBudget` |
+| `desktop roleModelChain` | role | Модели роли | Доска или приветствие | `Ответ agents:chain` |
+| `desktop setRoleModelChain` | role, chain | Сохранение моделей роли | Доска или приветствие | `Ответ agents:setChain` |
+| `desktop managerModelChain` | — | Модели менеджера | Доска или приветствие | `Ответ agents:managerChain` |
+| `desktop setManagerModelChain` | chain | Сохранение моделей менеджера | Доска или приветствие | `Ответ agents:setManagerChain` |
+| `desktop codexStatus` | — | Состояние Codex | Доска или приветствие | `Ответ codex:status` |
+| `desktop setCodexAuth` | mode, key | Авторизация Codex | Доска или приветствие | `Ответ codex:auth` |
+| `desktop executionModels` | — | Модели исполнения | Доска или приветствие | `Ответ codex:executionModels` |
+| `desktop setTaskAccess` | project, id, createdAt, fullAccess | Права исполнителя | Профиль и проект | `Ответ codex:taskAccess` |
+| `desktop projectChecks` | project, необязательный request с version, preset, cwd, extra, save или с version, rustImage, token | Проверки проекта | Профиль и проект | `Ответ board:projectChecks` |
+| `desktop setManagerAccess` | project, mode | Доступ менеджера | Профиль и проект | `Ответ codex:managerAccess` |
+| `desktop chooseCodex` | — | Выбор Codex | Доска или приветствие | `Ответ codex:choose` |
+| `desktop autoDetectCodex` | — | Поиск Codex | Доска или приветствие | `Ответ codex:auto` |
+| `desktop setCodexWindowsSandbox` | mode | Изоляция Windows | Доска или приветствие | `Ответ codex:windowsSandbox` |
+| `desktop kimiStatus` | — | Состояние Kimi | Доска или приветствие | `Ответ kimi:status` |
+| `desktop kimiModels` | project | Модели Kimi | Доска или приветствие | `Ответ kimi:models` |
+| `desktop setKimiAuth` | mode, key | Авторизация Kimi | Доска или приветствие | `Ответ kimi:auth` |
+| `desktop chooseKimi` | — | Выбор Kimi | Доска или приветствие | `Ответ kimi:choose` |
+| `desktop autoDetectKimi` | — | Поиск Kimi | Доска или приветствие | `Ответ kimi:auto` |
+| `desktop serverBoards.view` | action, параметры из таблицы ниже | Представление серверного окна | Серверное окно | Состояние окна |
+| `desktop serverBoards.bootstrap` | — | Начальное состояние сервера | Сервер | `Ответ serverBoards:bootstrap` |
+| `desktop serverBoards.connect` | address, key | Подключение | Сервер | `Ответ serverBoards:connect` |
+| `desktop serverBoards.disconnect` | — | Отключение | Сервер | `Ответ serverBoards:disconnect` |
+| `desktop serverBoards.refresh` | id, after | Синхронизация | Сервер | `Ответ serverBoards:refresh` |
+| `desktop serverBoards.action` | id, action, payload | Операция сервера | Сервер | `Ответ serverBoards:action` |
+| `desktop serverBoards.execution` | id, action, task | Серверное исполнение | Сервер | `Ответ serverBoards:execution` |
+| `desktop about.copy` | — | Копирование версии | Окно сведений | `Ответ about:copy` |
+| `desktop about.close` | — | Закрытие сведений | Окно сведений | `Ответ about:close` |
+| `desktop view.preview` | источник, индекс, ID сообщения очереди | Галерея и содержимое изображения | Активная доска | name, type, bytes, index, count или open |
+| `desktop view.draft` | action, значение для правки | Черновик и запись голоса без отправки | Редактор активной доски | text, goal, files, voice, status |
+| `desktop view.chat` | options | Размер, закрепление и цитаты чата | Доступный редактор | Параметры чата |
+| `desktop view.dismiss` | — | Закрытие уведомления | Доска или приветствие | Уведомление скрыто |
+| `desktop view.panel` | name, open для всплывающей панели | Открытие раздела или управление панелью | См. таблицу панелей | sheet или panel и open |
+| `desktop view.template` | rust, stellar, taskboard или cancel | Открыть шаблон Rust, Rust · StellarDown или Node.js · AI Taskboard, отменить редактирование | Доска, для отмены нужен открытый редактор шаблона | Форма или список проверок в project-checks |
+| `desktop view.updateDetails` | — | Показать описание версии без загрузки | Доска или приветствие, есть обновление | updateOpen равно true и указан номер version |
+| `desktop view.updateLater` | — | Отложить обновление, закрыв его диалог | Доска или приветствие | updateOpen равно false |
+| `desktop view.menu` | action | Пункт меню | Окно, для archive-view и board-settings нужна доска | Ответ, `view.state` |
+| `desktop view.filter` | column, options | Фильтр и сворачивание | Активная доска | Ответ, `view.state` |
+| `desktop view.task` | id, dialogue | Карточка или диалог | Активная доска | Ответ, `view.state` |
+| `desktop view.review` | id | Результат ревью | Активная доска | Ответ, `view.state` |
+| `desktop view.search` | query | Совпадения | Активная доска | Ответ, `view.state` |
+| `desktop view.state` | — | Состояние окна | Доска или приветствие | Ответ, `view.state` |
+| `desktop view.work` | mode | Панель менеджера | Активная доска | Ответ, `view.state` |
+| `desktop view.close` | — | Закрытие панели | Доска или приветствие | Ответ, `view.state` |
+| `desktop view.more` | column | Следующие карточки | Активная доска | Ответ, `view.state` |
+
+### Изображения и восстановление сообщения
+
+Для просмотра сохраните в `args.json` объект `{"args":["draft",0]}` для первого изображения черновика или `{"args":["queue",1,"message-id"]}` для второго изображения сообщения. Замените `message-id` на ID из `boardQueue` с действием `list`.
+
+```sh
+ai-taskboard --project . --json desktop view.preview --input-file args.json
+```
+
+Индекс начинается с нуля и учитывает только доступные в галерее изображения. Передайте целое число JSON. Имена могут совпадать. Ответ содержит имя `name`, MIME-тип `type`, исходные байты в Base64 `bytes`, выбранный индекс `index` и число изображений `count`. Просмотр открывает выбранное изображение в окне, сохраняет черновик и очередь без изменений и ничего не отправляет. Для перехода повторите команду с другим индексом.
+
+| Действие | Аргументы | Условие | Результат и проверка |
+| --- | --- | --- | --- |
+| `view.preview draft` | draft, индекс | Редактор виден, у файла есть миниатюра | Изображение из текущего черновика |
+| `view.preview queue` | queue, индекс, ID | Сообщение в очереди, изображение доступно | Изображение выбранного сообщения |
+| `view.preview close` | close | Активная доска | Галерея закрыта, open равен false |
+| `boardQueue recover` | проект, recover, null, ключ восстановления | Прерванное сообщение, менеджер свободен | ID записи очереди или null, если восстановление уже недоступно |
+
+Для восстановления возьмите значение `recovery` из истории `boardHistory`. Передайте в `args.json` массив аргументов в объекте `{"args":["/project","recover",null,"history-file.json"]}`. Замените первый аргумент на абсолютный путь активного проекта, последний на полученный ключ.
+
+```sh
+ai-taskboard --project . --json desktop boardQueue --input-file args.json
+```
+
+Окно перечитает очередь. Повтор для того же ключа использует существующую запись. Новый запрос через `boardRequest` не нужен. Дальнейшую обработку выполняет обычная очередь.
+
+### Черновик менеджера
+
+Откройте доску. Сохраните в `args.json` объект `{"args":["task","T-0352"]}`, заменив ID на существующий. Выполните команду.
+
+```sh
+ai-taskboard --project . --json desktop view.draft --input-file args.json
+```
+
+Первый элемент `args` задаёт действие, второй нужен только для правки или поиска. Каждый ответ содержит текст `text`, режим цели `goal`, имена вложений `files`, состояние записи `voice` и подпись `status`. Команды меняют открытый редактор без отправки сообщения. Для правки выйдите из просмотра архива, дождитесь завершения сохранения или диктовки и закройте диалог обновления. Если доступ к микрофону получен через 25 секунд или позже, запись из CLI не начнётся.
+
+| Команда | Второй аргумент | Условие | Результат и проверка |
+| --- | --- | --- | --- |
+| `view.draft state` | Нет | Редактор доступен | Текущее содержимое и состояние микрофона |
+| `view.draft text` | Строка | Доступна правка | Заменяет текст, пустая строка очищает поле |
+| `view.draft tasks` | Поисковая строка | Доступно меню добавления | Открывает список подходящих карточек, включая архив |
+| `view.draft task` | Точный ID | Карточка на доске или в архиве | Вставляет ID в позицию курсора или заменяет выделение либо активное упоминание |
+| `view.draft goal` | true или false | Доступна правка | Включает или выключает режим цели, текущая цель проекта сохраняется |
+| `view.draft files` | Массив объектов с name, type и bytes в Base64 | До 64 МиБ на файл | Заменяет вложения, пустой массив удаляет их |
+| `view.draft start` | Нет | Разрешён микрофон, язык интерфейса en или ru | Запускает запись в редакторе, состояние меняется с opening на recording |
+| `view.draft stop` | Нет | Идёт запись | Освобождает микрофон и начинает распознавание, состояние transcribing |
+| `view.draft cancel` | Нет | Редактор доступен | Отменяет запуск, запись или распознавание без вставки текста, состояние idle |
+
+После `{"args":["stop"]}` запрашивайте `{"args":["state"]}` до `idle`. Проверьте вставленный текст или сообщение в `status`. Через две минуты запись останавливается автоматически. В Windows редактор сначала использует системную диктовку, затем при отсутствии текста распознаёт запись, как в Linux и macOS.
+
+### Панели окна
+
+Передайте имя первым элементом `args`. Например, сохраните `{"args":["branches"]}` в `args.json` и выполните команду на открытой доске Git.
+
+```sh
+ai-taskboard --project . --json desktop view.panel --input-file args.json
+```
+
+Для всплывающей панели второй аргумент задаёт видимость. По умолчанию панель открывается. Повтор команды оставляет её открытой. Чтобы закрыть список веток, передайте `{"args":["branches",false]}`. Ответ содержит `panel` и `open`. Загрузка содержимого начинается при открытии. Если кнопка скрыта или заблокирована, откройте подходящую доску или закройте перекрывающий диалог. Обычные разделы возвращают `sheet` и закрываются командой `view.close`.
+
+| Команда | Вид | Условие | Видимый результат |
+| --- | --- | --- | --- |
+| `view.panel branches` | Всплывающая панель | Доступна кнопка ветки Git | Ветки и метки, поле поиска при наличии ссылок |
+| `view.panel automation` | Всплывающая панель | Доска с агентами | Переключатели автоматизации и паузы очереди |
+| `view.panel limits` | Всплывающая панель | Доска или приветствие | Лимиты провайдеров |
+| `view.panel agents` | Всплывающая панель | Доска | Активность агентов |
+| `view.panel notifications` | Всплывающая панель | Доска или приветствие | Список уведомлений без перехода к источнику |
+| `view.panel settings-menu` | Всплывающая панель | Доска или приветствие | Меню настроек и обновлений |
+| `view.panel draft-add` | Всплывающая панель | Доступен редактор менеджера | Меню добавления файла, задачи и цели |
+| `view.panel settings` | Раздел | Доска или приветствие | Настройки приложения |
+| `view.panel experts` | Раздел | Доска | Каталог экспертов |
+| `view.panel statistics` | Раздел | Доска или приветствие | Статистика проекта или приложения |
+| `view.panel backups` | Раздел | Доска или приветствие | Резервные копии |
+| `view.panel updates` | Раздел | Доска или приветствие | Проверка обновлений |
+
+### Шаблоны проверок
+
+Передайте в `desktop view.template` объект `{"args":["rust"]}`, `{"args":["stellar"]}` или `{"args":["taskboard"]}`. Редактор покажет команды шаблона. Аргумент `cancel` возвращает список без записи. Для [Node.js · AI Taskboard](../how-to/development.md#включить-проверки-nodejs) используйте `preset` со значением `taskboard`, `cwd` со значением `.` и пустой массив `extra`.
+
+Для работы с данными вызовите `desktop projectChecks` с единственным аргументом — абсолютным путём активного проекта. Возьмите из ответа числовую версию `version`. Для предварительного просмотра добавьте вторым аргументом объект запроса. Пример файла `args.json` для проекта без сохранённых проверок в Linux.
+
+```json
+{"args":["/work/demo",{"version":0,"preset":"stellar","cwd":"src/generator","extra":[],"save":false}]}
+```
+
+```sh
+ai-taskboard --project /work/demo --json desktop projectChecks --input-file args.json
+```
+
+Для обычного Rust используйте `preset` со значением `rust` и каталог `cwd` со значением `.`. В `extra` укажите дополнительные шаблоны путей строками. Проверьте список `rules`. Чтобы добавить правила, повторите запрос с актуальной версией и `save` со значением `true`, затем подтвердите запись в приложении. При отказе возвращается `null`, при успехе версия увеличивается. Устаревшая версия блокирует запись.
+
+## Особые состояния и жесты
+
+| Действие | Вызов и вход | Условие | Проверка |
+|---|---|---|---|
+| Изменение порядка правил мышью или клавишами | `projectRules`, проект и операция над правилами | Права на правила проекта | Сверьте порядок после повторного чтения |
+| Перетаскивание модели | `setRoleModelChain`, роль и вся цепочка | Профиль | `roleModelChain` возвращает новый порядок |
+| Перенос сообщения | `boardQueue`, проект, `move`, ID, цель, признак вставки после цели | Сообщение ещё в очереди | Порядок в `boardQueue` с `list` |
+| Вставка или перенос файла | `view.draft files` для черновика, `boardRequest` или `chatSend` для отправки | Доступный файл | Имена в черновике или история переписки |
+| Копирование, вставка и цитата | `view.menu` с `copy` или `paste`, `view.chat` с `quotes` | Выделение или доступный редактор | Буфер обмена или цитаты в черновике |
+| Изменение высоты чата мышью или клавишами | `view.chat`, поле `height` | Доступный чат | Высота в ответе после ограничения размером окна |
+| Приостановка автоматической очереди | `command`, `auto-queue-pause`, без ID, поля `project, revision, paused` | Актуальная очередь | Состояние `auto-queue` |
+| Возврат черновика | `command`, `return-to-draft`, ID и `revision` | Доступный переход | `show` возвращает черновик |
+| Сохранение локальных изменений при приёмке | `command`, `accept`, ID и данные решения из `review` | Разрешённый режим приёмки, подтверждение | Сведения о сохранённых изменениях |
+| Восстановление в отдельной рабочей папке | `command`, `restore-changes`, ID, `revision, destination` | Есть сохранённые изменения | Прочитайте путь результата |
+| Конфликт с целью | `review`, затем `start` с `revision` и `resolveConflicts` | Подтверждённый конфликт, нет активного ремонта | Статус ремонта и рабочая папка |
+| Прерванная приёмка или ремонт | `command`, `accept`, ID и `revision` с `cancelPending` либо `cancelRepair` | Есть соответствующая операция | Повторный `review` |
+| Использование готового коммита приёмки | `command`, `accept` с полем `commit` в решении | Проверенный коммит и подтверждение | Итоговый коммит карточки |
+| Повтор оценки плана | `retryExpertReassessment`, ID и ревизия | Ожидается пересмотр | Состояние плана в `show` |
+| Смена обложки | `command`, `attachment-cover`, ID, `revision, file` | Изображение карточки обычной доски | Обложка в `show` |
+
+### Представление серверного окна
+
+Откройте окно через `desktop openServerBoards`. Команда `desktop serverBoards.view` принимает имя операции первым элементом `args`. Например, сохраните `{"args":["state"]}` в `args.json` и прочитайте состояние.
+
+```sh
+ai-taskboard --json desktop serverBoards.view --input-file args.json
+```
+
+После подключения выберите доску из `boards` запросом вида `{"args":["select","team"]}`. Дождитесь `ready: true` в ответе на `state`. В остальных действиях указывайте текущую доску, например `{"args":["filter","team","T-003"]}`. Если пользователь переключился, команда отклоняется. Изменения представления видны сразу и не меняют данные карточек.
+
+| Действие | Аргументы после имени | Условие | Результат и проверка |
+| --- | --- | --- | --- |
+| `serverBoards.view state` | — | Окно открыто | Подключение connected, список boards, выбор board, готовность ready и видимые ID в visible |
+| `serverBoards.view select` | id | Доска в списке | Выбранная доска в board, обновление содержимого при смене |
+| `serverBoards.view archive` | id, true или false | Доска загружена | archive и список visible для архива или текущих карточек |
+| `serverBoards.view filter` | id, строка | Доска загружена | filter и список visible по ID и заголовку, пустая строка сбрасывает поиск |
+| `serverBoards.view chat` | id, dialogue-view или shared-chat-view | Доска загружена | Вкладка chat, сообщения доступны по правам подключения |
+| `serverBoards.view section` | id, имя раздела, true или false | Доска загружена, раздел виден | section и open для создания карточки (create-card), передачи управления (transfer-owner) или настроек (server-settings) |
+| `serverBoards.view history` | id, ID карточки, true или false | Карточка видима | Раскрытая или закрытая история карточки |
+| `serverBoards.view edit` | id, ID карточки, true или false | Видимая карточка с доступными действиями | Раскрытый или закрытый раздел действий |
+
+Для серверных досок `serverBoards.action` принимает идентификатор доски, имя действия и объект данных. Операции карточек — `create`, `approve`, `edit`, `assign`, `cancel`. Для `cancel` выберите доску, передайте актуальные `id` и `revision` карточки в объекте данных и подтвердите отмену в окне. При отказе ответ содержит `cancelled: true`, карточка сохраняется. Управление автоматизацией — `acquire`, `transfer`, `renewAutomation`. Для переписки доступны `send`, `sharedChatHistory`, `sharedChatSend`, `sharedChatPermission`, для истории — `history`. Локальное исполнение на серверной доске запускается и завершается через `serverBoards.execution` с `start` и `finish`. Сверяйте результат через `serverBoards.refresh` с правами текущего подключения.
+
+## Действия доски
+
+Передайте в `desktop command` массив `[action, id, input, project]`. Например, `{"args":["show","T-0352"]}`. Для общих настроек используйте `null` вместо ID. Параметры `input` описаны в [справке доски](board.md). При выборе колонки в карточке обычной доски применяется `manual-move`, при перестановке колонок — `manual-columns`. Для зависимостей меняйте поля карточки через `update`. Для приёмки сохраните актуальную ревизию и цель. При конфликте проверьте `review` перед повтором.
+
+| Операция | Команда доски | Доступ | Проверка результата |
+|---|---|---|---|
+| `command experts` | `experts` | Пользователь доски | Ответ, `list` или `show` |
+| `command expert-get` | `expert-get` | Пользователь доски | Ответ, `list` или `show` |
+| `command expert-save` | `expert-save` | Пользователь доски | Ответ, `list` или `show` |
+| `command expert-skill` | `expert-skill` | Пользователь доски | Ответ, `list` или `show` |
+| `command expert-plan` | `expert-plan` | Пользователь доски | Ответ, `list` или `show` |
+| `command expert-inbox` | `expert-inbox` | Пользователь доски | Ответ, `list` или `show` |
+| `command create` | `create` | Пользователь доски | Ответ, `list` или `show` |
+| `command manual-move` | `manual-move` | Пользователь доски | Ответ, `list` или `show` |
+| `command manual-columns` | `manual-columns` | Пользователь доски | Ответ, `list` или `show` |
+| `command project-usage` | `project-usage` | Пользователь доски | Ответ, `list` или `show` |
+| `command metrics` | `metrics` | Пользователь доски | Ответ, `list` или `show` |
+| `command init` | `init --compact` | Пользователь доски | Ответ, `list` или `show` |
+| `command list` | `list --compact` | Пользователь доски | Ответ, `list` или `show` |
+| `command show` | `show` | Пользователь доски | Ответ, `list` или `show` |
+| `command update` | `update` | Пользователь доски | Ответ, `list` или `show` |
+| `command comment` | `comment` | Пользователь доски | Ответ, `list` или `show` |
+| `command git-refs` | `git refs` | Пользователь доски | Ответ, `list` или `show` |
+| `command git-switch` | `git switch` | Пользователь доски | Ответ, `list` или `show` |
+| `command git-create` | `git create` | Пользователь доски | Ответ, `list` или `show` |
+| `command git-detach` | `git detach` | Пользователь доски | Ответ, `list` или `show` |
+| `command git-publish` | `git publish` | Пользователь доски | Ответ, `list` или `show` |
+| `command git-push` | `git push` | Пользователь доски | Ответ, `list` или `show` |
+| `command approve` | `approve` | Пользователь доски | Ответ, `list` или `show` |
+| `command review` | `review` | Пользователь доски | Ответ, `list` или `show` |
+| `command review-queue` | `review-queue` | Пользователь доски | Ответ, `list` или `show` |
+| `command accept` | `accept`, ID, поля приёмки | Пользователь доски | Для продолжения после сбоя восстановления обновите `view.review`, проверьте canRecheckRepair в `review` и передайте recheckRepair равным true, revision и targetHead из ответа. Проверьте состояние через `show` |
+| `command return-to-draft` | `return-to-draft` | Пользователь доски | Ответ, `list` или `show` |
+| `command restore-changes` | `restore-changes` | Пользователь доски | Ответ, `list` или `show` |
+| `command attachment-cover` | `attachment cover` | Пользователь доски | Ответ, `list` или `show` |
+| `command request-changes` | `request-changes` | Пользователь доски | Ответ, `list` или `show` |
+| `command cancel` | `cancel` | Пользователь доски | Ответ, `list` или `show` |
+| `command cleanup` | `cleanup` | Пользователь доски | Ответ, `list` или `show` |
+| `command cleanup-status` | `cleanup-status` | Пользователь доски | Ответ, `list` или `show` |
+| `command settings` | `settings` | Пользователь доски | Ответ, `list` или `show` |
+| `command archive` | `archive sweep` | Пользователь доски | Ответ, `list` или `show` |
+| `command doctor` | `doctor` | Пользователь доски | Ответ, `list` или `show` |
+| `command archive-cancelled` | `archive cancelled` | Пользователь доски | Ответ, `list` или `show` |
+| `command tag-color` | `tag set` | Пользователь доски | Ответ, `list` или `show` |
+| `command tag-create` | `tag ensure` | Пользователь доски | Ответ, `list` или `show` |
+| `command tag-merge-preview` | `tag merge-preview` | Пользователь доски | Ответ, `list` или `show` |
+| `command tag-merge` | `tag merge` | Пользователь доски | Ответ, `list` или `show` |
+| `command tag-assign` | `tag assign` | Пользователь доски | Ответ, `list` или `show` |
+| `command milestones` | `milestones` | Пользователь доски | Ответ, `list` или `show` |
+| `command milestone` | `milestone` | Пользователь доски | Ответ, `list` или `show` |
+| `command application-usage` | `Статистика профиля` | Доска или приветствие | Сводка по проектам |
+| `command auto-queue-pause` | `auto-queue` | Пользователь доски | Ответ, `list` или `show` |
+
+## Меню и клавиатура
+
+Первым аргументом `desktop view.menu` укажите имя действия. Сочетания используют Ctrl или Cmd, кроме F11. Для файла и каталога вместо диалога выбора проекта доступны `desktop open` и `desktop createBoard`. Вкладки можно менять местами через `reorderTab`, как при перетаскивании и с клавиатуры. Для очереди сообщений используйте `boardQueue`, для порядка моделей — `setRoleModelChain`.
+
+| Действие | Клавиша | Доступ | Результат и проверка |
+|---|---|---|---|
+| `view.menu new-window` | N | Окно | Новое окно |
+| `view.menu create-project` | — | Окно | Выбор типа доски |
+| `view.menu open-project` | O | Окно | Выбор каталога |
+| `view.menu open-recent` | — | Окно | Список недавних проектов |
+| `view.menu close-tab` | W | Окно | Закрытая вкладка |
+| `view.menu close-window` | Shift+W | Окно | Закрытое окно |
+| `view.menu settings` | , | Окно | Настройки приложения |
+| `view.menu board-settings` | — | Доска | Параметры проекта |
+| `view.menu quit` | — | Окно | Выход из приложения |
+| `view.menu undo` | Z | Окно | Отмена изменения текста |
+| `view.menu redo` | Shift+Z/Y | Окно | Повтор изменения текста |
+| `view.menu cut` | X | Окно | Выделение вырезано в буфер |
+| `view.menu copy` | C | Окно | Выделение скопировано в буфер |
+| `view.menu paste` | V | Окно | Текст вставлен |
+| `view.menu select-all` | A | Окно | Весь текст выделен |
+| `view.menu archive-view` | — | Доска | Архив переключён, проверьте archiveView |
+| `view.menu zoom-in` | + | Окно | Масштаб увеличен |
+| `view.menu zoom-out` | - | Окно | Масштаб уменьшен |
+| `view.menu reset-zoom` | 0 | Окно | Исходный масштаб |
+| `view.menu fullscreen` | F11 | Окно | Полноэкранный режим переключён |
+| `view.menu about` | — | Окно | Сведения о приложении |

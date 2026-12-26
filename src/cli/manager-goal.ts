@@ -14,6 +14,7 @@ export function managerGoalState(project: string) {
     provider?: string;
     id?: string;
     goalId?: string;
+    dailySharePaused?: boolean;
     goal?: { status?: string; objective?: unknown };
   } | null;
   if (saved?.provider !== "codex" || !saved.goal ||
@@ -22,7 +23,7 @@ export function managerGoalState(project: string) {
   const status = saved.goal.status;
   const iterativeGoalId = status === "active" && typeof id === "string" && codexThreadPattern.test(id) ? id : undefined;
   const objective = typeof saved.goal.objective === "string" ? saved.goal.objective : undefined;
-  return { status, iterativeGoalId, id, objective };
+  return { status, iterativeGoalId, id, objective, ...(saved.dailySharePaused === true ? { dailySharePaused: true } : {}) };
 }
 
 export function activeManagerGoal(project: string): string | undefined {

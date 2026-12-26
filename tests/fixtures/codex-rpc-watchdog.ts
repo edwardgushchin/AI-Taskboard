@@ -8,6 +8,7 @@ import { CodexResponseTimeout } from "../../src/desktop/codex-chat.ts";
 import { codexOverload, codexRpc, stopCodexProcess, turnControl } from "../../src/desktop/codex-rpc.ts";
 import type { RpcMessage } from "../../src/desktop/codex-rpc.ts";
 import { CodexTokenUsage } from "../../src/desktop/codex-token-usage.ts";
+import { threadAgentProvider } from "../../src/cli/model.ts";
 
 export function watchdogTransportSource(content: string) {
   return content
@@ -47,7 +48,7 @@ export function rpcWatchdogFixture(answer: (message: RpcMessage, fixture: {
     configuredCodex: async () => ({ path: process.execPath, args: [] }),
     spawn: () => child,
     trackProvider: () => Object.assign(() => {}, { run: (callback: () => unknown) => callback() }),
-    codexRpc, codexOverload, CodexResponseTimeout, CodexTokenUsage, turnControl, stopCodexProcess,
+    codexRpc, codexOverload, CodexResponseTimeout, CodexTokenUsage, turnControl, stopCodexProcess, threadAgentProvider,
     boardCodexArgs, managerCodexArgs, process, AbortController,
     performance: { now: () => now },
     clearTimeout: (timer: Timer) => timers.delete(timer),

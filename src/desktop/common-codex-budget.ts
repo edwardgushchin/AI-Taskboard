@@ -4,7 +4,7 @@ import { dailyWindow, type BoardCodexUsage, type UsageRange } from "./codex-dail
 
 type DisabledPeriod = { startsAt: number; endsAt?: number };
 const legacyImportVersion = 2;
-type BudgetSettings = { limit?: number; disabled: DisabledPeriod[]; projects: string[]; legacyImported?: true | number };
+type BudgetSettings = { limit?: number; resetAt?: number; disabled: DisabledPeriod[]; projects: string[]; legacyImported?: true | number };
 export const unavailableCommonBudget = { limit: 0, spent: 0, remaining: 0, resetsAt: 0, reason: "unavailable" as const };
 
 export function parseCommonCodexLimit(value: unknown) {
@@ -44,13 +44,14 @@ export class CommonCodexBudget {
       if (!Array.isArray(saved.projects) || saved.projects.some(project => typeof project !== "string") ||
           !Array.isArray(saved.disabled) || saved.disabled.some(period => !Number.isFinite(period?.startsAt) ||
             (period.endsAt !== undefined && (!Number.isFinite(period.endsAt) || period.endsAt < period.startsAt))) ||
+          (saved.resetAt !== undefined && !Number.isFinite(saved.resetAt)) ||
           (saved.limit !== undefined && (!Number.isSafeInteger(saved.limit) || saved.limit <= 0))) {
         throw new Error("Invalid common Codex budget settings.");
       }
       this.settings = saved;
       for (const project of saved.projects) this.projects.set(this.key(project), project);
       const last = saved.disabled.at(-1);
-      this.lastEventAt = Math.max(this.lastEventAt, last?.endsAt ?? last?.startsAt ?? 0);
+      this.lastEventAt = Math.max(this.lastEventAt, saved.resetAt ?? 0, last?.endsAt ?? last?.startsAt ?? 0);
       this.settingsRetryAt = 0;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT" || this.settingsRetryAt) {
@@ -122,6 +123,15 @@ export class CommonCodexBudget {
     this.balance = undefined;
   }
 
+  reset(now = this.eventTime()) {
+    if (this.settingsRetryAt || this.settings.limit === undefined) return false;
+    const next = { ...this.settings, resetAt: now };
+    writeJson(this.path, next);
+    this.settings = next;
+    this.balance = undefined;
+    return true;
+  }
+
   get(now = Date.now()) {
     if (this.settingsRetryAt && Date.now() >= this.settingsRetryAt) this.readSettings();
     if (this.settingsRetryAt) return unavailableCommonBudget;
@@ -131,7 +141,7 @@ export class CommonCodexBudget {
     if (!balance || now < balance.startsAt || now >= balance.resetsAt) {
       const { startsAt, resetsAt } = dailyWindow(now);
       const ranges: UsageRange[] = [];
-      let start = startsAt;
+      let start = Math.max(startsAt, this.settings.resetAt ?? startsAt);
       for (const period of this.settings.disabled) {
         const end = Math.min(resetsAt, period.startsAt);
         if (end > start) ranges.push({ startsAt: start, endsAt: end });

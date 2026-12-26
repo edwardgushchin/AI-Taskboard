@@ -1,8 +1,9 @@
+import { scansStdin } from "./skill-command.ts";
 import { isDeepStrictEqual } from "node:util";
 import { locateBoard, onBoard } from "../cli/storage.ts";
 import { requireRevision, requireState, TaskboardError } from "../cli/model.ts";
 import type { ReviewSkillAttempt, SkillCheck, Task, TaskEvent } from "../cli/model.ts";
-import { reviewSkillBinding, reviewSkillTools, requireReviewSkillActions, skillProofScope, stageEpoch } from "../cli/expert-team.ts";
+import { reviewSkillBinding, reviewSkillTools, requireReviewSkillActions, skillCommandArgs, skillProofScope, stageEpoch } from "../cli/expert-team.ts";
 import { verifyReviewDecision } from "../cli/acceptance.ts";
 import { reviewArtifactFiles } from "../cli/artifacts.ts";
 import { cliFailure } from "./cli.ts";
@@ -19,10 +20,10 @@ type Observed = { startedAt?: number; completion?: Completion };
 
 export const skillCommandTool = {
   name: "expert_run_skill_command",
-  description: "Run an exact assigned work skill command in the current executor profile and directory. Supply the current card revision and, for a stage, its key after binding the responsible agent. Retry just this command and verification before submitting.",
+  description: "Run an exact assigned work skill command in the current executor profile and directory. Supply the current card revision and, for a stage, its key after binding the responsible agent. For scan.py - supply the actual nonempty summary as stdin. Retry just this command and verification before submitting.",
   inputSchema: {
     type: "object",
-    properties: { revision: { type: "integer" }, key: { type: "string" }, command: { type: "string" } },
+    properties: { revision: { type: "integer" }, key: { type: "string" }, command: { type: "string" }, stdin: { type: "string" } },
     required: ["revision", "command"],
     additionalProperties: false,
   },
@@ -43,6 +44,22 @@ export function registerReviewSkillAttempt(project: string, id: string, revision
     };
     store.save({ ...task, history: [...task.history, event] });
   });
+}
+
+function rejectedOption(command: string, result: { stdout: string; stderr: string }) {
+  if (result.stdout.trim()) {
+    return;
+  }
+  const diagnostic = /^(?:[^\r\n]*[/\\])?([\w.-]+): (?:bad|unknown|unrecognized) option: (--?[\w-]+)$/i.exec(result.stderr.trim());
+  const words = skillCommandArgs(command);
+  if (!diagnostic || !words?.length) {
+    return;
+  }
+  const [program, ...args] = words;
+  const executable = (name: string) => name.replace(/^.*[/\\]|\.exe$/gi, "").toLowerCase();
+  if (executable(program) === executable(diagnostic[1]) && args.includes(diagnostic[2])) {
+    return diagnostic[2];
+  }
 }
 
 function commandMatches(item: EvidenceItem, command: string) {
@@ -82,9 +99,12 @@ export function skillEvidence(project: string, phase: "work" | "review", session
   const latestAnswers = new Map<string, string>();
   let provider: Request | undefined;
   let lead: string | undefined;
-  const bind = (request: Request, threadId: string) => { provider = request; lead = threadId; };
-  const runCommand = async (input: Record<string, unknown>, execute: (command: string) => Promise<{
-    exitCode: number; stdout: string; stderr: string;
+  const bind = (request: Request | undefined, threadId: string) => {
+    provider = request;
+    lead = threadId;
+  };
+  const runCommand = async (input: Record<string, unknown>, execute: (command: string, stdin?: string) => Promise<{
+    exitCode: number; stdout: string; stderr: string; timedOut?: boolean;
   }>) => {
     const { key, command, revision } = input ?? {};
     if (!assignedTask || phase !== "work" || !lead || typeof command !== "string" ||
@@ -92,12 +112,14 @@ export function skillEvidence(project: string, phase: "work" | "review", session
       return cliFailure("INVALID_INPUT", "Supply the current revision and exact command in the assigned executor run.");
     }
     try {
-      onBoard(locateBoard(project), store => {
+      const skills = onBoard(locateBoard(project), store => {
         const task = store.card(assignedTask);
         requireState(task, ["in_progress"]);
         requireRevision(task, revision, true);
         const scope = skillProofScope(store, task, phase, key);
-        if (!Object.values(scope?.skillChecks ?? {}).some(check => "command" in check && check.command === command)) {
+        const matches = Object.entries(scope?.skillChecks ?? {}).flatMap(([id, check]) =>
+          "command" in check && check.command === command ? [id] : []);
+        if (!matches.length) {
           throw new TaskboardError("SKILL_COMMAND_NOT_ASSIGNED", "Copy the exact command from the current skillChecks.");
         }
         if (key) {
@@ -107,11 +129,45 @@ export function skillEvidence(project: string, phase: "work" | "review", session
             throw new TaskboardError("EXPERT_STAGE_NOT_RUNNING", "Bind the responsible agent to the current stage before running the command.");
           }
         }
+        if (task.skillCommandFailure) {
+          store.save({ ...task, skillCommandFailure: undefined });
+        }
+        return matches;
       });
-      const result = await execute(command);
+      const scan = scansStdin(command);
+      if (scan && (typeof input.stdin !== "string" || !input.stdin.trim() || input.stdin.includes("\0"))) {
+        return cliFailure("INVALID_INPUT", "Supply the nonempty summary in stdin for scan.py -.");
+      }
+      const result = await execute(command, scan ? input.stdin as string : undefined);
+      if (scan && (/^\s*Текст пуст(?:,|\s*$)/im.test(result.stdout + "\n" + result.stderr) ||
+          /^\s*\{\s*"empty"\s*:\s*true\s*\}\s*$/.test(result.stdout))) {
+        return cliFailure("SKILL_COMMAND_FAILED", "scan.py received empty input. Retry with the summary in stdin.");
+      }
       if (result.exitCode !== 0) {
-        return cliFailure("SKILL_COMMAND_FAILED", "The assigned command exited with code " + result.exitCode +
+        const reply = cliFailure("SKILL_COMMAND_FAILED", "The assigned command exited with code " + result.exitCode +
           ". Correct the command's execution conditions and retry only the check.\n" + result.stderr.slice(-4000));
+        // Exit status alone cannot distinguish a broken invocation from a failed test.
+        const invalidOption = rejectedOption(command, result);
+        if (skills.length === 1 && (result.timedOut || invalidOption)) {
+          const name = key ? key + "/" + skills[0] : skills[0];
+          const block = {
+            reason: result.timedOut ? "Команда навыка " + name + " превысила лимит времени."
+              : "Команда навыка " + name + " содержит недопустимый параметр " + invalidOption + ".",
+            condition: "Менеджер исправляет команду навыка " + name + " в рабочем плане.",
+          };
+          onBoard(locateBoard(project), store => {
+            const task = store.card(assignedTask);
+            if (task.status !== "in_progress" || task.revision !== revision) {
+              return;
+            }
+            store.save({ ...task, skillCommandFailure: {
+              ...block, key, skill: skills[0], command, invalidOption,
+            } });
+            reply.error.details = { block };
+            reply.error.message += "\nIf the command itself is the only blocker, pass details.block unchanged to block. Otherwise describe all blockers.";
+          });
+        }
+        return reply;
       }
       return { ok: true as const, data: result };
     } catch (error) {
@@ -261,6 +317,11 @@ export function skillEvidence(project: string, phase: "work" | "review", session
             }
             if (item.type === "mcpToolCall") return actionMatches(item, { ...check, server: "ai_taskboard" });
           }
+          if ("command" in check && scansStdin(check.command)) {
+            const stdin = item.arguments?.stdin;
+            return !!routed && item.type === "mcpToolCall" && item.arguments?.key === key &&
+              typeof stdin === "string" && !!stdin.trim() && actionMatches(item, routed);
+          }
           return actionMatches(item, check) || (item.type === "mcpToolCall" && !!routed &&
             item.arguments?.key === key && actionMatches(item, routed));
         });
@@ -288,7 +349,7 @@ export function skillEvidence(project: string, phase: "work" | "review", session
             reason = "command belongs to another agent";
           }
           failures.push(skill + ": " + reason + ". " + (routed
-            ? "Call " + skillCommandTool.name + " with " + JSON.stringify({ ...routed.arguments, key }) +
+            ? "Call " + skillCommandTool.name + " with " + JSON.stringify({ ...routed.arguments, key, stdin: scansStdin(check.command) ? "<summary text>" : undefined }) +
               " as the assigned agent, then retry verification."
             : "Repeat the exact command with the provider's direct command tool, then retry verification."));
         }

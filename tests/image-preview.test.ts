@@ -92,6 +92,7 @@ function preview(count = 5, initialSrc: string | null = "image-0") {
   const files = Array.from({ length: count }, (_, index) => ({ name: "variant-" + index + ".png", file: String(index) }));
   const open = runInNewContext(source + ";openImagePreview", {
     document: { body },
+    releaseLocalizedTree: (node: PreviewElement) => assert.equal(node.tag, "dialog"),
     element: (tag: string, text?: string, className?: string) => {
       const node = new PreviewElement(tag, className);
       node.textContent = typeof text === "function" ? (text as () => string)() : text ?? "";

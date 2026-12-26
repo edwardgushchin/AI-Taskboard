@@ -91,9 +91,9 @@ app.whenReady().then(async () => {
   ];
   const criteria = ["Изменения согласованы по [справке](docs/help.md)."];
   cli(["init"], { boardType: "manual" });
-  const fixture = cli(["create"], { title: "Проверка плана проекта", description, subtasks, criteria }).data;
+  const fixture = cli(["create"], { actor: "user", title: "Проверка плана проекта", description, subtasks, criteria }).data;
   const empty = cli(["create"], {
-    title: "Карточка без подзадач", description: "Обычный Markdown с **выделением**.", criteria: ["Текст виден."],
+    actor: "user", title: "Карточка без подзадач", description: "Обычный Markdown с **выделением**.", criteria: ["Текст виден."],
   }).data;
   let board = cli(["list", "--compact"]).data;
   assert.deepEqual(board.tasks.find(task => task.id === fixture.id).criteria, criteria);

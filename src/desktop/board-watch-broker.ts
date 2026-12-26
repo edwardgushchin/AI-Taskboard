@@ -1,4 +1,5 @@
 import { Worker } from "node:worker_threads";
+import { checkRunningSnapshot } from "./cli-preflight.ts";
 import { startWatchGit } from "../cli/watch-git.ts";
 import { stopChildProcess } from "./stop-child-process.ts";
 import { boardWatchRetryMs } from "./board-watch-protocol.ts";
@@ -47,8 +48,22 @@ function observe(id: number, project: string, profile?: string, preparing?: bool
     retry = setTimeout(launch, boardWatchRetryMs);
   }
 
-  function launch() {
+  async function launch() {
     retry = undefined;
+    const endpoint = process.argv[2];
+    if (endpoint) {
+      try {
+        await checkRunningSnapshot(endpoint);
+      } catch (cause) {
+        if (stopped) return;
+        const message = cause instanceof Error ? cause.message : String(cause);
+        const error = { code: "CLI_UNAVAILABLE", message };
+        publish({ id, snapshot: JSON.stringify({ ok: false, error }) });
+        reconnect(false);
+        return;
+      }
+      if (stopped) return;
+    }
     let active: Worker;
     try {
       active = new Worker(new URL("../cli/main.ts", import.meta.url), {

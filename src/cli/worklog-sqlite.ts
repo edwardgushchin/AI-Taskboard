@@ -524,9 +524,11 @@ async function archiveClosedMonths(root: string, currentMonth: string) {
 
 const archiving = new Map<string, Promise<void>>();
 export function scheduleWorklogArchive(root: string) {
-  if (archiving.has(root)) return;
+  const pending = archiving.get(root);
+  if (pending) return pending;
   const task = archiveWorklog(root).catch(error => {
     console.warn("Could not archive AI Taskboard Worklog:", (error as Error).message);
   }).finally(() => archiving.delete(root));
   archiving.set(root, task);
+  return task;
 }

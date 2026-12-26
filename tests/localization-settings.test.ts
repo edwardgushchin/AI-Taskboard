@@ -35,7 +35,9 @@ test("language IPC updates all windows and the open tray menu and survives prefe
     cliFailure: (code: string, message: string) => ({ ok: false, error: { code, message } }),
   });
   const language = handlers.get("appearance:language")!, theme = handlers.get("appearance:theme")!;
-  assert.equal(language({}, "pl").ok, true);
+  const result = language({}, "pl");
+  assert.equal(result.ok, true);
+  assert.deepEqual({ ...result.data }, { locale: "pl", preference: "pl" });
   assert.equal(localization.locale, "pl");
   assert.deepEqual(sent, ["one", "two"]);
   assert.equal(first.draft, "unsent 日本語"); assert.deepEqual(second.queue, ["queued"]);
@@ -43,7 +45,9 @@ test("language IPC updates all windows and the open tray menu and survives prefe
   assert.deepEqual(readJson(join(profile, "appearance.json")), { theme: "dark", language: "pl" });
   localization.select("en"); runtime.loadTheme();
   assert.equal(localization.locale, "pl");
-  assert.equal(language({}, "system").ok, true);
+  const system = language({}, "system");
+  assert.equal(system.ok, true);
+  assert.deepEqual({ ...system.data }, { locale: "ja", preference: "system" });
   assert.equal(localization.locale, "ja");
   localization.select("en"); runtime.loadTheme();
   assert.equal(localization.locale, "ja");

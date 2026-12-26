@@ -40,7 +40,7 @@ test("weekly manual board: public CLI, reloads, transitions, columns and neighbo
     let card = cli(manual, "create", undefined, { title: "Buy groceries", actor: "manager", tags: ["Week"], attachmentSources: [{ path: attachmentPath }] });
     const attachments = card.attachments;
     assert.equal(card.status, first.id);
-    const second = cli(manual, "create", undefined, { title: "Plan the week" });
+    const second = cli(manual, "create", undefined, { actor: "user", title: "Plan the week" });
     for (const to of [work.id, first.id, done.id, work.id]) {
       card = cli(manual, "manual-move", card.id, { actor: "user", revision: card.revision, to });
       assert.equal(card.status, to);

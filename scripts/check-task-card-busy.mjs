@@ -209,25 +209,24 @@ export async function checkTaskCardBusy({ window, evaluate, check, capture, scra
     for (let attempt = 0; attempt < 3; attempt++) {
       await reply(first, firstId, "BOARD_BUSY");
     }
-    await assertUi(`showCount === 7 && !pending() && retry()?.checkVisibility() &&
-      sheet.textContent.includes("BOARD_BUSY") && draftInput().value === ${JSON.stringify(draftText)} &&
+    await assertUi(`showCount === 7 && pending()?.checkVisibility() && !retry() &&
+      !sheet.textContent.includes("BOARD_BUSY") && draftInput().value === ${JSON.stringify(draftText)} &&
       dialogue().textContent.includes(${JSON.stringify(replyText)})`,
-    "Постоянная блокировка останавливает чтение на 3 попытках. Код и действие видны, диалог сохранён.");
+    "После трёх занятых чтений диалог сохранён, ожидание продолжается без ошибки.");
     await evaluate(`
       fixture.board = ${JSON.stringify(latestBoard)};
       push();
       push();
       settle();
     `);
-    await assertUi(`showCount === 7 && !pending() && retry()?.checkVisibility()`,
-      "Повторная публикация снимка с новой ревизией оставляет действие и не запускает новые попытки.");
+    await assertUi(`showCount === 7 && pending()?.checkVisibility() && !retry()`,
+      "Публикация снимка не запускает параллельное чтение.");
   } finally {
     unlock();
   }
-  await evaluate(`retry().click(); void 0`);
   await reply(first, firstId, "ok");
   await assertUi(`showCount === 8 && !pending() && !retry() && taskInSheet.revision === 3`,
-    "Одно ручное действие после освобождения возвращает карточку в обычное состояние.");
+    "После освобождения карточка обновилась автоматически.");
 
   await evaluate(`void showTask('${firstId}')`);
   const deliverAfterClose = await read(first, firstId, "ok");

@@ -183,9 +183,12 @@ function releaseLocalizedTree(root) {
   }
 }
 const lanes = [
-  ["draft", "ui.draft_c685cd08"], ["ready", "ui.ready_83de5408"],
-  ["in_progress", "ui.in_progress_59da65c9"], ["blocked", "ui.blocked_bd8f5170"],
-  ["review", "ui.in_review_65e2fab2"], ["done", "ui.done_8167d158"],
+  ["draft", "ui.draft_c685cd08"],
+  ["ready", "ui.ready_83de5408"],
+  ["in_progress", "ui.in_progress_59da65c9"],
+  ["review", "ui.in_review_65e2fab2"],
+  ["done", "ui.done_8167d158"],
+  ["blocked", "ui.blocked_bd8f5170"],
   ["cancelled", "ui.cancelled_0ec9befc"],
 ];
 
@@ -236,25 +239,30 @@ function notice(message, context) {
 }
 
 function syncBoardNotice(projectChanged) {
-  const { project, error, tabs } = frame;
+  const { project, error, tabs, reviewAdmissionError } = frame;
   const migration = frame.board?.worklogMigrationIssue;
   if (Array.isArray(tabs)) {
     for (const path of dismissedBoardErrors.keys()) {
       if (path !== project && !tabs.some(tab => tab.path === path)) dismissedBoardErrors.delete(path);
     }
   }
-  if (!error && !migration) {
+  if (!error && !reviewAdmissionError && !migration) {
     dismissedBoardErrors.delete(project);
     if (projectChanged || displayedBoardError) windowNotice();
     return;
   }
-  const key = JSON.stringify([project, error ?? migration, frame.localization?.locale]);
+  const key = JSON.stringify([project, error ?? reviewAdmissionError ?? migration, frame.localization?.locale]);
   if (key === displayedBoardError) return;
   if (key === dismissedBoardErrors.get(project)) {
     if (projectChanged || displayedBoardError) windowNotice();
     return;
   }
   dismissedBoardErrors.delete(project);
+  if (!error && reviewAdmissionError) {
+    windowNotice(reviewAdmissionError + " " + t("work.review_admission_failed"),
+      [t("ui.automatic_review_was_interrupted_2fded29c"), projectName()].filter(Boolean).join(" · "), key);
+    return;
+  }
   if (!error) {
     const detail = t("worklog.migration_" + migration.reason, migration);
     const message = migration.reason === "failed" && migration.code ? detail + " (" + migration.code + ")" : detail;
@@ -358,7 +366,20 @@ function boardError(error) {
 }
 
 function protect(callback) {
-  return (...args) => { Promise.resolve().then(() => callback(...args)).catch(error => notice(error.message)); };
+  let pending = false;
+  return async (...args) => {
+    const target = args[0]?.type === "click" ? args[0].currentTarget : undefined;
+    if (target && pending) return;
+    if (target) pending = true;
+    try {
+      await Promise.resolve();
+      await callback(...args);
+    } catch (error) {
+      notice(error.message);
+    } finally {
+      if (target) pending = false;
+    }
+  };
 }
 
 function button(label, click, kind = "") {
@@ -656,6 +677,187 @@ function openSettingsMenu(last = false) {
   (last ? (check.hidden ? update : check) : app).focus();
 }
 
+let runDesktopMenu;
+
+async function openDesktopPanel(name, open = true) {
+  if (typeof name !== "string" || typeof open !== "boolean") {
+    throw new Error("Supply a panel name and an optional boolean.");
+  }
+  const triggers = {
+    "draft-add": "draft-add",
+    branches: "status-branch",
+    automation: "status-auto-mode",
+    limits: "status-limits",
+    agents: "status-agents",
+    notifications: "status-notifications",
+    "settings-menu": "app-settings",
+  };
+  if (Object.hasOwn(triggers, name)) {
+    const trigger = byId(triggers[name]);
+    const panel = name === "settings-menu" ? byId(name) : trigger?.popoverTargetElement;
+    if (!trigger || !panel || (open && (trigger.disabled || trigger.closest("[hidden], [inert]") || updateDialog.open))) {
+      throw new Error("Panel unavailable.");
+    }
+    if (panel.matches(":popover-open") !== open) {
+      if (!open) {
+        panel.hidePopover();
+      } else if (name === "settings-menu") {
+        openSettingsMenu();
+      } else {
+        panel.showPopover({ source: trigger });
+      }
+    }
+    if (panel.matches(":popover-open") !== open) {
+      throw new Error("Panel unavailable.");
+    }
+    return { panel: name, open };
+  }
+  if (!open) {
+    throw new Error("Use view.close to close a sheet.");
+  }
+  switch (name) {
+    case "experts":
+      await expertSettings();
+      break;
+    case "backups":
+      await backupSettings();
+      break;
+    case "settings":
+      settings();
+      break;
+    case "statistics":
+      await projectStatistics();
+      break;
+    case "updates":
+      await checkUpdates();
+      break;
+    default:
+      throw new Error("Unknown settings panel.");
+  }
+}
+
+async function desktopView(project, action, ...args) {
+  if (project !== frame.project || (!frame.board && project !== undefined)) {
+    throw new Error("Board changed.");
+  }
+  const [value, options] = args;
+  if (!frame.board && !["state", "close", "updateLater", "updateDetails", "dismiss", "menu"].includes(action)
+      && !(action === "panel" && ["backups", "settings", "statistics", "updates", "settings-menu", "limits", "notifications"].includes(value))) {
+    throw new Error("Board changed.");
+  }
+  const cards = frame.board ? [...frame.board.tasks, ...frame.board.archived] : [];
+  switch (action) {
+    case "search": {
+      if (typeof value !== "string") throw new Error("Supply search text.");
+      const query = value.toLocaleLowerCase();
+      return cards.filter(task => [task.id, task.title, ...(task.tags ?? [])]
+        .some(text => text.toLocaleLowerCase().includes(query)))
+        .map(({ id, title, status }) => ({ id, title, status }));
+    }
+    case "updateDetails":
+      if (!appUpdate?.candidate) {
+        throw new Error("No update available.");
+      }
+      openUpdateDialog();
+      return { project, updateOpen: updateDialog.open, version: appUpdate.candidate.version };
+    case "updateLater":
+      closeUpdateDialog();
+      return { project, updateOpen: updateDialog.open };
+    case "template":
+      if (value === "cancel") {
+        const cancel = templateCancel.get(body.querySelector("form"));
+        if (!sheet.open || !cancel) {
+          throw new Error("No template editor open.");
+        }
+        cancel();
+      } else if (value === "rust" || value === "stellar" || value === "taskboard") {
+        await openProjectChecks(project, undefined, value);
+      } else {
+        throw new Error("Choose rust, stellar, taskboard or cancel.");
+      }
+      break;
+    case "menu":
+      await runDesktopMenu(value);
+      break;
+    case "filter":
+    case "more": {
+      const tools = boardLanes.get(value)?.tools;
+      if (!tools || archiveView) throw new Error("Column unavailable.");
+      return action === "filter" ? tools.configure(options) : tools.more();
+    }
+    case "task":
+    case "review": {
+      if (action === "task" && options !== undefined && typeof options !== "boolean") {
+        throw new Error("Supply a boolean dialogue flag.");
+      }
+      const task = cards.find(card => card.id === value);
+      if (!task || (action === "review" && task.status !== "review")) throw new Error("Task unavailable.");
+      if (action === "task") await showTask(value, options === true);
+      else {
+        const current = await command("show", value);
+        if (!current || current.status !== "review" || frame.project !== project) throw new Error("Review changed.");
+        await showReview(current);
+      }
+      break;
+    }
+    case "preview": {
+      if (value === "close" && args.length === 1) {
+        document.querySelector("dialog.image-preview[open]")?.close();
+        return { open: false };
+      }
+      const host = byId("board-composer");
+      if (host.hidden || !host.firstChild?.previewImage) {
+        throw new Error("Image preview unavailable.");
+      }
+      if (args.length !== (value === "queue" ? 3 : 2)) {
+        throw new Error("Invalid preview arguments.");
+      }
+      return host.firstChild.previewImage(...args);
+    }
+    case "draft": {
+      const host = byId("board-composer");
+      const editor = host.firstChild;
+      if (!editor?.controlDraft || (host.hidden && !["state", "stop", "cancel"].includes(value))) {
+        throw new Error("Draft unavailable.");
+      }
+      return editor.controlDraft(...args);
+    }
+    case "chat": {
+      const editor = byId("board-composer").firstChild;
+      if (!editor?.configureChat) throw new Error("Chat unavailable.");
+      return editor.configureChat(value);
+    }
+    case "panel": {
+      if (args.length > 2) {
+        throw new Error("Unexpected panel arguments.");
+      }
+      const result = await openDesktopPanel(value, options);
+      if (result) {
+        return result;
+      }
+      break;
+    }
+    case "dismiss":
+      dismissNotice();
+      break;
+    case "work": {
+      const composer = byId("board-composer").firstChild;
+      if (!composer || !["dialogue", "work", "background"].includes(value)) throw new Error("Invalid work view.");
+      composer.showWork(value === "work", value === "background");
+      break;
+    }
+    case "close":
+      if (sheet.open) sheet.close();
+      break;
+    case "state":
+      break;
+    default:
+      throw new Error("Unknown view operation.");
+  }
+  if (project !== frame.project) return { project: frame.project };
+  return { project, archiveView, lanePreferences, sheet: sheet.open ? sheetKind : null, task: taskInSheet?.id };
+}
+
 function mountAppMenu() {
   const bar = byId("app-menu");
   bindLocalized(bar, "aria-label", () => t("ui.application_menu_8ee321c8"), true);
@@ -711,8 +913,13 @@ function mountAppMenu() {
     menu.items.at(index).focus();
   }
 
-  const run = protect(action => {
+  runDesktopMenu = action => {
+    if (!groups.some(([, items]) => items.some(([name]) => name === action))) throw new Error("Unknown menu action.");
     if (action === "open-recent") {
+      const parent = menus.find(menu => menu.items.includes(recentMenu.trigger));
+      if (active !== parent) {
+        open(parent);
+      }
       const popup = recentMenu.popup;
       popup.replaceChildren();
       for (const recent of frame.recentBoards ?? []) {
@@ -755,7 +962,8 @@ function mountAppMenu() {
     if (action === "board-settings") return boardSettings();
     if (action === "create-project") return createBoard();
     return api.menuAction(action);
-  });
+  };
+  const run = protect(runDesktopMenu);
 
   const menus = groups.map(([labelKey, commands], index) => {
     const group = element("div", undefined, "app-menu-group");
@@ -895,6 +1103,10 @@ async function command(action, id, input) {
   const generation = projectGeneration;
   const project = frame.project;
   const result = await api.command(action, id, input);
+  if (action === "auto-queue-pause" && result.ok &&
+      (frame.project === project || frame.tabs?.some(tab => tab.path === project))) {
+    rememberQueuePause(project, result.data);
+  }
   if (action === "expert-save" && result.ok) taskExpertCatalog.delete(project);
   if (generation !== projectGeneration) return undefined;
   if (!result.ok) {
@@ -935,7 +1147,7 @@ function openSheet(kind, title) {
   disposeStatistics?.();
   if (kind !== "task") taskSheetRequest++;
   chatPreviews.disconnect();
-  if (sheetKind === "task") releaseLocalizedTree(body);
+  if (sheetKind === "task" || sheetKind === "project-checks") releaseLocalizedTree(body);
   sheetKind = kind;
   sheet.classList.toggle("task-sheet", kind === "task");
   replaceTaskSide();
@@ -1042,9 +1254,30 @@ function checkCommandLabel(command) {
   }
 }
 
-function showSubmissionResult(result, target = body) {
+function showSubmissionResult(result, target = body, task) {
+  if (result) section(() => t("ui.result_817dc3f4"), result.summary, target);
+  const checks = task?.status === "in_progress" && task.lastCheckAttempt?.revision === task.revision
+    ? task.lastCheckAttempt.checks : result?.boardChecks;
+  if (checks?.length) {
+    const area = element("section", undefined, "sheet-section task-checks");
+    area.append(element("h3", () => t("checks.review")));
+    for (const { name, mode, outcome } of checks) {
+      const label = () => {
+        const prefix = mode === "off" ? name + " · " : name + " · " + t("checks." + mode) + " · ";
+        if (outcome === "timeout") return prefix + t("checks.timeout");
+        if (outcome === "passed") return prefix + t("ui.passed_68bec83e");
+        if (["disabled", "merge", "no-match"].includes(outcome)) {
+          const reason = outcome === "disabled" ? "off" : outcome;
+          return prefix + t("ui.skipped_8c40ee29") + " · " + t("checks." + reason);
+        }
+        return prefix + t("ui.failed_5f8945bd") + " · " + outcome;
+      };
+      area.append(element("div", label, "task-check"));
+    }
+    target.append(area);
+  }
+  if (task) showResultFiles(task, target);
   if (!result) return;
-  section(() => (t("ui.result_817dc3f4")), result.summary, target);
   if (result.checks?.length) {
     const area = element("section", undefined, "sheet-section task-checks");
     area.append(element("h3", () => t("ui.checks_33b2cadc")));
@@ -1153,11 +1386,66 @@ function boardPausedByLimit() {
 }
 
 function quotaPlanPauseLabel() {
-  const reason = frame.quotaPlan?.reason;
-  return reason && reason !== "unsupported" ? t("limits.pacing." + reason) : "";
+  const kimi = frame.effectiveQuotaProvider === "Kimi";
+  const plan = kimi ? frame.kimiQuotaPlan : frame.quotaPlan;
+  const reason = plan?.reason;
+  return reason && reason !== "unsupported" ? t(kimi ? "limits.pacing.kimi." + reason : "limits.pacing." + reason) : "";
 }
 
-function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
+function showQueueHourglass(target, queueLabel) {
+  // Request text presentation of U+231B.
+  const hourglass = element("span", "\u231B\uFE0E", "task-queue-indicator");
+  hourglass.setAttribute("role", "img");
+  bindLocalized(hourglass, "title", queueLabel);
+  bindLocalized(hourglass, "aria-label", queueLabel, true);
+  target.replaceChildren(hourglass);
+  target.hidden = false;
+}
+
+function executorWorking(id) {
+  return frame.runningTasks?.includes(id) && !frame.startingTasks?.includes(id);
+}
+
+function queuePauseLabel(budgetPaused, pause) {
+  const label = budgetPaused ? "ui.waiting_to_resume" : pause?.label ?? "task_chat.waiting_for_limit";
+  return t(label) + (pause?.resetsAt ? " · " + shortDate(pause.resetsAt) : "");
+}
+
+function acceptanceRepairStatus(task) {
+  const { id, acceptanceRepair: repair } = task;
+  const retry = frame.routingRetries?.[id];
+  if (retry?.policyRefusal) return retry.reason;
+  if (repair.waitingTarget) return t("ui.waiting_repair_target");
+  if (repair.reason) return repair.reason;
+  if (repair.phase === "queued") {
+    const budgetPaused = frame.budgetPausedTasks?.includes(id);
+    const pause = frame.queuePauses?.[id];
+    if (budgetPaused || pause) {
+      return queuePauseLabel(budgetPaused, pause);
+    }
+    return frame.routingRetries?.[id]?.reason ?? t(frame.runningTasks?.includes(id)
+      ? "ui.starting_39fd3c7e" : "ui.waiting_for_an_available_executor_cc0934a8");
+  }
+  if (repair.phase === "running") {
+    if (executorWorking(id)) return t("ui.resolving_acceptance_conflict");
+    return t(frame.startingTasks?.includes(id) ? "ui.starting_39fd3c7e" : "ui.board_run_inactive_2a932a2f");
+  }
+  return repair.phase === "checking" ? t("ui.accepting_task_39473c27") : "";
+}
+
+function goalReviewStops(frame, goalId) {
+  const stops = [];
+  for (const [id, retry] of Object.entries(frame.routingRetries ?? {})) {
+    if (!retry.policyRefusal) continue;
+    const task = frame.board?.tasks.find(card => card.id === id);
+    if (task?.status === "review" && (!task.managerGoalId || task.managerGoalId === goalId)) {
+      stops.push(id + " · " + retry.reason);
+    }
+  }
+  return stops.join("\n");
+}
+
+function renderAgentRunStatus(target, task, { compactQueue = false, meta } = {}) {
   const boardTask = frame.board?.tasks.find(card => card.id === task.id) ?? task;
   if (boardTask.status === "review" && boardTask.expertPlanPending) {
     const status = t(boardTask.expertPlanMissing ? "ui.expert_reassessment_blocked" : "ui.expert_reassessment_waiting");
@@ -1166,14 +1454,27 @@ function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
     return;
   }
   const review = frame.reviewingTasks?.[task.id];
+  if (review === "accepting") {
+    const label = () => t("ui.accepting_task_39473c27");
+    if (compactQueue) showQueueHourglass(target, label);
+    else {
+      target.textContent = label();
+      target.hidden = false;
+    }
+    return;
+  }
   const stagePause = boardTask?.reviewStagePause;
   const routingRetry = frame.routingRetries?.[task.id] ?? (stagePause && {
     reason: t("ui.review_waiting_for_stages", { stages: stagePause.missingStages.map(stage => stage.title).join(", ") }),
     exhausted: true,
   });
+  const starting = frame.startingTasks?.includes(task.id);
+  const repair = boardTask.status === "review" && boardTask.acceptanceRepair;
   const label = review === "reviewer" ? t("ui.reviewer_is_reviewing_d6afb5da") :
     review === "manager" ? t("ui.project_manager_is_reviewing_730137f9") :
-    frame.runningTasks?.includes(task.id) ? t("ui.agent_is_working_28ccd334") : "";
+    repair?.phase === "running" && executorWorking(task.id) ? t("ui.resolving_acceptance_conflict") :
+    boardTask.status === "in_progress" && executorWorking(task.id)
+      ? t("ui.agent_is_working_28ccd334") : "";
   if (label) {
     const spinner = target.querySelector(".agent-spinner") ?? icon("sync");
     spinner.classList.add("agent-spinner");
@@ -1183,25 +1484,57 @@ function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
     spinner.title = label;
     if (!spinner.parentNode) target.replaceChildren(spinner);
   } else {
-    const repair = boardTask?.acceptanceRepair;
     const hybridReview = task.status === "review" && (task.reviewModeOverride?.mode ?? frame.board?.settings.reviewMode) === "reviewer-human";
     const waitsForReview = frame.waitingReviewTasks?.includes(task.id);
-    const waitsForExecutor = frame.waitingTasks?.includes(task.id);
+    const waitsForExecutor = starting || frame.waitingTasks?.includes(task.id);
     const budgetPaused = frame.budgetPausedTasks?.includes(task.id);
-    const queuePaused = compactQueue && (waitsForReview ||
-      (waitsForExecutor && !(task.mergeRepair || boardTask?.mergeRepair))) && boardPausedByLimit();
+    const queuePause = frame.queuePauses?.[task.id];
+    const pauseText = () => queuePauseLabel(budgetPaused, queuePause);
+    const pauseLabel = pauseText();
     const reviewerSlotLabel = "ui.waiting_for_a_reviewer_slot_8918dd95";
     let status = "";
-    if (repair && !stagePause && !(hybridReview && repair.phase === "checking" && !task.reviewApproved)) {
-      status = acceptanceRepairStatus(repair);
+    const pendingReview = repair?.phase === "checking" && !repair.waitingTarget &&
+      (waitsForReview || (hybridReview && !task.reviewApproved));
+    if (repair && !stagePause && !pendingReview && !routingRetry?.policyRefusal) {
+      const repairLabel = () => acceptanceRepairStatus(boardTask);
+      if (compactQueue && (repair.phase === "queued" || (repair.phase === "running" && starting))) {
+        showQueueHourglass(target, repairLabel);
+        return;
+      }
+      status = repairLabel();
     } else if (boardTask?.acceptanceWaitUnchanged === true) {
       status = t("ui.acceptance_wait_local_changes");
-    } else if (routingRetry?.stoppedExecutor || routingRetry?.waitingForChat) {
+    } else if (routingRetry?.stoppedExecutor || (routingRetry?.waitingForChat && !queuePause)) {
       status = routingRetry.reason;
-    } else if (routingRetry) {
+    } else if (!routingRetry?.policyRefusal && (budgetPaused || queuePause) && (compactQueue || !routingRetry?.exhausted)) {
+      status = pauseLabel;
+      if (compactQueue && waitsForExecutor && queuePause && !budgetPaused) {
+        showQueueHourglass(target, pauseText);
+        return;
+      }
+      if (budgetPaused && meta) {
+        const badge = taskStatusBadge("debug-pause", "ui.waiting_to_resume", "task-resume");
+        badge.title = pauseLabel;
+        meta.append(badge);
+        target.hidden = true;
+        return;
+      }
+      if (compactQueue) {
+        const pause = icon("debug-pause");
+        pause.classList.add("task-budget-pause");
+        pause.removeAttribute("aria-hidden");
+        pause.setAttribute("role", "img");
+        pause.setAttribute("aria-label", status);
+        pause.title = status;
+        target.replaceChildren(pause);
+        target.hidden = false;
+        return;
+      }
+    } else if (routingRetry && (!waitsForReview || routingRetry.exhausted)) {
       if (routingRetry.exhausted && !compactQueue) {
         const previous = target.querySelector("button");
-        if (target.firstElementChild?.textContent !== routingRetry.reason || !previous ||
+        const label = !routingRetry.policyRefusal && (budgetPaused || queuePause) ? pauseLabel : routingRetry.reason;
+        if (target.firstElementChild?.textContent !== label || !previous ||
             previous.dataset.recovery !== routingRetry.executorRecovery) {
           const retry = routingRetry.executorRecovery
             ? button(() => t("ui.retry_executor_recovery"), async () => {
@@ -1216,44 +1549,27 @@ function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
             })
             : button(() => t("ui.retry_review"), () => api.retryReview(task.id));
           if (routingRetry.executorRecovery) retry.dataset.recovery = routingRetry.executorRecovery;
-          target.replaceChildren(element("span", routingRetry.reason), retry);
+          target.replaceChildren(element("span", label), retry);
         }
         target.hidden = false;
         return;
       }
       status = routingRetry.exhausted || routingRetry.executorRecovery
         ? routingRetry.reason : t("ui.waiting_for_codex_retry");
-    } else if (budgetPaused || queuePaused) {
-      status = t(budgetPaused ? "ui.waiting_to_resume" : "task_chat.waiting_for_limit");
-      if (compactQueue) {
-        const pause = icon("debug-pause");
-        pause.classList.add("task-budget-pause");
-        pause.removeAttribute("aria-hidden");
-        pause.setAttribute("role", "img");
-        pause.setAttribute("aria-label", status);
-        pause.title = status;
-        target.replaceChildren(pause);
-        target.hidden = false;
-        return;
-      }
     } else if (waitsForReview || waitsForExecutor) {
       if (!waitsForReview && (task.mergeRepair || boardTask?.mergeRepair)) {
         status = t(reviewerSlotLabel);
       } else {
-        const queueLabel = () => t(waitsForReview ? reviewerSlotLabel : "ui.waiting_for_an_available_executor_cc0934a8");
+        const reviewLabel = frame.retryingReviewTasks?.includes(task.id) ? "ui.awaiting_reviewer_approval" : reviewerSlotLabel;
+        const executorLabel = starting ? "ui.starting_39fd3c7e" : "ui.waiting_for_an_available_executor_cc0934a8";
+        const queueLabel = () => t(waitsForReview ? reviewLabel : executorLabel);
         if (compactQueue) {
-          // Request text presentation of U+231B.
-          const hourglass = element("span", "\u231B\uFE0E", "task-queue-indicator");
-          hourglass.setAttribute("role", "img");
-          bindLocalized(hourglass, "title", queueLabel);
-          bindLocalized(hourglass, "aria-label", queueLabel, true);
-          target.replaceChildren(hourglass);
-          target.hidden = false;
+          showQueueHourglass(target, queueLabel);
           return;
         }
         status = queueLabel();
       }
-    } else if (task.status === "in_progress" && task.codexThreadId) {
+    } else if (boardTask.status === "in_progress" && task.codexThreadId && !frame.refreshingTasks?.includes(task.id)) {
       status = t("ui.board_run_inactive_2a932a2f");
     } else if (hybridReview) {
       status = t(task.reviewApproved ? "ui.awaiting_human_acceptance" : "ui.awaiting_reviewer_approval");
@@ -1324,19 +1640,38 @@ function cardCover(task) {
   return showCover ? selectedCover(task, (task.attachments ?? []).filter(isImageAttachment)) : undefined;
 }
 
+function draftApprovalState(task) {
+  if (task.status !== "draft") return;
+  if (task.questionAudience || task.awaitingAnswer === true || (!manualBoard() && !hasDraftConfirmation(task))) {
+    return "discussion";
+  }
+  if (task.expertPlanPending || task.expertPlanReview || task.approvalRequirements?.length) {
+    return "incomplete";
+  }
+  return "ready";
+}
+
+function taskStatusBadge(glyph, label, className) {
+  const badge = element("span", undefined, "task-status-badge task-stat " + className);
+  badge.append(icon(glyph), element("span", () => t(label)));
+  return badge;
+}
+
 function cardSignature(task, cover) {
   // Only visible card data belongs in this key: chat/log/revision updates must not rebuild it.
   const waitsForExecutor = frame.waitingTasks?.includes(task.id) ?? false;
   const waitsForReview = frame.waitingReviewTasks?.includes(task.id) ?? false;
   return JSON.stringify([frame.localization?.locale, task.title, task.description,
     task.tags?.map(name => boardTags.get(tagKey(name)) ?? { name }), cover?.file,
-    frame.runningTasks?.includes(task.id) ?? false, waitsForExecutor,
-    frame.reviewingTasks?.[task.id], waitsForReview, (waitsForExecutor || waitsForReview) && boardPausedByLimit(), frame.routingRetries?.[task.id],
+    frame.runningTasks?.includes(task.id) ?? false, frame.startingTasks?.includes(task.id), waitsForExecutor,
+    frame.refreshingTasks?.includes(task.id), frame.reviewingTasks?.[task.id], waitsForReview, frame.retryingReviewTasks?.includes(task.id),
+    frame.queuePauses?.[task.id], frame.routingRetries?.[task.id],
     frame.budgetPausedTasks?.includes(task.id), task.status, task.mergeRepair, task.acceptanceRepair,
-    task.acceptanceWaitUnchanged, task.expertPlanPending, task.expertPlanMissing, task.reviewStagePause, Boolean(task.codexThreadId),
+    task.acceptanceWaitUnchanged, task.expertPlanPending, task.expertPlanMissing, task.reviewStagePause, task.reviewStop, Boolean(task.codexThreadId),
     task.reviewModeOverride?.mode ?? frame.board?.settings.reviewMode, task.reviewApproved,
     task.unfinishedDependencies, task.blocked, task.subtasks?.map(entry => entry.done),
-    task.attachments?.length, task.priority, task.dueDate, task.milestone, task.schedule, task.questionAudience,
+    task.attachments?.length, task.priority, task.dueDate, task.milestone, task.schedule, task.questionAudience, task.reviewHandoff,
+    !manualBoard() && draftApprovalState(task) === "ready",
     manualColumns().find(c => c.id === task.status)]);
 }
 
@@ -1377,6 +1712,14 @@ function card(task) {
   const heading = element("span", undefined, "task-card-heading");
   heading.append(element("strong", task.title));
   item.append(heading);
+  if (task.status === "review" && task.reviewStop) {
+    const stop = element("span", undefined, "review-stop");
+    stop.append(
+      element("strong", () => t("review_stop." + task.reviewStop.kind)),
+      element("span", task.reviewStop.reason),
+    );
+    item.append(stop);
+  }
   const block = task.status === "blocked" ? task.blocked : undefined;
   const manualWait = block && explicitDependencyWait(block.reason);
   const waiting = manualWait?.length ? manualWait : task.unfinishedDependencies ?? [];
@@ -1406,12 +1749,16 @@ function card(task) {
   const meta = element("span", undefined, "task-meta");
   const id = element("span", task.id, "task-id task-stat");
   meta.append(id);
+  if (task.reviewHandoff) {
+    meta.append(taskStatusBadge("person", "agents.role.reviewer", "task-reviewer"));
+  }
   if (audience) {
-    const question = element("span", undefined, "task-question task-stat");
     const label = audience === "owner" ? "task_question.needs_answer" : "task_question.waiting_for_manager";
-    question.append(icon("question"), element("span", () => t(label)));
+    const question = taskStatusBadge("question", label, "task-question");
     bindLocalized(question, "title", () => t(questionDescription));
     meta.append(question);
+  } else if (!manualBoard() && draftApprovalState(task) === "ready") {
+    meta.append(taskStatusBadge("check", "ui.waiting_for_approval", "task-approval"));
   }
   if (task.milestone) {
     const { title, repository, number } = task.milestone;
@@ -1451,7 +1798,7 @@ function card(task) {
     bindLocalized(indicator, "title", label);
     runStatus.append(indicator);
   } else {
-    renderAgentRunStatus(runStatus, task, { compactQueue: true });
+    renderAgentRunStatus(runStatus, task, { compactQueue: true, meta });
   }
   if (task.unfinishedDependencies?.length && task.status === "draft") {
     meta.append(taskIndicator("link", task.unfinishedDependencies.length,
@@ -1535,7 +1882,7 @@ function resetBoardRendering() {
   byId("board-composer").replaceChildren();
 }
 
-function switchBoardRendering(previousProject, project) {
+function switchBoardRendering(previousProject, project, tasks) {
   cardCovers.disconnect();
   laneSizes.disconnect();
   const previousComposer = byId("board-composer").firstChild;
@@ -1545,12 +1892,15 @@ function switchBoardRendering(previousProject, project) {
   previousComposer?.closeQuoteEditor?.();
   if (previousProject && (boardCards.size || boardLanes.size)) {
     boardViews.set(previousProject, {
-      cards: boardCards, lanes: boardLanes, covers: cardCoverCache, preferences: lanePreferences,
+      tasks, cards: boardCards, lanes: boardLanes, covers: cardCoverCache, preferences: lanePreferences,
       columns: [...byId("lanes").childNodes], archive: [...byId("archive-list").childNodes],
       composer: [...byId("board-composer").childNodes],
     });
   }
   const saved = boardViews.get(project);
+  if (saved) {
+    saved.tasks = undefined;
+  }
   boardCards = saved?.cards ?? new Map();
   boardLanes = saved?.lanes ?? new Map();
   cardCoverCache = saved?.covers ?? new Map();
@@ -1790,14 +2140,16 @@ function laneTools(state, title, tasks, total, count, content) {
   let visibleLimit = 4;
   let manualLimit = 0;
   let fitted;
-  const more = button("", () => {
+  function showMore() {
     const firstNew = visibleLimit;
     manualLimit = visibleLimit + 4;
     visibleLimit = manualLimit;
     renderBatch();
     // Leave focus at the start of the new batch, rather than on the button moving below it.
     content.children[firstNew]?.focus({ preventScroll: true });
-  }, "quiet lane-more");
+    return matching.slice(0, visibleLimit).map(task => task.id);
+  }
+  const more = button("", showMore, "quiet lane-more");
   function updateCards() {
     matching = tasks.filter(task => (!needsAnswer || task.questionAudience === "owner") &&
       (!priority.value || task.priority === priority.value) &&
@@ -1902,7 +2254,28 @@ function laneTools(state, title, tasks, total, count, content) {
   updateCollapse();
   options.append(toggle);
   toolbar.append(filter);
-  return { toolbar, fit, update(nextTasks, nextTotal) {
+  function configure(values) {
+    if (!values || typeof values !== "object" || Array.isArray(values) ||
+        Object.keys(values).some(key => !["tags", "priority", "needsAnswer", "collapsed"].includes(key)) ||
+        ("priority" in values && values.priority !== "" && !priorities.includes(values.priority)) ||
+        ("tags" in values && (!Array.isArray(values.tags) ||
+          values.tags.some(name => typeof name !== "string" || !boardTags.has(tagKey(name))))) ||
+        ("needsAnswer" in values && typeof values.needsAnswer !== "boolean") ||
+        ("collapsed" in values && typeof values.collapsed !== "boolean")) {
+      throw new Error("Invalid column preferences.");
+    }
+    priority.value = values.priority ?? "";
+    needsAnswer = values.needsAnswer ?? false;
+    collapsed = values.collapsed ?? false;
+    selected.clear();
+    for (const name of values.tags ?? []) selected.add(tagKey(name));
+    for (const checkbox of options.querySelectorAll("input")) checkbox.checked = selected.has(checkbox.value);
+    persist();
+    updateCards();
+    updateCollapse();
+    return { ...lanePreferences[state], matching: matching.map(task => task.id) };
+  }
+  return { toolbar, fit, configure, more: showMore, update(nextTasks, nextTotal) {
     tasks = nextTasks;
     total = nextTotal;
     updateCards();
@@ -1921,8 +2294,7 @@ function recentlyUpdatedFirst(a, b) {
     b.id.localeCompare(a.id, "en", { numeric: true });
 }
 
-function cardLayoutChanges(previousFrame, nextFrame) {
-  const previousTasks = new Map(previousFrame.board.tasks.map(task => [task.id, task]));
+function cardLayoutChanges(previousFrame, nextFrame, previousTasks) {
   const archivedIds = new Set(previousFrame.board.archived.map(task => task.id));
   const activity = new Map();
   if (!manualBoard()) {
@@ -1998,23 +2370,7 @@ function render({ affectedLanes = [], added = [], moves = [] } = {}) {
   renderAppUpdate();
   const board = frame.board;
   const noBoard = !board;
-  const autoMode = byId("status-auto-mode");
-  autoMode.hidden = noBoard || manualBoard();
-  const enabled = board?.settings.autoMode === true;
-  const queuePaused = board?.settings.autoQueue?.paused === true;
-  const limitPaused = enabled && boardPausedByLimit();
-  const pauseLabel = queuePaused ? t("autoMode.queuePaused") :
-    limitPaused ? (frame.quotaWait ? t("autoMode.quota") : quotaPlanPauseLabel() || t("task_chat.waiting_for_limit")) : "";
-  autoMode.title = pauseLabel;
-  if (pauseLabel) {
-    autoMode.setAttribute("aria-description", pauseLabel);
-  } else {
-    autoMode.removeAttribute("aria-description");
-  }
-  autoMode.dataset.enabled = String(enabled);
   renderAutoMode();
-  const glyph = pauseLabel ? "debug-pause" : enabled ? "sync" : "play";
-  autoMode.querySelector("i").className = `icon codicon codicon-${glyph}`;
   const loading = Boolean(frame.loading || frame.restoring);
   byId("welcome").hidden = !noBoard || loading;
   byId("app-content").setAttribute("aria-busy", String(noBoard && loading));
@@ -2198,7 +2554,9 @@ function managerQuestionDialog(question, trigger) {
   const header = element("header", undefined, "sheet-header");
   header.append(title, close);
   const form = element("form", undefined, "sheet-body form");
-  const prompt = chatText(question.text, {});
+  const prompt = question.detail === undefined
+    ? chatText(question.text, {})
+    : element("div", question.text + "\n\n" + question.detail, "manager-question-literal");
   prompt.classList.add("manager-question-text");
   prompt.id = "manager-question-text";
   dialog.setAttribute("aria-describedby", prompt.id);
@@ -2486,13 +2844,14 @@ function draftComposer() {
   const persist = () => {
     try { localStorage.setItem(preferencesKey, JSON.stringify({ pinned, height })); } catch {}
   };
-  const pin = button("", () => {
-    pinned = !pinned;
+  const setPinned = value => {
+    pinned = value;
     editor.setAttribute("data-open", "");
     updatePin();
     syncPrompt();
     persist();
-  }, "quiet board-chat-pin");
+  };
+  const pin = button("", () => setPinned(!pinned), "quiet board-chat-pin");
   const updatePin = () => {
     editor.toggleAttribute("data-pinned", pinned);
     pin.setAttribute("aria-pressed", String(pinned));
@@ -2532,21 +2891,26 @@ function draftComposer() {
     persist();
   });
   const views = element("div", undefined, "board-chat-views");
-  views.hidden = true;
+
   const dialogueToggle = button("", () => showWork(false), "quiet board-dialogue-toggle");
   const workToggle = button("", () => showWork(true), "quiet board-work-toggle");
   dialogueToggle.setAttribute("aria-pressed", "true");
   workToggle.setAttribute("aria-pressed", "false");
-  views.append(dialogueToggle, workToggle);
+  const backgroundToggle = button(() => t("ui.background_work"), () => showWork(false, true), "quiet board-background-toggle");
+  backgroundToggle.setAttribute("aria-pressed", "false");
+  views.append(dialogueToggle, workToggle, backgroundToggle);
   bar.append(views, resize, pin);
   let currentGoal;
   let goalScope;
+  let goalConflict;
+  let conflictRevision = 0;
   let goalLogAvailable = false;
   let goalAvailabilityRevision = 0;
   let goalRunning = false;
   let goalResuming = false;
   let goalResumeWaiting = false;
   let goalRecoveryWaiting = false;
+  let goalDeferred = false;
   let resumeRequest;
   let clearingGoal = false;
   let goalRevision = 0;
@@ -2561,6 +2925,9 @@ function draftComposer() {
   goalHeading.append(icon("target"), goalStatus, goalTitle);
   goalSummary.append(goalHeading);
   const goalBody = element("div", undefined, "board-goal-body");
+  const goalConflictNotice = element("div", undefined, "board-goal-error board-goal-conflict");
+  goalConflictNotice.setAttribute("role", "alert");
+  goalConflictNotice.hidden = true;
   const goalText = element("textarea");
   goalText.rows = 2;
   const goalError = element("div", undefined, "board-goal-error");
@@ -2593,21 +2960,44 @@ function draftComposer() {
   }, "quiet");
   const clearGoal = button("", () => changeGoal("clear"), "quiet danger");
   goalActions.append(saveGoal, pauseGoal, resumeGoal, clearGoal);
-  goalBody.append(goalText, goalActions, goalPending, goalError);
+  const clearDialogueGoal = button("", () => changeGoal("clearDialogue", goalConflict), "quiet danger");
+  clearDialogueGoal.hidden = true;
+  goalBody.append(goalConflictNotice, clearDialogueGoal, goalText, goalActions, goalPending, goalError);
   goalPanel.append(goalSummary, goalBody);
   const goalLabels = {
     active: ["ui.active_goal_4b86aa5f"], paused: ["ui.goal_paused_9030eeb9"],
     blocked: ["ui.goal_blocked_553f6449"], complete: ["ui.goal_completed_a63116cb"],
     usageLimited: ["ui.usage_limit_reached_32616e2a"], budgetLimited: ["ui.token_budget_reached_7e820132"],
   };
+  const reviewStops = element("p", undefined, "muted");
+  reviewStops.setAttribute("role", "status");
+  reviewStops.hidden = true;
   const syncGoal = () => {
-    if (!currentGoal) return;
+    if (frame.project === project) {
+      const stops = goalReviewStops(frame, goalScope);
+      if (reviewStops.textContent !== stops) reviewStops.textContent = stops;
+      reviewStops.hidden = !stops;
+    }
+    clearDialogueGoal.hidden = !goalConflict;
+    clearDialogueGoal.disabled = changingGoal;
+    goalText.hidden = goalActions.hidden = !currentGoal;
+    if (!currentGoal) {
+      goalPending.hidden = true;
+      goalStatus.hidden = true;
+      goalTitle.textContent = goalTitle.title = goalConflict?.objective ?? "";
+      delete goalPanel.dataset.status;
+      return;
+    }
+    goalStatus.hidden = false;
     const settings = frame.board?.settings;
     const automatic = settings?.autoMode && frame.goalIteration?.enabled && frame.iterativeGoalId === goalScope;
     const waitingForWork = automatic && currentGoal.status === "active" && !goalRunning;
-    const waitingToResume = currentGoal.status === "active" && !goalRunning && !waitingForWork;
+    const deferred = currentGoal.status === "active" && !goalRunning && (goalDeferred || waitingForWork);
+    const limitLabel = deferred && frame.goalLimitLabel;
+    const waitingToResume = currentGoal.status === "active" && !goalRunning && !deferred;
     const checkingInterruption = waitingToResume && settings?.autoMode && goalRecoveryWaiting && !goalResuming;
-    bindLocalized(goalStatus, "textContent", () => waitingForWork ? t("autoMode.waitingForWork") :
+    bindLocalized(goalStatus, "textContent", () => limitLabel ? t(limitLabel) :
+      deferred ? t("autoMode.waitingForWork") :
       checkingInterruption ? t("ui.waiting_for_goal_interruption") : waitingToResume ? t("ui.goal_awaiting_continuation_27d0b1c3") :
       t(...(goalLabels[currentGoal.status] ?? ["ui.goal_1730d64f"])));
     goalPanel.dataset.status = waitingToResume ? "idle" : currentGoal.status;
@@ -2626,14 +3016,16 @@ function draftComposer() {
     const wasEditing = currentGoal && goalText.value !== currentGoal.objective;
     if (!wasEditing || !goal) goalText.value = goal?.objective ?? "";
     currentGoal = goal;
-    goalPanel.hidden = !goal;
-    if (!goal) goalPanel.open = false;
+    goalPanel.hidden = !goal && !goalConflict;
+    if (!goal && !goalConflict) goalPanel.open = false;
     goalTitle.textContent = goal?.objective ?? "";
     goalTitle.title = goalTitle.textContent;
     syncGoal();
   };
   editor.updateGoal = (goal, running, resuming, metadata = {}) => {
-    goalRevision++;
+    if (metadata.goalConflict === undefined || goal !== undefined || running !== undefined || resuming !== undefined) {
+      goalRevision++;
+    }
     if (running !== undefined) goalRunning = running;
     if (resuming !== undefined) goalResuming = resuming;
     if (metadata.goalResumeEvent) {
@@ -2641,18 +3033,46 @@ function draftComposer() {
       resumeRequest = undefined;
     }
     if (metadata.goalResumeWaiting !== undefined) goalResumeWaiting = metadata.goalResumeWaiting;
+    if (metadata.goalDeferred !== undefined) goalDeferred = metadata.goalDeferred;
+    else if (running || (goal !== undefined && goal?.status !== "active")) goalDeferred = false;
     if (metadata.goalRecoveryWaiting !== undefined) goalRecoveryWaiting = metadata.goalRecoveryWaiting;
+    if (metadata.goalConflict !== undefined) {
+      conflictRevision++;
+      goalConflict = metadata.goalConflict;
+      goalConflictNotice.hidden = !goalConflict;
+      bindLocalized(goalConflictNotice, "textContent", () => goalConflict
+        ? t("ui.independent_goal_conflict", { objective: goalConflict.objective }) : "");
+      goalPanel.hidden = !currentGoal && !goalConflict;
+      if (goalConflict) goalPanel.open = true;
+      else if (!currentGoal) goalPanel.open = false;
+    }
     if (resuming === true) goalError.textContent = "";
     if (metadata.goalResumeError) goalError.textContent = metadata.goalResumeError;
     if (metadata.goalLogAvailable !== undefined) {
       goalAvailabilityRevision++;
       goalLogAvailable = metadata.goalLogAvailable;
     }
-    if (metadata.goalId !== undefined) goalScope = metadata.goalId;
+    if (metadata.goalId !== undefined) {
+      goalScope = metadata.goalId;
+      goalPanel.dataset.goalId = goalScope;
+    }
     if (goal !== undefined) showGoal(goal);
     else syncGoal();
     syncViews();
     syncPrompt();
+  };
+  // A dialogue notification can arrive while the primary goal is loading, and vice versa.
+  const historyGoalUpdater = () => {
+    const primary = goalRevision;
+    const conflict = conflictRevision;
+    return data => {
+      if (primary === goalRevision) {
+        const metadata = conflict === conflictRevision ? data : { ...data, goalConflict: undefined };
+        editor.updateGoal(data.goal, data.goalRunning, data.goalResuming, metadata);
+      } else if (conflict === conflictRevision && data.goalConflict !== undefined) {
+        editor.updateGoal(undefined, undefined, undefined, { goalConflict: data.goalConflict });
+      }
+    };
   };
   goalText.addEventListener("input", syncGoal);
   async function changeGoal(kind, objective) {
@@ -2666,7 +3086,11 @@ function draftComposer() {
       const result = await api.boardGoal(kind, objective);
       if (!result.ok) throw new Error(boardError(result.error));
       if (kind === "edit" && goalText.value === objective) goalText.value = result.data?.objective ?? "";
-      if (revision === goalRevision) editor.updateGoal(result.data);
+      if (kind === "clearDialogue") {
+        if (goalConflict === objective) editor.updateGoal(undefined, undefined, undefined, { goalConflict: null });
+      } else if (revision === goalRevision) {
+        editor.updateGoal(result.data);
+      }
     } catch (error) {
       goalError.textContent = error.message;
     } finally {
@@ -2676,6 +3100,7 @@ function draftComposer() {
     }
   }
   const log = element("div", undefined, "board-chat-log");
+  const messageWidths = userMessageWidths(log);
   const savedQuestion = element("section", undefined, "chat-entry chat-coordination board-notification-question");
   savedQuestion.hidden = true;
   savedQuestion.tabIndex = -1;
@@ -2779,7 +3204,7 @@ function draftComposer() {
   const workOlderLabel = () => t(workOlderLoading ? "ui.loading_2ad65fd8" : "ui.earlier_activity_e8606f75");
   const workOlder = button("", () => void loadWork(workCursor), "quiet board-chat-older");
   workOlder.hidden = true;
-  work.append(workOlder, workStatus, workTimeline);
+  work.append(workOlder, workStatus, workTimeline, reviewStops);
   workPanel.append(work, workError);
   let workCursor;
   let failedWorkCursor;
@@ -2828,14 +3253,14 @@ function draftComposer() {
       const oldestMessage = oldest?.messages[0]?.clientId;
       const oldestItem = oldest?.items[0]?.id;
       let reachedOldest = !oldest;
-      const revision = goalRevision;
+      const updateHistoryGoal = historyGoalUpdater();
       do {
         visited.add(next);
         const result = await api.boardHistory(project, next, "work");
         if (disposed || workPanel.hidden || !canBrowseHistory()) return;
         if (!result.ok) throw new Error(boardError(result.error));
-        if (visited.size === 1 && revision === goalRevision) {
-          editor.updateGoal(result.data.goal, result.data.goalRunning, result.data.goalResuming, result.data);
+        if (visited.size === 1) {
+          updateHistoryGoal(result.data);
           if (workPanel.hidden) return;
         }
         turns.unshift(...result.data.turns);
@@ -2892,21 +3317,165 @@ function draftComposer() {
       }
     }
   }
-  function syncViews() {
-    views.hidden = !(goalRunning || startingWork || goalLogAvailable ||
-      (currentGoal && currentGoal.status !== "complete"));
-    if (views.hidden && !workPanel.hidden) showWork(false);
+  const backgroundLog = element("section", undefined, "board-chat-log board-background");
+  backgroundLog.hidden = true;
+  backgroundLog.tabIndex = 0;
+  bindLocalized(backgroundLog, "aria-label", () => t("ui.background_work"), true);
+  let backgroundPage;
+
+  function releaseBackground() {
+    if (!backgroundPage) return;
+    backgroundPage = undefined;
+    for (const tile of backgroundLog.querySelectorAll(".chat-attachment")) chatPreviews.unobserve(tile);
+    for (const child of backgroundLog.children) releaseLocalizedTree(child);
+    backgroundLog.replaceChildren();
   }
-  function showWork(show) {
-    if (show && views.hidden) return;
-    if (show === !workPanel.hidden) return;
+
+  function renderBackgroundRun(row, run, live) {
+    const reason = {
+      question: "ui.background_question",
+      review: "agentActivity.managerReview",
+      acceptance: "ui.background_acceptance",
+      repair: "agentActivity.acceptanceRepair",
+      automation: "agentActivity.boardAutomation",
+    }[run.background?.reason] ?? "ui.background_work";
+    const status = live ? "ui.in_progress_15929530" : run.outcome?.status === "completed"
+      ? "ui.completed_10b5dce8" : run.outcome ? "experts.stage_interrupted" : "ui.background_unknown";
+    const heading = element("header");
+    heading.append(element("strong", () => t(reason)), element("span", () => t(status)),
+      element("time", new Date(run.startedAt).toLocaleString(), "muted"));
+    const tasks = new Set(run.background?.tasks);
+    for (const item of run.items) {
+      for (const change of item.taskChanges ?? []) tasks.add(change.id);
+      for (const message of item.messages ?? []) tasks.add(message.id);
+    }
+    for (const id of tasks) {
+      heading.append(button(id, () => showTask(id), "quiet board-chat-task"));
+    }
+    const activity = row.querySelector(".chat-run") ?? element("div", undefined, "chat-run");
+    row.replaceChildren(heading, activity);
+    renderActivity(activity, run.items, !live, {
+      managerWork: true, liveIds: new Set(live ? run.items.map(item => item.id) : []),
+    });
+    if (run.outcome?.reason) row.append(element("p", run.outcome.reason, "muted"));
+  }
+
+  function openBackground() {
+    if (backgroundLog.hidden || !canBrowseHistory() || backgroundPage) return;
+    const older = button(() => t("ui.earlier_activity_e8606f75"), () => load(page.cursor), "quiet board-chat-older");
+    older.hidden = true;
+    const status = element("p", () => t("ui.loading_2ad65fd8"), "muted");
+    status.setAttribute("role", "status");
+    const retry = button(() => t("ui.retry_loading_d44dbc69"), () => load(page.failed), "quiet");
+    retry.hidden = true;
+    backgroundLog.append(older, status, retry);
+    const page = { rows: new Map(), load, refresh, version: 0 };
+    backgroundPage = page;
+    const current = () => backgroundPage === page && canBrowseHistory();
+    const atEnd = () => backgroundLog.scrollHeight - backgroundLog.scrollTop - backgroundLog.clientHeight < 24;
+
+    async function load(cursor = null) {
+      if (page.loading) {
+        if (!cursor) page.reload = true;
+        return;
+      }
+      page.loading = older.disabled = retry.disabled = true;
+      try {
+        const result = await api.boardHistory(project, cursor, "background");
+        if (!current()) return;
+        if (!result.ok) throw new Error(boardError(result.error));
+        const follow = !cursor && atEnd();
+        const height = backgroundLog.scrollHeight;
+        const { turns, nextCursor } = result.data;
+        const overlap = turns.some(run => page.rows.has(run.runId));
+        if (cursor || !overlap || !page.olderLoaded) page.cursor = nextCursor;
+        if (cursor) page.olderLoaded = true;
+        older.hidden = !page.cursor;
+        retry.hidden = true;
+        for (const run of turns) {
+          const saved = page.rows.get(run.runId);
+          const live = page.live?.dataset.run === run.runId;
+          // onTurnEnded can write the activity before the answer or error is known.
+          if (live && !run.outcome) continue;
+          if (saved && saved.status === run.outcome?.status && saved.reason === run.outcome?.reason) continue;
+          const row = saved?.row ?? (live ? page.live : element("article"));
+          if (!row.parentNode) {
+            row.dataset.run = run.runId;
+            backgroundLog.insertBefore(row, cursor ? page.first ?? page.live ?? null : page.live ?? null);
+          }
+          renderBackgroundRun(row, run, false);
+          page.rows.set(run.runId, { row, status: run.outcome?.status, reason: run.outcome?.reason });
+          if (live) page.live = undefined;
+        }
+        page.first = backgroundLog.querySelector("article");
+        bindLocalized(status, "textContent", () => t("ui.no_task_work"));
+        status.hidden = Boolean(page.rows.size || page.live);
+        if (cursor) backgroundLog.scrollTop += backgroundLog.scrollHeight - height;
+        if (follow) backgroundLog.scrollTop = backgroundLog.scrollHeight;
+      } catch (error) {
+        if (!current()) return;
+        page.failed = cursor;
+        status.textContent = error.message;
+        status.hidden = retry.hidden = false;
+      } finally {
+        page.loading = older.disabled = retry.disabled = false;
+        if (current() && page.reload) {
+          page.reload = false;
+          void load();
+        }
+      }
+    }
+
+    async function refresh() {
+      const version = ++page.version;
+      const result = await api.boardHistory(project, null, "background-live").catch(() => null);
+      if (!current() || page.version !== version || !result?.ok) return;
+      const run = result.data;
+      if (!run) {
+        if (page.live) void load();
+        return;
+      }
+      const saved = page.rows.get(run.runId);
+      if (saved?.status === "completed" || saved?.status === "interrupted") return;
+      const follow = atEnd();
+      if (page.live?.dataset.run !== run.runId) {
+        if (page.live && !page.rows.has(page.live.dataset.run)) page.live.remove();
+        page.live = saved?.row ?? element("article");
+        if (!saved) {
+          page.live.dataset.run = run.runId;
+          backgroundLog.append(page.live);
+        }
+      }
+      if (retry.hidden) status.hidden = true;
+      renderBackgroundRun(page.live, run, true);
+      if (follow) backgroundLog.scrollTop = backgroundLog.scrollHeight;
+    }
+    void load();
+    void refresh();
+  }
+
+  function syncViews() {
+    workToggle.hidden = !(goalRunning || startingWork || goalLogAvailable ||
+      (currentGoal && currentGoal.status !== "complete"));
+    if (workToggle.hidden && !workPanel.hidden) showWork(false);
+  }
+  function showWork(show, background = false) {
+    if (show && workToggle.hidden) return;
+    if (show === !workPanel.hidden && background === !backgroundLog.hidden) return;
     dialogueViewport.remember();
     workViewport.remember();
     workPanel.hidden = !show;
-    log.hidden = show;
-    savedQuestion.hidden = show || !savedQuestion.hasChildNodes();
-    dialogueToggle.setAttribute("aria-pressed", String(!show));
+    backgroundLog.hidden = !background;
+    log.hidden = show || background;
+    savedQuestion.hidden = log.hidden || !savedQuestion.hasChildNodes();
+    dialogueToggle.setAttribute("aria-pressed", String(!log.hidden));
     workToggle.setAttribute("aria-pressed", String(show));
+    backgroundToggle.setAttribute("aria-pressed", String(background));
+    if (background) {
+      openBackground();
+      return;
+    }
+    releaseBackground();
     if (!show) {
       dialogueViewport.restore();
       dialogueViewport.update(updateUnreadMessages);
@@ -2919,11 +3488,12 @@ function draftComposer() {
     editor.refreshWork();
   }
   editor.invalidateWork = () => {
+    void backgroundPage?.load();
     if (workPanel.hidden) {
-      const revision = goalRevision;
+      const updateHistoryGoal = historyGoalUpdater();
       void api.boardHistory(project, null, "work").then(result => {
-        if (!disposed && result.ok && revision === goalRevision) {
-          editor.updateGoal(result.data.goal, result.data.goalRunning, result.data.goalResuming, result.data);
+        if (!disposed && result.ok) {
+          updateHistoryGoal(result.data);
         }
       }).catch(() => {});
       return;
@@ -2931,6 +3501,7 @@ function draftComposer() {
     void loadWork();
   };
   editor.refreshWork = async () => {
+    void backgroundPage?.refresh();
     if (disposed || workPanel.hidden || !editor.matches("[data-open], [data-pinned]")) return;
     if (workLivePending) {
       workLiveDirty = true;
@@ -2988,7 +3559,7 @@ function draftComposer() {
   const queue = element("div", undefined, "board-chat-queue");
   queue.setAttribute("role", "list");
   log.append(olderHistory, greeting);
-  chat.append(bar, goalPanel, savedQuestion, log, workPanel, queue);
+  chat.append(bar, goalPanel, savedQuestion, log, workPanel, backgroundLog, queue);
   const input = element("textarea");
   input.name = "request";
   input.rows = 1;
@@ -3009,6 +3580,7 @@ function draftComposer() {
   add.append(icon("add"));
   const menu = element("div", undefined, "draft-add-menu");
   menu.popover = "auto";
+  add.id = "draft-add";
   add.popoverTargetElement = menu;
   const menuHeading = element("div", undefined, "draft-menu-heading muted");
   const menuActions = element("div", undefined, "draft-menu-actions");
@@ -3027,13 +3599,14 @@ function draftComposer() {
     menu.hidePopover();
     picker.click();
   });
-  const pickTasks = menuItem("tasklist", () => {
+  function showDraftTasks(query) {
     menuActions.hidden = true;
     taskPicker.hidden = false;
-    taskSearch.value = "";
+    taskSearch.value = query;
     renderTaskResults();
     taskSearch.focus();
-  });
+  }
+  const pickTasks = menuItem("tasklist", () => showDraftTasks(""));
   const pickGoal = menuItem("target", () => {
     menu.hidePopover();
     setGoalMode(!goalMode);
@@ -3157,6 +3730,8 @@ function draftComposer() {
   function releaseMicrophone(recording) {
     clearTimeout(recording.timeout);
     cancelAnimationFrame(recording.animation);
+    recording.timeout = undefined;
+    recording.animation = undefined;
     recording.stream?.getTracks().forEach(track => track.stop());
     recording.stream = undefined;
     if (recording.audio?.state !== "closed") void recording.audio?.close().catch(() => {});
@@ -3181,6 +3756,7 @@ function draftComposer() {
     if (recording.windowsSpeech) recording.windowsText = api.windowsSpeech("stop").catch(() => undefined);
     if (document.activeElement === stopVoice) cancelVoice.focus({ preventScroll: true });
     recording.recorder.stop();
+    releaseMicrophone(recording);
     voiceMessage(t("ui.transcribing_b8676524"));
   }
   function drawWaveform(recording, analyser) {
@@ -3255,7 +3831,7 @@ function draftComposer() {
       endDictation(recording, failed, true);
     }
   }
-  async function startDictation() {
+  async function startDictation(deadline) {
     if (dictation) return;
     if (!["en", "ru"].includes(localization.locale)) { message(t("speech.unsupported")); return; }
     const recording = { language: localization.locale };
@@ -3268,8 +3844,17 @@ function draftComposer() {
     voiceMessage(t("ui.opening_microphone_fc24ba14"));
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1 } });
-      if (dictation !== recording) return stream.getTracks().forEach(track => track.stop());
+      if (dictation !== recording) {
+        for (const track of stream.getTracks()) {
+          track.stop();
+        }
+        return;
+      }
       recording.stream = stream;
+      if (typeof deadline === "number" && Date.now() >= deadline) {
+        endDictation(recording, t("ui.could_not_access_the_microphone_check_your_devic_60f388b4"));
+        return;
+      }
       const recorder = recording.recorder = new MediaRecorder(stream);
       const audio = recording.audio = new AudioContext();
       void audio.resume().catch(() => {});
@@ -3290,6 +3875,7 @@ function draftComposer() {
       voiceMessage(t("ui.recording_c802bab3"));
       drawWaveform(recording, analyser);
       recording.timeout = setTimeout(() => stopDictation(recording), 120_000);
+      return recording;
     } catch {
       endDictation(recording, t("ui.could_not_access_the_microphone_check_your_devic_60f388b4"), true);
     }
@@ -3364,6 +3950,7 @@ function draftComposer() {
     bindLocalized(saveGoal, "textContent", () => t("ui.save_changes_c6c74561"));
     bindLocalized(pauseGoal, "textContent", () => t("ui.pause_2541bca6"));
     bindLocalized(resumeGoal, "textContent", () => t("ui.resume_b9681b5e"));
+    bindLocalized(clearDialogueGoal, "textContent", () => t("ui.clear_independent_goal"));
     bindLocalized(clearGoal, "textContent", () => t("ui.clear_goal_a38efd6d"));
     syncGoal();
     bindLocalized(chat, "aria-label", () => t("ui.project_manager_chat_a425db31"), true);
@@ -3411,6 +3998,137 @@ function draftComposer() {
     if (question && !questionDialog?.open) questionDialog = managerQuestionDialog(question, answer);
   };
   const answer = button("", openQuestion, "quiet manager-question-trigger");
+  editor.controlDraft = async (action, ...args) => {
+    const [value] = args;
+    const needsValue = ["text", "tasks", "task", "goal", "files"].includes(action);
+    if (args.length !== (needsValue ? 1 : 0)) {
+      throw new Error("Invalid draft arguments.");
+    }
+    if (disposed || project !== frame.project) {
+      throw new Error("Draft changed.");
+    }
+    if ((needsValue || action === "start") && (savingQueuedMessage || dictation || updateDialog.open)) {
+      throw new Error("Draft busy.");
+    }
+    switch (action) {
+      case "state":
+        break;
+      case "text":
+        if (typeof value !== "string") {
+          throw new Error("Supply draft text.");
+        }
+        input.value = value;
+        input.focus();
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        break;
+      case "tasks":
+        if (typeof value !== "string") {
+          throw new Error("Supply a task query.");
+        }
+        await openDesktopPanel("draft-add");
+        showDraftTasks(value);
+        break;
+      case "task": {
+        const task = frame.board.tasks.find(item => item.id === value)
+          ?? frame.board.archived.find(item => item.id === value);
+        if (!task) {
+          throw new Error("Unknown draft task.");
+        }
+        if (menu.matches(":popover-open")) {
+          menu.hidePopover();
+        }
+        const range = mention;
+        closeMentions();
+        insertDraftText(task.id, range);
+        break;
+      }
+      case "goal":
+        if (typeof value !== "boolean") {
+          throw new Error("Supply a boolean goal mode.");
+        }
+        if (menu.matches(":popover-open")) {
+          menu.hidePopover();
+        }
+        setGoalMode(value);
+        input.focus();
+        break;
+      case "files": {
+        if (!Array.isArray(value) || value.some(file => typeof file?.name !== "string" ||
+            !file.name.trim() || typeof file.type !== "string" || file.link !== undefined ||
+            !(file.bytes instanceof ArrayBuffer) || file.bytes.byteLength > 64 * 1024 * 1024)) {
+          throw new Error("Invalid draft attachment.");
+        }
+        const next = value.map(file => new File([file.bytes], file.name, { type: file.type }));
+        for (const file of files.splice(0)) {
+          releasePreview(file);
+        }
+        attachments.replaceChildren();
+        addFiles(next);
+        break;
+      }
+      case "start": {
+        // Do not start capturing after the 30-second controlView request expires.
+        const recording = await startDictation(Date.now() + 25_000);
+        if (!recording || recording !== dictation) {
+          throw new Error(voiceStatus.textContent || "Microphone unavailable.");
+        }
+        break;
+      }
+      case "stop":
+        if (dictation?.recorder?.state !== "recording") {
+          throw new Error("No active recording.");
+        }
+        stopDictation(dictation);
+        break;
+      case "cancel":
+        endDictation(dictation, "", true);
+        break;
+      default:
+        throw new Error("Unknown draft action.");
+    }
+    let voice = "idle";
+    if (dictation) {
+      voice = "opening";
+      if (dictation.recorder) {
+        voice = dictation.recorder.state === "recording" ? "recording" : "transcribing";
+      }
+    }
+    return {
+      text: input.value,
+      goal: goalMode,
+      files: files.map(file => file.name),
+      voice,
+      status: voiceStatus.textContent,
+    };
+  };
+  editor.configureChat = (values = {}) => {
+    if (!values || typeof values !== "object" || Array.isArray(values) ||
+        Object.keys(values).some(key => !["pinned", "height", "open", "quotes"].includes(key)) ||
+        ("pinned" in values && typeof values.pinned !== "boolean") ||
+        ("open" in values && typeof values.open !== "boolean") ||
+        ("height" in values && (!Number.isSafeInteger(values.height) || values.height < 1)) ||
+        ("quotes" in values && (savingQueuedMessage || !Array.isArray(values.quotes) ||
+          values.quotes.some(item => typeof item?.source !== "string" || !item.source.trim() ||
+            typeof item.comment !== "string")))) {
+      throw new Error("Invalid chat preferences or busy draft.");
+    }
+    if ("pinned" in values) setPinned(values.pinned);
+    if ("height" in values) {
+      resizeChat(values.height);
+      persist();
+    }
+    if ("quotes" in values) {
+      quoteDraft.close();
+      quotes.length = 0;
+      for (const { source, comment } of values.quotes) quotes.push({ source, comment });
+      quoteDraft.render();
+      syncAction();
+    }
+    if (values.open) openChat();
+    else if (values.open === false) editor.closeChat();
+    return { pinned, height, open: editor.hasAttribute("data-open"), quotes };
+  };
+  editor.showWork = showWork;
   editor.closeQuestion = () => { if (questionDialog?.open) questionDialog.close(); };
   editor.updateQuestion = next => {
     if (question?.id !== next?.id) editor.closeQuestion();
@@ -3446,6 +4164,50 @@ function draftComposer() {
   field.append(quoteDraft.root, add, inputArea, controls, voiceRow, menu, mentions, picker, hint, goalChip, attachments, voiceStatus, progress);
   field.append(answer);
   editor.append(chat, field);
+  function draftImages() {
+    return files.filter(file => pendingPreviews.has(file)).map(file => ({
+      name: file.name,
+      url: pendingPreviews.get(file),
+      blob: file,
+    }));
+  }
+  function queuedImages(job) {
+    return job.messageFiles.filter(file => file.url);
+  }
+  editor.previewImage = async (source, index, id) => {
+    if (!Number.isSafeInteger(index) || index < 0 ||
+        (source !== "draft" && source !== "queue") ||
+        (source === "queue" && (typeof id !== "string" || !id.trim()))) {
+      throw new Error("Supply an image source, zero-based index and queue ID for queued images.");
+    }
+    const gallery = () => {
+      if (disposed || frame.project !== project || updateDialog.open) {
+        throw new Error("Image preview unavailable.");
+      }
+      if (source === "draft") {
+        return draftImages();
+      }
+      const job = queued.find(item => item.id === id);
+      return job && !job.retryAt ? queuedImages(job) : [];
+    };
+    const image = gallery()[index];
+    if (!image) {
+      throw new Error("Image unavailable.");
+    }
+    const bytes = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result.slice(reader.result.indexOf(",") + 1));
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(image.blob);
+    });
+    const images = gallery();
+    if (images[index]?.url !== image.url) {
+      throw new Error("Image changed.");
+    }
+    document.querySelector("dialog.image-preview[open]")?.close();
+    previewImages(images, images[index]);
+    return { name: image.name, type: image.blob.type, bytes, index, count: images.length };
+  };
   const previewImages = (images, file) => openImagePreview(undefined, images, images.indexOf(file), file.url, {
     preview: image => image.url,
     save: image => {
@@ -3489,6 +4251,7 @@ function draftComposer() {
       const message = actor === "agent" ? chatText(text, { agent: true }) : element("p", text, "chat-text");
       if (actor !== "agent") showHexColors(message, true);
       entry.append(message);
+      if (actor === "user") messageWidths.observe(message);
     }
     appendChatTime(entry, at);
     if (insert) log.append(entry);
@@ -3502,12 +4265,21 @@ function draftComposer() {
   };
   const isReassessmentNotice = (error, code) => code === "EXPERT_PLAN_STALE" ||
     /(?:^|[\n:·]\s*)(?:EXPERT_PLAN_STALE\s*[:·]?\s*)?Reassess the expert plan against the current requirements before continuing\.$/.test(error ?? "");
-  editor.clearReassessmentNotice = () => {
-    if (isReassessmentNotice(progress.textContent)) message("");
+  const isBusyNotice = error => {
+    const reason = error?.split("\n").at(-1);
+    return reason === "Another command is working on this board. Retry shortly." ||
+      reason === t("errors.120460e73731f664");
+  };
+  editor.clearTransientReviewNotice = () => {
+    const text = progress.textContent;
+    if (isReassessmentNotice(text) ||
+        (text.startsWith(t("ui.automatic_review_was_interrupted_2fded29c") + "\n") && isBusyNotice(text))) {
+      message("");
+    }
   };
   editor.reviewError = (error, id, code) => {
-    if (isReassessmentNotice(error, code)) {
-      editor.clearReassessmentNotice();
+    if (code === "BOARD_BUSY" || (!code && isBusyNotice(error)) || isReassessmentNotice(error, code)) {
+      editor.clearTransientReviewNotice();
       return;
     }
     if (error) {
@@ -3647,16 +4419,12 @@ function draftComposer() {
   let historyUnmounted = false;
   const previewUrls = [];
   const pendingPreviews = new Map();
-  const previewSource = file => !file.link && file.size <= 64 * 1024 * 1024 && (/^(?:image\/(?:png|jpeg|webp|gif))$/.test(file.type) || isImageAttachment(file));
+  const previewSource = file => !file.link && file.size > 0 && file.size <= 64 * 1024 * 1024 &&
+    (/^(?:image\/(?:png|jpeg|webp|gif))$/.test(file.type) || isImageAttachment(file));
   const releasePreview = file => {
     const url = pendingPreviews.get(file);
     if (url) URL.revokeObjectURL(url);
     pendingPreviews.delete(file);
-  };
-  const releaseSubmittedPreviews = submitted => {
-    for (const file of submitted) {
-      if (!files.includes(file) && !queued.some(job => job.submitted.includes(file))) releasePreview(file);
-    }
   };
   const releaseMessagePreviews = messageFiles => {
     for (const { url } of messageFiles) {
@@ -3676,8 +4444,10 @@ function draftComposer() {
     clearTimeout(workStatusTimer);
     cancelAnimationFrame(readFrame);
     readObserver.disconnect();
+    messageWidths.disconnect();
     dialogueViewport.dispose();
     workViewport.dispose();
+    releaseBackground();
     editor.closeQuestion();
     editor.cancelDictation();
     queued.length = 0;
@@ -3702,6 +4472,12 @@ function draftComposer() {
     for (const { node, height } of measured) deferHistoryRunLayout(node, height);
   }
 
+  function completedDialogueItems(items) {
+    // Stop showing activity without inventing a successful tool or image result.
+    return items.map(item => item.status === "inProgress" && item.type !== "agentMessage"
+      ? { ...item, status: undefined } : item);
+  }
+
   function* renderHistoryTurns(turns, page, delivered, messages, reuseHeights, deferLayout = false) {
     const liveIds = new Set(active?.items?.map(item => item.id));
     let markdownCache = historyMarkup.get(turns);
@@ -3711,13 +4487,15 @@ function draftComposer() {
       historyMarkup.set(turns, markdownCache);
     }
     for (const turn of turns) {
+      const finished = turn.outcome?.status === "completed";
       for (const { text, files, clientId, at } of turn.messages) {
-        if (clientId && (active?.id === clientId || liveIds.has(clientId))) continue;
+        if (!finished && clientId && (active?.id === clientId || liveIds.has(clientId))) continue;
         page.append(chatMessage("user", text, files, false, false, clientId, at));
         if (clientId) delivered.add(clientId);
       }
       const container = element("div", undefined, "chat-run");
-      renderRunActivity(container, turn.items.filter(item => !liveIds.has(item.id)), true, turn.durationMs, undefined,
+      const items = finished ? completedDialogueItems(turn.items) : turn.items.filter(item => !liveIds.has(item.id));
+      renderRunActivity(container, items, true, turn.durationMs, undefined,
         { dialogue: true, seenMessages: messages, markdownCache, managerIncomplete: Boolean(turn.recovery) });
       const recovering = turn.outcome?.status === "recovering" &&
         (active || managerBusy || queued.some(job => job.recovery === turn.recovery && job.retryAt));
@@ -3847,11 +4625,11 @@ function draftComposer() {
 
   const loadHistory = () => {
     if (!historyLoaded && !loadingHistory) {
-      const revision = goalRevision;
+      const updateHistoryGoal = historyGoalUpdater();
       loadingHistory = api.boardHistory(project).then(async result => {
         if (!result.ok) throw new Error(boardError(result.error));
         if (disposed || reloadAfterHistory || !canBrowseHistory()) return;
-        if (revision === goalRevision) editor.updateGoal(result.data.goal, result.data.goalRunning, result.data.goalResuming, result.data);
+        updateHistoryGoal(result.data);
         void refreshGoalAvailability();
         const turns = result.data.turns;
         if (turns.some(turn => turn.outcome?.status === "recovering")) {
@@ -3908,8 +4686,10 @@ function draftComposer() {
               if (!previousReplies.has(reply.dataset.messageId)) reply.setAttribute("data-enter", "");
             }
             log.replaceChildren(olderHistory, greeting, next.page);
-            if (active?.entry) log.append(active.entry);
-            if (active) log.append(active.container, active.thinking);
+            if (active && !useCompletedHistory(active)) {
+              if (active.entry) log.append(active.entry);
+              log.append(active.container, active.thinking);
+            }
             updateOlderHistory();
             greeting.hidden = log.childElementCount > 2;
             updateUnreadMessages();
@@ -3923,7 +4703,6 @@ function draftComposer() {
           queued.splice(queued.indexOf(job), 1);
           job.row.remove();
           releaseMessagePreviews(job.messageFiles);
-          releaseSubmittedPreviews(job.submitted);
         }
         releaseMessagePreviews(oldImages.filter(image => !log.contains(image)).map(image => ({ url: image.src })));
         if (!disposed) {
@@ -3966,6 +4745,7 @@ function draftComposer() {
       const { page } = renderHistoryPage(recentTurns, reuseHeights);
       recentNodes = [...page.children];
       greeting.after(page);
+      if (active) useCompletedHistory(active);
       for (const turns of olderPages) {
         const { page } = renderHistoryPage(turns, reuseHeights);
         olderNodes.push(...page.children);
@@ -3991,6 +4771,7 @@ function draftComposer() {
     workViewport.resume(() => {
       if (savedWork.length || liveWork.length || pendingWork.size) renderGoalTimeline();
     });
+    openBackground();
     if (!workPanel.hidden) editor.invalidateWork();
   };
   let boardViewSuspended = false;
@@ -3999,6 +4780,7 @@ function draftComposer() {
     boardViewSuspended = true;
     dialogueViewport.suspend();
     workViewport.suspend();
+    releaseBackground();
     clearTimeout(readRetry);
     cancelAnimationFrame(readFrame);
     readFrame = undefined;
@@ -4012,6 +4794,7 @@ function draftComposer() {
     lastScrollTop = log.scrollTop;
     readObserver.observe(log);
     editor.invalidateHistory();
+    openBackground();
     if (!workPanel.hidden) editor.invalidateWork();
   };
   editor.closeChat = () => {
@@ -4043,6 +4826,7 @@ function draftComposer() {
       seenMessages.clear();
       rememberMessages(log);
     });
+    releaseBackground();
     workViewport.suspend(() => {
       for (const node of [...workTimeline.children]) removeHistory(node);
     });
@@ -4092,8 +4876,25 @@ function draftComposer() {
   input.addEventListener("input", syncAction);
   for (const event of ["input", "select", "click", "compositionend"]) input.addEventListener(event, syncMentions);
   input.addEventListener("blur", closeMentions);
+  function useCompletedHistory(turn) {
+    // History and live snapshots can arrive in either order. Keep the saved
+    // block in place even when a newer request is already visible below it.
+    if (turn.saved) return true;
+    const saved = recentTurns?.findLast(candidate => candidate.outcome?.status === "completed" &&
+      (candidate.runId === turn.id || turn.recovery?.endsWith("-" + candidate.runId + ".json") ||
+        candidate.messages.some(message => message.clientId === turn.id) ||
+        candidate.items.some(item => item.phase === "final_answer" && item.id === turn.id)));
+    if (!saved) return false;
+    turn.entry?.remove();
+    turn.container.remove();
+    turn.thinking.remove();
+    turn.saved = true;
+    return true;
+  }
+
   const renderTurn = (turn, items, completed, managerIncomplete = false) => {
     turn.items = items;
+    if (turn.saved) return;
     const timeline = turn.deliveries.size ? [...items] : items;
     // A delivery can replace the local bubble, but must follow activity already shown at send time.
     for (const [id, delivery] of turn.deliveries) {
@@ -4111,9 +4912,13 @@ function draftComposer() {
       }
     }
     turn.lastItem = timeline.at(-1)?.id;
-    renderActivity(turn.container, completed ? timeline :
-      timeline.filter(item => item.type !== "reasoning" || item.status !== "inProgress"), completed,
-      { dialogue: true, seenMessages, managerIncomplete });
+    let visible = timeline;
+    if (!completed) {
+      visible = timeline.filter(item => item.type !== "reasoning" || item.status !== "inProgress");
+    } else if (!managerIncomplete) {
+      visible = completedDialogueItems(timeline);
+    }
+    renderActivity(turn.container, visible, completed, { dialogue: true, seenMessages, managerIncomplete });
   };
   function runningLabel(running) {
     let status = thinkingLabel();
@@ -4174,7 +4979,18 @@ function draftComposer() {
       if (!disposed && result.ok && active === turn && !turn.items.length) editor.updateActivity(result.data.dialogue ?? []);
     }).catch(() => {});
   }
-  const pasteFiles = submitted => Promise.all(submitted.map(file => api.filePayload(file)));
+  const pasteFiles = submitted => Promise.all(submitted.map(async file => {
+    const { name, type, size } = file;
+    const link = await api.fileReference(file);
+    if (link) return { name, type, link, bytes: new ArrayBuffer(0) };
+    if (size > 64 * 1024 * 1024) {
+      throw new Error(t("ui.attachments_are_limited_to_64_mib_per_task_ae680c16"));
+    }
+    // Read the original renderer File. Preload only resolves native file paths.
+    const bytes = await file.arrayBuffer();
+    if (bytes.byteLength !== size) throw new Error(t("ui.manager_attachment_invalid"));
+    return { name, type, bytes };
+  }));
   const queueStorage = async (action, id, draft, goal, attachments, reviewModeQuestionId, quotedReferences) => {
     const result = await api.boardQueue(project, action, id, draft, goal, attachments, reviewModeQuestionId, quotedReferences);
     if (!result.ok) throw new Error(boardError(result.error));
@@ -4254,35 +5070,40 @@ function draftComposer() {
         if (job.id && !ids.has(job.id) && !job.sending && !job.editing) removeWork(job);
       }
       for (const { id, draft, quotedReferences, goal, files, failed = false, inFlight, dispatching, recovery, historyPending, retryAt,
-        steerPending, steerNext } of jobs) {
+        steerPending, steerNext, attachmentVersion, attachmentErrors = [] } of jobs) {
         if (active?.id === id) continue;
         const job = queued.find(job => job.id === id);
         if (!job) {
-          const submitted = files.map(file => file.link
-            ? { ...file, size: file.link.size }
-            : new File([file.bytes], file.name, { type: file.type }));
-          enqueue(id, draft, goal, submitted, quotedReferences, {
-            failed, inFlight, dispatching, recovery, historyPending, retryAt, steerPending, steerNext,
-          });
+          enqueue({ id, draft, goal, files, failed, inFlight, quotedReferences, recovery, historyPending, retryAt,
+            steerPending, steerNext, dispatching, attachmentVersion, attachmentErrors });
           continue;
         }
         const changedFlight = job.inFlight !== inFlight || job.steerPending !== steerPending || job.steerNext !== steerNext;
         const changedDispatch = job.dispatching !== dispatching;
         const changedHistory = Boolean(job.historyPending) !== Boolean(historyPending);
         const changedRetry = job.retryAt !== retryAt;
+        const changedAttachments = attachmentVersion !== job.attachmentVersion ||
+          attachmentErrors.length !== job.attachmentErrors.length ||
+          attachmentErrors.some((error, index) => error !== job.attachmentErrors[index]);
         job.inFlight = inFlight;
         job.dispatching = dispatching;
         job.steerPending = steerPending;
         job.steerNext = steerNext;
         job.historyPending = historyPending;
         job.retryAt = retryAt;
+        if (changedAttachments && !job.sending) {
+          job.attachmentVersion = attachmentVersion;
+          job.attachmentErrors = attachmentErrors;
+          updateQueuedAttachments(job, files);
+          updateQueuedPreview(job);
+        }
         if (!job.editing && !job.sending) {
           if (draft !== job.draft || quotedReferences !== job.quotedReferences) {
             job.draft = draft;
             job.quotedReferences = quotedReferences;
             updateQueuedPreview(job);
           }
-          if (failed !== job.failed || changedFlight || changedDispatch || changedHistory || changedRetry) {
+          if (failed !== job.failed || changedFlight || changedDispatch || changedHistory || changedRetry || changedAttachments) {
             job.failed = failed;
             renderQueuedActions(job);
           }
@@ -4312,9 +5133,52 @@ function draftComposer() {
     });
     return restoredQueue;
   }
+  async function repairQueuedAttachment(job, index, version, replacement) {
+    if (disposed || job.sending || job.editing || !queued.includes(job)) return;
+    job.sending = true;
+    renderQueuedActions(job);
+    try {
+      const payload = replacement ? await pasteFiles([replacement]) : [];
+      if (disposed) return;
+      await queueStorage("repair-attachment", job.id, index, version ?? null, payload);
+      message("");
+    } catch (error) {
+      if (!disposed) message(error.message);
+    } finally {
+      job.sending = false;
+      renderQueuedActions(job);
+      editor.refreshQueue();
+    }
+  }
+  function renderQueuedAttachmentErrors(job) {
+    const { attachmentIssues } = job;
+    attachmentIssues.replaceChildren();
+    for (const [index, error] of job.attachmentErrors.entries()) {
+      if (!error) continue;
+      const name = job.messageFiles[index]?.name;
+      const version = job.attachmentVersion;
+      const row = element("div", undefined, "board-queued-attachment-error");
+      const description = element("span", [name, error].filter(Boolean).join(" — "));
+      description.title = description.textContent;
+      const picker = element("input");
+      picker.type = "file";
+      picker.hidden = true;
+      picker.addEventListener("change", () => {
+        const file = picker.files[0];
+        if (file) void repairQueuedAttachment(job, index, version, file);
+      });
+      const replace = button(() => t("ui.manager_attachment_replace"), () => picker.click(), "quiet");
+      const remove = button(() => t("ui.manager_attachment_remove"), () => repairQueuedAttachment(job, index, version), "quiet");
+      replace.disabled = remove.disabled = job.sending || job.inFlight || job.steerPending;
+      row.append(description, replace, picker, remove);
+      attachmentIssues.append(row);
+    }
+    attachmentIssues.hidden = !attachmentIssues.childElementCount;
+  }
   function renderQueuedActions(job) {
     const { status } = job;
     status.replaceChildren();
+    renderQueuedAttachmentErrors(job);
     if (job.handle) {
       job.handle.draggable = canMove(job);
       job.handle.setAttribute("aria-disabled", String(!job.handle.draggable));
@@ -4334,7 +5198,8 @@ function draftComposer() {
     if (job.failed) {
       status.append(element("span", () => t(job.historyPending ? "ui.manager_history_pending" : "ui.not_sent_28bb3764"), "board-queued-failed"));
     }
-    if (job.failed) status.append(button(() => t("ui.retry_553b2066"), async () => {
+    const attachmentUnavailable = job.attachmentErrors.some(Boolean);
+    if (job.failed && !attachmentUnavailable) status.append(button(() => t("ui.retry_553b2066"), async () => {
       await loadHistory()?.catch(() => {});
       if (!queued.includes(job)) return;
       try { await queueStorage("retry", job.id); }
@@ -4345,7 +5210,9 @@ function draftComposer() {
     }, "quiet"));
     if (!job.recovery && !job.historyPending) {
       status.append(button(() => t("ui.edit_086d59cf"), () => editQueuedMessage(job), "quiet"));
-      if (!job.goal && !job.steerNext) status.append(button(() => t("ui.send_now_84358b1c"), () => sendQueuedNow(job), "quiet"));
+      if (!job.goal && !job.steerNext && !attachmentUnavailable) {
+        status.append(button(() => t("ui.send_now_84358b1c"), () => sendQueuedNow(job), "quiet"));
+      }
     }
     const remove = button("", async () => {
       if (!queued.includes(job) || job.sending || job.editing) return;
@@ -4362,7 +5229,6 @@ function draftComposer() {
       queued.splice(queued.indexOf(job), 1);
       job.row.remove();
       releaseMessagePreviews(job.messageFiles);
-      releaseSubmittedPreviews(job.submitted);
       message("");
       sendNext();
     }, "quiet danger board-queued-remove");
@@ -4373,6 +5239,7 @@ function draftComposer() {
   function editQueuedMessage(job) {
     if (!queued.includes(job) || job.editing || job.sending) return;
     job.editing = true;
+    job.attachmentIssues.hidden = true;
     job.preview.hidden = true;
     const edit = element("textarea", undefined, "board-queued-edit");
     edit.value = job.draft;
@@ -4406,7 +5273,7 @@ function draftComposer() {
     const saveButton = button(() => t("ui.save_7eea8139"), () => finish(true), "quiet");
     const cancel = button(() => t("ui.cancel_4c6dcc32"), () => finish(false), "quiet");
     const validate = () => {
-      saveButton.disabled = !edit.value.trim() && !job.quotedReferences && (job.goal || !job.submitted.length);
+      saveButton.disabled = !edit.value.trim() && !job.quotedReferences && (job.goal || !job.messageFiles.length);
     };
     edit.addEventListener("input", validate);
     edit.addEventListener("keydown", event => {
@@ -4424,7 +5291,8 @@ function draftComposer() {
   }
   async function sendQueuedNow(job) {
     if (disposed || managerQuotaWaiting || sendingQueuedMessage || job.sending || job.inFlight || job.steerNext ||
-        job.editing || !queued.includes(job) || queued.some(candidate => candidate.steerPending || candidate.retryAt)) return;
+        job.editing || job.attachmentErrors.some(Boolean) || !queued.includes(job) ||
+        queued.some(candidate => candidate.steerPending || candidate.retryAt)) return;
     const turn = active;
     if (!turn) {
       await loadHistory()?.catch(() => {});
@@ -4440,9 +5308,7 @@ function draftComposer() {
     job.status.replaceChildren(element("span", () => t("ui.sending_15dba7c5")));
     message("");
     try {
-      const pasted = await pasteFiles(job.submitted);
-      if (disposed) return;
-      const result = await api.boardRequest(job.request, pasted, project, false, true, job.id);
+      const result = await api.boardRequest(job.request, [], project, false, true, job.id);
       if (disposed) return;
       if (!result.ok && result.error.code === "BOARD_QUEUE_QUOTA") {
         turn.deliveries.delete(job.id);
@@ -4450,6 +5316,11 @@ function draftComposer() {
         return;
       }
       if (!result.ok && (result.error.code === "CHAT_TURN_ENDED" || result.error.code === "CHAT_DELIVERY_PENDING")) {
+        turn.deliveries.delete(job.id);
+        editor.refreshQueue();
+        return;
+      }
+      if (!result.ok && result.error.code === "BOARD_ATTACHMENT_UNAVAILABLE") {
         turn.deliveries.delete(job.id);
         editor.refreshQueue();
         return;
@@ -4465,7 +5336,6 @@ function draftComposer() {
           userMessage: { text: job.request, files: job.messageFiles } };
         dialogueViewport.update(() => renderTurn(turn, turn.items, false));
       }
-      releaseSubmittedPreviews(job.submitted);
     } catch (error) {
       if (turn && !turn.items.some(item => item.userMessage && item.id === job.id)) turn.deliveries.delete(job.id);
       if (!disposed) {
@@ -4479,13 +5349,13 @@ function draftComposer() {
       sendNext();
     }
   }
-  function beginTurn(id, entry, shared = false) {
+  function beginTurn(id, entry, shared = false, recovery) {
     const container = element("div", undefined, "chat-run");
     const thinking = element("div", undefined, "chat-thinking");
     const label = element("span");
     label.append(element("span", thinkingLabel(), "chat-thinking-text"));
     thinking.append(label);
-    const turn = { id, entry, container, thinking, shared, deliveries: new Map(), items: [] };
+    const turn = { id, entry, container, thinking, shared, recovery, deliveries: new Map(), items: [] };
     active = turn;
     syncGoal();
     busy(true);
@@ -4493,6 +5363,7 @@ function draftComposer() {
     thinking.setAttribute("role", "status");
     thinking.setAttribute("data-enter", "");
     dialogueViewport.update(() => {
+      if (useCompletedHistory(turn)) return;
       if (entry) log.append(entry);
       greeting.hidden = true;
       log.append(container, thinking);
@@ -4566,17 +5437,15 @@ function draftComposer() {
     const next = queued.find(job => job.goal);
     if (disposed || refreshingQueue || movingQueue || workQueueRetry || managerQuotaWaiting ||
         managerBusy || active || startingDialogue || startingWork ||
-        !next || next.failed || next.editing || next.sending || next.inFlight) return;
+        !next || next.failed || next.editing || next.sending || next.inFlight || next.attachmentErrors.some(Boolean)) return;
     startingWork = true;
     syncViews();
     next.sending = true;
     bindLocalized(next.status, "textContent", () => t("ui.starting_39fd3c7e"));
     syncGoal();
     void (async () => {
-      const submitted = await pasteFiles(next.submitted);
-      if (disposed) return;
-      const result = await api.boardRequest(next.request, submitted, project, next.goal, false, next.id);
-      if (!result.ok && result.error.code === "BOARD_QUEUE_CHANGED") {
+      const result = await api.boardRequest(next.request, [], project, next.goal, false, next.id);
+      if (!result.ok && ["BOARD_QUEUE_CHANGED", "BOARD_ATTACHMENT_UNAVAILABLE"].includes(result.error.code)) {
         editor.refreshQueue();
         return;
       }
@@ -4614,7 +5483,6 @@ function draftComposer() {
     queued.splice(index, 1);
     job.row?.remove();
     releaseMessagePreviews(job.messageFiles ?? []);
-    releaseSubmittedPreviews(job.submitted);
   }
   editor.acceptWork = id => {
     const job = queued.find(job => job.goal && job.id === id);
@@ -4635,17 +5503,17 @@ function draftComposer() {
     sendWorkNext();
     if (queued.some(job => job.steerPending)) return;
     const now = Date.now();
-    const next = queued.find(job => !job.goal && !job.failed);
+    const next = queued.find(job => !job.goal && (!job.failed || job.attachmentErrors.some(Boolean)));
     if (next?.retryAt > now) {
       recoveryTimer = setTimeout(sendNext, next.retryAt - now);
       return;
     }
     if (disposed || managerQuotaWaiting || queueRetry || managerBusy || active || startingDialogue ||
-        sendingQueuedMessage || !next || next.editing || next.sending || next.inFlight) return;
+        sendingQueuedMessage || !next || next.editing || next.sending || next.inFlight || next.attachmentErrors.some(Boolean)) return;
     startDialogue(next);
   }
-  function startDialogue(next, pastedFiles) {
-    const { request, goal, submitted } = next;
+  function startDialogue(next) {
+    const { request, goal } = next;
     next.sending = true;
     let turn;
     let index;
@@ -4658,7 +5526,7 @@ function draftComposer() {
         next.row.remove();
         const entry = next.recovery || next.historyPending ? undefined :
           next.entry ?? chatMessage("user", request, next.messageFiles, true, false, next.id);
-        turn = beginTurn(next.id, entry);
+        turn = beginTurn(next.id, entry, false, next.recovery);
       }
       return turn;
     };
@@ -4671,11 +5539,9 @@ function draftComposer() {
     let recoveryDeferred = false;
     void (async () => {
       void loadHistory()?.catch(() => {});
-      const pasted = pastedFiles ?? await pasteFiles(submitted);
+      const result = await api.boardRequest(request, [], project, goal, false, next.id);
       if (disposed) return;
-      const result = await api.boardRequest(request, pasted, project, goal, false, next.id);
-      if (disposed) return;
-      if (!result.ok && result.error.code === "BOARD_QUEUE_CHANGED") {
+      if (!result.ok && ["BOARD_QUEUE_CHANGED", "BOARD_ATTACHMENT_UNAVAILABLE"].includes(result.error.code)) {
         orderChanged = deferred = true;
         return;
       }
@@ -4701,7 +5567,9 @@ function draftComposer() {
       dialogueViewport.update(() => {
         renderTurn(turn, items, true, Boolean(error));
         updateUnreadMessages();
-        if (answer && !container.querySelector(".chat-run-final")) chatMessage("agent", answer, [], true, true, undefined, items.findLast(item => item.type === "agentMessage")?.at);
+        if (answer && !turn.saved && !container.querySelector(".chat-run-final")) {
+          chatMessage("agent", answer, [], true, true, undefined, items.findLast(item => item.type === "agentMessage")?.at);
+        }
         if (error) chatMessage("agent", error, [], true);
       });
       readVisibleMessages();
@@ -4726,8 +5594,7 @@ function draftComposer() {
       if (disposed) return;
       editor.updateManagerRun(managerRun);
       if (accepted) {
-        if (turn) releaseSubmittedPreviews(submitted);
-        else removeWork(next);
+        if (!turn) removeWork(next);
         if (recoveryDeferred || next.recovery || next.historyPending || persistedError || loadingHistory || !turn?.container.childElementCount || (historyInvalidated && atEndOfHistory()) ||
             log.childElementCount - olderNodes.length - 2 > 120) {
           editor.invalidateHistory();
@@ -4762,12 +5629,14 @@ function draftComposer() {
     let id;
     let pasted;
     let direct;
+    let attachmentErrors;
     savingQueuedMessage = true;
     quoteDraft.sync();
     try {
       pasted = await pasteFiles(submitted);
+      attachmentErrors = pasted.map(file => !file.link && !file.bytes.byteLength ? t("ui.manager_attachment_empty") : undefined);
       direct = !goal && !managerQuotaWaiting && !active && !startingDialogue &&
-        !sendingQueuedMessage && !movingQueue && !queued.some(job => !job.goal);
+        !sendingQueuedMessage && !movingQueue && !queued.some(job => !job.goal) && !attachmentErrors.some(Boolean);
       id = await queueStorage(direct ? "add-direct" : "add", undefined, text, goal, pasted, reviewModeQuestionId, quotedReferences);
     } catch (error) {
       if (!disposed) message(error.message);
@@ -4784,6 +5653,7 @@ function draftComposer() {
       const index = files.indexOf(file);
       if (index === -1) continue;
       files.splice(index, 1);
+      if (!files.includes(file)) releasePreview(file);
       attachments.children[index]?.remove();
     }
     closeMentions();
@@ -4794,11 +5664,11 @@ function draftComposer() {
     showWork(goal);
     if (active?.id !== id) {
       const job = queued.find(job => job.id === id) ??
-        enqueue(id, text, goal, submitted, quotedReferences, { dispatching: direct });
+        enqueue({ id, draft: text, goal, files: pasted, quotedReferences, dispatching: direct, attachmentErrors });
       // The main process checks the saved order and owns the dialogue lock.
       if (direct && !active && !startingDialogue && !sendingQueuedMessage && !movingQueue &&
-          !job.inFlight && !job.editing && !job.sending) {
-        startDialogue(job, pasted);
+          !job.inFlight && !job.editing && !job.sending && !job.attachmentErrors.some(Boolean)) {
+        startDialogue(job);
       } else if (direct) {
         editor.refreshQueue();
       }
@@ -4814,22 +5684,22 @@ function draftComposer() {
     job.preview.title = job.preview.textContent.slice(0, 180);
     if (job.handle) controlLabelForIcon(job.handle, () => t("ui.reorder_queued_message", { message: job.preview.title }));
   }
-  function enqueue(id, draft, goal, submitted, quotedReferences, {
-    failed = false, inFlight = false, recovery, historyPending, retryAt, steerPending, steerNext, dispatching = false,
-  }) {
-    const messageFiles = (retryAt ? [] : submitted).map(file => {
-      if (!previewSource(file)) return { name: file.name, size: file.size, link: file.link };
-      const url = URL.createObjectURL(file);
+  function updateQueuedAttachments(job, files) {
+    releaseMessagePreviews(job.messageFiles ?? []);
+    job.messageFiles = files.map(({ name, type, link, bytes }, index) => {
+      const size = link?.size ?? bytes.byteLength;
+      if (job.retryAt || job.attachmentErrors[index] || !previewSource({ name, type, link, size })) {
+        return { name, size, link };
+      }
+      const blob = new Blob([bytes], { type });
+      const url = URL.createObjectURL(blob);
       previewUrls.push(url);
-      return { name: file.name, url };
+      return { name, url, blob };
     });
-    const row = element("div", undefined, "board-queued-row");
-    row.setAttribute("role", "listitem");
-    const handle = goal || retryAt ? undefined : reorderHandle();
-    const preview = element("span", undefined, "board-queued-preview");
-    if (handle || goal) row.append(handle ?? icon("target"));
-    row.append(preview);
-    const images = messageFiles.filter(file => file.url);
+    const { row, messageFiles } = job;
+    job.attachmentPreview?.remove();
+    job.attachmentPreview = undefined;
+    const images = queuedImages(job);
     if (images.length) {
       const thumbnail = button("", () => previewImages(images, images[0]), "quiet board-queued-thumbnail");
       controlLabelForIcon(thumbnail, () => t("ui.view_attachments_8f71404f") + " · " + images.length);
@@ -4837,16 +5707,27 @@ function draftComposer() {
       image.src = images[0].url;
       image.alt = "";
       thumbnail.append(image);
-      row.append(thumbnail);
+      job.attachmentPreview = thumbnail;
     } else if (messageFiles.length) {
-      row.append(icon("file"));
+      job.attachmentPreview = icon("file");
     }
-    if (messageFiles.length) row.title = messageFiles.map(file => file.name).join("\n");
+    if (job.attachmentPreview) job.preview.after(job.attachmentPreview);
+    row.title = messageFiles.map(file => file.name).join("\n");
+  }
+  function enqueue({ files, ...data }) {
+    const { id, goal, retryAt } = data;
+    const row = element("div", undefined, "board-queued-row");
+    row.setAttribute("role", "listitem");
+    const handle = goal || retryAt ? undefined : reorderHandle();
+    const preview = element("span", undefined, "board-queued-preview");
+    if (handle || goal) row.append(handle ?? icon("target"));
+    row.append(preview);
     const status = element("div", undefined, "board-queued-status");
-    row.append(status);
-    if (!dispatching) queue.append(row);
-    const job = { id, row, preview, status, handle, draft, quotedReferences, goal, submitted, messageFiles,
-      failed, inFlight, recovery, historyPending, retryAt, steerPending, steerNext, dispatching };
+    const attachmentIssues = element("div", undefined, "board-queued-attachment-issues");
+    row.append(status, attachmentIssues);
+    if (!data.dispatching) queue.append(row);
+    const job = { ...data, row, preview, status, handle, attachmentIssues };
+    updateQueuedAttachments(job, files);
     queued.push(job);
     if (handle) {
       handle.addEventListener("dragstart", event => {
@@ -4890,7 +5771,7 @@ function draftComposer() {
       row.title = file.name;
       if (url) {
         const view = button("", () => {
-          const images = files.filter(file => pendingPreviews.has(file)).map(file => ({ name: file.name, url: pendingPreviews.get(file) }));
+          const images = draftImages();
           previewImages(images, images.find(image => image.url === url));
         }, "quiet board-attachment-preview");
         controlLabelForIcon(view, () => t("ui.view_7aa05de3") + file.name);
@@ -5068,6 +5949,16 @@ function taskEditor(task) {
   showFields();
 }
 
+function taskAgentAssignment(task, role) {
+  const assigned = task.agents?.[role] ?? (role === "executor" ? task.execution : undefined) ?? frame.board?.settings[role];
+  if (!assigned) return;
+  const provider = assigned.provider === "kimi" ? "Kimi" : "Codex";
+  const model = assigned.model || t("agents.provider_default");
+  const override = task.agents?.[role] ? " · " + t("agents.override") : "";
+  return { role, text: t("agents.role." + role) + ": " + provider + " · " + model +
+    (assigned.effort ? " · " + assigned.effort : "") + override };
+}
+
 function openTaskSheet(task) {
   openSheet("task", task.id + (task.title ? " · " + task.title : ""));
   const runStatus = element("span", undefined, "task-agent-run muted");
@@ -5078,6 +5969,14 @@ function openTaskSheet(task) {
   const status = manualBoard() ? manualColumns().find(c => c.id === task.status)?.name ?? task.status : lane ? t(lane[1]) : task.status;
   const metadata = [status, task.priority && priorityName(task.priority), task.updatedAt && shortDate(task.updatedAt)].filter(Boolean);
   if (metadata.length) body.append(element("p", metadata.join(" · "), "muted"));
+  if (!manualBoard()) {
+    const assignments = element("div", undefined, "task-agent-assignments");
+    for (const role of ["manager", "executor", "reviewer"]) {
+      const assignment = taskAgentAssignment(task, role);
+      if (assignment) assignments.append(element("span", assignment.text, "task-agent-assignment"));
+    }
+    if (assignments.childNodes.length) body.append(assignments);
+  }
 }
 
 function stateLabel(done, text, taskId = taskInSheet?.id) {
@@ -5164,7 +6063,56 @@ async function showBoardTask(board, id) {
   }
 }
 
-async function showTask(id, dialogue = false, source, retryStale = true) {
+function syncTaskLane(task) {
+  const cards = frame.board?.tasks;
+  const current = cards?.find(card => card.id === task.id);
+  if (!current || current.createdAt !== task.createdAt || current.revision >= task.revision ||
+      current.status === task.status || !["draft", "ready"].includes(task.status)) {
+    return;
+  }
+
+  // Details can beat the watch event. Keep history out of the compact board.
+  const { status, revision, updatedAt, draftDiscussion, draftConfirmed, awaitingAnswer, questionAudience } = task;
+  const latest = {
+    ...current, status, revision, updatedAt, draftDiscussion, draftConfirmed, awaitingAnswer, questionAudience,
+    historyLength: task.history.length,
+  };
+  frame.board.tasks = cards.map(card => card === current ? latest : card);
+  render();
+}
+
+const pendingApprovals = new Set();
+
+async function approveFromSheet(task, control) {
+  const project = frame.project;
+  const key = project + "\0" + task.id;
+  const request = taskSheetRequest;
+  const current = () => request === taskSheetRequest && project === frame.project &&
+    sheet.open && sheetKind === "task" && taskInSheet === task;
+  if (!current() || control.disabled || pendingApprovals.has(key)) return;
+  pendingApprovals.add(key);
+  control.disabled = true;
+  let approved = false;
+  try {
+    const result = await api.command("approve", task.id, { revision: task.revision }, project);
+    if (!current()) return;
+    if (!result.ok) {
+      notice(boardError(result.error));
+      return;
+    }
+    approved = true;
+    notice();
+    syncTaskLane(result.data);
+    if (current()) await showTask(task.id, false, undefined, true, 3);
+  } catch (error) {
+    if (current()) notice(error.message);
+  } finally {
+    pendingApprovals.delete(key);
+    if (!approved) control.disabled = false;
+  }
+}
+
+async function showTask(id, dialogue = false, source, retryStale = true, approvalReads = Infinity) {
   const request = ++taskSheetRequest;
   const project = frame.project;
   const isCurrentRequest = () => request === taskSheetRequest && project === frame.project && sheet.open && sheetKind === "task";
@@ -5191,12 +6139,15 @@ async function showTask(id, dialogue = false, source, retryStale = true) {
   close.before(loading);
 
   let result;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    result = await api.command("show", id).catch(error => ({
+  for (let delay = 150; ; delay = Math.min(delay * 2, 2000)) {
+    approvalReads--;
+    result = await api.command("show", id, undefined, project).catch(error => ({
       ok: false, error: { code: "IO_ERROR", message: error.message ?? String(error) },
     }));
     if (!isCurrentRequest()) return;
-    if (result.ok || result.error.code !== "BOARD_BUSY") break;
+    if (result.ok || result.error.code !== "BOARD_BUSY" || !approvalReads) break;
+    await new Promise(resolve => setTimeout(resolve, delay));
+    if (!isCurrentRequest()) return;
   }
   loading.remove();
   if (source && ((!result.ok && result.error.code === "TASK_NOT_FOUND") ||
@@ -5218,21 +6169,27 @@ async function showTask(id, dialogue = false, source, retryStale = true) {
       (current !== activeAtRequest && (current.historyLength ?? current.history?.length) > task.history.length)
     );
     if (activeChanged || archiveChanged || (refresh && task.revision < taskInSheet.revision)) {
-      if (retryStale) return showTask(id, dialogue, source, false);
+      if (retryStale && approvalReads) return showTask(id, dialogue, source, false, approvalReads);
       result = { ok: false, error: { code: "REVISION_CONFLICT", message: "The task changed. Read it again before retrying." } };
     }
   }
   if (!result.ok) {
-    const error = element("div", () => [boardError(result.error), result.error.code].filter(Boolean).join(" · "), "notice");
+    const approved = Number.isFinite(approvalReads);
+    const error = element("div", () => [
+      approved && t("ui.task_approved_b9a6d14e"), boardError(result.error), result.error.code,
+    ].filter(Boolean).join(" · "), "notice");
     error.id = "task-details-load-error";
     error.setAttribute("role", "status");
     byId("sheet-notice").after(error);
-    const retry = button(() => t("ui.retry_loading_d44dbc69"), () => showTask(id, dialogue, source), "quiet");
+    const retry = button(() => t("ui.retry_loading_d44dbc69"), () => {
+      if (isCurrentRequest()) return showTask(id, dialogue, source, true, approved ? 3 : Infinity);
+    }, "quiet");
     retry.id = "task-retry-load";
     close.before(retry);
     return;
   }
   const task = result.data;
+  syncTaskLane(task);
   const scroll = refresh ? body.scrollTop : 0;
   const previousMail = refresh ? byId("expert-team-mail") : undefined;
   const focusedMail = previousMail?.firstElementChild === document.activeElement;
@@ -5298,7 +6255,7 @@ async function showTask(id, dialogue = false, source, retryStale = true) {
     }
     section(() => (t("ui.schedule_dadf83ce")), schedule);
   }
-  showSubmissionResult(task.result);
+  showSubmissionResult(task.result, body, task);
   showTaskArtifacts(task, body, openDetails.has("task-review-files"));
   if (task.git) showTaskGit(task.git, openDetails.has("task-git"));
   if (task.attachments.length) {
@@ -5347,25 +6304,31 @@ async function showTask(id, dialogue = false, source, retryStale = true) {
   const actions = element("div", undefined, "sheet-actions");
   const act = async (name, input) => {
     const result = await command(name, task.id, { revision: task.revision, ...input });
-    if (result) await showTask(task.id);
+    if (result && sheet.open && sheetKind === "task" && taskInSheet?.id === task.id) await showTask(task.id);
   };
   if (task.schedule && !["done", "cancelled"].includes(task.status)) {
     actions.append(button(() => t(task.schedule.paused ? "ui.resume_schedule" : "ui.pause_schedule"),
       () => act("update", { schedulePaused: !task.schedule.paused })));
   }
   if (task.status === "draft") {
-    if (task.questionAudience || task.awaitingAnswer === true || !manualBoard() && !hasDraftConfirmation(task)) {
-      const phase = task.draftDiscussion?.phase;
+    const approval = draftApprovalState(task);
+    if (approval === "discussion") {
+      const phase = draftDiscussionPhase(task.draftDiscussion);
       const label = task.questionAudience === "manager" ? "task_question.approval_waiting_for_manager" :
         task.questionAudience === "owner" ? "task_question.approval_blocked" :
         phase === "recovering" ? "draft_discussion.recovering_" + task.draftDiscussion.reason :
         phase ? "draft_discussion." + phase : "draft_discussion.confirmation_required";
       body.append(element("p", () => t(label, { reason: task.draftDiscussion?.reason }), "muted"));
+      if (task.questionAudience === "manager" && task.draftManagerQuestionText) {
+        body.append(element("p", task.draftManagerQuestionText));
+      }
       if (task.questionAudience !== "manager") {
         actions.append(button(() => t("task_question.open_dialogue_button"), () => showTask(task.id, true)));
       }
-    } else if (!task.approvalRequirements?.length) {
-      actions.append(button(() => t("ui.approve_535c27a7"), () => act("approve"), "primary"));
+    } else if (approval === "ready") {
+      const approve = button(() => t("ui.approve_535c27a7"), () => approveFromSheet(task, approve), "primary");
+      approve.id = "task-approve";
+      actions.append(approve);
     }
   }
   if (["ready", "in_progress", "blocked", "review", "cancelled"].includes(task.status) ||
@@ -5448,6 +6411,88 @@ function taskDetails(id, title, hint, open) {
   if (hint) header.append(element("span", hint, "task-details-hint"));
   details.append(header);
   return details;
+}
+
+function resultCounts(added, removed) {
+  const counts = element("span", undefined, "result-counts");
+  if (added === null) {
+    counts.append(element("span", () => t("result.binary"), "muted"));
+  } else {
+    counts.append(element("span", "+" + added, "result-added"), element("span", "−" + removed, "result-removed"));
+  }
+  return counts;
+}
+
+function showResultFiles(task, target) {
+  if (!task.git || !["review", "done"].includes(task.status)) return;
+  const files = task.resultFiles;
+  const area = element("section", undefined, "sheet-section task-result-files");
+  target.append(area);
+  if (!files?.length) {
+    area.append(element("p", () => files || task.result?.noChanges
+      ? t("ui.submitted_without_git_changes_f0133a15") : t("result.unknown"), "muted"));
+    return;
+  }
+  const error = element("div", undefined, "muted");
+  error.setAttribute("role", "status");
+  async function open(path) {
+    error.textContent = "";
+    const result = await api.taskResult(task.id, task.revision, path);
+    if (!area.isConnected) return;
+    if (!result.ok) {
+      error.textContent = (path ? path + " · " : "") + t("ui.could_not_open_the_file_check_its_path_and_acces_fb6cdc80");
+      return;
+    }
+    if (!result.data) return;
+    const { content, status } = previewDialog(path ?? t("result.view"));
+    releaseLocalizedTree(status);
+    content.replaceChildren(path
+      ? chatText(result.data.markdown, { taskId: task.status === "review" ? task.id : undefined, source: result.data.source })
+      : renderReviewDiff(result.data.diff));
+  }
+  if (files.length > 1) {
+    const summary = element("div", undefined, "result-summary");
+    const added = files.reduce((sum, file) => sum + (file.added ?? 0), 0);
+    const removed = files.reduce((sum, file) => sum + (file.removed ?? 0), 0);
+    summary.append(element("strong", () => t("result.total", { count: files.length })), resultCounts(added, removed));
+    area.append(summary);
+  }
+  const list = element("div");
+  function appendFiles(start, end) {
+    for (const file of files.slice(start, end)) {
+      const row = button(undefined, () => open(file.path), "quiet task-result-file");
+      row.disabled = file.status === "D";
+      const label = file.status === "D" ? "result.deleted" : file.status === "A" ? "result.created" : "result.modified";
+      row.append(element("span", file.path, "result-path"), element("span", () => t(label), "muted"),
+        resultCounts(file.added, file.removed));
+      list.append(row);
+    }
+  }
+  appendFiles(0, 3);
+  const actions = element("div", undefined, "result-actions");
+  if (files.length > 3) {
+    let expanded = false;
+    const toggle = button("", () => {
+      expanded = !expanded;
+      if (expanded) {
+        appendFiles(3);
+      } else {
+        while (list.childElementCount > 3) {
+          releaseLocalizedTree(list.lastElementChild);
+          list.lastElementChild.remove();
+        }
+      }
+      update();
+    }, "quiet");
+    function update() {
+      toggle.setAttribute("aria-expanded", String(expanded));
+      bindLocalized(toggle, "textContent", () => expanded ? t("result.collapse") : t("result.more", { count: files.length - 3 }));
+    }
+    update();
+    actions.append(toggle);
+  }
+  actions.append(button(() => t("result.view"), () => open(), "quiet"));
+  area.append(list, actions, error);
 }
 
 function showTaskArtifacts(task, target = body, open = false) {
@@ -5583,16 +6628,6 @@ function acceptanceWaitDetails(wait, open = false) {
   return section;
 }
 
-function acceptanceRepairStatus(repair) {
-  if (repair.reason) return repair.reason;
-  const label = {
-    queued: "ui.waiting_for_a_reviewer_slot_8918dd95",
-    running: "ui.resolving_acceptance_conflict",
-    checking: "ui.accepting_task_39473c27",
-  }[repair.phase];
-  return label ? t(label) : "";
-}
-
 function expertReassessmentStatus(id, revision, missing) {
   const section = element("section", undefined, "sheet-section");
   section.id = "expert-reassessment-status";
@@ -5623,14 +6658,84 @@ async function showReview(task, messageDraft, acceptanceError) {
       const cancelled = await command("accept", task.id, { revision: task.revision, cancelRepair: true });
       if (cancelled) sheet.close();
     });
-    const status = element("p", acceptanceRepairStatus(task.acceptanceRepair), "muted");
+    const status = element("p", acceptanceRepairStatus(task), "muted");
     status.id = "acceptance-repair-status";
     const card = frame.board?.tasks.find(entry => entry.id === task.id) ?? task;
     if (card.expertPlanPending) {
       editor.before(expertReassessmentStatus(task.id, card.revision, card.expertPlanMissing));
     }
-    editor.before(status);
+    const retry = button(() => t("ui.retry_review"), () => api.retryReview(task.id));
+    retry.id = "acceptance-repair-retry";
+    retry.hidden = !frame.routingRetries?.[task.id]?.policyRefusal;
+    editor.before(status, retry);
     body.append(button(() => t("ui.work_activity_e01957b7"), () => showTask(task.id)));
+    if (task.acceptanceRepair.phase !== "failed") {
+      return;
+    }
+
+    status.before(element("h3", () => t("ui.previous_repair")));
+    const request = taskSheetRequest;
+    const project = projectGeneration;
+    const current = () => request === taskSheetRequest && project === projectGeneration &&
+      sheet.open && sheetKind === "review" && taskInSheet === task;
+    const loading = element("p", () => t("ui.loading_2ad65fd8"), "muted");
+    editor.before(loading);
+    const result = await api.command("review", task.id).catch(error => ({ ok: false, error }));
+    if (!current()) {
+      return;
+    }
+    loading.remove();
+    const refresh = button(() => t("ui.check_again_8ea75e16"), () => showReview(task));
+    if (!result.ok) {
+      editor.before(element("p", boardError(result.error)), refresh);
+      return;
+    }
+    const { revision, target, targetHead, submitted, stale, merge, canRecheckRepair, expertPlanPending } = result.data;
+    if (revision !== task.revision) {
+      await showTask(task.id);
+      return;
+    }
+    editor.before(element("p", () => t("ui.repair_snapshot", {
+      target, head: targetHead, submitted,
+    })));
+    if (stale || !merge || merge.status === "unchecked") {
+      editor.before(element("p", () => stale
+        ? t("ui.the_task_worktree_changed_submit_it_again_6605626c")
+        : t("ui.repair_unchecked")), refresh);
+      return;
+    }
+    if (merge.status === "conflict") {
+      editor.before(element("p", () => t("ui.repair_conflicts")));
+      const files = element("ul");
+      for (const path of merge.paths) {
+        files.append(element("li", path));
+      }
+      editor.before(files);
+    } else {
+      editor.before(element("p", () => t("ui.repair_clean")));
+    }
+    editor.before(refresh);
+    if (!canRecheckRepair || expertPlanPending) {
+      return;
+    }
+    const resume = button(() => t("ui.continue_06e52fca"), async () => {
+      if (!current() || resume.disabled) {
+        return;
+      }
+      resume.disabled = true;
+      const reply = await api.command("accept", task.id, {
+        recheckRepair: true, revision, targetHead,
+      }).catch(error => ({ ok: false, error }));
+      if (!current()) {
+        return;
+      }
+      if (reply.ok) {
+        await showReview({ ...task, ...reply.data });
+      } else {
+        editor.before(element("p", boardError(reply.error)));
+      }
+    }, "primary");
+    editor.before(resume);
     return;
   }
   const generation = projectGeneration;
@@ -5776,100 +6881,89 @@ async function showReview(task, messageDraft, acceptanceError) {
   }));
 }
 
-function codexSettings() {
-  const section = element("section", undefined, "provider-panel");
-  section.append(element("h3", () => t("ui.codex_model_provider_f3e6e4a2")));
-  const status = element("p", () => t("ui.checking_codex_cd8163c2"), "muted");
-  status.setAttribute("role", "status");
-  const details = element("p", undefined, "muted");
-  const actions = element("div", undefined, "sheet-actions");
-  const choose = button(() => t("ui.choose_executable_f8497481"), () => update(api.chooseCodex));
-  const auto = button(() => t("ui.detect_automatically_5e0e5b8a"), () => update(api.autoDetectCodex));
-  const refresh = button(() => t("ui.refresh_status_33d6f5e4"), () => update(api.codexStatus));
-  const sandboxLabel = element("label", () => t("ui.windows_sandbox_cf9271b6"));
-  const sandbox = element("select");
-  sandbox.append(localizedOption("MXC", "mxc"), localizedOption("Elevated", "elevated"));
-  sandboxLabel.append(sandbox);
-  sandboxLabel.hidden = true;
-  sandbox.addEventListener("change", () => update(() => api.setCodexWindowsSandbox(sandbox.value)));
-  actions.append(choose, auto, refresh);
-  const accountStatus = element("p", undefined, "muted");
-  accountStatus.setAttribute("role", "status");
-  const modeLabel = element("label", () => t("codexAuth.mode"));
+function providerAuthSettings(section, namespace, profileLabel, apiLabel, apply) {
+  const modeLabel = element("label", () => t(namespace + ".mode"));
   const mode = element("select");
-  mode.append(localizedOption(() => t("codexAuth.profile"), "profile"),
-    localizedOption(() => t("codexAuth.api"), "api"));
+  mode.append(localizedOption(profileLabel, "profile"), localizedOption(apiLabel, "api"));
   modeLabel.append(mode);
-  const keyLabel = element("label", () => t("codexAuth.key"));
+  const keyLabel = element("label", () => t(namespace + ".key"));
   const key = element("input");
   key.type = "password";
   key.autocomplete = "off";
   key.spellcheck = false;
   key.maxLength = 512;
   keyLabel.append(key);
-  const authFeedback = element("p", undefined, "muted");
-  authFeedback.setAttribute("role", "status");
-  const apply = button(() => t("codexAuth.apply"), async () => {
-    const credential = mode.value === "api" ? key.value : "";
-    key.value = "";
-    refreshApplyLabel();
-    await update(async () => {
-      const result = await api.setCodexAuth(mode.value, credential);
-      bindLocalized(authFeedback, "textContent", () => t("codexAuth." + result.outcome));
-      return result.status ?? api.codexStatus();
-    }, false);
-  });
-  const billing = element("p", () => t("codexAuth.billing"), "muted");
-  function refreshApplyLabel() {
-    const label = mode.value === "api" && key.value !== "" ? "codexAuth.checkAndApply" : "codexAuth.apply";
-    bindLocalized(apply, "textContent", () => t(label));
-  }
+  const feedback = element("p", undefined, "muted");
+  feedback.setAttribute("role", "status");
+  let applying = false;
   function showKey() {
     keyLabel.hidden = mode.value !== "api";
     if (keyLabel.hidden) key.value = "";
-    refreshApplyLabel();
   }
-  key.addEventListener("input", refreshApplyLabel);
+  async function submit() {
+    if (applying) return;
+    applying = true;
+    const credential = mode.value === "api" ? key.value : "";
+    key.value = "";
+    mode.disabled = key.disabled = true;
+    try {
+      const result = await apply(mode.value, credential);
+      bindLocalized(feedback, "textContent", () => t(namespace + "." + result.outcome));
+    } catch (error) {
+      feedback.textContent = error.message;
+    } finally {
+      applying = false;
+      mode.disabled = key.disabled = false;
+    }
+  }
   mode.addEventListener("change", () => {
-    authFeedback.textContent = "";
+    feedback.textContent = "";
     showKey();
+    void submit();
   });
+  key.addEventListener("change", () => void submit());
   showKey();
-  section.append(status, details, actions, sandboxLabel, accountStatus, modeLabel, keyLabel, billing, apply, authFeedback);
+  section.append(modeLabel, keyLabel, feedback);
+  return {
+    get value() { return mode.value; },
+    set value(value) { mode.value = value; showKey(); },
+    set disabled(value) { mode.disabled = key.disabled = value; },
+  };
+}
+
+function codexSettings() {
+  const section = element("section", undefined, "provider-panel");
+  section.append(element("h3", () => t("ui.codex_model_provider_f3e6e4a2")));
+  const sandboxLabel = element("label", () => t("ui.windows_sandbox_cf9271b6"));
+  const sandbox = element("select");
+  sandbox.append(localizedOption("MXC", "mxc"), localizedOption("Elevated", "elevated"));
+  sandboxLabel.append(sandbox);
+  sandboxLabel.hidden = true;
+  sandbox.addEventListener("change", () => update(() => api.setCodexWindowsSandbox(sandbox.value)));
+  section.append(sandboxLabel);
+  const auth = providerAuthSettings(section, "codexAuth", () => t("codexAuth.profile"), () => t("codexAuth.api"),
+    async (mode, key) => {
+      const result = await api.setCodexAuth(mode, key);
+      await update(() => result.status ?? api.codexStatus(), false);
+      return result;
+    });
   body.append(section);
 
   let savedSandbox;
   async function update(load, syncMode = true) {
-    for (const item of actions.children) item.disabled = true;
     sandbox.disabled = true;
-    for (const control of [mode, key, apply]) control.disabled = true;
-    bindLocalized(status, "textContent", () => t("ui.checking_codex_cd8163c2"));
+    auth.disabled = true;
     try {
       const result = await load();
-      const messages = {
-        unavailable: t("ui.codex_with_app_server_support_was_not_found_26b78d67"),
-        ready: t("ui.codex_executable_found_e0939b8c"),
-        error: t("ui.could_not_check_codex_a3675ed8"),
-      };
-      status.textContent = messages[result.state] || messages.error;
-      details.textContent = [result.clientPath ?? result.selectedPath, result.clientVersion ? "Codex " + result.clientVersion : "",
-        result.error].filter(Boolean).join(" · ");
-      auto.hidden = !result.selectedPath;
       savedSandbox = result.windowsSandbox;
       sandboxLabel.hidden = !savedSandbox;
-      if (syncMode || result.authMode === mode.value) {
-        mode.value = result.authMode ?? "profile";
-        showKey();
-      }
-      bindLocalized(accountStatus, "textContent", () => t("codexAuth.account." + (result.account ?? "unknown")));
+      if (syncMode || result.authMode === auth.value) auth.value = result.authMode ?? "profile";
     } catch (error) {
-      bindLocalized(status, "textContent", () => t("ui.could_not_check_codex_a3675ed8"));
-      details.textContent = error.message;
+      notice(error.message);
     } finally {
-      for (const item of actions.children) item.disabled = false;
       if (savedSandbox) sandbox.value = savedSandbox;
       sandbox.disabled = false;
-      for (const control of [mode, key, apply]) control.disabled = false;
+      auth.disabled = false;
     }
   }
 
@@ -5879,41 +6973,184 @@ function codexSettings() {
 function kimiSettings() {
   const section = element("section", undefined, "provider-panel");
   section.append(element("h3", () => t("ui.kimi_model_provider_87a1c9d2")));
-  const status = element("p", () => t("ui.checking_kimi_5b2f7a11"), "muted");
-  status.setAttribute("role", "status");
-  const details = element("p", undefined, "muted");
-  const actions = element("div", undefined, "sheet-actions");
-  const choose = button(() => t("ui.choose_executable_f8497481"), () => update(api.chooseKimi));
-  const auto = button(() => t("ui.detect_automatically_5e0e5b8a"), () => update(api.autoDetectKimi));
-  const refresh = button(() => t("ui.refresh_status_33d6f5e4"), () => update(api.kimiStatus));
-  actions.append(choose, auto, refresh);
-  const signIn = element("p", () => t("ui.sign_in_to_kimi_code_with_kimi_login_in_a__2a7e5c13"), "muted");
-  section.append(status, details, actions, signIn);
+  const auth = providerAuthSettings(section, "kimiAuth", () => t("kimiAuth.profile"), () => t("kimiAuth.api"),
+    async (mode, key) => {
+      const result = await api.setKimiAuth(mode, key);
+      await update(() => result.status ?? api.kimiStatus(), false);
+      return result;
+    });
   body.append(section);
 
-  async function update(load) {
-    for (const item of actions.children) item.disabled = true;
-    bindLocalized(status, "textContent", () => t("ui.checking_kimi_5b2f7a11"));
+  async function update(load, syncMode = true) {
+    auth.disabled = true;
     try {
       const result = await load();
-      const messages = {
-        unavailable: t("ui.kimi_cli_was_not_found_9c3d5e19"),
-        ready: t("ui.kimi_executable_found_3e8a1b07"),
-        error: t("ui.could_not_check_kimi_71c4e9f2"),
-      };
-      status.textContent = messages[result.state] || messages.error;
-      details.textContent = [result.clientPath ?? result.selectedPath, result.clientVersion ? "Kimi " + result.clientVersion : "",
-        result.error].filter(Boolean).join(" · ");
-      auto.hidden = !result.selectedPath;
+      if (syncMode || result.authMode === auth.value) auth.value = result.authMode ?? "profile";
     } catch (error) {
-      bindLocalized(status, "textContent", () => t("ui.could_not_check_kimi_71c4e9f2"));
-      details.textContent = error.message;
+      notice(error.message);
     } finally {
-      for (const item of actions.children) item.disabled = false;
+      auth.disabled = false;
     }
   }
 
   void update(api.kimiStatus);
+}
+
+function roleModelSettings(role) {
+  const section = element("section", undefined, "manager-model-settings");
+  section.dataset.role = role;
+  section.append(element("h3", () => t("agents.chain." + role)));
+  const list = element("div", undefined, "form");
+  list.setAttribute("role", "list");
+  const fields = element("fieldset", undefined, "form");
+  fields.disabled = true;
+  const add = button(() => t("agents.add_model"), () => {
+    appendEntry({ provider: "codex", model: "gpt-6.2-sol", effort: "medium" });
+    save();
+  });
+  fields.append(list, add);
+  section.append(fields);
+  body.append(section);
+  let dragged;
+  let dropRow;
+  const catalogs = { codex: [], kimi: [] };
+  let saving = false;
+  let dirty = false;
+  const clearDrop = () => {
+    if (dropRow) delete dropRow.dataset.queueDrop;
+    dropRow = undefined;
+  };
+  const entries = () => [...list.querySelectorAll(".manager-model-row")].map(row => ({
+    provider: row.querySelector('[name="provider"]').value,
+    model: row.querySelector('[name="model"]').value.trim(),
+    effort: row.querySelector('[name="effort"]').value,
+  }));
+  async function save() {
+    if (saving) {
+      dirty = true;
+      return;
+    }
+    saving = true;
+    try {
+      await api.setRoleModelChain(role, entries());
+    } catch (error) {
+      notice(t("agents.save_failed") + " " + error.message);
+    } finally {
+      saving = false;
+      if (dirty) {
+        dirty = false;
+        await save();
+      }
+    }
+  }
+  function move(row, target, after) {
+    if (!target || row === target) return;
+    if (after) target.after(row);
+    else target.before(row);
+    row.querySelector(".board-queue-handle").focus();
+    save();
+  }
+  const dropTarget = event => {
+    const row = event.target.closest(".manager-model-row");
+    if (!dragged || row !== dragged && !list.contains(row) || !row) return;
+    const bounds = row.getBoundingClientRect();
+    return { row, after: event.clientY >= bounds.top + bounds.height / 2 };
+  };
+  list.addEventListener("dragover", event => {
+    clearDrop();
+    const target = dropTarget(event);
+    if (!target || target.row === dragged) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "move";
+    dropRow = target.row;
+    dropRow.dataset.queueDrop = target.after ? "after" : "before";
+  });
+  list.addEventListener("dragleave", event => {
+    if (!list.contains(event.relatedTarget)) clearDrop();
+  });
+  list.addEventListener("drop", event => {
+    const target = dropTarget(event);
+    clearDrop();
+    if (!target) return;
+    event.preventDefault();
+    move(dragged, target.row, target.after);
+  });
+  function appendEntry(entry) {
+    const row = element("div", undefined, "manager-model-row");
+    row.setAttribute("role", "listitem");
+    const handle = reorderHandle();
+    handle.draggable = true;
+    controlLabelForIcon(handle, () => t("agents.reorder"));
+    handle.addEventListener("dragstart", event => {
+      dragged = row;
+      startReorderDrag(event, row, "manager-model");
+    });
+    handle.addEventListener("dragend", () => {
+      dragged = undefined;
+      clearDrop();
+    });
+    bindReorderKeys(handle, after => move(row, after ? row.nextElementSibling : row.previousElementSibling, after));
+    const provider = element("select");
+    provider.name = "provider";
+    provider.setAttribute("aria-label", t("agents.provider"));
+    provider.append(localizedOption("Codex", "codex"), localizedOption("Kimi", "kimi"));
+    provider.value = entry.provider;
+    const model = element("select");
+    model.name = "model";
+    model.required = true;
+    model.setAttribute("aria-label", t("agents.model"));
+    const effort = element("select");
+    effort.name = "effort";
+    effort.setAttribute("aria-label", t("agents.effort"));
+    function syncEffort(saved = "") {
+      const selected = catalogs[provider.value].find(candidate => candidate.id === model.value);
+      const options = [...new Set([...(selected?.efforts ?? []), selected?.effort].filter(Boolean))];
+      if (saved && !options.includes(saved)) options.push(saved);
+      effort.replaceChildren(...options.map(value => localizedOption(value, value)));
+      effort.value = saved || selected?.effort || options[0] || "";
+      effort.disabled = !selected || !options.length;
+    }
+    function syncModel(saved = "") {
+      const available = catalogs[provider.value];
+      model.replaceChildren(...available.map(candidate => localizedOption(candidate.name, candidate.id)));
+      if (saved && !available.some(candidate => candidate.id === saved)) {
+        model.append(localizedOption(saved + " · " + t("ui.unavailable_31fb3a55"), saved));
+        model.options[model.options.length - 1].disabled = true;
+      }
+      model.value = available.some(candidate => candidate.id === saved) ? saved : available[0]?.id ?? saved;
+      syncEffort(saved === entry.model ? entry.effort : "");
+    }
+    provider.addEventListener("change", () => {
+      syncModel();
+      save();
+    });
+    model.addEventListener("change", () => {
+      syncEffort();
+      save();
+    });
+    effort.addEventListener("change", save);
+    syncModel(entry.model);
+    const remove = button(() => t("agents.remove"), () => {
+      if (list.children.length === 1) return;
+      const next = row.nextElementSibling ?? row.previousElementSibling;
+      row.remove();
+      next?.querySelector(".board-queue-handle")?.focus();
+      save();
+    }, "quiet");
+    row.append(handle, provider, model, effort, remove);
+    list.append(row);
+    return row;
+  }
+  void Promise.all([
+    Promise.resolve().then(() => api.chatModels()).catch(() => ({ ok: false })),
+    Promise.resolve().then(() => api.kimiModels(frame.project)).catch(() => ({ ok: false })),
+    Promise.resolve().then(() => api.roleModelChain(role)),
+  ]).then(([codexResult, kimiResult, chain]) => {
+    catalogs.codex = codexResult.ok ? codexResult.data : [];
+    catalogs.kimi = kimiResult.ok ? kimiResult.data : [];
+    for (const entry of chain) appendEntry(entry);
+    fields.disabled = false;
+  }).catch(error => notice(error.message));
 }
 
 function tagColorInput(value, label) {
@@ -6443,23 +7680,56 @@ function settings() {
     }
     save.disabled = false;
   }).catch(error => { if (editor.isConnected) notice(error.message); });
-  codexBudgetSettings(body, "common-codex-budget", "limits.common.setting", api.codexBudget);
-  codexBudgetSettings(body, "default-board-codex-budget", "limits.default.setting", api.defaultBoardBudget);
+  const quotaPanel = element("section", undefined, "provider-panel");
+  quotaPanel.append(element("h3", "Codex"));
+  function quotaSwitch(id, label, checked, saveSetting) {
+    const row = element("label", () => t(label));
+    const input = element("input");
+    input.type = "checkbox";
+    input.id = id;
+    input.checked = Boolean(checked);
+    input.addEventListener("change", protect(async () => {
+      input.disabled = true;
+      try {
+        if (!await saveSetting(input.checked)) {
+          throw new Error(t("limits.pacing.save_failed"));
+        }
+      } catch (error) {
+        input.checked = !input.checked;
+        notice(error.message);
+      } finally {
+        input.disabled = false;
+      }
+    }));
+    row.append(input);
+    quotaPanel.append(row);
+  }
+  quotaSwitch("codex-quota-plan", "limits.pacing.label", frame.quotaPlan?.enabled,
+    value => api.setQuotaPlan("Codex", value));
+  quotaSwitch("pause-running-codex", "limits.pacing.pause_running", frame.pauseRunningCodex, api.pauseRunningCodex);
+  body.append(quotaPanel);
+  budgetSetting(body, "quota-reset-time", "limits.quota.reset_time", api.quotaResetTime, "time");
+  budgetSetting(body, "common-codex-budget", "limits.common.setting", api.codexBudget);
+  budgetSetting(body, "default-board-codex-budget", "limits.default.setting", api.defaultBoardBudget);
   appearanceSettings();
   body.append(button(() => t("backup.title"), backupSettings));
   codexSettings();
   kimiSettings();
+  for (const role of ["manager", "executor", "reviewer"]) roleModelSettings(role);
   if (frame.board) body.append(button(() => t("experts.title"), () => expertSettings()));
 }
 
-function codexBudgetSettings(body, id, label, saveLimit) {
+function budgetSetting(body, id, label, saveLimit, type = "text") {
   const budget = element("form", undefined, "form");
   budget.id = id;
   const budgetLabel = element("label", () => t(label));
   const budgetInput = element("input");
-  budgetInput.name = "codexDailyTokens";
-  budgetInput.inputMode = "numeric";
-  const budgetSave = element("button", () => t("limits.common.save"), "button primary");
+  const schedule = type === "time";
+  budgetInput.type = type;
+  budgetInput.name = schedule ? "quotaResetTime" : "codexDailyTokens";
+  if (schedule) budgetInput.required = true;
+  else budgetInput.inputMode = "numeric";
+  const budgetSave = element("button", () => schedule ? t("ui.save_settings_2173b7d7") : t("limits.common.save"), "button primary");
   budgetSave.type = "submit";
   budgetInput.disabled = budgetSave.disabled = true;
   budgetLabel.append(budgetInput);
@@ -6470,7 +7740,8 @@ function codexBudgetSettings(body, id, label, saveLimit) {
     budgetSave.disabled = true;
     try {
       const result = await saveLimit(budgetInput.value);
-      if (!result.ok) return notice(boardError(result.error));
+      if (schedule && result === false) return notice(t("limits.board.reset_time_invalid"));
+      if (!schedule && !result.ok) return notice(boardError(result.error));
       if (budget.isConnected) sheet.close();
     } finally {
       budgetSave.disabled = false;
@@ -6482,8 +7753,8 @@ function codexBudgetSettings(body, id, label, saveLimit) {
   });
   void saveLimit().then(result => {
     if (!budget.isConnected) return;
-    if (!result.ok) return notice(boardError(result.error));
-    budgetInput.value = result.data ?? "";
+    if (!schedule && !result.ok) return notice(boardError(result.error));
+    budgetInput.value = schedule ? result : result.data ?? "";
     budgetInput.disabled = budgetSave.disabled = false;
   }).catch(error => { if (budget.isConnected) notice(error.message); });
 }
@@ -6662,6 +7933,141 @@ function appendProjectRules(project, before) {
   return form;
 }
 
+const templateCancel = new WeakMap();
+
+async function openProjectChecks(project, trigger, template) {
+  const result = await api.projectChecks(project);
+  if (template && (frame.project !== project || !result.ok)) {
+    throw new Error(result.ok ? "Board changed." : boardError(result.error));
+  }
+  if (trigger && (!trigger.isConnected || !sheet.open || frame.project !== project)) {
+    return;
+  }
+  if (!result.ok) {
+    return notice(boardError(result.error));
+  }
+  const title = () => t("checks.title") + " · " + projectName();
+  function summary(rule) {
+    const stages = rule.stages.map(stage => t("checks." + stage)).join(", ");
+    const command = [rule.program, ...rule.args].join(" ");
+    const label = command === rule.name ? command : rule.name + " · " + command;
+    return [label, t("checks." + rule.mode), stages].join(" · ");
+  }
+
+  function list({ version, rules }, initial) {
+    openSheet("project-checks", title);
+    rules.forEach((rule, index) => {
+      body.append(button(() => rule.cwd + " · " + summary(rule), () => edit(index), "project-rule"));
+    });
+    const rust = button("Rust", () => preset("rust", rust));
+    const stellar = button("Rust · StellarDown", () => preset("stellar", stellar));
+    const taskboard = button("Node.js · AI Taskboard", () => preset("taskboard", taskboard));
+    body.append(rust, stellar, taskboard, button(() => t("checks.add"), () => edit(rules.length), "primary"));
+
+    if (initial) {
+      return preset(initial, { rust, stellar, taskboard }[initial]);
+    }
+
+    async function preset(name, source) {
+      const cwd = name === "stellar" ? "src/generator" : ".";
+      const request = { version, preset: name, cwd, extra: [], save: false };
+      const preview = await api.projectChecks(project, request);
+      if (initial && (!source.isConnected || !sheet.open || frame.project !== project || !preview.ok)) {
+        throw new Error(preview.ok ? "Board changed." : boardError(preview.error));
+      }
+      if (!source.isConnected || !sheet.open || frame.project !== project) {
+        return;
+      }
+      if (!preview.ok) {
+        return notice(boardError(preview.error));
+      }
+      const editor = form("project-checks", title, name === "taskboard" ? [] : [
+        { name: "cwd", label: () => t("ui.working_directory_b37ab351"), value: cwd, required: true },
+        { name: "extra", label: () => t("checks.extra"), type: "area" },
+      ], () => t("ui.save_7eea8139"), async values => {
+        const extra = (values.extra ?? "").split("\n").filter(Boolean);
+        const saved = await api.projectChecks(project, { ...request, cwd: values.cwd ?? cwd, extra, save: true });
+        if (!editor.isConnected || !sheet.open || frame.project !== project) {
+          return;
+        }
+        if (!saved.ok) {
+          return notice(boardError(saved.error));
+        }
+        if (saved.data) {
+          list(saved.data);
+        }
+      });
+      for (const rule of preview.data.rules) {
+        editor.insertBefore(element("div", () => summary(rule)), editor.lastElementChild);
+      }
+      const cancel = () => list({ version, rules });
+      templateCancel.set(editor, cancel);
+      editor.append(button(() => t("ui.cancel_4c6dcc32"), cancel));
+    }
+
+    function edit(index) {
+      const rule = rules[index];
+      const stages = rule?.stages ?? ["review"];
+      const editor = form("project-checks", title, [
+        { name: "name", label: () => t("ui.title_6365986f"), value: rule?.name, required: true },
+        {
+          name: "mode", label: () => t("ui.mode_45d0aa30"), value: rule?.mode ?? "off",
+          options: ["off", "advisory", "required"].map(mode => [mode, () => t("checks." + mode)]),
+        },
+        ...["review", "merge"].map(stage => ({
+          name: stage, label: () => t("checks." + stage), type: "checkbox", value: stages.includes(stage),
+        })),
+        { name: "cwd", label: () => t("ui.working_directory_b37ab351"), value: rule?.cwd ?? "." },
+        { name: "program", label: () => t("checks.program"), value: rule?.program },
+        { name: "args", label: () => t("checks.args"), value: JSON.stringify(rule?.args ?? []) },
+        { name: "seconds", label: () => t("checks.time"), value: rule?.seconds ?? 300 },
+        { name: "patterns", label: () => t("checks.patterns"), type: "area", value: rule?.patterns.join("\n") },
+      ], () => t("ui.save_7eea8139"), async values => {
+        if (!/^[0-9]+$/.test(values.seconds)) {
+          return notice(t("checks.timeError"));
+        }
+        let args;
+        try {
+          args = JSON.parse(values.args);
+        } catch {
+          return notice(t("checks.argsError"));
+        }
+        await save({
+          name: values.name,
+          mode: values.mode,
+          stages: ["review", "merge"].filter(stage => values[stage]),
+          cwd: values.cwd,
+          program: values.program,
+          args,
+          seconds: Number(values.seconds),
+          patterns: values.patterns.split("\n").map(p => p.trim()).filter(Boolean),
+        });
+      });
+      const actions = element("div", undefined, "sheet-actions");
+      actions.append(editor.lastElementChild, button(() => t("ui.cancel_4c6dcc32"), () => list({ version, rules })));
+      if (rule) {
+        actions.append(button(() => t("ui.remove_ddae809b"), () => save(null)));
+      }
+      editor.append(actions);
+      editor.elements.namedItem("name").focus();
+
+      async function save(rule) {
+        const saved = await api.projectChecks(project, { version, index, rule });
+        if (!editor.isConnected || !sheet.open || frame.project !== project) {
+          return;
+        }
+        if (!saved.ok) {
+          return notice(boardError(saved.error));
+        }
+        if (saved.data) {
+          list(saved.data);
+        }
+      }
+    }
+  }
+  return list(result.data, template);
+}
+
 function boardSettings() {
   if (!frame.board) return;
   if (manualBoard()) return manualBoardSettings();
@@ -6680,17 +8086,15 @@ function boardSettings() {
     const effort = current[role]?.effort ?? "";
     return [
       { name: role + "Provider", label: () => (t("ui.provider_b1139466")), value: current[role]?.provider ?? "codex",
-        options: role === "executor" ? [["codex", "Codex"], ["kimi", "Kimi"]] : [["codex", "Codex"]] },
+        options: [["codex", "Codex"], ["kimi", "Kimi"]] },
       { name: role + "Model", label: () => (t("ui.model_a909c227")), value: model,
         options: model ? [[model, model]] : [["", defaultModel]] },
       { name: role + "Effort", label: () => (t("ui.reasoning_effort_f0ee1b26")), value: effort,
         options: [[effort, effort ? reasoningName(effort) : defaultModel]] },
     ];
   });
-  // Kimi runs take a model alias instead of a Codex catalog entry; the input
-  // swaps in for the catalog select while the executor provider is Kimi.
-  const kimiModelInputs = {};
   let models = [];
+  let kimiModels = [];
   const editor = form("board-settings", () => (t("ui.board_settings_780b5083") + " · " + projectName()), [
     { name: "name", label: () => (t("ui.board_name_blank_uses_folder_name_1c570f41")), value: current.name },
     { name: "archive", label: () => (t("ui.archive_after_days_blank_disables_8e341281")),
@@ -6710,7 +8114,6 @@ function boardSettings() {
     { name: "executorLimit", type: "number", label: () => t("limits.work"), value: current.taskLimits?.executor },
     { name: "reviewerLimit", type: "number", label: () => t("limits.review"), value: current.taskLimits?.reviewer },
     { name: "codexDailyTokens", label: () => t("limits.board.setting"), value: current.codexDailyTokens },
-    { name: "codexDailyResetTime", label: () => t("limits.board.reset_time"), value: current.codexDailyResetTime ?? "09:00" },
     { name: "managerAccess", label: () => (t("ui.access_mode_on_this_computer_d6a20a28")),
       value: managerAccess, options: [
         ["ask", t("ui.ask_for_approval_cc8bdc3b")],
@@ -6724,24 +8127,19 @@ function boardSettings() {
       return;
     }
     const codexDailyTokens = daily === "" ? null : Number(daily);
-    const codexDailyResetTime = values.codexDailyResetTime;
-    if (!/^(?:[01][0-9]|2[0-3]):[0-5][0-9]$/.test(codexDailyResetTime)) {
-      notice(t("limits.board.reset_time_invalid"));
-      return;
-    }
     const agents = {};
     const taskLimits = {};
     for (const [role, title] of roles) {
       if (role !== "manager" && values[role + "Limit"] !== "") taskLimits[role] = Number(values[role + "Limit"]);
-      const { [role + "Provider"]: provider, [role + "Model"]: modelValue, [role + "Effort"]: effort } = values;
-      const model = provider === "kimi" && kimiModelInputs[role] ? kimiModelInputs[role].value.trim() : modelValue;
+      const { [role + "Provider"]: provider, [role + "Model"]: model, [role + "Effort"]: effort } = values;
       if (provider === (current[role]?.provider ?? "codex") && model === (current[role]?.model ?? "") &&
           effort === (current[role]?.effort ?? "")) continue;
       if (provider === "kimi" && !model) {
         notice(title + " · " + t("ui.enter_a_kimi_model_alias_4f2c8d25"));
         return;
       }
-      if (provider !== "kimi" && model && !models.some(entry => entry.id === model && (entry.effort === effort || entry.efforts.includes(effort)))) {
+      const catalog = provider === "kimi" ? kimiModels : models;
+      if (model && !catalog.some(entry => entry.id === model && (entry.effort === effort || entry.efforts.includes(effort)))) {
         notice(title + " · " + t("ui.choose_an_available_model_and_reasoning_effort_a7381192"));
         return;
       }
@@ -6754,7 +8152,6 @@ function boardSettings() {
       ...(values.reviewMode !== reviewMode ? { reviewMode: values.reviewMode } : {}),
       ...(roles.some(([role]) => taskLimits[role] !== current.taskLimits?.[role]) ? { taskLimits } : {}),
       ...(codexDailyTokens !== (current.codexDailyTokens ?? null) ? { codexDailyTokens } : {}),
-      ...(codexDailyResetTime !== (current.codexDailyResetTime ?? "09:00") ? { codexDailyResetTime } : {}),
       ...agents,
     })) {
       if (values.managerAccess !== managerAccess) {
@@ -6765,6 +8162,9 @@ function boardSettings() {
     }
   });
   appendProjectRules(project, editor);
+  const checks = button(() => t("checks.title"), () => openProjectChecks(project, checks));
+  checks.prepend(icon("checklist"));
+  body.prepend(checks);
   const [, review, ...selects] = editor.querySelectorAll("select");
   body.append(button(() => t("experts.title"), () => expertSettings()));
   const reviewHint = element("small", undefined, "muted");
@@ -6797,8 +8197,9 @@ function boardSettings() {
     if (role === "manager") group.append(editor.elements.namedItem("managerAccess").parentElement);
     const savedModel = current[role]?.model ?? "";
     const savedEffort = current[role]?.effort ?? "";
+    const catalog = () => provider.value === "kimi" ? kimiModels : models;
     const showEfforts = (saved = "") => {
-      const selected = models.find(entry => entry.id === model.value);
+      const selected = catalog().find(entry => entry.id === model.value);
       const options = [...new Set([...(selected?.efforts ?? []), selected?.effort].filter(Boolean))];
       if (saved && !options.includes(saved)) options.push(saved);
       effort.replaceChildren(...(options.length ? options.map(value => localizedOption(reasoningName(value), value)) :
@@ -6808,57 +8209,36 @@ function boardSettings() {
     };
     model.disabled = effort.disabled = true;
     model.addEventListener("change", () => showEfforts(model.value === savedModel ? savedEffort : ""));
-    if (role === "executor") {
-      const hint = element("small", undefined, "muted");
-      const syncProvider = () => {
-        if (provider.value === "kimi") {
-          if (!kimiModelInputs[role]) {
-            const input = element("input");
-            input.name = role + "Model";
-            input.placeholder = t("ui.kimi_model_alias_4f2c8d25");
-            input.value = savedModel;
-            input.spellcheck = false;
-            model.after(input);
-            kimiModelInputs[role] = input;
-          }
-          model.hidden = true;
-          model.disabled = true;
-          effort.disabled = true;
-          bindLocalized(hint, "textContent", () => t("ui.kimi_runs_without_a_provider_sandbox_9e5b1c77"));
-          model.parentElement.append(hint);
-        } else {
-          model.hidden = false;
-          model.disabled = !models.length && !savedModel;
-          effort.disabled = model.disabled;
-          hint.remove();
-          if (kimiModelInputs[role]) {
-            kimiModelInputs[role].remove();
-            delete kimiModelInputs[role];
-          }
-        }
-      };
-      provider.addEventListener("change", syncProvider);
-      syncProvider();
-    }
-    return () => {
-      model.replaceChildren(localizedOption(defaultModel, ""), ...models.map(entry => localizedOption(entry.name, entry.id)));
-      if (savedModel && !models.some(entry => entry.id === savedModel)) {
+    const syncProvider = () => {
+      const available = catalog();
+      model.replaceChildren(localizedOption(defaultModel, ""), ...available.map(entry => localizedOption(entry.name, entry.id)));
+      if (savedModel && !available.some(entry => entry.id === savedModel)) {
         model.append(localizedOption(savedModel + " · " + t("ui.unavailable_31fb3a55"), savedModel));
       }
-      model.value = savedModel;
-      model.disabled = !models.length && !savedModel;
-      showEfforts(savedEffort);
+      const canUseSaved = savedModel && (available.some(entry => entry.id === savedModel) ||
+        provider.value === (current[role]?.provider ?? "codex"));
+      model.value = canUseSaved ? savedModel : available[0]?.id ?? savedModel;
+      model.hidden = false;
+      model.disabled = !available.length && !savedModel;
+      showEfforts(model.value === savedModel ? savedEffort : "");
     };
+    provider.addEventListener("change", syncProvider);
+    return syncProvider;
   });
   const modelStatus = element("p", () => t("ui.loading_codex_models_284f7ca2"), "muted");
   modelStatus.setAttribute("role", "status");
   editor.lastElementChild.before(modelStatus);
-  void Promise.resolve().then(() => api.chatModels()).catch(error => ({ ok: false, error: { message: error.message } })).then(result => {
+  void Promise.all([
+    Promise.resolve().then(() => api.chatModels()).catch(error => ({ ok: false, error: { message: error.message } })),
+    Promise.resolve().then(() => api.kimiModels(project)).catch(error => ({ ok: false, error: { message: error.message } })),
+  ]).then(([codexResult, kimiResult]) => {
     if (!editor.isConnected) return;
-    models = result.ok ? result.data : [];
+    models = codexResult.ok ? codexResult.data : [];
+    kimiModels = kimiResult.ok ? kimiResult.data : [];
     roleControls.forEach(refresh => refresh());
-    bindLocalized(modelStatus, "textContent", () => !result.ok ? boardError(result.error) : !models.length ?
-      t("ui.no_codex_models_available_97612bb5") : "");
+    bindLocalized(modelStatus, "textContent", () => !codexResult.ok ? boardError(codexResult.error) :
+      !kimiResult.ok ? boardError(kimiResult.error) : !models.length && !kimiModels.length ?
+        t("ui.no_codex_models_available_97612bb5") : "");
     modelStatus.hidden = !modelStatus.textContent;
   });
   body.append(button(() => t("ui.check_archives_now_511c7ff2"), () => command("archive")));
@@ -7032,8 +8412,10 @@ async function gitCommand(action, input, project) {
     return;
   }
   notice();
-  if (result.data?.gitInfo && frame.board) {
-    frame.board.gitInfo = result.data.gitInfo;
+  const summary = result.data?.gitInfo;
+  const current = frame.board?.gitInfo;
+  if (summary && frame.board && summary.branch === current?.branch && summary.head === current?.head) {
+    frame.board.gitInfo = summary;
     renderStatusBar(false);
   }
   return result.data;
@@ -7041,11 +8423,9 @@ async function gitCommand(action, input, project) {
 
 function updateGitRevision(data) {
   const git = frame.board.gitInfo;
-  const tracking = git?.branch === data.branch && git?.head === data.head ? git?.tracking : undefined;
-  const sameBranch = git?.branch === data.branch;
-  frame.board.gitInfo = { ...git, branch: data.branch, head: data.head, tracking,
-    pushTarget: sameBranch ? git?.pushTarget : undefined,
-    pushError: sameBranch ? git?.pushError : "destination" };
+  if (git?.branch !== data.branch || git?.head !== data.head) {
+    frame.board.gitInfo = { branch: data.branch, head: data.head, loading: true };
+  }
   renderStatusBar(false);
 }
 
@@ -7312,6 +8692,9 @@ function renderActiveAgents() {
     executor: t("ui.executor_92197b27"),
     reviewer: t("ui.reviewer_50c42665"),
   };
+  const boards = byId("agent-activity-boards");
+  const focused = boards.querySelector("li:focus");
+  let restoreFocus;
   const groups = details.map(board => {
     const group = document.createElement("section");
     const heading = document.createElement("h3");
@@ -7334,8 +8717,18 @@ function renderActiveAgents() {
       const list = document.createElement("ul");
       for (const operation of board.operations) {
         const item = document.createElement("li");
-        item.textContent = [roles[operation.role], t("agentActivity." + operation.kind), operation.task]
-          .filter(Boolean).join(" · ");
+        const { provider, model } = operation.session ?? {};
+        const name = provider === "codex" ? "Codex" : provider === "kimi" ? "Kimi" : provider;
+        const caption = document.createElement("span");
+        caption.textContent = [roles[operation.role], operation.task, name, model].filter(Boolean).join(" · ");
+        item.append(caption);
+        if (model) {
+          item.tabIndex = 0;
+          item.dataset.board = board.path;
+          if (focused && focused.dataset.board === board.path && focused.textContent === item.textContent) {
+            restoreFocus = item;
+          }
+        }
         list.append(item);
       }
       group.append(list);
@@ -7346,12 +8739,18 @@ function renderActiveAgents() {
     }
     return group;
   });
-  byId("agent-activity-boards").replaceChildren(...groups);
+  if (boards.children.length === groups.length && groups.every((group, i) => group.isEqualNode(boards.children[i]))) {
+    return;
+  }
+  boards.replaceChildren(...groups);
+  if (focused) {
+    (restoreFocus ?? panel.querySelector(".agent-activity-scroll")).focus({ preventScroll: true });
+  }
 }
 
 function renderStatusBar(projectChanged) {
   renderActiveAgents();
-  const { branch, head, tracking, remotes, pushTarget, pushError, trackingError, gitError } = frame.board?.gitInfo ?? {};
+  const { branch, head, tracking, remotes, pushTarget, pushError, trackingError, gitError, loading } = frame.board?.gitInfo ?? {};
   const revision = head ? branch ?? head.slice(0, 8) : branch && t("ui.before_the_first_commit_7e00a15b");
   const item = byId("status-branch");
   const branchLabel = head && branch ? t("ui.git_branch_5fc2f4ee") : "Git";
@@ -7359,17 +8758,18 @@ function renderStatusBar(projectChanged) {
   item.title = revision ? branchLabel + " · " + revision : "";
   item.querySelector("span").textContent = revision ?? "";
   const status = byId("status-tracking");
-  status.hidden = !gitError && (!branch || !head || !remotes?.length);
+  status.hidden = !gitError && !loading && (!branch || !head || !remotes?.length);
   const pushingBranch = gitPushes.get(frame.project);
-  status.disabled = pushingBranch !== undefined || !pushTarget;
-  const pushing = !status.hidden && pushingBranch === branch;
-  status.setAttribute("aria-busy", String(pushing));
+  status.disabled = Boolean(loading || gitError) || pushingBranch !== undefined || !pushTarget;
+  const pushing = pushingBranch !== undefined && pushingBranch === branch;
+  status.setAttribute("aria-busy", String(Boolean(loading || pushing)));
   if (!status.hidden) {
     const { behind, ahead } = tracking ?? {};
-    status.querySelector("span").textContent = tracking ? behind + "↓ " + ahead + "↑" : "?↓ ?↑";
+    const message = loading ? t("ui.loading_2ad65fd8") : gitError ? t("ui.git_state_unavailable") : undefined;
+    status.querySelector("span").textContent = message ?? (tracking ? behind + "↓ " + ahead + "↑" : "?↓ ?↑");
     bindLocalized(status, "title", () => {
-      const reason = gitError ? t("ui.git_state_unavailable") :
-        pushError ? t("ui.configure_git_upstream") :
+      if (message) return message;
+      const reason = pushError ? t("ui.configure_git_upstream") :
         trackingError ? t("ui.git_counts_unavailable") : t("ui.git_upstream_missing");
       if (!tracking || !pushTarget) return reason + (pushTarget ? " · " +
         t("ui.push_branch_destination") + pushTarget.remote + "/" + pushTarget.remoteRef.slice(11) : "");
@@ -7530,9 +8930,30 @@ function update(next) {
   const projectChanged = frame.project !== next.project;
   const referenceNamesChanged = JSON.stringify(frame.boardReferenceNames) !== JSON.stringify(next.boardReferenceNames);
   if (projectChanged) byId("board-composer").firstChild?.suspendBoardView?.();
+  // Details, activity-only frames and full watch snapshots arrive independently.
+  const prior = projectChanged ? boardViews.get(next.project)?.tasks : previousBoard?.tasks;
+  let previousTasks;
+  if (prior && next.board) {
+    if (next.boardUnchanged && !projectChanged) {
+      next.board.tasks = prior;
+    } else {
+      previousTasks = new Map(prior.map(task => [task.id, task]));
+      const incoming = next.board.tasks;
+      for (const [index, task] of incoming.entries()) {
+        const previous = previousTasks.get(task.id);
+        if (previous && previous.createdAt === task.createdAt && previous.revision > task.revision) {
+          if (next.board.tasks === incoming) {
+            next.board.tasks = incoming.slice();
+          }
+          next.board.tasks[index] = previous;
+        }
+      }
+    }
+  }
   let cardLayout;
   if (!projectChanged && frame.board && next.board && !archiveView && !reducedMotion.matches && !document.hidden) {
-    cardLayout = cardLayoutChanges(frame, next);
+    previousTasks ??= new Map(prior.map(task => [task.id, task]));
+    cardLayout = cardLayoutChanges(frame, next, previousTasks);
     // Read old card positions before status, chat, and board updates change the DOM.
     cardLayout.moves = captureCardMoves(cardLayout.affectedLanes);
   }
@@ -7543,10 +8964,19 @@ function update(next) {
   if (next.localization) localization.install(next.localization);
   if (referenceNamesChanged) rememberBoardReferenceNames(next.boardReferenceNames ?? []);
   const quotaChanged = frame.managerQuotaWaiting !== next.managerQuotaWaiting;
+  rememberQueuePause(next.project, next.board?.settings.autoQueue);
   frame = next;
-  window.renderProviderLimits?.(frame.dailyBudget, frame.project, frame.commonBudget, frame.quotaWait, frame.quotaPlan);
+  window.renderProviderLimits?.(frame.dailyBudget, frame.project, frame.commonBudget, frame.quotaWait, frame.quotaPlan, frame.kimiQuotaPlan);
   const languageSelect = byId("language-select");
   if (languageSelect) languageSelect.value = next.localization?.preference ?? "system";
+  const plan = byId("codex-quota-plan");
+  if (plan && !plan.disabled) {
+    plan.checked = Boolean(next.quotaPlan?.enabled);
+  }
+  const pause = byId("pause-running-codex");
+  if (pause && !pause.disabled) {
+    pause.checked = Boolean(next.pauseRunningCodex);
+  }
   const trayCheckbox = byId("close-to-tray");
   if (trayCheckbox) trayCheckbox.checked = Boolean(next.closeToTray);
   if (languageChanged) {
@@ -7569,12 +8999,17 @@ function update(next) {
   if (projectChanged) {
     projectGeneration++;
     taskSheetRequest++;
-    lanePreferences = switchBoardRendering(previousProject, next.project) ?? loadLanePreferences();
+    lanePreferences = switchBoardRendering(previousProject, next.project, previousBoard?.tasks) ?? loadLanePreferences();
     archiveView = false;
     if (sheet.open) sheet.close();
   }
   if (Array.isArray(next.tabs)) {
     const openProjects = new Map(next.tabs.map(tab => [tab.path, tab.expertCatalogVersion]));
+    for (const project of queuePauses.keys()) {
+      if (!openProjects.has(project) && project !== next.project) {
+        queuePauses.delete(project);
+      }
+    }
     const dialogueBusyByProject = new Map(next.activeAgents?.details?.map(board => [board.path, board.managerBusy]));
     for (const [project, view] of boardViews) {
       const composer = view.composer[0];
@@ -7607,7 +9042,7 @@ function update(next) {
     for (const view of boardViews.values()) view.composer[0]?.updateManagerQuota(waiting);
   }
   render(cardLayout);
-  byId("board-composer").firstChild?.clearReassessmentNotice?.();
+  byId("board-composer").firstChild?.clearTransientReviewNotice?.();
   syncBoardNotice(projectChanged);
   if (projectChanged || referenceNamesChanged) {
     syncBoardReferenceLinks(document, frame.boardReferenceNames ?? []);
@@ -7618,13 +9053,16 @@ function update(next) {
     const current = frame.board?.tasks.find(task => task.id === taskInSheet.id);
     const previous = previousBoard?.tasks.find(task => task.id === current?.id);
     if (current && (current.revision !== taskInSheet.revision || current.expertPlanPending !== previous?.expertPlanPending ||
+        (current.acceptanceRepair?.phase === "failed" && current.reviewTargetHead !== previous?.reviewTargetHead) ||
         current.expertPlanMissing !== previous?.expertPlanMissing ||
         JSON.stringify(current.acceptanceRepair) !== JSON.stringify(taskInSheet.acceptanceRepair))) {
       if (current.acceptanceRepair) void showReview({ ...taskInSheet, ...current });
       else void showTask(current.id);
     } else if (current?.acceptanceRepair) {
       const status = byId("acceptance-repair-status");
-      const label = acceptanceRepairStatus(current.acceptanceRepair);
+      const retry = byId("acceptance-repair-retry");
+      if (retry) retry.hidden = !frame.routingRetries?.[current.id]?.policyRefusal;
+      const label = acceptanceRepairStatus(current);
       if (status && status.textContent !== label) status.textContent = label;
     }
   }
@@ -7659,7 +9097,7 @@ function update(next) {
     const task = frame.board?.tasks.find(entry => entry.id === taskInSheet.id);
     const archived = frame.board?.archived.find(entry => entry.id === taskInSheet.id);
     const cleaned = taskInSheet.cleanupAvailable && frame.board?.cleanedTasks?.includes(taskInSheet.id);
-    if (byId("task-details-loading") || byId("task-details-load-error")) return;
+    if (byId("task-details-loading") || byId("task-details-load-error") || byId("task-approve")?.disabled) return;
     if (Boolean(byId("task-unconfirmed-launch")) !== showUnconfirmedLaunch(taskInSheet) ||
         Boolean(byId("acceptance-local-wait")) !== (task?.acceptanceWaitUnchanged === true) ||
         (task?.acceptanceWaitUnchanged === true && task.acceptanceWait?.fingerprint !== taskInSheet.acceptanceWait?.fingerprint) ||
@@ -7689,6 +9127,14 @@ let savingAutoMode = false;
 const autoModeSwitch = byId("auto-mode-switch");
 const autoQueuePauseSwitch = byId("auto-queue-pause-switch");
 const savingQueuePauses = new Set();
+const queuePauses = new Map();
+
+function rememberQueuePause(project, queue) {
+  if (project && queue && queue.revision > (queuePauses.get(project)?.revision ?? -1)) {
+    queuePauses.set(project, { revision: queue.revision, paused: queue.paused });
+  }
+}
+
 const goalHint = byId("iterative-goal-hint");
 const goalRule = byId("iterative-goal-rule");
 const goalEvents = byId("iterative-goal-events");
@@ -7697,9 +9143,26 @@ const goalLastRun = byId("iterative-goal-last-run");
 function renderAutoMode() {
   const settings = frame.board?.settings;
   const goal = frame.goalIteration;
+  const queue = queuePauses.get(frame.project);
+  const autoMode = byId("status-auto-mode");
+  autoMode.hidden = !frame.board || manualBoard();
+  const enabled = settings?.autoMode === true;
+  const queuePaused = queue?.paused === true;
+  const limitPaused = enabled && boardPausedByLimit();
+  const pauseLabel = queuePaused ? t("autoMode.queuePaused") :
+    limitPaused ? (frame.quotaWait ? t("autoMode.quota") : quotaPlanPauseLabel() || t("task_chat.waiting_for_limit")) : "";
+  autoMode.title = pauseLabel;
+  if (pauseLabel) {
+    autoMode.setAttribute("aria-description", pauseLabel);
+  } else {
+    autoMode.removeAttribute("aria-description");
+  }
+  autoMode.dataset.enabled = String(enabled);
+  const glyph = pauseLabel ? "debug-pause" : enabled ? "sync" : "play";
+  autoMode.querySelector("i").className = `icon codicon codicon-${glyph}`;
   autoModeSwitch.checked = settings?.autoMode === true;
   autoModeSwitch.disabled = savingAutoMode;
-  autoQueuePauseSwitch.checked = settings?.autoQueue?.paused === true;
+  autoQueuePauseSwitch.checked = queuePaused;
   autoQueuePauseSwitch.disabled = !frame.project || savingQueuePauses.has(frame.project);
   let rule = "";
   let hint;
@@ -7807,7 +9270,7 @@ autoQueuePauseSwitch.addEventListener("change", protect(async () => {
   const project = frame.project;
   if (!project || savingQueuePauses.has(project)) return;
   const paused = autoQueuePauseSwitch.checked;
-  const revision = frame.board?.settings.autoQueue?.revision ?? 0;
+  const revision = queuePauses.get(project)?.revision ?? 0;
   savingQueuePauses.add(project);
   renderAutoMode();
   try {
@@ -7861,10 +9324,11 @@ byId("notifications").addEventListener("toggle", event => {
 byId("welcome-open").addEventListener("click", protect(() => api.open()));
 byId("welcome-server").addEventListener("click", protect(() => api.openServerBoards()));
 byId("welcome-restore").addEventListener("click", protect(backupSettings));
-byId("notice-close").addEventListener("click", () => {
+function dismissNotice() {
   if (displayedBoardError) dismissedBoardErrors.set(frame.project, displayedBoardError);
   windowNotice();
-});
+}
+byId("notice-close").addEventListener("click", dismissNotice);
 byId("close-sheet").addEventListener("click", () => sheet.close());
 byId("lanes").addEventListener("click", () => byId("board-composer").firstChild?.closeChat(), { capture: true });
 document.addEventListener("pointerdown", event => {
@@ -7883,7 +9347,7 @@ sheet.addEventListener("close", () => {
   disposeStatistics?.();
   chatPreviews.disconnect();
   replaceTaskSide();
-  if (sheetKind === "task") {
+  if (sheetKind === "task" || sheetKind === "project-checks") {
     releaseLocalizedTree(body);
     body.replaceChildren();
   }
@@ -7913,6 +9377,7 @@ function loadBoardFrames() {
     // Keep the IPC snapshot intact when Git commands update the displayed gitInfo.
     update(board ? { ...next, board: { ...board } } : next);
   }
+  api.onDesktopView?.(desktopView);
   api.subscribe(receive);
   return api.bootstrap().then(initial => {
     if (!frame.localization && pending) {
@@ -7953,7 +9418,7 @@ byId("update-release").addEventListener("click", event => {
   void api.openLink(event.currentTarget.href);
 });
 function closeUpdateDialog(event) {
-  event.preventDefault();
+  event?.preventDefault();
   updateDialog.close();
 }
 byId("update-later").addEventListener("click", closeUpdateDialog);

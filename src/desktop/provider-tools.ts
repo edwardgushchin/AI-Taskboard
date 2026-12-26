@@ -145,23 +145,47 @@ export async function executorToolConfig(request: ProviderRequest, cwd: string, 
 }
 
 function discoveryFailure(error: unknown) {
-  if (error instanceof InvalidProviderPage) return error.message;
-  if (error instanceof CodexMalformedMessage) return "invalid JSON from App Server";
-  if (error instanceof CodexQuotaExceeded) return "provider quota exhausted";
+  if (error instanceof InvalidProviderPage) {
+    return { stage: "pagination", code: "INVALID_PAGE", reason: error.message };
+  }
+  const stage = "request";
+  if (error instanceof CodexMalformedMessage) {
+    return { stage, code: "INVALID_JSON", reason: "invalid JSON from App Server" };
+  }
+  if (error instanceof CodexQuotaExceeded) {
+    return { stage, code: error.rpcCode ?? "QUOTA", reason: "provider quota exhausted" };
+  }
   if (error instanceof CodexRpcRejection) {
-    if (error.rpcCode === -32601) return "method not supported (RPC -32601)";
-    if (error.rpcCode === -32001) return "server overloaded (RPC -32001)";
-    return error.rpcCode === undefined ? "request rejected" : "request rejected (RPC " + error.rpcCode + ")";
+    const code = error.rpcCode;
+    const reason = code === -32601 ? "method not supported" : code === -32001 ? "server overloaded" : "request rejected";
+    return { stage, code: code ?? "RPC_ERROR", reason: code === undefined ? reason : reason + " (RPC " + code + ")" };
   }
   const code = (error as NodeJS.ErrnoException | null)?.code;
-  if (code === "CODEX_START_TIMEOUT" || code === "CODEX_PREFLIGHT_TIMEOUT") return "executor startup deadline expired";
-  if (code === "CODEX_PROCESS_CLOSED") return "App Server process closed";
-  if (code && ["ETIMEDOUT", "EAGAIN", "ECONNRESET", "EPIPE", "ECONNREFUSED", "EACCES", "EPERM"].includes(code)) return code;
-  return "request failed without a recognized provider code";
+  if (code === "CODEX_START_TIMEOUT" || code === "CODEX_PREFLIGHT_TIMEOUT") {
+    return { stage, code, reason: "executor startup deadline expired" };
+  }
+  if (code === "CODEX_PROCESS_CLOSED") {
+    return { stage, code, reason: "App Server process closed" };
+  }
+  if (code === "ETIMEDOUT") {
+    return { stage, code, reason: "provider request timed out" };
+  }
+  if (code && ["EAGAIN", "ECONNRESET", "EPIPE", "ECONNREFUSED", "EACCES", "EPERM"].includes(code)) {
+    return { stage, code, reason: code };
+  }
+  return { stage, code: "UNKNOWN", reason: "request failed without a recognized provider code" };
+}
+
+const method = "mcpServerStatus/list";
+
+function discoveryError(attempt: number, { stage, code, reason }: ReturnType<typeof discoveryFailure>,
+  category = "PROVIDER_TOOLS_UNAVAILABLE") {
+  return new TaskboardError(category,
+    method + " failed before turn/start (" + stage + ", " + code + ", " + reason + ", attempt " + attempt + "). No tool access was confirmed.",
+    { method, stage, code, reason: reason.slice(0, 160), attempt });
 }
 
 async function executorServers(request: ProviderRequest, threadId: string, signal?: AbortSignal) {
-  const method = "mcpServerStatus/list";
   for (let attempt = 1; ; attempt++) {
     try {
       const rows = await pages<ServerStatus>(request, method, { threadId, detail: "toolsAndAuthOnly" }, signal);
@@ -169,16 +193,14 @@ async function executorServers(request: ProviderRequest, threadId: string, signa
       if (rows.some(row => !row || typeof row.name !== "string" || !row.tools || typeof row.tools !== "object" || Array.isArray(row.tools))) {
         throw new InvalidProviderPage("invalid server tools in response");
       }
-      return rows;
+      return { rows, attempt };
     } catch (error) {
       signal?.throwIfAborted();
-      const reason = discoveryFailure(error);
+      const failure = discoveryFailure(error);
       const retryable = (error instanceof CodexRpcRejection && !(error instanceof CodexQuotaExceeded) && error.rpcCode === -32001) ||
-        reason === "ETIMEDOUT" || reason === "EAGAIN";
+        failure.code === "ETIMEDOUT" || failure.code === "EAGAIN";
       if (!retryable || attempt === 2) {
-        throw new TaskboardError("PROVIDER_TOOLS_UNAVAILABLE",
-          method + " failed before turn/start (" + reason + ", attempt " + attempt + "). No tool access was confirmed.",
-          { method, reason, attempt });
+        throw discoveryError(attempt, failure);
       }
       // Re-read every page in this thread. A partial inventory cannot authorize a tool.
       await delay(150 + Math.floor(Math.random() * 100), undefined, { signal });
@@ -188,20 +210,31 @@ async function executorServers(request: ProviderRequest, threadId: string, signa
 
 export async function verifyExecutorTools(request: ProviderRequest, threadId: string, grants: Task["toolGrants"],
   requiredBoardTools: string[] = [], signal?: AbortSignal) {
-  const rows = await executorServers(request, threadId, signal);
-  const board = rows.find(row => row.name === "ai_taskboard" && !row.toolsError && Object.keys(row.tools).length);
+  const { rows, attempt } = await executorServers(request, threadId, signal);
+  const board = rows.find(row => row.name === "ai_taskboard" && !row.toolsError && (requiredBoardTools.length || Object.keys(row.tools).length));
   if (!board) {
-    throw new TaskboardError("PROVIDER_TOOLS_UNAVAILABLE", "Local board tools did not initialize.");
+    throw discoveryError(attempt, { stage: "verification", code: "BOARD_UNAVAILABLE", reason: "Local board tools did not initialize." });
   }
   const missing = requiredBoardTools.filter(name => !Object.hasOwn(board.tools, name));
-  if (missing.length) throw new TaskboardError("PROVIDER_TOOLS_UNAVAILABLE", "Required ai_taskboard tools did not initialize (" + missing.join(", ") + ").");
+  if (missing.length) {
+    throw discoveryError(attempt, {
+      stage: "verification", code: "MISSING_TOOL",
+      reason: "Required ai_taskboard tools did not initialize (" + missing.join(", ") + ").",
+    });
+  }
   for (const grant of grants ?? []) {
     const row = rows.find(entry => entry.name === grant.server);
     if (row?.authStatus === "notLoggedIn") {
-      throw new TaskboardError("TOOL_UNAVAILABLE", `Provider authorization is required for ${grant.server}/${grant.tool}.`);
+      throw discoveryError(attempt, {
+        stage: "verification", code: "AUTH_REQUIRED",
+        reason: `Provider authorization is required for ${grant.server}/${grant.tool}.`,
+      }, "TOOL_UNAVAILABLE");
     }
     if (!row || row.toolsError || !Object.hasOwn(row.tools, grant.tool)) {
-      throw new TaskboardError("TOOL_UNAVAILABLE", `Provider discovery did not confirm ${grant.server}/${grant.tool} at launch. No tool access was confirmed.`);
+      throw discoveryError(attempt, {
+        stage: "verification", code: row?.toolsError ? "SERVER_UNAVAILABLE" : "MISSING_TOOL",
+        reason: `Provider discovery did not confirm ${grant.server}/${grant.tool} at launch.`,
+      }, "TOOL_UNAVAILABLE");
     }
   }
   return Object.keys(board.tools);

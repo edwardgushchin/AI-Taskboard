@@ -1,4 +1,7 @@
+import { previewCheckTool, previewChecks } from "./project-check-runner.ts";
+import { checkSkillEnvironment, skillCommands, skillShell } from "./skill-command.ts";
 import { execFile, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { promisify } from "node:util";
 import { boardProjectRulesPrompt } from "../cli/board-agents.ts";
@@ -7,8 +10,8 @@ import type { BoardSettings, RunActivity } from "../cli/model.ts";
 import type { Expert } from "../cli/experts.ts";
 import type { KimiClient } from "./kimi.ts";
 import { kimiSpawn } from "./kimi.ts";
-import { acpAuthenticate, acpCancel, acpCloseSession, acpInitialize, acpNewSession, acpPrompt, acpSetMode, acpSetModel,
-  approvePermissionOptions, kimiAcp, KimiAuthRequired } from "./kimi-acp.ts";
+import { acpAuthenticate, acpCancel, acpCloseSession, acpInitialize, acpNewSession, acpPrompt, acpSetConfigOption, acpSetMode, acpSetModel,
+  approvePermissionOptions, kimiAcp, KimiAuthRequired, KimiQuotaRejection } from "./kimi-acp.ts";
 import type { AcpSessionUpdate, AcpToolCall } from "./kimi-acp.ts";
 import { trackActiveRun } from "./active-runs.ts";
 import { boardAgentInstructions, boardWorklog, worklogReminder, worklogTool } from "./board-agent-hooks.ts";
@@ -20,7 +23,7 @@ import { openBoardMcp } from "./board-mcp.ts";
 import { checkExecutorSpace } from "./executor-temp.ts";
 import { expertCommands, executorExpertTools, leadInstructions, leadSkillInstructions, phaseStageReporter, watchTeamMail } from "./expert-tools.ts";
 import { skillCommandTool } from "./skill-evidence.ts";
-import { executorReviewModeInstructions } from "./codex-run.ts";
+import { executorCardReference, executorReviewModeInstructions } from "./codex-run.ts";
 import type { ExecutorTask } from "./codex-run.ts";
 import type { AgentControl } from "./codex-rpc.ts";
 import { stopCodexProcess } from "./codex-rpc.ts";
@@ -29,7 +32,7 @@ import { callCli } from "./cli.ts";
 const runExec = promisify(execFile);
 
 export type KimiRun = AgentControl & { threadId: string; completion: Promise<KimiRunFailure | undefined>; recovered?: true };
-export type KimiRunFailure = { reason: string; disconnected?: boolean; interrupted?: boolean; unconfirmed?: true;
+export type KimiRunFailure = { reason: string; kimiQuota?: true; disconnected?: boolean; interrupted?: boolean; unconfirmed?: true;
   routingDiscoveryFailure?: boolean; malformedMessage?: true };
 
 const requestTool = {
@@ -52,7 +55,7 @@ const spaceTool = {
 
 function kimiContextTools(recurring: boolean) {
   const tools = [
-    worklogTool, checkWaitTool, spaceTool, requestTool, executorResultTool, githubReadTool,
+    worklogTool, checkWaitTool, spaceTool, requestTool, executorResultTool, previewCheckTool, githubReadTool,
     milestonesListTool, githubCreateMilestoneTool, githubSetMilestoneDueTool, ...executorExpertTools,
   ];
   if (recurring) tools.push(recurringChildTool);
@@ -63,10 +66,11 @@ function kimiContextTools(recurring: boolean) {
 // executor instructions are assembled locally instead of reading the shared file.
 function kimiExecutorInstructions() {
   return boardAgentInstructions("executor", [
-    "AI Taskboard has already started this card and assigned its working directory. Read the current card, then work in that directory. Pass --project with the board root in every CLI invocation.",
+    "AI Taskboard has already started this card and assigned its working directory. Work there using the linked card. Pass --project with the board root in every CLI invocation.",
+    "After edits or conflicts reread the card. If show fails, createdAt differs or revision regresses, report why and retry show on the assigned board before writing.",
     checkWaitInstructions,
     "Before starting a check with a known space requirement, call check_executor_space with the absolute output path and the estimated bytes. Without an estimate, run the check as usual.",
-    "Board tools are attached through the ai_taskboard MCP server; their names carry the mcp__ai_taskboard__ prefix (for example mcp__ai_taskboard__submit).",
+    "Board tools are attached through the ai_taskboard MCP server; their names carry the mcp__ai_taskboard__ prefix (for example mcp__ai_taskboard__task_record_result).",
   ].join("\n\n"));
 }
 
@@ -89,8 +93,11 @@ function toolStatus(status: string | undefined): RunActivity["status"] {
 // the returned threadId through the board CLI and persists the published activity.
 export async function startKimiRun(client: KimiClient, project: string, cwd: string, task: ExecutorTask,
   onActivity?: (item: RunActivity, currentTurn: boolean) => void, signal?: AbortSignal,
-  beforeTurn?: (threadId: string, created: boolean) => Promise<unknown>): Promise<KimiRun> {
+  beforeTurn?: (threadId: string, created: boolean) => Promise<unknown>, desktopProfile?: string,
+  onSubmitted?: (revision: number) => void): Promise<KimiRun> {
   signal?.throwIfAborted();
+  const apiKey = client.apiKey;
+  if (client.authMode === "api" && !apiKey) throw new Error("Add a Kimi API key in AI Taskboard settings.");
   if (!task.git && !task.workingDirectory) throw new Error("The task has no prepared working directory.");
   const runDirectory = realpathSync(cwd);
   if (task.workingDirectory && runDirectory !== task.workingDirectory) {
@@ -99,8 +106,25 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
   const settings = await callCli<BoardSettings>(project, ["settings"], undefined, { retryBusy: false });
   if (!settings.ok) throw new TaskboardError(settings.error.code, settings.error.message, settings.error.details);
   const plan = task.expertTeam?.work;
-  const hasSkillCommand = !!plan && [plan, ...plan.stages].some(scope =>
-    Object.values(scope.skillChecks ?? {}).some(check => "command" in check));
+  const commands = skillCommands(plan);
+  const hasSkillCommand = commands.length > 0;
+  async function executeSkill(argv: string[], variables: Record<string, string>) {
+    try {
+      const result = await runExec(argv[0], argv.slice(1), {
+        cwd: runDirectory, env: { ...process.env, ...variables },
+        timeout: 120_000, windowsHide: true, maxBuffer: 10 * 1024 * 1024,
+      });
+      return { exitCode: 0, stdout: result.stdout, stderr: result.stderr };
+    } catch (error) {
+      const failure = error as Error & { code?: number; stdout?: string; stderr?: string; killed?: boolean };
+      return {
+        timedOut: failure.killed && failure.code == null,
+        exitCode: typeof failure.code === "number" ? failure.code : 1,
+        stdout: failure.stdout ?? "", stderr: failure.stderr ?? failure.message,
+      };
+    }
+  }
+  await checkSkillEnvironment(commands, executeSkill);
   const stages = phaseStageReporter(project, "work", task.id);
   const lead = plan?.lead === undefined ? task.expertId : plan.lead;
   const assigned = new Set([lead, ...(plan?.stages.map(stage => stage.expertId) ?? [])].filter(Boolean));
@@ -120,25 +144,29 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
     (task.expertStage ? "\nAssigned stage: " + JSON.stringify(task.expertStage) + ". Read team_inbox for prerequisite results and peer questions. Produce the declared outputs before submitting." : "") +
     (task.schedule ? "\n" + recurringChildTool.description : "") +
     executorReviewModeInstructions(boardReviewMode(settings.data));
-  const worklog = boardWorklog(project, "executor", task.id);
+  const worklog = boardWorklog(project, "executor", task.id, undefined, onActivity);
   const tools = kimiContextTools(Boolean(task.schedule));
   if (hasSkillCommand) tools.push(skillCommandTool);
+  const checkPreview = desktopProfile && previewChecks(desktopProfile, project, task.id);
   const mcp = await openBoardMcp(tools, async (name, args, requestSignal) => {
     if (name === "expert_stage") return worklog.remind(await stages.report(args));
     if (name === "expert_verify_skills") return worklog.remind(await stages.verify(args));
     if (name === skillCommandTool.name && hasSkillCommand) {
-      return worklog.remind(await stages.runCommand(args as Record<string, unknown>, command =>
-        runExec(process.platform === "win32" ? "powershell.exe" : "/bin/bash",
-          process.platform === "win32"
-            ? ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command]
-            : ["-c", command],
-          { cwd: runDirectory, timeout: 120_000, windowsHide: true, maxBuffer: 10 * 1024 * 1024 })
-          .then(result => ({ exitCode: 0, stdout: result.stdout, stderr: result.stderr }))
-          .catch(error => {
-            const failure = error as Error & { code?: number; stdout?: string; stderr?: string };
-            return { exitCode: typeof failure.code === "number" ? failure.code : 1,
-              stdout: failure.stdout ?? "", stderr: failure.stderr ?? failure.message };
-          })));
+      // ACP does not provide Codex item events. Observe the board's own MCP execution.
+      const item = { id: randomUUID(), type: "mcpToolCall", server: "ai_taskboard", tool: name, arguments: args };
+      stages.observe({ method: "item/started", params: { threadId: sessionId, item } }, sessionId);
+      const reply = await stages.runCommand(args as Record<string, unknown>, (command, stdin) => {
+        const { argv, env } = skillShell(command, stdin);
+        return executeSkill(argv, env);
+      });
+      stages.observe({
+        method: "item/completed",
+        params: {
+          threadId: sessionId,
+          item: { ...item, status: "completed", result: { isError: !reply.ok } },
+        },
+      }, sessionId);
+      return worklog.remind(reply);
     }
     if (Object.hasOwn(expertCommands, name)) {
       const input = args as Record<string, unknown>;
@@ -149,7 +177,14 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
           ...(name === "expert_list" ? { catalogOnly: true } : {}) }));
     }
     if (name === recurringChildTool.name && task.schedule) return worklog.remind(await callCli(project, ["spawn-child", task.id, "--compact"], args));
-    if (name === executorResultTool.name) return worklog.remind(await recordExecutorResult(project, task.id, args));
+    if (name === previewCheckTool.name && checkPreview) {
+      return checkPreview(args,
+        signal ? AbortSignal.any([signal, requestSignal]) : requestSignal);
+    }
+    if (name === executorResultTool.name) {
+      return recordExecutorResult(project, task.id, args, worklog, desktopProfile,
+        signal ? AbortSignal.any([signal, requestSignal]) : requestSignal, onSubmitted);
+    }
     if (name === requestTool.name) return worklog.remind(await callCli(project, ["tool-request", task.id, "--compact"], args));
     if (name === checkWaitTool.name) {
       return worklog.remind(await waitForCheck(runDirectory, args, signal ? AbortSignal.any([signal, requestSignal]) : requestSignal));
@@ -166,26 +201,31 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
   }, executorToolTimeoutSeconds);
 
   const env = { ...(client.env ?? process.env), ...mcp.env };
+  for (const name of Object.keys(env)) {
+    if (name.startsWith("KIMI_MODEL_")) delete env[name];
+  }
+  const model = task.execution?.model;
+  if (client.authMode === "api") {
+    env.KIMI_MODEL_NAME = model ?? "kimi-for-coding";
+    env.KIMI_MODEL_API_KEY = apiKey!;
+    env.KIMI_MODEL_PROVIDER_TYPE = "kimi";
+    env.KIMI_MODEL_BASE_URL = "https://api.moonshot.ai/v1";
+  }
   const launch = kimiSpawn(client);
   const child = spawn(launch.command, launch.args, {
     cwd: runDirectory, env, windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
   });
   child.stderr?.resume();
   const exited = new Promise<void>(resolve => child.once("close", resolve));
-  let stopped = false;
+  const stop = stopCodexProcess(child);
   let stopRequested = false;
-  const stop = async () => {
-    if (stopped) return;
-    stopped = true;
-    stopCodexProcess(child);
-    await Promise.race([exited, new Promise<void>(resolve => setTimeout(resolve, 5_000))]);
-  };
 
   const activity = new Map<string, RunActivity>();
   const emit = (item: RunActivity) => {
     activity.set(item.id, item);
     onActivity?.(item, true);
   };
+  let mcpStatus: string | undefined;
   let replyText = "";
   let replySequence = 0;
   let turnFailure: KimiRunFailure | undefined;
@@ -201,6 +241,10 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
     if (update.sessionUpdate === "agent_message_chunk") {
       const chunk = (update.content as { text?: string } | undefined)?.text;
       if (!chunk) return;
+      if (mcpStatus !== undefined) {
+        mcpStatus = bounded(mcpStatus + chunk);
+        return;
+      }
       replyText = bounded(replyText + chunk);
       emit({ id: "kimi:reply:" + replySequence, type: "agentMessage", title: "", text: replyText, status: "inProgress", phase: "final_answer" });
     } else if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
@@ -226,26 +270,60 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
     },
   });
 
-  const close = async (failure?: Error) => {
+  let cancelDeadline: NodeJS.Timeout | undefined;
+  const cancel = () => {
+    if (cancelDeadline) {
+      return;
+    }
+    // Acknowledging session/cancel does not guarantee session/prompt will settle.
+    cancelDeadline = setTimeout(() => {
+      rpc.fail(new Error("Kimi did not finish cancellation in time."));
+      void stop();
+    }, 1_000);
+    if (sessionId) {
+      void acpCancel(rpc, sessionId);
+    }
+  };
+  signal?.addEventListener("abort", cancel, { once: true });
+
+  const close = async () => {
     stopMail?.();
-    if (sessionId) await acpCloseSession(rpc, sessionId).catch(() => {});
+    for (const steer of pendingSteers.splice(0)) {
+      steer.reject(new Error("The Kimi session closed."));
+    }
+    if (sessionId) {
+      await acpCloseSession(rpc, sessionId);
+    }
     await mcp.close().catch(error => console.warn("Could not close the board MCP server for a Kimi run.", error));
+    signal?.removeEventListener("abort", cancel);
+    clearTimeout(cancelDeadline);
     rpc.close();
-    child.stdin.end();
+    // Keep the parent alive until Windows has resolved its descendants.
     await stop();
-    stages.close();
-    if (failure) throw failure;
+    child.stdin.end();
+    let timeout: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([exited, new Promise<void>(resolve => {
+        timeout = setTimeout(resolve, 5_000);
+      })]);
+    } finally {
+      clearTimeout(timeout);
+      stages.close();
+    }
   };
 
   try {
+    signal?.throwIfAborted();
     await acpInitialize(rpc, "ai_taskboard", "0.1.0");
-    try {
-      await acpAuthenticate(rpc);
-    } catch (error) {
-      if (error instanceof KimiAuthRequired) {
-        throw new Error("Sign in to Kimi Code before running tasks. Run `kimi login` in a terminal, then retry.");
+    if (client.authMode !== "api") {
+      try {
+        await acpAuthenticate(rpc);
+      } catch (error) {
+        if (error instanceof KimiAuthRequired) {
+          throw new Error("Sign in to Kimi Code before running tasks. Run `kimi login` in a terminal, then retry.");
+        }
+        throw error;
       }
-      throw error;
     }
     signal?.throwIfAborted();
     const boardToken = Object.values(mcp.env)[0];
@@ -255,9 +333,33 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
     });
     sessionId = session.sessionId;
     if (!kimiSessionPattern.test(sessionId)) throw new Error("Kimi returned an unexpected session ID.");
+    signal?.throwIfAborted();
+    const listed = mcp.listedTools();
+    if (!listed) {
+      throw new TaskboardError("KIMI_MCP_UNAVAILABLE",
+        "Kimi did not load ai_taskboard tools (tools/list). Check the local MCP connection and retry.");
+    }
+    const required = [executorResultTool.name, worklogTool.name, "expert_stage", "expert_verify_skills"];
+    if (hasSkillCommand) required.push(skillCommandTool.name);
+    const missing = required.filter(name => !listed.has(name));
+    if (missing.length) {
+      throw new TaskboardError("KIMI_MCP_UNAVAILABLE",
+        "Missing ai_taskboard tools: " + missing.join(", ") + ". Restore the tools and retry.");
+    }
+    // Kimi reports a per-server count, not the names it kept after discovery.
+    mcpStatus = "";
+    const status = await acpPrompt(rpc, sessionId, "/mcp", 10_000).catch(() => undefined);
+    signal?.throwIfAborted();
+    const count = /^- ai_taskboard \(http\): connected, (\d+) tools?\s*$/m.exec(mcpStatus)?.[1];
+    mcpStatus = undefined;
+    if (status?.stopReason !== "end_turn" || count !== String(listed.size)) {
+      throw new TaskboardError("KIMI_MCP_UNAVAILABLE",
+        `Kimi connected ${count ?? "an unknown number"} of ${listed.size} ai_taskboard tools. Check /mcp and retry.`);
+    }
+    stages.bind(undefined, sessionId);
     await acpSetMode(rpc, sessionId, "auto").catch(() => {});
-    const model = task.execution?.model;
-    if (model) await acpSetModel(rpc, sessionId, model);
+    if (model && client.authMode !== "api") await acpSetModel(rpc, sessionId, model);
+    if (task.execution?.effort) await acpSetConfigOption(rpc, sessionId, "thinking", task.execution.effort);
     signal?.throwIfAborted();
     await beforeTurn?.(sessionId, true);
     signal?.throwIfAborted();
@@ -265,8 +367,9 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
     const prompt = [
       "Выполни задачу AI Taskboard " + task.id + " в назначенной рабочей папке.",
       "Корень доски: " + project,
+      ...(task.universalHistory ? ["Продолжение предыдущей сессии. История карточки и предыдущей работы:\n" + task.universalHistory] : []),
       "Папка задачи: " + runDirectory,
-      "Прочитай актуальную карточку через show " + task.id + " --compact. Команды CLI доски запускай с --project, равным корню доски.",
+      executorCardReference(task, false),
       ...(task.workingDirectory ? [
         "У задачи нет отдельной ветки или worktree. Используй сценарий сдачи результата вне Git из инструкции.",
       ] : []),
@@ -280,16 +383,20 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
       "Перед сдачей сопоставь каждый критерий с результатом в diff или проверке. Для изменённого поведения перечисли существенно разные условия, в которых действует один критерий, и проверь сочетания, где результат может различаться. После возврата проверь другие затронутые сценарии того же критерия.",
       "Для сдачи через Git проверь пробельные ошибки командой git diff --check от базы карточки до сданных изменений.",
       "Если доступ к инструменту отклонён, продолжай разрешённым способом. При исчерпании доступных способов заблокируй задачу: в причине укажи шаг, нужный ресурс и причину отказа, в условии разблокировки — конкретное действие для продолжения.",
-      JSON.stringify({ title: task.title, description: task.description, criteria: task.criteria, summary: task.summary, nextStep: task.nextStep }),
       "Use the current description and criteria as active requirements. Resolve confirmed defects in the feedback within that scope. If a remark conflicts with an explicit requirement, preserve the requirement and ask the owner to decide.",
       "If you are continuing after asking a question through team_message, read team_inbox for the linked reply before proceeding.",
       ...(task.feedback ? ["Замечание к последней сдаче: " + task.feedback] : []),
       developerInstructions,
+      boardProjectRulesPrompt(project),
     ].join("\n");
 
     worklog.start(sessionId, "kimi-turn");
     const completion = (async (): Promise<KimiRunFailure | undefined> => {
-      const finishRun = trackActiveRun(project);
+      const current = session.configOptions?.find(option => option.id === "model")?.currentValue;
+      const finishRun = trackActiveRun(project, "executor", {
+        provider: "kimi",
+        model: env.KIMI_MODEL_NAME ?? model ?? (typeof current === "string" ? current : undefined),
+      });
       try {
         for (;;) {
           replyText = "";
@@ -309,11 +416,18 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
           }
           emit({ id: "kimi:reply:" + replySequence, type: "agentMessage", title: "", text: replyText,
             status: turnFailure ? "failed" : "completed", phase: "final_answer" });
+          if (cancelDeadline) {
+            break;
+          }
           const steer = pendingSteers.shift();
           if (!steer) break;
           try {
+            promptRunning = true;
             await acpPrompt(rpc, sessionId, steer.text);
             steer.resolve();
+            if (cancelDeadline) {
+              break;
+            }
           } catch (error) {
             steer.reject(error as Error);
             break;
@@ -322,7 +436,9 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
       } catch (error) {
         const message = (error as Error).message;
         const disconnected = !signal?.aborted && message === "The Kimi process closed.";
-        turnFailure ??= { reason: message, disconnected, unconfirmed: true };
+        turnFailure ??= error instanceof KimiQuotaRejection
+          ? { reason: message, kimiQuota: true }
+          : { reason: message, disconnected, unconfirmed: true };
       } finally {
         finishRun();
         promptRunning = false;
@@ -338,6 +454,9 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
     })();
     const control = {
       async steer(text: string) {
+        if (cancelDeadline) {
+          throw new Error("The Kimi session is closing.");
+        }
         // ACP rejects prompts while a turn is running; queue the message and
         // deliver it as the follow-up prompt once the current turn completes.
         if (!promptRunning) {
@@ -349,7 +468,7 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
       async interrupt() {
         if (promptRunning) {
           stopRequested = true;
-          await acpCancel(rpc, sessionId);
+          cancel();
         }
         await completion;
       },

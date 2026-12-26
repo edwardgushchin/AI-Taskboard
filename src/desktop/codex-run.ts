@@ -1,19 +1,21 @@
+import { previewCheckTool, previewChecks } from "./project-check-runner.ts";
+import { checkSkillEnvironment, skillCommands, skillShell } from "./skill-command.ts";
 import { trackActiveRun, trackProvider } from "./active-runs.ts";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
-import { createReadStream, existsSync, readFileSync, realpathSync } from "node:fs";
+import { createReadStream, existsSync, realpathSync } from "node:fs";
 import { rmdir, stat, unlink } from "node:fs/promises";
 import { dirname, isAbsolute, join, parse } from "node:path";
 import { createInterface } from "node:readline";
 import { git, gitSafeDirectoryEnvironment, isolatedWorktreesDirectory } from "../cli/git.ts";
-import { boardReviewMode, codexThreadPattern, TaskboardError } from "../cli/model.ts";
+import { boardReviewMode, codexThreadPattern, TaskboardError, threadAgentProvider } from "../cli/model.ts";
 import type { BoardSettings, RunActivity, Task } from "../cli/model.ts";
 import { directory } from "../cli/storage.ts";
 import { boardProjectRulesPrompt } from "../cli/board-agents.ts";
 import { redactSecrets } from "../cli/redact.ts";
 import { runActivity } from "./run-activity.ts";
-import { boardAgentInstructions, boardCodexArgs, boardWorklog, worklogReminder, worklogTool } from "./board-agent-hooks.ts";
+import { boardAgentInstructions, boardCodexArgs, boardWorklog, worklogCall, worklogReminder, worklogTool } from "./board-agent-hooks.ts";
 import { githubCreateMilestoneTool, githubSetMilestoneDueTool, milestonesListTool, recurringChildTool } from "./board-actions.ts";
 import { openBoardMcp } from "./board-mcp.ts";
 import { computerUseServer, computerUseSurfaceStatus, openComputerUse } from "./computer-use.ts";
@@ -36,9 +38,9 @@ import type { Expert } from "../cli/experts.ts";
 import { expertCommands, executorExpertTools, leadInstructions, leadSkillInstructions, phaseStageReporter, subagentInstructions, watchTeamMail } from "./expert-tools.ts";
 import { skillCommandTool } from "./skill-evidence.ts";
 import { insideProject } from "./project-files.ts";
-import { confirmLatestExecutorTurn, findQueuedTurn, missingCodexThread } from "./codex-queued-turn.ts";
+import { confirmResumedExecutorTurn, findQueuedTurn, missingCodexThread, type TurnReference } from "./codex-queued-turn.ts";
 import { isRoutingDiscoveryFailure } from "./codex-routing-retry.ts";
-import { checkExecutorSpace, createExecutorTemp } from "./executor-temp.ts";
+import { checkExecutorSpace, createExecutorTemp, withSkillCommandTemp } from "./executor-temp.ts";
 
 type Client = NonNullable<Awaited<ReturnType<typeof configuredCodex>>>;
 type Turn = { id: string; status: string; completedAt?: number | null; error?: { message?: string } | null };
@@ -62,18 +64,14 @@ type QueuedTurn = {
 };
 
 const taskProfile = "ai-taskboard";
-const instructions = new URL("./agent-instructions/", import.meta.url);
 
-export function executorInstructions(cliLaunch = taskboardCliLaunch(bundled, entry)) {
-  const readInstructions = (name: string) => readFileSync(new URL(name + ".md", instructions), "utf8").trim();
+export function executorInstructions() {
   return boardAgentInstructions("executor", [
-    "AI Taskboard has already started this card and assigned its working directory. Read the current card, then work in that directory. Pass --project with the board root in every CLI invocation. After a restart use the current TEMP for disposable files; the previous run's temporary directory has been retired.",
+    "AI Taskboard has already started this card and assigned its working directory. Work there using the linked card. Pass --project with the board root in every CLI invocation. After a restart use the current TEMP for disposable files; the previous run's temporary directory has been retired.",
     "If a provider MCP tool is missing, use task_tool_request with server, tool and a reason. The manager discovers tools with provider_tools and saves an assignment with task_tool_grant. Assignments apply on the next task run. Keep working on independent steps. If the missing tool prevents further work on a required step, record that blocker and the condition for resuming.",
     checkWaitInstructions,
     "Before starting a check with a known space requirement, call check_executor_space with the absolute output path and the estimated bytes. Without an estimate, run the check as usual.",
-    readInstructions("executor").replace("__AI_TASKBOARD_CLI__", () => JSON.stringify(cliLaunch)),
-    readInstructions("task-writing"),
-  ].join("\n\n"));
+  ].join("\n\n"), { executorGuide: true });
 }
 
 const requestTool = {
@@ -111,7 +109,7 @@ const accessTool = {
 };
 export function executorContextTools({ recurring = false, requestAccess = false } = {}) {
   const tools = [
-    worklogTool, checkWaitTool, spaceTool, requestTool, executorResultTool, githubReadTool,
+    worklogTool, checkWaitTool, spaceTool, requestTool, executorResultTool, previewCheckTool, githubReadTool,
     milestonesListTool, githubCreateMilestoneTool, githubSetMilestoneDueTool, ...executorExpertTools,
   ];
   if (recurring) tools.push(recurringChildTool);
@@ -213,8 +211,21 @@ function writeProbeDetail(output: string): string {
   return detail ? " " + detail : "";
 }
 
-export type ExecutorTask = Pick<Task, "expertId" | "expertTeam" | "expertStage" | "expertStages" | "acceptanceRepair" | "id" | "title" | "description" | "criteria" | "dueDate" | "summary" | "nextStep" | "execution" | "git" | "codexThreadId" | "codexServiceThreads" | "workingDirectory" | "schedule" | "toolGrants"> &
-  { feedback?: string; fullAccess?: boolean; requireIdleSavedChat?: boolean | "confirmed"; confirmLatestTurn?: boolean };
+export type ExecutorTask = Pick<Task, "expertId" | "expertTeam" | "expertStage" | "expertStages" | "acceptanceRepair" | "id" | "createdAt" | "revision" | "title" | "description" | "criteria" | "dueDate" | "summary" | "nextStep" | "execution" | "git" | "codexThreadId" | "codexServiceThreads" | "workingDirectory" | "schedule" | "toolGrants"> &
+  {
+    feedback?: string;
+    fullAccess?: boolean;
+    requireIdleSavedChat?: boolean | "confirmed";
+    confirmLatestTurn?: boolean;
+    confirmQueuedTurn?: TurnReference;
+    universalHistory?: string;
+    fallbackHistory?: string;
+  };
+
+export function executorCardReference(task: ExecutorTask, resumed: boolean) {
+  const action = resumed ? "Если нет полного снимка этой ревизии, прочитай" : "Прочитай";
+  return `${action} через show ${task.id} --compact (createdAt=${task.createdAt}, revision=${task.revision}).`;
+}
 
 export { missingCodexThread } from "./codex-queued-turn.ts";
 
@@ -250,7 +261,9 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   beforeTurn?: (threadId: string, created: boolean) => Promise<void | QueuedTurn>, desktopProfile?: string,
   recoveringThreadId?: string, requireSavedThread = false, onUserMessage?: (clientId: string) => void,
   linkBeforeTools = false, recoverTurnWithoutProbe = false,
-  onTurnRequest?: (request: { threadId: string; clientId: string; turnId?: string }) => void): Promise<Run> {
+  onTurnRequest?: (request: { threadId: string; clientId: string; turnId?: string }) => void,
+  checkTurnQuota?: () => void,
+  onSubmitted?: (revision: number) => void): Promise<Run> {
   signal?.throwIfAborted();
   const fullAccess = task.fullAccess === true;
   const profile = fullAccess ? ":danger-full-access" : taskProfile;
@@ -263,11 +276,15 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   }
   const boardData = realpathSync(join(project, ".tasks"));
   const paths = [...new Set([runDirectory, boardData, ...(task.git ? gitAccessPaths(cwd, task.git.branch) : [])])];
+  const cliLaunch = taskboardCliLaunch(bundled, entry);
+  if (!cliLaunch.length) {
+    throw new TaskboardError("CLI_UNAVAILABLE", "Не удалось найти CLI AI Taskboard для исполнителя. Проверьте установку приложения или наличие Node.js и src/cli/main.ts.");
+  }
   const settings = await callCli<BoardSettings>(project, ["settings"], undefined, { retryBusy: false });
   if (!settings.ok) throw new TaskboardError(settings.error.code, settings.error.message, settings.error.details);
   const plan = task.expertTeam?.work;
-  const hasSkillCommand = !!plan && [plan, ...plan.stages].some(scope =>
-    Object.values(scope.skillChecks ?? {}).some(check => "command" in check));
+  const commands = skillCommands(plan);
+  const hasSkillCommand = commands.length > 0;
   const stages = phaseStageReporter(project, "work", task.id);
   const lead = plan?.lead === undefined ? task.expertId : plan.lead;
   const assigned = new Set([lead, ...(plan?.stages.map(stage => stage.expertId) ?? [])].filter(Boolean));
@@ -277,13 +294,21 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   }
   const skills = specialization?.ok
     ? await leadSkillInstructions(project, task.id, specialization.data[0], plan, "agent") : [];
-  const developerInstructions = executorInstructions() + (specialization?.ok ? "\nAssigned expert package for this run:\n" + JSON.stringify(specialization.data) : "") +
+  const experts = specialization?.data.map(expert => ({
+    ...expert,
+    skills: expert.skills.map(skill => {
+      const loaded = skill.content && skills.some(text =>
+        text.startsWith("Loaded board skill " + skill.id + " (") && text.endsWith("\n" + skill.content));
+      return loaded ? { ...skill, content: undefined } : skill;
+    }),
+  }));
+  const developerInstructions = executorInstructions() + (experts ? "\nAssigned expert package for this run:\n" + JSON.stringify(experts) : "") +
     (skills.length ? "\n" + skills.join("\n\n") : "") +
     (plan ? "\n" + leadInstructions + "\nAssigned work plan: " + JSON.stringify(plan) : "") +
     (hasSkillCommand ? "\nFor a command in skillChecks, call expert_run_skill_command with its exact text and the current revision. For a stage, bind the specialist first and have that agent call the tool with the stage key. This route produces a verifiable board tool event even when a provider shell wrapper does not expose a command execution event. If verification rejects the proof, retry only the assigned check and verify again before submitting." : "") +
     (task.expertStage ? "\nAssigned stage: " + JSON.stringify(task.expertStage) + ". Read team_inbox for prerequisite results and peer questions. Produce the declared outputs before submitting." : "") +
     (task.schedule ? "\n" + recurringChildTool.description : "") + executorReviewModeInstructions(boardReviewMode(settings.data));
-  const worklog = boardWorklog(project, "executor", task.id);
+  const worklog = boardWorklog(project, "executor", task.id, undefined, onActivity);
   const readOnlyWorktrees = [join(boardData, "expert-work"), join(boardData, "worktrees"), join(dirname(boardData), ".taskboard-worktrees"), join(dirname(boardData), isolatedWorktreesDirectory)].filter(existsSync);
   const isolatedRoot = join(dirname(boardData), isolatedWorktreesDirectory);
   if (insideProject(runDirectory, isolatedRoot)) {
@@ -295,18 +320,15 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   let accessDecision: { reason: string; windowsGui: boolean; result: Promise<CliReply>; reconsidered: boolean } | undefined;
   let accessChange: "approved" | "ready" | "switching" | undefined;
   let guiEvidence: ReturnType<typeof windowsGuiEvidence> | undefined;
+  const checkPreview = desktopProfile && previewChecks(desktopProfile, project, task.id);
   const mcp = await openBoardMcp(tools, async (name, args, requestSignal) => {
     if (name === "expert_stage") return worklog.remind(await stages.report(args));
     if (name === "expert_verify_skills") return worklog.remind(await stages.verify(args));
     if (name === skillCommandTool.name && hasSkillCommand) {
-      return worklog.remind(await stages.runCommand(args as Record<string, unknown>, command =>
-        request<{ exitCode: number; stdout: string; stderr: string }>("command/exec", {
-          cwd: runDirectory, permissionProfile: profile, timeoutMs: 120_000,
-          command: process.platform === "win32"
-            ? [join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
-              "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command]
-            : ["/bin/bash", "-c", command],
-        })));
+      return worklog.remind(await stages.runCommand(args as Record<string, unknown>, (command, stdin) => {
+        const { argv, env } = skillShell(command, stdin);
+        return executeSkill(argv, env);
+      }));
     }
     if (Object.hasOwn(expertCommands, name)) {
       const input = args as Record<string, unknown>;
@@ -317,7 +339,14 @@ export async function startCodexRun(client: Client, project: string, cwd: string
           ...(name === "expert_list" ? { catalogOnly: true } : {}) }));
     }
     if (name === recurringChildTool.name && task.schedule) return worklog.remind(await callCli(project, ["spawn-child", task.id, "--compact"], args));
-    if (name === executorResultTool.name) return worklog.remind(await recordExecutorResult(project, task.id, args));
+    if (name === previewCheckTool.name && checkPreview) {
+      return checkPreview(args,
+        signal ? AbortSignal.any([signal, requestSignal]) : requestSignal);
+    }
+    if (name === executorResultTool.name) {
+      return recordExecutorResult(project, task.id, args, worklog, desktopProfile,
+        signal ? AbortSignal.any([signal, requestSignal]) : requestSignal, onSubmitted);
+    }
     if (name === accessTool.name && desktopProfile) {
       const input = args as { reason?: unknown; windowsGui?: unknown } | null;
       const reason = typeof input?.reason === "string" ? input.reason.trim() : "";
@@ -541,6 +570,20 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     }
   });
   const { send } = rpc;
+  async function executeSkill(command: string[], variables: Record<string, string>) {
+    const timeoutMs = 120_000;
+    const started = performance.now();
+    const result = await withSkillCommandTemp(runTemp?.path, env =>
+      request<{ exitCode: number; stdout: string; stderr: string }>("command/exec", {
+        cwd: runDirectory, permissionProfile: profile, timeoutMs,
+        env: { ...env, ...variables }, command,
+      }));
+    if (result.exitCode === 124 && performance.now() - started >= timeoutMs) {
+      return { ...result, timedOut: true };
+    }
+    return result;
+  }
+
   async function request<R>(method: string, params: object, timeoutMs?: number): Promise<R> {
     if (recoverTurnWithoutProbe) return rpc.request<R>(method, params, undefined, timeoutMs);
     preflight = { method, since: performance.now() };
@@ -594,8 +637,8 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   }
   signal?.addEventListener("abort", interrupt, { once: true });
   if (signal?.aborted) interrupt();
-  async function monitor(turnId: string) {
-    const finishRun = turns.has(turnId) ? () => {} : trackActiveRun(project);
+  async function monitor(turnId: string, model?: string) {
+    const finishRun = turns.has(turnId) ? () => {} : trackActiveRun(project, "executor", { provider: "codex", model });
     let failure: RunFailure | undefined;
     try {
       while (!turns.has(turnId)) {
@@ -711,8 +754,9 @@ export async function startCodexRun(client: Client, project: string, cwd: string
         throw new Error("Codex write probe process exited with code 0 without confirming the write check." +
           writeProbeDetail(probe.stderr || probe.stdout || ""));
       }
+      await checkSkillEnvironment(commands, executeSkill);
     }
-    let existing = task.codexThreadId;
+    let existing = threadAgentProvider(task.codexThreadId) === "kimi" ? undefined : task.codexThreadId;
     if (recoveringThreadId && existing !== recoveringThreadId) {
       throw Object.assign(new Error("The queued start belongs to another Codex thread."), { code: "CODEX_START_UNCONFIRMED" });
     }
@@ -739,7 +783,9 @@ export async function startCodexRun(client: Client, project: string, cwd: string
           await request("thread/unarchive", { threadId: existing });
           started = await request<ThreadReply>("thread/resume", params);
         } else {
-          if (!missingCodexThread(message, existing) || requireSavedThread) throw error;
+          if (!(error instanceof CodexRpcRejection) || !missingCodexThread(message, existing) || requireSavedThread) {
+            throw error;
+          }
           if (recoveringThreadId) throw Object.assign(error as Error, { code: "CODEX_START_UNCONFIRMED" });
           signal?.throwIfAborted();
           existing = undefined;
@@ -748,7 +794,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     }
     started ??= await request<ThreadReply>("thread/start", threadOptions);
     const savedChatStatus = started.thread.status?.type;
-    if (task.requireIdleSavedChat === "confirmed" && savedChatStatus !== "idle" && savedChatStatus !== "active") {
+    if (existing && task.requireIdleSavedChat === "confirmed" && savedChatStatus !== "idle" && savedChatStatus !== "active") {
       throw Object.assign(new Error("Codex did not confirm that the saved chat is idle."),
         { code: "CODEX_CHAT_IDLE_UNCONFIRMED" });
     }
@@ -766,35 +812,53 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     const path = started.thread.path;
     rolloutPath = path && isAbsolute(path) ? path : undefined;
     if (!codexThreadPattern.test(threadId) || (existing && threadId !== existing)) throw new Error("Codex returned an unexpected thread ID.");
-    if (task.confirmLatestTurn) {
+    if (task.confirmLatestTurn || task.confirmQueuedTurn) {
       signal?.throwIfAborted();
-      await confirmLatestExecutorTurn(request, threadId, savedChatStatus);
+      await confirmResumedExecutorTurn(request, threadId, savedChatStatus, task.confirmQueuedTurn);
     }
     // The early start already owns a durable request. Link the chat as soon as
     // Codex returns its ID, before tool discovery can be interrupted by closing.
     const earlyLink = linkBeforeTools ? await beforeTurn?.(threadId, !existing) : undefined;
     signal?.throwIfAborted();
-    const discoveryRequest = <T>(method: string, params: object) =>
-      request<T>(method, params, toolDiscoveryPageTimeoutMs);
-    const localTools = await verifyExecutorTools(discoveryRequest, threadId, task.toolGrants, [
+    const discoveryRequest = <T>(method: string, params: object) => {
+      // Discovery is still preflight during the backoff between page requests.
+      if (!recoverTurnWithoutProbe) {
+        preflight = { method, since: performance.now() };
+      }
+      return rpc.request<T>(method, params, undefined, toolDiscoveryPageTimeoutMs);
+    };
+    const discover = () => verifyExecutorTools(discoveryRequest, threadId, task.toolGrants, [
       ...(assigned.size ? executorExpertTools.map(tool => tool.name) : []), ...(task.schedule ? [recurringChildTool.name] : []),
       ...(hasSkillCommand ? [skillCommandTool.name] : [])], signal);
+    let localTools = await discover();
+    if (!localTools.includes(worklogTool.name)) {
+      localTools = await discover();
+    }
+    preflight = undefined;
+    const hasWorklog = localTools.includes(worklogTool.name);
+    worklog.setToolListed(hasWorklog);
     const githubTools = localTools.filter(name => name.startsWith("github_") || name === milestonesListTool.name);
     const browserTools = (task.toolGrants ?? []).filter(grant => grant.server === computerUseServer);
     signal?.throwIfAborted();
     const queued = linkBeforeTools ? earlyLink : await beforeTurn?.(threadId, !existing);
     signal?.throwIfAborted();
     timeout.refresh();
+    const history = task.universalHistory ?? (existing ? undefined : task.fallbackHistory);
     const prompt = [
       "Выполни задачу AI Taskboard " + task.id + " в назначенной рабочей папке.",
       "Корень доски: " + project,
+      ...(history ? ["Продолжение предыдущей сессии. История карточки и предыдущей работы:\n" + history] : []),
       ...(fullAccess ? ["Для этого сеанса исполнителя включён полный доступ с правами текущего пользователя системы. Выполняй действия в рамках карточки."] : []),
       ...(task.workingDirectory ? [
         "Папка задачи: " + cwd,
         "У задачи нет отдельной ветки или worktree. Используй сценарий сдачи результата вне Git из инструкции.",
       ] : []),
-      "Прочитай актуальную карточку через show " + task.id + " --compact.",
-      ...(existing ? [
+      executorCardReference(task, Boolean(existing)),
+      ...(localTools.includes("team_inbox") ? [
+        "Для чтения почты используй await tools.mcp__ai_taskboard__team_inbox({}) или передай {afterSequence}. " +
+        "Для подтверждённых инструментов доски не повторяй поиск в ALL_TOOLS, если вызов доступен.",
+      ] : []),
+      ...(task.codexThreadId || history ? [
         "При продолжении сверяй сохранённый этап и изменения в рабочей копии. Если исход начатого действия неизвестен, установи его перед повтором.",
       ] : []),
       ...(localTools.includes(accessTool.name) ? [
@@ -817,14 +881,14 @@ export async function startCodexRun(client: Client, project: string, cwd: string
       task.schedule
         ? "Это очередной запуск повторяющейся задачи. Выполни один проход по текущим условиям и запиши результат через progress с summary и nextStep. Карточка вернётся в готовые до следующего запуска. Не используй submit. Если без посторонней помощи выполнить задачу нельзя, используй block."
         : "Продолжай работу по всем критериям до сдачи через submit. Если сохранён прогресс, возобнови работу с указанного следующего шага и проверь актуальное состояние. Запись progress сохраняет промежуточный результат. Заверши ход только после сдачи, при блокировке с конкретным условием продолжения или по команде пользователя.",
-      "После записи результата в карточку и перед итоговым ответом один раз вызови mcp__ai_taskboard__worklog_record с языком и массивом entries. " +
-        "Инструмент подключён к текущему ходу. Команды Worklog из истории относятся к прошлым ходам. Объедини изменения и проверки в одну запись. Успешная запись завершает Worklog этого хода.",
+      "После записи результата в карточку и перед итоговым ответом один раз вызови " + worklogCall + " с языком и массивом entries. " +
+        (hasWorklog ? "Инструмент подключён к текущему ходу. " : "Если инструмент не найден, заверши работу без служебного сообщения. ") +
+        "Команды Worklog из истории относятся к прошлым ходам. Объедини изменения и проверки в одну запись. Успешная запись завершает Worklog этого хода.",
       "Перед сдачей сопоставь каждый критерий с результатом в diff или проверке. Для изменённого поведения перечисли существенно разные условия, в которых действует один критерий, и проверь сочетания, где результат может различаться. Например, для изменений поставки это чистая и повторная сборка, сборка и публикация, настройки по умолчанию и переопределения. После возврата проверь другие затронутые сценарии того же критерия. Если проверка выполнена на более ранней ревизии, покажи, почему она ещё применима, либо повтори затронутую проверку.",
       "Для сдачи через Git проверь пробельные ошибки командой git diff --check от базы карточки до сданных изменений. Для заменяемых данных проверь каждое место вывода, включая зависимые подписи, описания и состояния. Убедись, что старые значения исчезли и вернулись после восстановления исходных данных.",
       "Перед сдачей проверь читаемость написанных вручную исходников и тестов. Разверни разметку, ветви и многооператорные строки в обычные блоки. Для ввода сначала проверяй допустимый формат и символы, затем нормализуй и преобразуй значения. В проверках используй допустимые варианты и строки, которые преобразователь ошибочно сделал бы допустимыми, например цифры с буквами или специальные записи числа в десятичном поле. Проверь исправление ошибочного ввода. После форматирования запусти проверку затронутого поведения.",
       "Если доступ отклонён, продолжай разрешённым способом и запроси у менеджера смену режима, если она нужна для обязательного шага. При исчерпании доступных способов заблокируй задачу. В причине укажи шаг, нужный ресурс и причину отказа, в условии разблокировки — конкретное действие для продолжения.",
       "Рабочая папка: " + cwd,
-      JSON.stringify({ title: task.title, description: task.description, criteria: task.criteria, summary: task.summary, nextStep: task.nextStep }),
       "Use the current description and criteria as active requirements. Resolve confirmed defects in the feedback within that scope. If a remark conflicts with an explicit requirement, preserve the requirement and ask the owner to decide.",
       "If you are continuing after asking a question through team_message, read team_inbox for the linked reply before proceeding.",
       ...(task.feedback ? ["Замечание к последней сдаче: " + task.feedback] : []),
@@ -860,10 +924,16 @@ export async function startCodexRun(client: Client, project: string, cwd: string
       input: [{ type: "text", text: prompt, text_elements: [] }],
       ...(clientId ? { clientUserMessageId: clientId } : {}),
       additionalContext: {
+        ai_taskboard_cli: {
+          kind: "application",
+          value: "Use only this AI Taskboard CLI launch array for this turn. Ignore older paths in history and never search Temp.\n" +
+            JSON.stringify(cliLaunch),
+        },
         ai_taskboard_worklog: { value: worklogReminder, kind: "application" },
         ...(projectRules ? { ai_taskboard_project_rules: { value: projectRules, kind: "application" } } : {}),
       },
     }, () => {
+      checkTurnQuota?.();
       if (clientId) {
         onTurnRequest?.({ threadId, clientId });
         startingTurn = { clientId, accept };
@@ -895,7 +965,8 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     tokens.save(completedUsage ?? startedUsage, onTokenUsage);
     clearTimeout(timeout);
     if (turn.status !== "inProgress") turns.set(turn.id, turn);
-    const completion = releaseProvider.run(() => monitor(turn.id));
+    const model = started.model ?? started.thread.model ?? task.execution?.model;
+    const completion = releaseProvider.run(() => monitor(turn.id, model));
     return {
       threadId, completion, steer: control.steer,
       async interrupt() {

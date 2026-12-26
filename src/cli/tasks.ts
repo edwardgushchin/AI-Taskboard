@@ -4,7 +4,7 @@ import {
   member, nextScheduledRun, number, object, priorities, reasoningEffortPattern, record, requireRevision, requireState, scheduleTimePattern, strings, taskIdPattern,
   TaskboardError, text, validScheduleDate, validDueDate,
 } from "./model.ts";
-import { agentProviders, agentThreadPattern, codexThreadPattern } from "./model.ts";
+import { agentProviders, agentThreadPattern, boardAgentRoles, codexThreadPattern } from "./model.ts";
 import type { Actor, Task, TaskScheduleRule, TaskState } from "./model.ts";
 import { taskWorkingDirectory } from "./storage.ts";
 import { taskQuestionAudience } from "./task-messages.ts";
@@ -84,6 +84,26 @@ function fields(task: Task, input: Record<string, unknown>): Task {
     if (dependencies.length) updated.dependencies = dependencies;
     else delete updated.dependencies;
   }
+  if (input.agents !== undefined) {
+    requireState(task, activeStates);
+    const inputAgents = object(input.agents);
+    const agents = { ...(updated.agents ?? {}) };
+    for (const role of boardAgentRoles) {
+      const assignment = inputAgents[role];
+      if (assignment === undefined) continue;
+      if (assignment === null) delete agents[role];
+      else {
+        const value = object(assignment);
+        const model = text(value.model, role + " model", true);
+        const effort = text(value.effort, role + " reasoning effort", true);
+        if (!reasoningEffortPattern.test(effort)) throw new TaskboardError("INVALID_INPUT", "Invalid " + role + " reasoning effort.");
+        const provider = value.provider === undefined ? undefined : member(value.provider, agentProviders, role + " provider");
+        agents[role] = provider ? { provider, model, effort } : { model, effort };
+      }
+    }
+    if (Object.keys(agents).length) updated.agents = agents;
+    else delete updated.agents;
+  }
   if (input.execution !== undefined) {
     requireState(task, ["draft", "ready"]);
     if (input.execution === null) {
@@ -139,10 +159,12 @@ function goalInstance(input: Record<string, unknown>): string | undefined {
 }
 
 export function createTask(id: string, input: Record<string, unknown>): Task {
-  if (input.actor === "manager" &&
+  const actor = boardActor(input);
+  if (actor !== "user" &&
       (!Array.isArray(input.tags) || input.tags.length === 0 ||
         input.tags.some(tag => typeof tag !== "string" || !tag.trim()))) {
-    throw new TaskboardError("TASK_TAGS_REQUIRED", "Supply at least one non-blank tag name in tags, then retry task_create.");
+    const retry = actor === "manager" ? "task_create" : "the creation command";
+    throw new TaskboardError("TASK_TAGS_REQUIRED", `Supply at least one non-blank tag name in tags, then retry ${retry}.`);
   }
   const now = new Date().toISOString();
   const managerGoalId = goalInstance(input);
@@ -157,7 +179,7 @@ export function createTask(id: string, input: Record<string, unknown>): Task {
     status: "draft", revision: 1, createdAt: now, updatedAt: now, summary: "", nextStep: "",
     ...(goalThreadId ? { goalThreadId } : {}),
     ...(managerGoalId ? { managerGoalId } : {}),
-    history: [{ at: now, actor: boardActor(input), action: "create" }],
+    history: [{ at: now, actor, action: "create" }],
   }, input);
 }
 
@@ -251,6 +273,23 @@ export function managerTagReviewId(input: Record<string, unknown>) {
   }
 }
 
+export function requireTaskApproval(task: Task, actor: Task["history"][number]["actor"]) {
+  requireState(task, ["draft"]);
+  const questionAudience = taskQuestionAudience(task);
+  if (task.deferredOwnerQuestions?.length || task.awaitingAnswer === true || questionAudience) {
+    throw new TaskboardError("TASK_AWAITING_ANSWER", "Finish the clarification in the task dialogue before approving the draft.", {
+      questionAudience,
+    });
+  }
+  if (actor !== "user" &&
+      task.history.findLast(event => event.action === "approve" || event.action === "return-to-draft")?.action === "return-to-draft") {
+    throw new TaskboardError("USER_APPROVAL_REQUIRED", "The user must approve this returned draft on the board.");
+  }
+  if (!task.criteria.length) {
+    throw new TaskboardError("CRITERIA_REQUIRED", "Add acceptance criteria before approving the task.");
+  }
+}
+
 export function changeTask(task: Task, action: string, input: Record<string, unknown>): Task {
   const unblockRequest = action === "unblock" && input.actor === "manager" &&
     typeof input.managerRequestId === "string" && codexThreadPattern.test(input.managerRequestId)
@@ -291,22 +330,10 @@ export function changeTask(task: Task, action: string, input: Record<string, unk
   requireState(task, activeStates);
   switch (action) {
     case "approve": {
-      requireState(task, ["draft"]);
-      const questionAudience = taskQuestionAudience(task);
-      if (task.awaitingAnswer === true || questionAudience) {
-        throw new TaskboardError("TASK_AWAITING_ANSWER", "Finish the clarification in the task dialogue before approving the draft.", {
-          questionAudience,
-        });
-      }
-      if (boardActor(input, "user") !== "user" &&
-          task.history.findLast(event => event.action === "approve" || event.action === "return-to-draft")?.action === "return-to-draft") {
-        throw new TaskboardError("USER_APPROVAL_REQUIRED", "The user must approve this returned draft on the board.");
-      }
-      if (!task.criteria.length) {
-        throw new TaskboardError("CRITERIA_REQUIRED", "Add acceptance criteria before approving the task.");
-      }
+      const actor = boardActor(input, "user");
+      requireTaskApproval(task, actor);
       const managerGoalId = goalInstance(input);
-      const approved = record(task, action, boardActor(input, "user"), "ready");
+      const approved = record(task, action, actor, "ready");
       return managerGoalId ? { ...approved, managerGoalId } : approved;
     }
     case "request-changes":
@@ -327,7 +354,14 @@ export function changeTask(task: Task, action: string, input: Record<string, unk
       return record({ ...ready, status: task.status }, action, "agent", "ready", text(input.reason, "reason", true));
     }
     case "cancel":
-      return record(task, action, boardActor(input, "user"), "cancelled", text(input.reason, "reason", true));
+      return record({
+        ...task,
+        pendingLimitChat: undefined,
+        limitChatContinuation: undefined,
+        limitChatSettings: undefined,
+        unavailableChat: undefined,
+        unavailableChatReason: undefined,
+      }, action, boardActor(input, "user"), "cancelled", text(input.reason, "reason", true));
     case "checklist": {
       requireState(task, task.acceptanceRepair?.phase === "running" ? ["review"] : ["in_progress"]);
       requireRevision(task, input.revision, true);
@@ -358,8 +392,13 @@ export function changeTask(task: Task, action: string, input: Record<string, unk
       const retryExecutor = input.retryExecutor === true ? true : undefined;
       const unconfirmedTurn = input.unconfirmedTurn === true ? true : undefined;
       const executorStopped = input.executorStopped === true && !unconfirmedTurn ? true : undefined;
-      return record({ ...task, blocked: { reason, condition, previousStatus, retryExecutor, unconfirmedTurn, executorStopped } },
-        action, boardActor(input), "blocked", reason);
+      const actor = boardActor(input);
+      const failure = task.skillCommandFailure;
+      const skillCommand = actor === "agent" && failure?.reason === reason && failure.condition === condition
+        ? failure : undefined;
+      return record({ ...task, blocked: {
+        reason, condition, previousStatus, retryExecutor, unconfirmedTurn, executorStopped, skillCommand,
+      } }, action, actor, "blocked", reason);
     }
     case "resume":
     case "unblock": {

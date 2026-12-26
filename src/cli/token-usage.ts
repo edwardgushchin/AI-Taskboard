@@ -199,13 +199,14 @@ export function parseUsageReport(value: unknown): TokenUsageReport {
     ...(role ? { role } : {}), ...(reviewTiming ? { reviewTiming } : {}) };
 }
 
-export function totalTokenUsage(records: ModelTokenUsage[]): ModelTokenUsage[] {
-  const models = new Map<string | null, ModelTokenUsage>();
-  for (const entry of records) {
-    let total = models.get(entry.model);
+export class TokenUsageTotals {
+  private readonly models = new Map<string | null, ModelTokenUsage>();
+
+  add(entry: ModelTokenUsage) {
+    let total = this.models.get(entry.model);
     if (!total) {
       total = { ...emptyTokenCounts(), model: entry.model, incomplete: false };
-      models.set(entry.model, total);
+      this.models.set(entry.model, total);
     }
     total.incomplete ||= entry.incomplete;
     if (entry.conflict) total.conflict = true;
@@ -214,7 +215,18 @@ export function totalTokenUsage(records: ModelTokenUsage[]): ModelTokenUsage[] {
       total[key] = number((total[key] ?? 0) + entry[key], key, 0);
     }
   }
-  return [...models.values()];
+
+  byModel(): ModelTokenUsage[] {
+    return [...this.models.values()];
+  }
+}
+
+export function totalTokenUsage(records: ModelTokenUsage[]): ModelTokenUsage[] {
+  const totals = new TokenUsageTotals();
+  for (const record of records) {
+    totals.add(record);
+  }
+  return totals.byModel();
 }
 
 function hasConflictingCounts(measurements: PositionedMeasurement[]): boolean {

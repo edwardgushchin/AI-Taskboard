@@ -1,8 +1,9 @@
+import { autoQueuePaused } from "./auto-queue.ts";
 import type { BrowserWindow } from "electron";
 import localization from "../desktop/localization.cjs";
 import { setTimeout as wait } from "node:timers/promises";
 import { createHash } from "node:crypto";
-import { closeSync, lstatSync, openSync, readlinkSync, readSync } from "node:fs";
+import { closeSync, lstatSync, openSync, readlinkSync, readSync, writeFileSync } from "node:fs";
 import { beginBoardOperation } from "../desktop/board-worklog.ts";
 import { dirname, join, relative } from "node:path";
 import { reviewArtifactFiles } from "./artifacts.ts";
@@ -10,19 +11,24 @@ import { taskCodexThreads } from "./codex-service-threads.ts";
 import { reconcileTaskArtifacts } from "./artifact-lifecycle.ts";
 import { isolatedWorktreesDirectory, excludeBoard, git, inspectMergeTree, isAncestor, localBranch, mergeTree, requireRepository, resolveCommit, scheduleGitMaintenance, skipAutoMaintenance, worktrees } from "./git.ts";
 import type { Repository, Worktree } from "./git.ts";
-import { taskReviewMode, taskReviewModeVersion, member, number, object, record, requireRevision, requireState, TaskboardError, text } from "./model.ts";
+import { advancedRepairFailure, taskReviewMode, taskReviewModeVersion, member, number, object, record, requireRevision, requireState, TaskboardError, text } from "./model.ts";
 import type { IntegrationMode, Task, TaskGit } from "./model.ts";
 import { checkPreserveChanges, describeSavedChanges, inspectLocalChanges, restoreSavedChanges, saveLocalChanges } from "./saved-changes.ts";
 import { directory, exists, onBoard, readJson, removeFile, writeJson } from "./storage.ts";
 import type { BoardLocation, BoardStore } from "./storage.ts";
 import { conventionalMessage, noChangesReviewIsStale } from "./submission.ts";
 import { checkProtectedPaths, cleanTaskWorktree, collidingPaths, findWorktree, gitStatus, hasTrackedSubmissionChanges, isolateTaskWorktree, requireNoGitOperation, usableWorktree } from "./worktree.ts";
-import { withoutVerification } from "./tasks.ts";
+import { withDetachedRefStore } from "./ref-transaction.ts";
+import { submissionSettings } from "../desktop/project-check-settings.ts";
+import { deferExecutor } from "../desktop/board-runtime.ts";
+import { requireIntegrationChecks, withIntegrationChecks } from "./integration-checks.ts";
+import { changeTask, withoutVerification } from "./tasks.ts";
 import { requireCurrentExpertPlan, requireExpertPlan, requireExpertResults, submissionReviewSkillActionIssue } from "./expert-team.ts";
-import { currentReviewApproval, sendTaskMessage } from "./task-messages.ts";
+import { currentReviewApproval, sendTaskMessage, targetChangeQuestion } from "./task-messages.ts";
 import { readReviewPatch, reviewDiffOptions as diffOptions } from "./review-diff.ts";
 
 interface AcceptIntent {
+  autoMode?: true;
   action: "accept";
   revision: number;
   target: string;
@@ -52,8 +58,8 @@ function reviewed(task: Pick<Task, "id" | "git">): TaskGit & { submission: NonNu
   return { ...context, submission: context.submission };
 }
 
-function targetHead(repo: Repository, target: string): string {
-  const head = resolveCommit(repo.root, target);
+function targetHead(repo: Repository, target: string, snapshot?: ReviewSnapshot): string {
+  const head = snapshot ? snapshot.head(repo, target) : resolveCommit(repo.root, target);
   if (!head) throw new TaskboardError("TARGET_UNAVAILABLE", "The target branch no longer has a commit.", { target });
   return head;
 }
@@ -94,11 +100,52 @@ function localChangesFingerprint(path: string, head: string, status = gitStatus(
   return hash.digest("hex");
 }
 
-export function acceptanceWaitUnchanged(repo: Repository | null, target: string, fingerprint: string): boolean {
+// Scoped to one board. Only compact board reads share these Git results.
+export class ReviewSnapshot {
+  private heads = new Map<string, string | undefined>();
+  private branches = new Map<string, string>();
+  private entries?: Worktree[];
+  readonly current = new Map<object, boolean>();
+  readonly waits = new Map<string, boolean>();
+
+  reset() {
+    this.heads.clear();
+    this.branches.clear();
+    this.entries = undefined;
+    this.current.clear();
+    this.waits.clear();
+  }
+
+  head(repo: Repository, target: string) {
+    if (!this.heads.has(target)) {
+      this.heads.set(target, resolveCommit(repo.root, target));
+    }
+    return this.heads.get(target);
+  }
+
+  branch(repo: Repository, target: string) {
+    const saved = this.branches.get(target);
+    if (saved) {
+      return saved;
+    }
+    const branch = localBranch(repo, target);
+    this.branches.set(target, branch);
+    return branch;
+  }
+
+  trees(repo: Repository) {
+    return this.entries ??= worktrees(repo.root);
+  }
+}
+
+export function acceptanceWaitUnchanged(repo: Repository | null, target: string, fingerprint: string, snapshot: ReviewSnapshot): boolean {
   try {
     const repository = requireRepository(repo);
-    const head = targetHead(repository, target);
-    const path = reviewWorktreePath(findWorktree(repository, target));
+    const head = snapshot.head(repository, target);
+    if (!head) {
+      return true;
+    }
+    const path = reviewWorktreePath(findWorktree(repository, target, snapshot.trees(repository)));
     return Boolean(path && localChangesFingerprint(path, head) === fingerprint);
   } catch (error) {
     // An unreadable checkout cannot establish that it is safe to retry.
@@ -171,22 +218,32 @@ export function reviewDetails(store: BoardStore, task: Task, compact: boolean) {
   };
 }
 
-function reviewGitState(store: BoardStore, task: Pick<Task, "id" | "git">) {
+function reviewGitState(store: BoardStore, task: Pick<Task, "id" | "git">, snapshot?: ReviewSnapshot) {
   const context = reviewed(task);
   const repo = requireRepository(store.location.repository);
-  const target = localBranch(repo, context.target);
-  const head = targetHead(repo, target);
+  const target = snapshot ? snapshot.branch(repo, context.target) : localBranch(repo, context.target);
+  const head = targetHead(repo, target, snapshot);
   const submitted = context.submission.sha;
-  const stale = submissionIsStale(store.location.root, findWorktree(repo, context.branch), submitted);
+  const stale = submissionIsStale(store.location.root, findWorktree(repo, context.branch, snapshot?.trees(repo)), submitted);
   return { context, repo, target, head, submitted, stale };
 }
 
 export function reviewSubmissionIsCurrent(
   store: BoardStore, task: Pick<Task, "id" | "git" | "workingDirectory" | "result">,
+  snapshot: ReviewSnapshot,
 ): boolean {
+  const saved = snapshot.current.get(task);
+  if (saved !== undefined) {
+    return saved;
+  }
   try {
     const noChanges = task.result?.noChanges;
-    return noChanges ? !noChangesReviewIsStale(store, task, noChanges.head) : !reviewGitState(store, task).stale;
+    const current = noChanges
+      ? !noChangesReviewIsStale(store, task, noChanges.head,
+        noChanges.head === null ? undefined : snapshot.trees(requireRepository(store.location.repository)))
+      : !reviewGitState(store, task, snapshot).stale;
+    snapshot.current.set(task, current);
+    return current;
   } catch (error) {
     if (error instanceof TaskboardError) return false;
     throw error;
@@ -202,6 +259,18 @@ export function verifyReviewDecision(store: BoardStore, task: Task, expectedHead
   if (stale || expectedHead !== head) {
     throw new TaskboardError(stale ? "STALE_SUBMISSION" : "TARGET_CHANGED",
       "Review the current submission and target branch before recording the result.");
+  }
+  return head;
+}
+
+export function verifyStaleReviewReturn(store: BoardStore, task: Task, expectedHead: unknown, expectedSubmitted: unknown) {
+  requireState(task, ["review"]);
+  const noChanges = task.result?.noChanges;
+  const { stale, head, submitted } = noChanges
+    ? { stale: noChangesReviewIsStale(store, task, noChanges.head), head: null, submitted: undefined }
+    : reviewGitState(store, task);
+  if (!stale || expectedHead !== head || expectedSubmitted !== submitted) {
+    throw new TaskboardError("REVIEW_REQUIRED", "The stale submission changed before it could be returned. Review the current state.");
   }
   return head;
 }
@@ -244,6 +313,7 @@ export function inspectReview(store: BoardStore, task: Task, snapshot: ReturnTyp
   const checkoutPath = reviewWorktreePath(checkout);
   const merge = canCheckMerge ? reviewMerge(checkoutPath ?? repo.root, base, head, submitted) : undefined;
   const summary = { ...approvalState(head, stale, { base, paths }), revision: task.revision,
+    ...(advancedRepairFailure(task.acceptanceRepair) ? { canRecheckRepair: true } : {}),
     targetHead: head, submitted, stale, paths, result: task.result, merge };
   if (details) {
     const targetChanges = base !== head && paths.length
@@ -342,6 +412,9 @@ export function reopenConflictingReview(store: BoardStore, task: Task, input: Re
   const repo = requireRepository(store.location.repository);
   const target = localBranch(repo, context.target);
   const head = targetHead(repo, target);
+  if (task.acceptanceRepair && task.acceptanceRepair.targetHead !== head) {
+    throw new TaskboardError("TARGET_CHANGED", "Check the new repair target before starting.");
+  }
   const currentPath = usableWorktree(findWorktree(repo, context.branch));
   try {
     mergeTree(repo.root, head, context.submission.sha);
@@ -387,20 +460,23 @@ function releaseTemporaryTarget(store: BoardStore, task: Task): void {
   }
 }
 
-export function migrateIntegrationWorktree(store: BoardStore, task: Task): void {
+export function migrateIntegrationWorktree(store: BoardStore, task: Task): Worktree[] | undefined {
   const repo = store.location.repository;
   if (!repo || !task.git) return;
   const target = task.git.target;
-  let item = findWorktree(repo, target);
+  let entries = worktrees(repo.root);
+  const item = findWorktree(repo, target, entries);
   if (item && [join(store.location.directory, "worktrees", ".accept-" + task.id),
-      join(repo.root, ".taskboard-worktrees", ".accept-" + task.id)].some(path => !relative(path, item!.path))) {
+      join(repo.root, ".taskboard-worktrees", ".accept-" + task.id)].some(path => !relative(path, item.path))) {
     const path = usableWorktree(item);
     directory(dirname(path));
     const destination = temporaryTargetPath(store, task);
     if (exists(destination)) throw new TaskboardError("WORKTREE_COLLISION", "The integration worktree path is occupied.");
     git(repo.root, ["worktree", "move", "--", path, destination]);
-    item = findWorktree(repo, target);
+    entries = worktrees(repo.root);
+    findWorktree(repo, target, entries);
   }
+  return entries;
 }
 
 function checkoutTarget(store: BoardStore, repo: Repository, task: Task, target: string): string {
@@ -433,6 +509,31 @@ function matchesCommit(path: string, sha: string, intent: AcceptIntent): boolean
     tree === intent.tree && message === intent.message;
 }
 
+// Hooks can still edit the index during commit. Keep HEAD detached until the
+// actual commit matches the checked tree, then compare-and-swap the target.
+function commitCheckedIndex(path: string, intent: AcceptIntent, verifyInputs: () => void) {
+  const index = git(path, ["rev-parse", "--path-format=absolute", "--git-path", "index"]).trimEnd();
+  const sha = withDetachedRefStore(path, intent.parent, args => {
+    const env = { GIT_INDEX_FILE: index, GIT_WORK_TREE: path };
+    if (intent.mode === "merge") {
+      writeFileSync(join(args[1], "MERGE_HEAD"), intent.submitted + "\n");
+      writeFileSync(join(args[1], "MERGE_MODE"), "no-ff");
+    }
+    git(path, [...args, ...skipAutoMaintenance, "commit", "--cleanup=verbatim", "-m", intent.message], env);
+    return git(path, [...args, "rev-parse", "HEAD"], env).trim();
+  });
+  if (!matchesCommit(path, sha, intent) || git(path, ["write-tree"]).trim() !== intent.tree) {
+    throw new TaskboardError("ACCEPTANCE_MISMATCH", "The commit differs from the checked integration.", { path });
+  }
+  verifyInputs();
+  git(path, ["update-ref", "-m", intent.message.split("\n")[0], intent.target, sha, intent.parent]);
+  if (intent.mode === "merge") {
+    git(path, ["merge", "--quit"]);
+  } else {
+    removeFile(squashMessagePath(path));
+  }
+}
+
 function recoverCommit(repo: Repository, head: string, intent: AcceptIntent): string {
   if (matchesCommit(repo.root, head, intent)) return head;
   if (isAncestor(repo.root, intent.parent, head)) {
@@ -460,6 +561,7 @@ function parseIntent(value: unknown, task: Task, target: string, submitted: stri
   if (typeof pending.parent !== "string" || !oid.test(pending.parent) ||
       typeof pending.tree !== "string" || !oid.test(pending.tree) ||
       (pending.mode !== "merge" && pending.mode !== "squash") ||
+      (pending.autoMode !== undefined && pending.autoMode !== true) ||
       (pending.restoreLocalChanges !== undefined && pending.restoreLocalChanges !== true) ||
       (pending.actor !== undefined && pending.actor !== "manager" && pending.actor !== "reviewer") ||
       (pending.reviewModeVersion !== undefined && (!Number.isSafeInteger(pending.reviewModeVersion) || Number(pending.reviewModeVersion) < 1)) ||
@@ -535,6 +637,61 @@ function acceptanceModeChanged(store: BoardStore, task: Task, intent: AcceptInte
     (!hybrid || intent.reviewModeVersion !== taskReviewModeVersion(task, store.index.settings));
 }
 
+function finishInterrupted(store: BoardStore, task: Task, repo: Repository, intent: AcceptIntent, integrated: string) {
+  requireIntegrationChecks(store, task, intent.parent, intent.tree);
+  const path = reviewWorktreePath(findWorktree(repo, intent.target));
+  if (path && intent.mode === "merge" && resolveCommit(path, "HEAD") === integrated &&
+      resolveCommit(path, "MERGE_HEAD") === intent.submitted && resolveCommit(path, "ORIG_HEAD") === intent.parent &&
+      git(path, ["symbolic-ref", "HEAD"]).trim() === intent.target && git(path, ["write-tree"]).trim() === intent.tree) {
+    git(path, ["merge", "--quit"]);
+  }
+  return finish(store, task, integrated, intent.restoreLocalChanges, intent.actor);
+}
+
+function undoPreparation(store: BoardStore, task: Task, repo: Repository, intent: AcceptIntent, head: string) {
+  const { target } = intent;
+  let localChangesWarning;
+  const path = reviewWorktreePath(findWorktree(repo, target));
+  if (path) {
+    const status = gitStatus(path);
+    if (head === intent.parent && intent.mode === "merge" &&
+        resolveCommit(path, "MERGE_HEAD") === intent.submitted && resolveCommit(path, "ORIG_HEAD") === head &&
+        integrationTreeIsPrepared(path, head, intent.tree, inspectLocalChanges(path, head, status))) {
+      checkProtectedPaths(path, targetPaths(path, head, intent.tree));
+      if (targetHead(repo, target) !== head || gitStatus(path) !== status) {
+        throw new TaskboardError("TARGET_CHANGED", "The target checkout changed during acceptance recovery.");
+      }
+      git(path, ["merge", "--abort"]);
+    }
+    requireNoGitOperation(path);
+    if (head === intent.parent && intent.mode === "squash" && preparedSquash(path, head, intent.tree, status)) {
+      const changed = targetPaths(path, head, intent.tree);
+      checkProtectedPaths(path, changed);
+      if (targetHead(repo, target) !== head || gitStatus(path) !== status) {
+        throw new TaskboardError("TARGET_CHANGED", "The target checkout changed during acceptance recovery.");
+      }
+      // Undo only the verified preparation. Two-tree read-tree protects unrelated local paths.
+      git(path, ["read-tree", "-m", "-u", intent.tree, intent.parent]);
+      removeFile(squashMessagePath(path));
+    } else if (gitStatus(path, "tracked") && intent.mode === "squash" &&
+        exists(squashMessagePath(path))) {
+      throw new TaskboardError("LOCAL_CHANGES_CHANGED", "The prepared squash was edited. Preserve those edits and finish cleaning the target checkout before cancelling.");
+    }
+    if (intent.restoreLocalChanges) {
+      const saved = describeSavedChanges(store, task);
+      if (saved && !saved.restored) {
+        // If applying is unsafe, the durable backup stays available from the card.
+        try { restoreSavedChanges(store, task, { revision: task.revision, destination: "target" }, true); }
+        catch (error) {
+          if (!(error instanceof TaskboardError)) throw error;
+          localChangesWarning = { code: error.code, message: error.message, details: error.details };
+        }
+      }
+    }
+  }
+  return localChangesWarning;
+}
+
 function recoverInterruptedAcceptance(store: BoardStore, task: Task) {
   requireState(task, ["review"]);
   const pendingPath = store.pendingPath(task.id);
@@ -554,46 +711,11 @@ function recoverInterruptedAcceptance(store: BoardStore, task: Task) {
       catch (error) {
         if (!(error instanceof TaskboardError) || error.code !== "ACCEPTANCE_MISMATCH") throw error;
       }
-      if (integrated) return finish(store, task, integrated, intent.restoreLocalChanges, intent.actor);
-    }
-    const path = reviewWorktreePath(findWorktree(repo, target));
-    if (path) {
-      const status = gitStatus(path);
-      if (head === intent.parent && intent.mode === "merge" &&
-          resolveCommit(path, "MERGE_HEAD") === intent.submitted && resolveCommit(path, "ORIG_HEAD") === head &&
-          integrationTreeIsPrepared(path, head, intent.tree, inspectLocalChanges(path, head, status))) {
-        checkProtectedPaths(path, targetPaths(path, head, intent.tree));
-        if (targetHead(repo, target) !== head || gitStatus(path) !== status) {
-          throw new TaskboardError("TARGET_CHANGED", "The target checkout changed during acceptance recovery.");
-        }
-        git(path, ["merge", "--abort"]);
-      }
-      requireNoGitOperation(path);
-      if (head === intent.parent && intent.mode === "squash" && preparedSquash(path, head, intent.tree, status)) {
-        const changed = targetPaths(path, head, intent.tree);
-        checkProtectedPaths(path, changed);
-        if (targetHead(repo, target) !== head || gitStatus(path) !== status) {
-          throw new TaskboardError("TARGET_CHANGED", "The target checkout changed during acceptance recovery.");
-        }
-        // Undo only the verified preparation. Two-tree read-tree protects unrelated local paths.
-        git(path, ["read-tree", "-m", "-u", intent.tree, intent.parent]);
-        removeFile(squashMessagePath(path));
-      } else if (gitStatus(path, "tracked") && intent.mode === "squash" &&
-          exists(squashMessagePath(path))) {
-        throw new TaskboardError("LOCAL_CHANGES_CHANGED", "The prepared squash was edited. Preserve those edits and finish cleaning the target checkout before cancelling.");
-      }
-      if (intent.restoreLocalChanges) {
-        const saved = describeSavedChanges(store, task);
-        if (saved && !saved.restored) {
-          // If applying is unsafe, the durable backup stays available from the card.
-          try { restoreSavedChanges(store, task, { revision: task.revision, destination: "target" }, true); }
-          catch (error) {
-            if (!(error instanceof TaskboardError)) throw error;
-            localChangesWarning = { code: error.code, message: error.message, details: error.details };
-          }
-        }
+      if (integrated) {
+        return finishInterrupted(store, task, repo, intent, integrated);
       }
     }
+    localChangesWarning = undoPreparation(store, task, repo, intent, head);
     if (targetHead(repo, target) !== head) {
       throw new TaskboardError("TARGET_CHANGED", "The target moved during acceptance recovery.");
     }
@@ -669,6 +791,9 @@ function integrateTask(store: BoardStore, task: Task, input: Record<string, unkn
         (input.targetHead !== undefined && input.targetHead !== null)) {
       throw new TaskboardError("INVALID_INPUT", "This submission does not need an acceptance commit.");
     }
+    if (reviewMode === "reviewer" && currentReviewApproval(task, store.index.settings)?.reviewApproval?.targetHead !== null) {
+      throw new TaskboardError("REVIEW_REQUIRED", "Review the current submission before acceptance.");
+    }
     if (noChangesReviewIsStale(store, task, task.result.noChanges.head)) {
       throw new TaskboardError("STALE_SUBMISSION", "The task worktree changed. Submit the task again.");
     }
@@ -692,12 +817,20 @@ function integrateTask(store: BoardStore, task: Task, input: Record<string, unkn
   if (intent && mode !== intent.mode) {
     throw new TaskboardError("PENDING_OPERATION", "Retry with the originally confirmed integration mode.");
   }
-  if (intent && head !== intent.parent) return finish(store, task, recoverCommit(repo, head, intent), intent.restoreLocalChanges, intent.actor);
+  if (intent && head !== intent.parent) {
+    const integrated = recoverCommit(repo, head, intent);
+    return finishInterrupted(store, task, repo, intent, integrated);
+  }
   if (input.targetHead !== undefined && input.targetHead !== head) {
     throw new TaskboardError("TARGET_CHANGED", "The target branch advanced. Review the changes again.", { head });
   }
 
-  if (!intent && input.commit !== undefined) return finish(store, task, verifyExternal(repo, task, head, submitted, input.commit));
+  if (!intent && input.commit !== undefined) {
+    const sha = verifyExternal(repo, task, head, submitted, input.commit);
+    const { parents, tree } = commitInfo(repo.root, sha);
+    requireIntegrationChecks(store, task, parents[0], tree, false, head);
+    return finish(store, task, sha);
+  }
 
   const source = usableWorktree(findWorktree(repo, context.branch));
   requireNoGitOperation(source);
@@ -708,15 +841,18 @@ function integrateTask(store: BoardStore, task: Task, input: Record<string, unkn
     throw new TaskboardError("ALREADY_INTEGRATED", "The submission is already in the target branch. Select its acceptance commit.");
   }
   const path = checkoutTarget(store, repo, task, target);
-  requireNoGitOperation(path);
   const status = gitStatus(path);
+  const resumedMerge = intent?.mode === "merge" && resolveCommit(path, "MERGE_HEAD") === submitted &&
+    resolveCommit(path, "ORIG_HEAD") === head &&
+    integrationTreeIsPrepared(path, head, intent.tree, inspectLocalChanges(path, head, status));
+  if (!resumedMerge) requireNoGitOperation(path);
   const managerAcceptance = !intent && actor === "manager" && reviewMode === "reviewer" && input.commit === undefined;
   const previousWait = managerAcceptance && task.acceptanceWait?.reviewModeVersion === taskReviewModeVersion(task, store.index.settings)
     ? task.acceptanceWait : undefined;
   if (previousWait && status && previousWait.fingerprint === localChangesFingerprint(path, head, status)) return task;
-  const resumedSquash = Boolean(intent?.mode === "squash" && preparedSquash(path, head, intent.tree, status));
+  const prepared = resumedMerge || Boolean(intent?.mode === "squash" && preparedSquash(path, head, intent.tree, status));
   const saveToken = input.saveLocalChanges;
-  const local = resumedSquash ? undefined : inspectLocalChanges(path, head, status);
+  const local = prepared ? undefined : inspectLocalChanges(path, head, status);
   if (local && intent && saveToken !== undefined) {
     throw new TaskboardError("DIRTY_TARGET", "The target worktree has local changes.", { path });
   }
@@ -733,6 +869,7 @@ function integrateTask(store: BoardStore, task: Task, input: Record<string, unkn
     intent = {
       action: "accept", revision: task.revision, target, parent: head, submitted, tree,
       mode, message,
+      ...(input.autoMode === true ? { autoMode: true } : {}),
       ...(actor ? { actor } : {}),
       ...(reviewMode === "reviewer-human" ? { reviewModeVersion: taskReviewModeVersion(task, store.index.settings) } : {}),
     };
@@ -741,8 +878,24 @@ function integrateTask(store: BoardStore, task: Task, input: Record<string, unkn
       throw new TaskboardError("PENDING_OPERATION", "Retry with the originally confirmed message.");
     }
   }
-  const changed = resumedSquash ? [] : targetPaths(path, head, intent.tree);
-  if (!resumedSquash) checkProtectedPaths(path, changed);
+  if (retry && mergeTree(path, head, submitted) !== intent.tree) {
+    throw new TaskboardError("ACCEPTANCE_MISMATCH", "The pending tree differs from the current merge result.");
+  }
+  const checks = requireIntegrationChecks(store, task, head, intent.tree, intent.autoMode || input.autoMode === true);
+  if (checks.reason) {
+    if (retry) {
+      undoPreparation(store, task, repo, intent, head);
+      removeFile(pendingPath);
+    }
+    const updated = changeTask(task, "request-changes", { actor: "manager", reason: checks.reason });
+    updated.reviewReturn = updated.revision;
+    if (!deferExecutor(store.location.root, task.id, { revision: updated.revision, reviewReturn: true })) {
+      throw new TaskboardError("CHAT_BUSY", "The executor cannot resume this task yet.");
+    }
+    return store.save(updated);
+  }
+  const changed = prepared ? [] : targetPaths(path, head, intent.tree);
+  if (!prepared) checkProtectedPaths(path, changed);
   const direct = local && !local.indexDirty && !collidingPaths(path, changed, local.paths).length;
   const preserve = local && saveToken === undefined && !direct;
   if (local && !local.token) {
@@ -785,16 +938,33 @@ function integrateTask(store: BoardStore, task: Task, input: Record<string, unkn
   if (!retry && !preserve) writeJson(pendingPath, intent);
 
   try {
-    if (intent.mode === "merge") {
-      git(path, [...skipAutoMaintenance, "merge", ...mergeOptions, "--no-squash", "--no-ff", "--no-edit", "--no-log",
-        "--cleanup=verbatim", "-m", intent.message, submitted]);
-    } else {
-      if (!resumedSquash) git(path, ["merge", ...mergeOptions, "--squash", "--ff", submitted]);
-      if (git(path, ["write-tree"]).trim() !== intent.tree) {
-        throw new TaskboardError("ACCEPTANCE_MISMATCH", "The prepared squash differs from the reviewed merge tree.", { path });
+    const verifyInputs = () => {
+      if (resolveCommit(source, "HEAD") !== submitted || hasTrackedSubmissionChanges(store.location.root, source)) {
+        throw new TaskboardError("STALE_SUBMISSION", "The submission changed before integration.");
       }
-      git(path, [...skipAutoMaintenance, "commit", "--cleanup=verbatim", "-m", intent.message]);
+      if (submissionSettings(store.location.root).version !== checks.version) {
+        throw new TaskboardError("CHECKS_CHANGED", "Project checks changed before integration.");
+      }
+      if (git(path, ["symbolic-ref", "HEAD"]).trim() !== target || resolveCommit(path, "HEAD") !== head) {
+        throw new TaskboardError("TARGET_CHANGED", "The target changed before integration.");
+      }
+    };
+    verifyInputs();
+    if (intent.mode === "merge") {
+      if (!resumedMerge) {
+        git(path, ["merge", ...mergeOptions, "--no-squash", "--no-ff", "--no-commit", submitted]);
+      }
+      git(path, ["hook", "run", "--ignore-missing", "pre-merge-commit"]);
+      if (resolveCommit(path, "MERGE_HEAD") !== submitted) {
+        throw new TaskboardError("ACCEPTANCE_MISMATCH", "The prepared merge parent changed.", { path });
+      }
+    } else if (!prepared) {
+      git(path, ["merge", ...mergeOptions, "--squash", "--ff", submitted]);
     }
+    if (git(path, ["write-tree"]).trim() !== intent.tree) {
+      throw new TaskboardError("ACCEPTANCE_MISMATCH", "The prepared index differs from the reviewed merge tree.", { path });
+    }
+    commitCheckedIndex(path, intent, verifyInputs);
   } catch (error) {
     const beforeMerge = preserve ? local.untracked.map(name => "? " + name + "\0").join("") : direct && saveToken === undefined ? status : "";
     if (resolveCommit(path, "HEAD") === head && gitStatus(path) === beforeMerge) {
@@ -846,12 +1016,14 @@ export async function applyDesktopAcceptance(location: BoardLocation, id: string
       }
       return executeAcceptance(store, task, decision, true);
     }, 0);
-    const deadline = performance.now() + 15_000;
-    for (;;) {
-      try { data = accept(); break; }
-      catch (error) {
-        if (!(error instanceof TaskboardError) || error.code !== "BOARD_BUSY" || performance.now() >= deadline) throw error;
-        await wait(100);
+    for (let delay = 150; ; delay = Math.min(delay * 2, 2000)) {
+      if (window.isDestroyed() || !stillCurrent()) throw cancel();
+      try {
+        data = await withIntegrationChecks(accept);
+        break;
+      } catch (error) {
+        if (!(error instanceof TaskboardError) || error.code !== "BOARD_BUSY") throw error;
+        await wait(delay);
       }
     }
   } catch (error) {
@@ -862,6 +1034,18 @@ export async function applyDesktopAcceptance(location: BoardLocation, id: string
   if (data.status === "done") reconcileTaskArtifacts(location, id);
   if (data.git?.accepted && location.repository) scheduleGitMaintenance(location.repository.root);
   return data;
+}
+
+function stopRepair(store: BoardStore, task: Task) {
+  const reason = "Merge conflict after two repairs. Which changes should take precedence?";
+  const stopped = record({ ...task, acceptanceRepair: {
+    ...task.acceptanceRepair!, phase: "failed", reason, waitingTarget: undefined,
+  } }, "acceptance-failed", "agent");
+  stopped.history.push({
+    at: new Date().toISOString(), action: "coordination", actor: "agent", messageKind: "question",
+    text: reason, expertMessage: { from: task.id, to: "owner" },
+  });
+  return store.save(stopped);
 }
 
 function executeAcceptance(store: BoardStore, task: Task, input: Record<string, unknown>, userAcceptance = false) {
@@ -893,6 +1077,11 @@ function executeAcceptance(store: BoardStore, task: Task, input: Record<string, 
     return store.save(sendTaskMessage(record({ ...task, acceptanceRepair: { ...task.acceptanceRepair, phase: "failed", reason } },
       "acceptance-failed", "agent"), { kind: "question", text: reason }, "agent"));
   }
+  const continuing = input.continueRepair === true || input.recheckRepair === true;
+  const automatic = input.autoMode === true || (continuing && task.acceptanceRepair?.autoMode);
+  if (automatic && (autoQueuePaused(store.index.settings, task.id) || task.schedule?.paused)) {
+    throw new TaskboardError("AUTO_QUEUE_PAUSED", "The automatic queue or task is paused.");
+  }
   const mode = taskReviewMode(task, store.index.settings);
   const plan = task.expertTeam?.review;
   const managerReview = input.actor === "manager" && mode === "manager";
@@ -907,26 +1096,65 @@ function executeAcceptance(store: BoardStore, task: Task, input: Record<string, 
 
   if (task.acceptanceRepair) {
     requireRevision(task, input.revision, true);
-    if (input.continueRepair !== true) return task;
+    if (input.continueRepair !== true && input.recheckRepair !== true) return task;
+    if (mode === "human" && task.acceptanceRepair.actor === "manager") {
+      throw new TaskboardError("REVIEW_MODE_CHANGED", "Manual acceptance requires a user request.");
+    }
     const repairVersion = task.acceptanceRepair.reviewModeVersion;
     const hybrid = taskReviewMode(task, store.index.settings) === "reviewer-human";
     if ((hybrid || repairVersion !== undefined) && (!hybrid || repairVersion !== taskReviewModeVersion(task, store.index.settings))) {
       throw new TaskboardError("REVIEW_MODE_CHANGED", "Cancel acceptance and review the submission under the current mode.");
     }
-    if (task.acceptanceRepair.phase !== "checking") throw new TaskboardError("REPAIR_UNFINISHED", "Conflict repair has not passed its checks.");
+    const repair = task.acceptanceRepair;
     const recovering = exists(store.pendingPath(task.id));
-    if (hybrid && !recovering) verifyReviewDecision(store, task, input.targetHead);
-    if (!recovering && input.targetHead !== task.acceptanceRepair.targetHead) {
-      const reason = "The target advanced after repair checks. Verify the new target before accepting.";
-      if (task.acceptanceRepair.attempts < 2) return store.save(record({ ...task, acceptanceRepair: {
-        ...task.acceptanceRepair, phase: "queued" } }, "acceptance-target-changed", "agent"));
-      return store.save(sendTaskMessage(record({ ...task, acceptanceRepair: { ...task.acceptanceRepair, phase: "failed", reason } },
-        "acceptance-failed", "agent"), { kind: "question", text: reason }, "agent"));
+    const legacy = advancedRepairFailure(repair);
+    if (repair.phase !== "checking" && !legacy && !(repair.phase === "queued" && input.recheckRepair === true)) {
+      throw new TaskboardError("REPAIR_UNFINISHED", "Conflict repair has not passed its checks.");
     }
-    userAcceptance = true;
-    input = { actor: "user", revision: task.revision, targetHead: input.targetHead,
+    if (!recovering && (legacy || repair.waitingTarget || input.targetHead !== repair.targetHead)) {
+      const head = verifyReviewDecision(store, task, input.targetHead);
+      if (!head) throw new TaskboardError("TARGET_CHANGED", "A repair needs a Git target.");
+      const waiting = repair.waitingTarget;
+      const pair = { submitted: reviewed(task).submission.sha, previousHead: waiting?.head ?? repair.targetHead, targetHead: head };
+      if (waiting?.head !== head) {
+        const changed = record({ ...task, acceptanceRepair: {
+          ...repair, phase: "checking", reason: undefined, waitingTarget: { head, notBefore: Date.now() + 5000 },
+        } }, "acceptance-target-changed", "agent");
+        changed.history.at(-1)!.repairTarget = { ...pair, result: "waiting" };
+        return store.save(changed);
+      }
+      if (Date.now() < waiting.notBefore) {
+        return task;
+      }
+      const review = inspectReview(store, task, reviewDetails(store, task, true), true);
+      if (review.targetHead !== head || review.stale) {
+        throw new TaskboardError("TARGET_CHANGED", "Review the current submission and target again.");
+      }
+      const conflict = review.merge?.status === "conflict";
+      const attempts = repair.targetHead === head ? repair.attempts : 0;
+      if (conflict && attempts >= 2) return stopRepair(store, task);
+      const checked = record({ ...task, acceptanceRepair: {
+        ...repair, phase: conflict ? "queued" : "checking", attempts, targetHead: head, waitingTarget: undefined,
+      } }, "acceptance-target-checked", "agent");
+      checked.history.at(-1)!.repairTarget = { ...pair, result: conflict ? "conflict" : "checked" };
+      return store.save(checked);
+    }
+    if (input.recheckRepair === true) return task;
+    if (repair.phase !== "checking" || repair.waitingTarget) {
+      throw new TaskboardError("REPAIR_UNFINISHED", "Conflict repair has not passed its checks.");
+    }
+    if (hybrid && !recovering) verifyReviewDecision(store, task, input.targetHead);
+    if (!recovering && mode === "reviewer" &&
+        currentReviewApproval(task, store.index.settings)?.reviewApproval?.targetHead !== input.targetHead) {
+      throw new TaskboardError("REVIEW_REQUIRED", "Review the current repair before accepting.");
+    }
+    userAcceptance = task.acceptanceRepair.actor !== "manager";
+    input = { actor: userAcceptance ? "user" : "manager", revision: task.revision, targetHead: input.targetHead,
+      autoMode: repair.autoMode || input.autoMode === true,
       reviewModeVersion: repairVersion, message: task.acceptanceRepair.message };
-  } else if (input.continueRepair === true) throw new TaskboardError("REPAIR_CANCELLED", "Acceptance was cancelled.");
+  } else if (input.continueRepair === true || input.recheckRepair === true) {
+    throw new TaskboardError("REPAIR_CANCELLED", "Acceptance was cancelled.");
+  }
   if (input.autoMode === true && (!store.index.settings.autoMode || taskReviewMode(task, store.index.settings) !== "reviewer")) {
     throw new TaskboardError("AUTO_MODE_DISABLED", "Automatic integration is disabled.");
   }
@@ -936,25 +1164,40 @@ function executeAcceptance(store: BoardStore, task: Task, input: Record<string, 
   try {
     return acceptTask(store, task, input, userAcceptance);
   } catch (error) {
-    if (input.actor === "user" && error instanceof TaskboardError && error.code === "MERGE_CONFLICT") {
+    if ((input.actor === "user" || input.actor === "manager") &&
+        error instanceof TaskboardError && error.code === "MERGE_CONFLICT") {
       const review = inspectReview(store, task, reviewDetails(store, task, true), true);
       const previous = task.acceptanceRepair;
-      const exhausted = previous && previous.attempts >= 2;
+      const attempts = previous && previous.targetHead === review.targetHead ? previous.attempts : 0;
+      if (attempts >= 2) return stopRepair(store, task);
+      const actor: "user" | "manager" = input.actor;
       const requested = record({ ...task, acceptanceRepair: {
-        phase: exhausted ? "failed" as const : "queued" as const, attempts: previous?.attempts ?? 0,
+        actor,
+        ...(input.autoMode === true ? { autoMode: true } : {}),
+        phase: "queued", attempts,
         reviewModeVersion: taskReviewMode(task, store.index.settings) === "reviewer-human" ? taskReviewModeVersion(task, store.index.settings) : undefined,
-        targetHead: review.targetHead!, message: text(input.message, "message", true),
-        ...(exhausted ? { reason: "Repeated merge conflict; a decision is required." } : {}),
-      } }, "acceptance-requested", "user");
-      return store.save(exhausted ? sendTaskMessage(requested, { kind: "question", text: requested.acceptanceRepair!.reason }, "agent") : requested);
+        targetHead: review.targetHead!,
+        message: text(input.message ?? reviewed(task).submission.message, "message", true),
+      } }, "acceptance-requested", actor);
+      return store.save(requested);
     }
-    if (store.index.settings.autoMode && error instanceof TaskboardError &&
+    // Coordination changes the revision and would invalidate a pending intent or a retryable approval.
+    if (store.index.settings.autoMode && !exists(store.pendingPath(task.id)) && error instanceof TaskboardError &&
+        !["AUTO_QUEUE_PAUSED", "CHECKS_CHANGED", "INTEGRATION_CHECK_FAILED"].includes(error.code) &&
+        !(input.autoMode === true && error.code === "STALE_SUBMISSION") &&
         !["AUTO_REVIEW_DISABLED", "HUMAN_ACCEPTANCE_REQUIRED", "REVIEW_MODE_CHANGED", "REVISION_CONFLICT", "REVIEW_REQUIRED"].includes(error.code)) {
       const message = "AI Taskboard integration: " + error.code + "\n" + error.message + "\n" + JSON.stringify(error.details ?? {}).slice(0, 1800);
       const latest = store.card(task.id);
       const submitted = latest.history.findLastIndex(event => event.action === "submit");
-      if (latest.status === "review" && !latest.history.slice(submitted + 1).some(event => event.action === "coordination" && event.text === message)) {
-        store.save(sendTaskMessage(latest, { kind: "question", text: message }, "agent"));
+      const changed = error.code === "TARGET_CHANGED";
+      const duplicate = changed ? targetChangeQuestion(latest) :
+        latest.history.slice(submitted + 1).some(event => event.action === "coordination" && event.text === message);
+      if (latest.status === "review" && !duplicate) {
+        const updated = sendTaskMessage(latest, { kind: "question", text: message }, "agent");
+        if (changed) {
+          updated.history.at(-1)!.targetChanged = true;
+        }
+        store.save(updated);
       }
     }
     throw error;

@@ -5,8 +5,9 @@
 <p align="center">
   <a href="https://github.com/edwardgushchin/AI-Taskboard/blob/main/package.json"><img src="https://img.shields.io/badge/Node.js-%E2%89%A524.12.0-339933?logo=node.js&amp;logoColor=white" alt="Node.js for source builds: 24.12.0 or newer"></a>
   <a href="docs/how-to/setup.md#установка-и-подключение-codex">
-    <img src="https://img.shields.io/badge/Codex%20CLI-tested%200.170.0-2563eb" alt="Codex CLI: tested with version 0.170.0">
+    <img src="https://img.shields.io/badge/Codex-0.170.0-2563eb" alt="Codex: 0.170.0">
   </a>
+  <img src="https://img.shields.io/badge/Kimi-2.9.1-2563eb" alt="Kimi: 2.9.1">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue" alt="License: MIT"></a>
   <a href="https://github.com/edwardgushchin/AI-Taskboard/releases"><img src="https://img.shields.io/github/v/release/edwardgushchin/AI-Taskboard?include_prereleases&amp;label=alpha" alt="Latest published alpha release"></a>
 </p>
@@ -72,7 +73,7 @@ npm start
 
 ### Run your first task
 
-1. For Git tasks, install Git 2.38 or newer. To run agents, install Codex and sign in. For ChatGPT sign-in, run:
+1. For Git tasks, install Git 2.38 or newer. This example uses Codex. Install it and sign in. For ChatGPT sign-in, run:
 
    ```sh
    codex login
@@ -82,7 +83,7 @@ npm start
 3. Describe a change to the manager, approve its draft and start the executor from the card.
 4. Inspect the submitted diff and checks. In Human mode, choose **Accept** when the result is ready. In Review + human mode, accept it after independent approval.
 
-See the [first-task tutorial](docs/tutorials/first-task.md) and [setup guide](docs/how-to/setup.md) (Russian). The setup guide also covers the API-key option in the current source tree.
+See the [first-task tutorial](docs/tutorials/first-task.md) and [setup guide](docs/how-to/setup.md) (Russian). The setup guide also covers Codex API keys. For card chats with Kimi, see the [board reference](docs/reference/board.md) (Russian).
 
 ## Platforms
 

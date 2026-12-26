@@ -29,8 +29,10 @@ if (!process.versions.electron && reportOption >= 0) {
 
 const fixtureTitles = { old: "Historical dirty", fresh: "New dirty", clean: "Clean control" };
 const phases = [...Object.keys(fixtureTitles), "initial", "restart"];
-const { scratch, artifacts } = await electronCheck(import.meta.url, "maintenance-reopen", 180_000,
+// Real Git and CLI calls run serially within each phase and can take tens of seconds on Windows.
+const { scratch, artifacts } = await electronCheck(import.meta.url, "maintenance-reopen", 360_000,
   phases.map(phase => [phase]));
+const maintenanceTimeout = 90_000;
 const phase = process.argv.at(-1);
 const restart = phase === "restart";
 const require = createRequire(import.meta.url);
@@ -64,9 +66,9 @@ function cli(args, input) {
   return result.data;
 }
 const git = (...args) => execFileSync("git", args, { cwd: project, windowsHide: true, encoding: "utf8" }).trim();
-async function waitFor(probe, label) {
+async function waitFor(probe, label, timeout = 30_000) {
   checkpoint("waiting for " + label);
-  const deadline = Date.now() + 30_000;
+  const deadline = Date.now() + timeout;
   while (Date.now() < deadline) {
     const value = await probe();
     if (value) {
@@ -80,7 +82,8 @@ async function waitFor(probe, label) {
 const ready = window => waitFor(() => !window.webContents.isLoading() &&
   window.webContents.executeJavaScript("window.taskboard?.bootstrap().then(f => Boolean(f.board) && !f.loading)"), "board loaded");
 const idle = () => waitFor(() => !runtimeEntries(project).some(entry =>
-  entry.task === "manager:background" || entry.role === "reviewer"), "maintenance released shared context and slot");
+  entry.task === "manager:background" || entry.role === "reviewer"),
+  "maintenance released shared context and slot", maintenanceTimeout);
 function due() {
   withRuntimeLock(dirname(queuePath), () => {
     const jobs = readQueue();
@@ -183,7 +186,9 @@ void (async () => {
       assert.equal(cwd, project);
       const job = instructions.match(/Assigned job: \{"id":"([^"]+)"/);
       const calls = readCalls();
-      calls.push(job ? job[1] : "manager");
+      const call = job ? job[1] : "manager";
+      checkpoint("provider called for " + call);
+      calls.push(call);
       writeFileSync(callsPath, JSON.stringify(calls));
       if (session.messageId) {
         session.onMessage(session.messageId);
@@ -219,7 +224,8 @@ void (async () => {
     await ready(mirror);
 
     if (!restart) {
-      await waitFor(() => count(fixtures.fresh.id) === 1 && count(fixtures.clean.id) === 1, "first new repairs");
+      await waitFor(() => count(fixtures.fresh.id) === 1 && count(fixtures.clean.id) === 1,
+        "first new repairs", maintenanceTimeout);
       await idle();
       assert.equal(count(fixtures.old.id), 0);
       pass("autoMode off; historical dirty launches=0, new dirty launches=1, control dirty launches=1; two Windows Electron windows.");
@@ -243,7 +249,7 @@ void (async () => {
       cli(["maintain"]);
       due();
       await tick();
-      await waitFor(() => count(fixtures.fresh.id) === 2, "changed diagnostic evaluated");
+      await waitFor(() => count(fixtures.fresh.id) === 2, "changed diagnostic evaluated", maintenanceTimeout);
       await idle();
       due();
       await tick();
@@ -258,7 +264,8 @@ void (async () => {
       due();
       cli(["maintain"]);
       await waitFor(() => !existsSync(fixtures.clean.worktree) &&
-        !readQueue().some(job => job.task === fixtures.clean.id), "clean worktree and queue removed");
+        !readQueue().some(job => job.task === fixtures.clean.id),
+        "clean worktree and queue removed", maintenanceTimeout);
       pass("Control became clean: normal maintain removed worktree and queue entry; provider total stayed=1.");
 
       const attachmentOwner = join(scratch, "attachment-owner");
@@ -270,7 +277,8 @@ void (async () => {
       for (let attempt = 1; attempt <= 3; attempt++) {
         due();
         await tick();
-        await waitFor(() => readCalls().filter(call => call === "project:attachments").length === attempt, "temporary retry " + attempt);
+        await waitFor(() => readCalls().filter(call => call === "project:attachments").length === attempt,
+          "temporary retry " + attempt, maintenanceTimeout);
         await idle();
       }
       due();
@@ -298,7 +306,8 @@ void (async () => {
       pass("Second Electron process, reopened board and two windows: historical total=0, new total=2; unchanged causes add 0.");
       cli(["settings"], { reviewMode: "reviewer-human" });
       const review = submitted("Ordinary independent review");
-      await waitFor(() => readCalls().includes("review:" + review.task.id), "ordinary reviewer used shared slot");
+      await waitFor(() => readCalls().includes("review:" + review.task.id),
+        "ordinary reviewer used shared slot", maintenanceTimeout);
       await idle();
       assert.equal(cli(["show", review.task.id]).status, "review");
       pass("Ordinary independent reviewer ran through the real scheduler with autoMode off and the one shared reviewer slot.");
