@@ -1,6 +1,6 @@
 // Appended only to the isolated Cargo bootstrap. The base is data, never executed.
 export const rustLint = String.raw`
-import re, subprocess, tomllib, shlex
+import re, subprocess, tempfile, tomllib, shlex
 from pathlib import Path
 
 def split_args(value):
@@ -54,8 +54,14 @@ def attributes(value, source, conditions=()):
             if tail:
                 yield from attributes(args[tail:], original[tail:], conditions + (original[:end].strip(),))
             continue
-        reason = re.search(r"\breason\s*=\s*(_+)", args)
-        why = original[reason.start(1):reason.end(1)].strip('" ') if reason else ""
+        reason = re.search(r"\breason\s*=\s*(?=_)", args)
+        why = ""
+        if reason:
+            literal = token.match(original, reason.end())
+            if not literal:
+                raise ValueError("Expected a Rust string literal for reason")
+            text = literal[0]
+            why = text[text.index('"') + 1:text.rindex('"')]
         for arg in split_args(args):
             if "=" not in arg:
                 yield m[1], re.sub(r"\s", "", arg), conditions, why
@@ -110,7 +116,7 @@ def toml_positions(lines):
                         stack.append((path, value))
     return positions
 
-def scan(path, source, targets, modules, platform, triple):
+def scan(path, source, targets, modules, platform, triple, configs):
     lines = source.splitlines()
     def entry(rule, kind, scope, line, condition="", reason=""):
         if not reason and line > 1:
@@ -219,7 +225,7 @@ def enabled(expr, cfg):
         return all(values) if group[1]=="all" else any(values)
     return re.sub(r"\s*=\s*", "=", expr) in cfg
 
-def collect(files, roots, platform, triple, dependencies=None):
+def collect(files, roots, platform, triple, configs, dependencies=None):
     # Follow declarations in each snapshot independently. Never execute base sources.
     result = []
     pending = [(path, targets, Path(path).parent) for path, targets in roots.items() if path in files]
@@ -238,7 +244,7 @@ def collect(files, roots, platform, triple, dependencies=None):
         seen.update((path, name) for name in targets)
         source = files[path]
         modules = []
-        items = list(scan(path, source, targets, modules, platform, triple))
+        items = list(scan(path, source, targets, modules, platform, triple, configs))
         result.extend(items)
         for pos, parents, name, filename, selected in modules:
             directory = folder.joinpath(*parents, name)
@@ -307,11 +313,70 @@ def compare(old, current):
             item.update(status="new")
     return [dict(x,status="removed") for x in old]
 
-def cargo(args):
-    run = subprocess.run(args, capture_output=True, text=True)
+def cargo(args, cwd=None):
+    run = subprocess.run(args, cwd=cwd, capture_output=True, text=True)
     if run.returncode:
         raise ValueError(run.stderr[-3000:]+run.stdout[-3000:])
     return run.stdout
+
+def target_platform(files, opts, host):
+    for i, opt in enumerate(opts):
+        if opt == "--target":
+            return opts[i+1]
+        if opt.startswith("--target="):
+            return opt.split("=", 1)[1]
+    for folder in [Path.cwd(), *Path.cwd().parents]:
+        if not folder.is_relative_to(root):
+            break
+        for file in (".cargo/config", ".cargo/config.toml"):
+            config = files.get(str((folder / file).relative_to(root)))
+            if config is None:
+                continue
+            target = tomllib.loads(config).get("build", {}).get("target")
+            if isinstance(target, list):
+                if len(target) != 1:
+                    raise ValueError("Expected one Cargo target platform")
+                target = target[0]
+            if target:
+                return target
+            break
+    return host
+
+def baseline_features(opts, triple, same_platform):
+    manifests = {path: text for path, text in base.items() if Path(path).name == "Cargo.toml"}
+    if not manifests:
+        return {}
+    if same_platform and manifests == {p: s for p, s in inputs.items() if Path(p).name == "Cargo.toml"}:
+        return None
+    # Resolve the old package graph without compiling or loading project Cargo config.
+    # Empty source files preserve target discovery, including workspace members.
+    with tempfile.TemporaryDirectory() as directory:
+        folder = Path(directory)
+        for path in base:
+            if path in manifests or path.endswith(".rs"):
+                dest = folder / path
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(manifests.get(path, ""))
+        cwd = folder / Path.cwd().relative_to(root)
+        if not cwd.is_dir():
+            return {}
+        args = ["cargo", "tree", "--offline", "--target", triple, "--prefix", "none", "--format", "{p}|{f}"]
+        values = ("--features", "-F", "--package", "-p", "--exclude", "--manifest-path")
+        for i, opt in enumerate(opts):
+            if opt in values:
+                args.extend([opt, opts[i+1]])
+            elif opt in ("--workspace", "--all-features", "--no-default-features"):
+                args.append(opt)
+            elif opt.startswith(("-F", "-p", "--features=", "--package=", "--exclude=", "--manifest-path=")):
+                args.append(opt)
+        features = {}
+        for line in cargo(args, cwd).splitlines():
+            row = re.fullmatch(r".+ v\S+ \((/.+)\)\|(\S*)(?: \(\*\))?", line)
+            if not row or not Path(row[1]).is_relative_to(folder):
+                continue
+            manifest = str(Path(row[1]).relative_to(folder) / "Cargo.toml")
+            features.setdefault(manifest, set()).update(filter(None, row[2].split(",")))
+        return features
 
 def audit():
     command = sys.argv[2:]
@@ -320,29 +385,13 @@ def audit():
     report = dict(normal=log, exceptions=[], suppressed=None, missing=[], complete=False)
     try:
         opts = command[:command.index("--")] if "--" in command else command
-        triple = cargo(["rustc", "-vV"]).split("host: ")[1].splitlines()[0]
-        for folder in [Path.cwd(), *Path.cwd().parents]:
-            if not folder.is_relative_to(root):
-                break
-            config = next((inputs[str((folder / file).relative_to(root))]
-                           for file in (".cargo/config", ".cargo/config.toml")
-                           if str((folder / file).relative_to(root)) in inputs), None)
-            if config:
-                configured = tomllib.loads(config).get("build", {}).get("target")
-                if configured:
-                    triple = configured
-                    break
-        for i, opt in enumerate(opts):
-            if opt == "--target":
-                triple = opts[i+1]
-            if opt.startswith("--target="):
-                triple = opt.split("=", 1)[1]
-        if isinstance(triple, list):
-            if len(triple) != 1:
-                raise ValueError("Expected one Cargo target platform")
-            triple = triple[0]
+        host = cargo(["rustc", "-vV"]).split("host: ")[1].splitlines()[0]
+        triple = target_platform(inputs, opts, host)
+        base_triple = target_platform(base, opts, host)
         platform = set(cargo(["rustc", "--print", "cfg", "--target", triple]).splitlines())
-        cfg = platform | {"clippy"}
+        base_platform = platform
+        if base_triple != triple:
+            base_platform = set(cargo(["rustc", "--print", "cfg", "--target", base_triple]).splitlines())
         def probe(flags):
             output = cargo([*opts,"--message-format=json","--",*flags])
             events = [json.loads(line) for line in output.splitlines()]
@@ -350,6 +399,9 @@ def audit():
                 raise ValueError("Incomplete Clippy JSON")
             return events
         events = probe([])
+        previous = baseline_features(opts, base_triple, base_triple == triple)
+        configs = {}
+        base_configs = {}
         active = {}
         dependencies = {}
         def include(path, name, inventory=active):
@@ -364,7 +416,15 @@ def audit():
             target = event["target"]
             test = event["profile"]["test"]
             name = target["name"]+":"+target["kind"][0]+(":test" if test else "")
-            configs[name] = cfg | ({"test"} if test else set()) | {'feature="'+f+'"' for f in event["features"]}
+            common = {"clippy", "test"} if test else {"clippy"}
+            configs[name] = platform | common | {'feature="'+f+'"' for f in event["features"]}
+            manifest = str(Path(event["manifest_path"]).relative_to(root))
+            if previous is None:
+                base_configs[name] = configs[name]
+            elif manifest in previous:
+                base_configs[name] = base_platform | common | {'feature="'+f+'"' for f in previous[manifest]}
+            elif manifest in base:
+                raise ValueError("Cannot resolve base features for " + manifest)
             include(Path(target["src_path"]),name)
             include(Path(event["manifest_path"]),name)
             for file in event["filenames"]:
@@ -380,9 +440,11 @@ def audit():
                     include(folder / file,name)
         if not configs:
             raise ValueError("No compiled targets")
-        current = collect(inputs, active, platform, triple, dependencies)
+        current = collect(inputs, active, platform, triple, configs, dependencies)
         report["exceptions"] = current
-        report["removed"] = compare(collect(base, active, platform, triple),current)
+        base_roots = {path: [name for name in targets if name in base_configs] for path, targets in active.items()}
+        old = collect(base, base_roots, base_platform, base_triple, base_configs)
+        report["removed"] = compare(old, current)
         rules = set()
         for item in current:
             rule = item["rule"]
@@ -449,7 +511,6 @@ def audit():
     print(json.dumps(report, ensure_ascii=False))
     sys.exit(normal.returncode or int(not report["complete"] or bool(report["missing"])))
 
-configs = {}
 inputs = {path: (root / path).read_bytes().decode() for path in names
           if path.endswith((".rs","Cargo.toml","/.cargo/config","/.cargo/config.toml"))
           or path in (".cargo/config",".cargo/config.toml")}

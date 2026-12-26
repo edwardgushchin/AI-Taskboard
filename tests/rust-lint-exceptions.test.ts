@@ -3,7 +3,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { describe, test, type TestContext } from "node:test";
 import { beginCheckReview } from "../src/cli/check-review.ts";
 import { latestCheck, passedCheck, readProjectCheck, runProjectCheck } from "../src/desktop/project-check-runner.ts";
 import { projectChecks } from "../src/desktop/project-check-settings.ts";
@@ -43,10 +43,7 @@ test("approval requires a complete read and a distinct decision per exception on
   assert.throws(() => review.complete([both]), /Another review/);
 });
 
-test("board Clippy counts exceptions separately, binds reports and requires removal", async t => {
-  if (spawnSync("docker", ["image", "inspect", "ai-taskboard-rust:1.92"], options).status !== 0) {
-    return t.skip("Requires Linux Docker and ai-taskboard-rust:1.92");
-  }
+async function fixture(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), "lint checks "));
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
   const project = join(root, "project");
@@ -80,137 +77,211 @@ test("board Clippy counts exceptions separately, binds reports and requires remo
     assert.equal(git("diff", "--name-only"), "");
     return JSON.parse(run.output);
   }
-  const empty = await check(clean, true);
-  assert.deepEqual([empty.count, empty.suppressed], [0, 0]);
-  const attr = '#![expect(dead_code, reason="temporary hooks, remove when: run calls both")]\n';
-  const funcs = "fn a() {} fn b() {}\n";
-  const one = tree(attr + funcs);
-  const data = await check(one, true);
-  assert.deepEqual([data.count, data.suppressed], [1, 2]);
-  assert.equal(data.exceptions[0].status, "new");
-  const saved = latestCheck(profile, project, snapshot(one), lib, 1)!;
-  assert.equal((await runProjectCheck(profile, project, snapshot(one), rule.name)).id, saved.id);
-  assert.equal(latestCheck(profile, project, snapshot(clean), lib, 1), undefined);
-  assert.equal(passedCheck({ ...saved, truncated: true }), false);
-  const used = funcs + "pub fn run(){ a(); b(); }";
-  const group = '#![allow(unused, reason="temporary hooks, remove when: connected")]\n';
-  const pendingGroup = tree(group + funcs);
-  const grouped = await check(pendingGroup, true);
-  assert.deepEqual([grouped.count, grouped.suppressed], [1, 2]);
-  assert.equal(grouped.exceptions[0].rule, "unused");
-  assert.deepEqual(grouped.diagnostics.map((d: { rule: string }) => d.rule), ["dead_code", "dead_code"]);
-  assert.equal((await check(tree(group + funcs + "pub fn run() { a(); }"), true)).suppressed, 1);
-  const obsolete = await check(tree(group + used), false);
-  assert.match(obsolete.missing.join(), /unused remove obsolete/);
-  const removedGroup = await check(tree(used), true, pendingGroup);
-  assert.deepEqual([removedGroup.count, removedGroup.suppressed, removedGroup.removed[0].rule], [0, 0, "unused"]);
-  const unrelated = '#[allow(non_snake_case, reason="external API")] pub fn Other() {}';
-  assert.match((await check(tree(group + used + unrelated), false)).missing.join(), /unused remove obsolete/);
-  const clippyGroup = '#![allow(clippy::all, reason="temporary example, remove when: simplified")]\n';
-  const identity = await check(tree(clippyGroup + "pub fn run(n: usize) -> usize { n + 0 }"), true);
-  assert.equal(identity.diagnostics[0].rule, "clippy::identity_op");
+  return { project, profile, rule, lib, tree, clean, check, snapshot, save, git, root };
+}
 
-  const variables = '\n[lints.rust]\n# reason: generated\nunused_variables = "allow"\n';
-  const unused = 'unused = { level = "allow", priority = -1 }\n';
-  const missingGroup = await check(tree(funcs, variables + unused), false);
-  assert.deepEqual(missingGroup.missing, ["Cargo.toml:9 unused reason required"]);
-  assert.equal(missingGroup.exceptions[0].reason, "generated");
-  assert.equal(missingGroup.exceptions[1].reason, "");
-  const corrected = await check(tree(funcs, variables + "# reason: hooks\n" + unused), true);
-  assert.equal(corrected.exceptions[1].line, 10);
-  assert.equal(corrected.exceptions[1].reason, "hooks");
-  const metadata = '\n[package.metadata.example]\n# reason: unrelated\nunused = "allow"\n';
-  const quoted = await check(tree(funcs, metadata + '\n[lints]\nrust."unused" = "allow"\n'), false);
-  assert.deepEqual(quoted.missing, ["Cargo.toml:11 unused reason required"]);
-  assert.match((await check(tree(attr + used), false)).missing.join(), /obsolete/);
-  const fixed = await check(tree(used), true, one);
-  assert.deepEqual([fixed.count, fixed.suppressed, fixed.removed.length], [0, 0, 1]);
-  assert.match((await check(tree(funcs), false)).normal, /never used/);
-  assert.equal((await check(tree("#![allow(dead_code)]\n" + funcs), false)).missing.length, 1);
-  const temporary = tree('#![allow(dead_code, reason="temporary hooks")]\n' + funcs);
-  assert.match((await check(temporary, false)).missing.join(), /condition required/);
-  const inactive = tree("#[cfg(test)] mod tests { #[allow(dead_code)] fn a(){} }");
-  assert.equal((await check(inactive, true)).count, 0);
-  const adjacent = tree('#[allow(dead_code, reason="temporary hook, remove when: called")] fn a(){}\n' +
-    '#[allow(dead_code, reason="generated hook")] fn b(){}\npub fn run(){a();}');
-  assert.match((await check(adjacent, false)).missing.join(), /obsolete/);
-  const hooks = join(project, "src/hooks.rs");
-  writeFileSync(hooks, '#![allow(dead_code, reason="hooks")]\n' + funcs);
-  writeFileSync(join(project, "src/unused.rs"), "#![allow(dead_code)]\n");
-  const withHooks = tree("mod hooks;\n#[cfg(test)] mod unused;");
-  rmSync(hooks);
-  rmSync(join(project, "src/unused.rs"));
-  const deleted = await check(tree("pub fn run() {}"), true, withHooks);
-  assert.deepEqual(deleted.removed.map((item: { file: string }) => item.file), ["src/hooks.rs"]);
+const attr = '#![expect(dead_code, reason="temporary hooks, remove when: run calls both")]\n';
+const funcs = "fn a() {} fn b() {}\n";
+const used = funcs + "pub fn run(){ a(); b(); }";
+const hasImage = spawnSync("docker", ["image", "inspect", "ai-taskboard-rust:1.92"], options).status === 0;
 
-  const permission = '#![allow(dead_code, reason="hooks")]';
-  const inner = tree("mod outer { mod hooks { " + permission + funcs + "} }");
-  const wider = await check(tree(permission + "\nmod outer { mod hooks { " + funcs + "} }"), true, inner);
-  assert.equal(wider.exceptions[0].status, "expanded");
-  assert.equal(wider.exceptions[0].previous.scope, "mod outer::hooks");
-  assert.equal(wider.exceptions[0].scope, "file");
+describe("isolated Clippy reports", {
+  concurrency: 3,
+  skip: hasImage ? false : "Requires Linux Docker and ai-taskboard-rust:1.92",
+}, () => {
+  test("counts diagnostics, reuses only fresh reports and requires removal", async t => {
+    const { check, clean, tree, profile, project, snapshot, lib, rule, save } = await fixture(t);
+    const empty = await check(clean, true);
+    assert.deepEqual([empty.count, empty.suppressed], [0, 0]);
+    const one = tree(attr + funcs);
+    const data = await check(one, true);
+    assert.deepEqual([data.count, data.suppressed], [1, 2]);
+    assert.equal(data.exceptions[0].status, "new");
+    const saved = latestCheck(profile, project, snapshot(one), lib, 1)!;
+    assert.equal((await runProjectCheck(profile, project, snapshot(one), rule.name)).id, saved.id);
+    assert.equal(latestCheck(profile, project, snapshot(clean), lib, 1), undefined);
+    assert.equal(passedCheck({ ...saved, truncated: true }), false);
+    assert.match((await check(tree(attr + used), false)).missing.join(), /obsolete/);
+    const fixed = await check(tree(used), true, one);
+    assert.deepEqual([fixed.count, fixed.suppressed, fixed.removed.length], [0, 0, 1]);
+    assert.match((await check(tree(funcs), false)).normal, /never used/);
+    assert.equal((await check(tree("#![allow(dead_code)]\n" + funcs), false)).missing.length, 1);
+    const temporary = tree('#![allow(dead_code, reason="temporary hooks")]\n' + funcs);
+    assert.match((await check(temporary, false)).missing.join(), /condition required/);
+    const inactive = tree("#[cfg(test)] mod tests { #[allow(dead_code)] fn a(){} }");
+    assert.equal((await check(inactive, true)).count, 0);
+    const adjacent = tree('#[allow(dead_code, reason="temporary hook, remove when: called")] fn a(){}\n' +
+      '#[allow(dead_code, reason="generated hook")] fn b(){}\npub fn run(){a();}');
+    assert.match((await check(adjacent, false)).missing.join(), /obsolete/);
+    await save({ version: 1, index: 0, rule });
+    assert.equal(latestCheck(profile, project, snapshot(one), rule, 2), undefined);
+  });
 
-  const multiple = '#[cfg_attr(unix, allow(dead_code, reason="hooks"), allow(unused_variables))]\nfn f(x:i32){}';
-  const incomplete = await check(tree(multiple), false);
-  assert.equal(incomplete.missing.length, 1);
-  assert.match(incomplete.missing[0], /unused_variables/);
-  const explained = multiple.replace("unused_variables", 'unused_variables, reason="ABI parameter"');
-  const reasons = await check(tree(explained), true);
-  assert.deepEqual(reasons.exceptions.map((item: { reason: string }) => item.reason), ["hooks", "ABI parameter"]);
+  test("compares feature selections independently and reads complete reasons", async t => {
+    const { tree, check, lib, rule, save } = await fixture(t);
+    const multiline = '#![allow(dead_code, reason="hooks\ntemporary, remove when: connected")]\n';
+    const activeHooks = await check(tree(multiline + funcs), true);
+    assert.equal(activeHooks.exceptions[0].reason, "hooks\ntemporary, remove when: connected");
+    assert.equal(activeHooks.suppressed, 2);
+    assert.match((await check(tree(multiline + used), false)).missing.join(), /obsolete/);
+    const raw = '#![allow(dead_code, reason=r#"hooks, "API"\ntemporary"#)]\n';
+    const missingCondition = await check(tree(raw + funcs), false);
+    assert.equal(missingCondition.exceptions[0].reason, 'hooks, "API"\ntemporary');
+    assert.match(missingCondition.missing.join(), /condition required/);
 
-  const external = '#[allow(dead_code, reason="temporary hooks, remove when: connected")] mod hooks;\n';
-  writeFileSync(hooks, "pub fn first() {}\npub fn second() {}\n");
-  const pending = tree(external);
-  assert.equal((await check(pending, true)).suppressed, 2);
-  const connected = "pub fn run() { hooks::first(); hooks::second(); }";
-  assert.match((await check(tree(external + connected), false)).missing.join(), /obsolete/);
-  const finished = await check(tree("mod hooks;\n" + connected), true, pending);
-  assert.deepEqual([finished.count, finished.suppressed, finished.removed.length], [0, 0, 1]);
-  rmSync(hooks);
-  mkdirSync(join(project, "src/hooks"));
-  const nested = join(project, "src/hooks/mod.rs");
-  writeFileSync(nested, funcs);
-  assert.equal((await check(tree(external), true)).suppressed, 2);
-  rmSync(nested);
-  const alternate = join(project, "src/alternate.rs");
-  writeFileSync(alternate, funcs);
-  const custom = tree('#[path="alternate.rs"]\n' + external);
-  assert.equal((await check(custom, true)).suppressed, 2);
-  rmSync(alternate);
-  await save({ version: 1, index: 0, rule });
-  assert.equal(latestCheck(profile, project, snapshot(one), rule, 2), undefined);
-  const both = await check(tree(attr + funcs + "#[cfg(test)] fn c(){}"), true);
-  assert.deepEqual(both.diagnostics.map((d: { targets: string[] }) => d.targets.length).sort(), [1, 2, 2]);
-  assert.deepEqual(both.diagnostics.find((d: { line: number }) => d.line === 3).targets, ["demo:lib:test"]);
-  const narrow = tree('#[allow(dead_code, reason="hooks")] fn a(){}');
-  const wide = tree('#[allow(dead_code, reason="hooks")] mod m { fn a(){} }');
-  assert.equal((await check(wide, true, narrow)).exceptions[0].status, "expanded");
-  const cfg = tree('#![cfg_attr(test, allow(dead_code, reason="hooks"))]\n#[cfg(test)] fn a(){}');
-  const cargo = '\n[lints.rust]\n# reason: generated\nunused_variables="allow"\n';
-  const changed = tree('#![cfg_attr(unix, allow(dead_code, reason="hooks"))]\nfn a(){}', cargo);
-  const diff = await check(changed, true, cfg);
-  assert.deepEqual(diff.exceptions.map((x: { status: string }) => x.status).sort(), ["expanded", "new"]);
-  assert.equal((await check(changed, true, changed)).exceptions[0].status, "existing");
-  assert.equal((await check(tree("#![allow(warnings)]"), false)).suppressed, null);
-  const config = ".cargo/config.toml";
-  mkdirSync(join(project, ".cargo"));
-  writeFileSync(join(project, config), '[build]\n# reason: exported symbols\nrustflags = ["-Adead_code"]\n');
-  git("add", config);
-  const flags = await check(tree(funcs), true);
-  assert.equal(flags.exceptions[0].file, config);
-  assert.equal(flags.suppressed, 2);
-  const windows = '[target."cfg(windows)"]\nrustflags = ["-Aunused_variables"]\n' +
-    '[target.x86_64-pc-windows-msvc]\nrustflags = ["-Adead_code"]\n';
-  writeFileSync(join(project, config), windows);
-  git("add", config);
-  assert.equal((await check(tree("pub fn run() {}"), true)).count, 0);
-  writeFileSync(join(project, config), windows +
-    "[target.'cfg(all(unix, target_os = \"linux\"))']\n# reason: linux hooks\nrustflags = [\"-Adead_code\"]\n");
-  git("add", config);
-  const linux = await check(tree(funcs), true);
-  assert.equal(linux.count, 1);
-  assert.equal(linux.exceptions[0].reason, "linux hooks");
-  assert.equal(linux.suppressed, 2);
+    const conditional = '#![cfg_attr(feature = "hooks", allow(dead_code, reason = "hooks"))]\n' +
+      '#[cfg(feature = "hooks")]\nfn hook() {}\n';
+    const features = "\n[features]\nhooks = []\n";
+    const off = tree(conditional, features + "default = []\n");
+    const on = tree(conditional, features + 'default = ["hooks"]\n');
+    const activated = await check(on, true, off);
+    assert.equal(activated.exceptions[0].status, "new");
+    assert.equal(activated.suppressed, 1);
+    const deactivated = await check(off, true, on);
+    assert.deepEqual([deactivated.count, deactivated.suppressed], [0, 0]);
+    assert.equal(deactivated.removed[0].rule, "dead_code");
+    const indirect = tree(conditional, features + 'bundle = ["hooks"]\ndefault = ["bundle"]\n');
+    assert.equal((await check(on, true, indirect)).exceptions[0].status, "existing");
+    const explicit = { ...lib, args: ["clippy", "--lib", "--locked", "--features", "hooks", "--", "-D", "warnings"] };
+    await save({ version: 1, index: 0, rule: explicit });
+    assert.equal((await check(on, true, off)).exceptions[0].status, "existing");
+    const disabled = { ...lib, args: ["clippy", "--lib", "--locked", "--no-default-features", "--", "-D", "warnings"] };
+    await save({ version: 2, index: 0, rule: disabled });
+    const neither = await check(off, true, on);
+    assert.deepEqual([neither.count, neither.removed.length], [0, 0]);
+    await save({ version: 3, index: 0, rule });
+    assert.equal((await check(on, true, off)).exceptions[0].status, "new");
+  });
+
+  test("matches Rust and Clippy groups and resolves exact TOML keys", async t => {
+    const { tree, check } = await fixture(t);
+    const group = '#![allow(unused, reason="temporary hooks, remove when: connected")]\n';
+    const pendingGroup = tree(group + funcs);
+    const grouped = await check(pendingGroup, true);
+    assert.deepEqual([grouped.count, grouped.suppressed], [1, 2]);
+    assert.equal(grouped.exceptions[0].rule, "unused");
+    assert.deepEqual(grouped.diagnostics.map((d: { rule: string }) => d.rule), ["dead_code", "dead_code"]);
+    assert.equal((await check(tree(group + funcs + "pub fn run() { a(); }"), true)).suppressed, 1);
+    const obsolete = await check(tree(group + used), false);
+    assert.match(obsolete.missing.join(), /unused remove obsolete/);
+    const removedGroup = await check(tree(used), true, pendingGroup);
+    assert.deepEqual([removedGroup.count, removedGroup.suppressed, removedGroup.removed[0].rule], [0, 0, "unused"]);
+    const unrelated = '#[allow(non_snake_case, reason="external API")] pub fn Other() {}';
+    assert.match((await check(tree(group + used + unrelated), false)).missing.join(), /unused remove obsolete/);
+    const clippyGroup = '#![allow(clippy::all, reason="temporary example, remove when: simplified")]\n';
+    const identity = await check(tree(clippyGroup + "pub fn run(n: usize) -> usize { n + 0 }"), true);
+    assert.equal(identity.diagnostics[0].rule, "clippy::identity_op");
+
+    const variables = '\n[lints.rust]\n# reason: generated\nunused_variables = "allow"\n';
+    const unused = 'unused = { level = "allow", priority = -1 }\n';
+    const missingGroup = await check(tree(funcs, variables + unused), false);
+    assert.deepEqual(missingGroup.missing, ["Cargo.toml:9 unused reason required"]);
+    assert.equal(missingGroup.exceptions[0].reason, "generated");
+    assert.equal(missingGroup.exceptions[1].reason, "");
+    const corrected = await check(tree(funcs, variables + "# reason: hooks\n" + unused), true);
+    assert.equal(corrected.exceptions[1].line, 10);
+    assert.equal(corrected.exceptions[1].reason, "hooks");
+    const metadata = '\n[package.metadata.example]\n# reason: unrelated\nunused = "allow"\n';
+    const quoted = await check(tree(funcs, metadata + '\n[lints]\nrust."unused" = "allow"\n'), false);
+    assert.deepEqual(quoted.missing, ["Cargo.toml:11 unused reason required"]);
+  });
+
+  test("tracks external modules, scope changes and nested reasons", async t => {
+    const { project, tree, check } = await fixture(t);
+    const hooks = join(project, "src/hooks.rs");
+    writeFileSync(hooks, '#![allow(dead_code, reason="hooks")]\n' + funcs);
+    writeFileSync(join(project, "src/unused.rs"), "#![allow(dead_code)]\n");
+    const withHooks = tree("mod hooks;\n#[cfg(test)] mod unused;");
+    rmSync(hooks);
+    rmSync(join(project, "src/unused.rs"));
+    const deleted = await check(tree("pub fn run() {}"), true, withHooks);
+    assert.deepEqual(deleted.removed.map((item: { file: string }) => item.file), ["src/hooks.rs"]);
+
+    const permission = '#![allow(dead_code, reason="hooks")]';
+    const inner = tree("mod outer { mod hooks { " + permission + funcs + "} }");
+    const wider = await check(tree(permission + "\nmod outer { mod hooks { " + funcs + "} }"), true, inner);
+    assert.equal(wider.exceptions[0].status, "expanded");
+    assert.equal(wider.exceptions[0].previous.scope, "mod outer::hooks");
+    assert.equal(wider.exceptions[0].scope, "file");
+
+    const multiple = '#[cfg_attr(unix, allow(dead_code, reason="hooks"), allow(unused_variables))]\nfn f(x:i32){}';
+    const incomplete = await check(tree(multiple), false);
+    assert.equal(incomplete.missing.length, 1);
+    assert.match(incomplete.missing[0], /unused_variables/);
+    const explained = multiple.replace("unused_variables", 'unused_variables, reason="ABI parameter"');
+    const reasons = await check(tree(explained), true);
+    assert.deepEqual(reasons.exceptions.map((item: { reason: string }) => item.reason), ["hooks", "ABI parameter"]);
+
+    const external = '#[allow(dead_code, reason="temporary hooks, remove when: connected")] mod hooks;\n';
+    writeFileSync(hooks, "pub fn first() {}\npub fn second() {}\n");
+    const pending = tree(external);
+    assert.equal((await check(pending, true)).suppressed, 2);
+    const connected = "pub fn run() { hooks::first(); hooks::second(); }";
+    assert.match((await check(tree(external + connected), false)).missing.join(), /obsolete/);
+    const finished = await check(tree("mod hooks;\n" + connected), true, pending);
+    assert.deepEqual([finished.count, finished.suppressed, finished.removed.length], [0, 0, 1]);
+    rmSync(hooks);
+    mkdirSync(join(project, "src/hooks"));
+    const nested = join(project, "src/hooks/mod.rs");
+    writeFileSync(nested, funcs);
+    assert.equal((await check(tree(external), true)).suppressed, 2);
+    rmSync(nested);
+    const alternate = join(project, "src/alternate.rs");
+    writeFileSync(alternate, funcs);
+    const custom = tree('#[path="alternate.rs"]\n' + external);
+    assert.equal((await check(custom, true)).suppressed, 2);
+    rmSync(alternate);
+  });
+
+  test("distinguishes library and test targets and Cargo platforms", async t => {
+    const { tree, check, save, rule, project, git } = await fixture(t);
+    await save({ version: 1, index: 0, rule });
+    const both = await check(tree(attr + funcs + "#[cfg(test)] fn c(){}"), true);
+    assert.deepEqual(both.diagnostics.map((d: { targets: string[] }) => d.targets.length).sort(), [1, 2, 2]);
+    assert.deepEqual(both.diagnostics.find((d: { line: number }) => d.line === 3).targets, ["demo:lib:test"]);
+    const narrow = tree('#[allow(dead_code, reason="hooks")] fn a(){}');
+    const wide = tree('#[allow(dead_code, reason="hooks")] mod m { fn a(){} }');
+    assert.equal((await check(wide, true, narrow)).exceptions[0].status, "expanded");
+    const cfg = tree('#![cfg_attr(test, allow(dead_code, reason="hooks"))]\n#[cfg(test)] fn a(){}');
+    const cargo = '\n[lints.rust]\n# reason: generated\nunused_variables="allow"\n';
+    const changed = tree('#![cfg_attr(unix, allow(dead_code, reason="hooks"))]\nfn a(){}', cargo);
+    const diff = await check(changed, true, cfg);
+    assert.deepEqual(diff.exceptions.map((x: { status: string }) => x.status).sort(), ["expanded", "new"]);
+    assert.equal((await check(changed, true, changed)).exceptions[0].status, "existing");
+    assert.equal((await check(tree("#![allow(warnings)]"), false)).suppressed, null);
+    const config = ".cargo/config.toml";
+    mkdirSync(join(project, ".cargo"));
+    const platformSource = '#![cfg_attr(windows, allow(dead_code, reason="Windows hooks"))]\npub fn run() {}';
+    writeFileSync(join(project, config), '[build]\ntarget = "x86_64-pc-windows-msvc"\n');
+    git("add", config);
+    const oldPlatform = tree(platformSource);
+    rmSync(join(project, config));
+    git("add", config);
+    const switched = await check(tree(platformSource), true, oldPlatform);
+    assert.equal(switched.count, 0);
+    assert.equal(switched.removed[0].condition, "windows");
+    writeFileSync(join(project, config), '[build]\n# reason: exported symbols\nrustflags = ["-Adead_code"]\n');
+    git("add", config);
+    const flags = await check(tree(funcs), true);
+    assert.equal(flags.exceptions[0].file, config);
+    assert.equal(flags.suppressed, 2);
+    const windows = '[target."cfg(windows)"]\nrustflags = ["-Aunused_variables"]\n' +
+      '[target.x86_64-pc-windows-msvc]\nrustflags = ["-Adead_code"]\n';
+    writeFileSync(join(project, config), windows);
+    git("add", config);
+    assert.equal((await check(tree("pub fn run() {}"), true)).count, 0);
+    writeFileSync(join(project, config), windows +
+      "[target.'cfg(all(unix, target_os = \"linux\"))']\n# reason: linux hooks\nrustflags = [\"-Adead_code\"]\n");
+    git("add", config);
+    const linux = await check(tree(funcs), true);
+    assert.equal(linux.count, 1);
+    assert.equal(linux.exceptions[0].reason, "linux hooks");
+    assert.equal(linux.suppressed, 2);
+  });
+});
+
+test("unavailable Docker cannot authorize a clean snapshot", async t => {
+  const { root, profile, project, snapshot, clean, rule } = await fixture(t);
   const path = process.env.PATH;
   try {
     process.env.PATH = root;
