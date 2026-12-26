@@ -5,7 +5,8 @@ import { checkEnvironment, latestCheck, passedCheck, reports } from "../desktop/
 import { redactSecrets } from "./redact.ts";
 import { createHash } from "node:crypto";
 import { git, isAncestor, mergeTree, requireRepository, resolveCommit, skipAutoMaintenance, type Worktree } from "./git.ts";
-import { number, object, record, requireRevision, requireState, strings, TaskboardError, text } from "./model.ts";
+import { lintCandidates, parseExceptions, requireOpenReferences, verifyDecisionLinks } from "./lint-exceptions.ts";
+import { taskReviewMode, usesIndependentReviewer, number, object, record, requireRevision, requireState, strings, TaskboardError, text } from "./model.ts";
 import type { Task, TaskGit } from "./model.ts";
 import { exists, readJson, removeFile, taskWorkingDirectory, writeJson } from "./storage.ts";
 import type { BoardStore } from "./storage.ts";
@@ -88,6 +89,7 @@ export function conventionalMessage(value: unknown, id: string): string {
 
 function resultOf(input: Record<string, unknown>): SubmitIntent["result"] {
   return {
+    ...(input.lintExceptions === undefined ? {} : { lintExceptions: parseExceptions(input.lintExceptions) }),
     summary: text(input.summary, "summary", true),
     checks: strings(input.checks, "checks"),
     limitations: input.limitations === undefined ? [] : strings(input.limitations, "limitations"),
@@ -299,7 +301,15 @@ function verifyChecks(store: BoardStore, task: Task, snapshot: Snapshot, targetH
   const profile = checkProfile();
   const project = store.location.root;
   const { version, rules } = submissionSettings(project);
-  if (!rules.length && !result.boardChecks) return;
+  const requests = new Map(result.lintExceptions?.map(item => [item.id, item]));
+  if (result.lintExceptions) {
+    if (!usesIndependentReviewer(taskReviewMode(task, store.index.settings))) {
+      throw new TaskboardError("REVIEW_REQUIRED", "Lint exceptions require independent review.");
+    }
+    requireOpenReferences(store, task.id, result.lintExceptions);
+    verifyDecisionLinks(project, snapshot.tree, result.lintExceptions);
+  }
+  if (!rules.length && !result.boardChecks && !requests.size) return;
   const plan = planProjectChecks(rules.filter(rule => rule.stages.includes("review")),
     snapshot.paths.map(path => ({ path })));
   const checks: NonNullable<typeof result.boardChecks> = [];
@@ -317,13 +327,21 @@ function verifyChecks(store: BoardStore, task: Task, snapshot: Snapshot, targetH
     }
     const run = latestCheck(profile, project, preview, rule, version);
     const lint = rule.program === "deslop-please" || rule.program === "cargo" && rule.args[0] === "clippy";
-    const passed = run && passedCheck(run) && (!lint || isDeepStrictEqual(run.environment, environments?.get(rule.program)));
+    const current = run && (!lint || isDeepStrictEqual(run.environment, environments?.get(rule.program)));
+    const passed = current && passedCheck(run);
+    const candidates = current && !passed ? lintCandidates(run) : [];
+    const pending = candidates.length > 0 && candidates.every(item => requests.has(item.id));
+    const exceptions = candidates.map(item => ({ ...item, ...requests.get(item.id) }));
+    const lintReview = pending ? candidates.map(item => item.id) : undefined;
+    for (const item of candidates) {
+      requests.delete(item.id);
+    }
     const outcome = !run ? "missing" : run.truncated ? "incomplete" :
       run.outcome === "passed" && !passed ? "findings" : run.outcome;
-    const report = { name, mode, outcome, cwd: rule.cwd, command: [rule.program, ...rule.args.map(redactSecrets)],
+    const report = { name, mode, outcome, lintExceptions: exceptions.length ? exceptions : undefined, cwd: rule.cwd, command: [rule.program, ...rule.args.map(redactSecrets)],
       expected: "Complete successful check with no new or worsened diagnostics", runId: run?.id, output: run?.output,
       exitCode: run?.exitCode, version, preview };
-    if (!passed && mode === "required") {
+    if (!passed && !pending && mode === "required") {
       failures.push(report);
     }
     if (!run) {
@@ -332,15 +350,18 @@ function verifyChecks(store: BoardStore, task: Task, snapshot: Snapshot, targetH
     }
     const source = "check-" + run.id + ".json";
     const sha256 = createHash("sha256").update(JSON.stringify(report, null, 2) + "\n").digest("hex");
-    const rustReview = passed && rule.program === "cargo" && rule.args[0] === "clippy"
+    const rustReview = (passed || pending) && rule.program === "cargo" && rule.args[0] === "clippy"
       ? JSON.parse(run.output).exceptions.flatMap(({ status }: { status: string }, index: number) =>
         status === "existing" ? [] : [index + 1])
       : undefined;
-    checks.push({ name, mode, outcome, source, sha256, program: rule.program, rustReview });
+    checks.push({ name, mode, outcome, source, sha256, program: rule.program, rustReview, lintReview });
     files.set(source, sha256);
     if (!result.boardChecks) {
       writeJson(join(reports(profile, project), source), report);
     }
+  }
+  if (requests.size) {
+    throw new TaskboardError("CHECKS_REQUIRED", "Remove stale lint exceptions and review the current diagnostics.", { reports: failures });
   }
   if (failures.length) {
     store.save({ ...task, lastCheckAttempt: { revision: task.revision, checks } });
@@ -381,6 +402,9 @@ export function submitTask(store: BoardStore, task: Task, input: Record<string, 
   if (!intent) requireRevision(task, input.revision);
   if (task.status !== "review" || !intent) requireState(task, task.acceptanceRepair?.phase === "running" ? ["review"] : ["in_progress"]);
   if (task.workingDirectory && !task.git) {
+    if (input.lintExceptions !== undefined) {
+      throw new TaskboardError("INVALID_INPUT", "Lint exceptions require a Git snapshot.");
+    }
     if (intent) throw new TaskboardError("PENDING_OPERATION", "This task has an unfinished Git operation.");
     if (input.noChanges !== true || input.message !== undefined) {
       throw new TaskboardError("INVALID_INPUT", "Submit this result with noChanges: true and without a commit message.");

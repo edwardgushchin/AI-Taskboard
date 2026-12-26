@@ -66,6 +66,8 @@ async function scenario(mode: string) {
     git("config", "user.name", "Fixture");
     git("config", "user.email", "test@example.invalid");
     writeFileSync(join(project, "a.ts"), "old\n");
+    mkdirSync(join(project, "docs"));
+    writeFileSync(join(project, "docs", "design.md"), "# Adapter\n");
     git("add", ".");
     git("commit", "-m", "initial");
     cli(["init"]);
@@ -84,9 +86,10 @@ async function scenario(mode: string) {
     writeFileSync(b, "new\n");
     const base = git("rev-parse", "HEAD");
     let version = 0;
-    async function rule(name: string, mode = "required", patterns: string[] = [], index = version) {
+    async function rule(name: string, mode = "required", patterns: string[] = [], index = version,
+      program = "python", args = [name]) {
       await projectChecks(profile, () => project, project, { version, index, rule: {
-        name, mode, patterns, stages: ["review"], cwd: ".", program: "python", args: [name], seconds: 1,
+        name, mode, patterns, stages: ["review"], cwd: ".", program, args, seconds: 1,
       } }, async () => true);
       version++;
     }
@@ -194,6 +197,38 @@ async function scenario(mode: string) {
       current = preview();
       await fixture("Lint", cleanOutput);
     }
+    let exceptions;
+    if (mode === "reviewer") {
+      await rule("Lint", "required", [], 0, "eslint", ["--format", "json"]);
+      current = preview();
+      const messages = [1, 2].map(line => ({
+        ruleId: "@typescript-eslint/no-unused-vars", line, severity: 2, message: "unused adapter " + line,
+      }));
+      const lint = JSON.stringify([{ filePath: "a.ts", errorCount: 2, warningCount: 0, messages }]);
+      const failed = { outcome: "failed", exitCode: 1 };
+      await fixture("Lint", lint, failed);
+      await fixture("Tests");
+      const candidates = reject("ESLint").reports[0].lintExceptions;
+      assert.equal(candidates.length, 2);
+      exceptions = candidates.map(({ id }: { id: string }) => ({
+        id, reference: "docs/design.md#adapter", reason: "Adapter for the future transport",
+        removeWhen: "Transport calls the adapter",
+      }));
+      const request = { ...submit(), lintExceptions: exceptions };
+      cli(["submit", id], { ...request, lintExceptions: exceptions.slice(1) }, "CHECKS_REQUIRED");
+      for (const invalid of [{ reason: " " }, { removeWhen: "" }, { reference: "T-0002x" }, { approved: true }]) {
+        cli(["submit", id], { ...request, lintExceptions: [{ ...exceptions[0], ...invalid }] }, "INVALID_INPUT");
+      }
+      cli(["submit", id], { ...request, lintExceptions: [{ ...exceptions[0], reference: "docs/design.md#missing" }] }, "INVALID_INPUT");
+      await fixture("Tests", "error TS6133: unused variable", failed);
+      const blocked = cli(["submit", id], request, "CHECKS_REQUIRED");
+      assert.deepEqual(blocked.reports.map((r: { name: string }) => r.name), ["Tests"]);
+      await fixture("Lint", lint.replace("adapter", "module"), failed);
+      await fixture("Tests");
+      cli(["submit", id], request, "CHECKS_REQUIRED");
+      await fixture("Lint", lint, failed);
+      state("no approval from executor");
+    }
     const testId = await fixture("Tests", "ok".repeat(9000));
     await fixture("Audit", "", { outcome: "timeout", exitCode: null });
     if (mode === "manager") {
@@ -201,14 +236,14 @@ async function scenario(mode: string) {
       const reply = await recordExecutorResult(project, id, { action: "submit", input: submit() }, undefined, profile);
       assert.ok(reply.ok, JSON.stringify(reply));
     } else {
-      cli(["submit", id], submit());
+      cli(["submit", id], { ...submit(), lintExceptions: exceptions });
     }
     const task = state("0 warnings", true);
     const checks = task.result?.boardChecks;
     assert.ok(checks);
     assert.equal(checks[1].source, "check-" + testId + ".json");
     assert.deepEqual(checks.slice(0, 4).map((item: { outcome: string }) => item.outcome),
-      ["passed", "passed", "no-match", "disabled"]);
+      [exceptions ? "failed" : "passed", "passed", "no-match", "disabled"]);
     if (mode === "manager") {
       assert.equal(checks[4].outcome, "findings");
       assert.equal(cli(["auto-queue"]).paused, true);
@@ -225,6 +260,10 @@ async function scenario(mode: string) {
     const revision = task.revision;
     const targetHead = base;
     const evidence = ["Both tools passed " + checks[0].source + " " + checks[1].source];
+    if (exceptions) {
+      assert.equal(checks[0].lintReview?.length, 2);
+      evidence[0] = checks[1].source + " passed\n" + checks[0].source + "#lint-1 approve Transport adapter";
+    }
     const approval = { revision, targetHead, reviewModeVersion, evidence, summary: "Verified" };
     cli(["review-approve", id], approval, "VERIFICATION_REQUIRED");
     let omit = true;
@@ -256,6 +295,15 @@ async function scenario(mode: string) {
     const empty = await act("task_review", { id });
     assert.ok(!empty.ok && empty.error.code === "REVIEW_REPORT_INVALID", JSON.stringify(empty));
     namesOnly = false;
+    if (exceptions) {
+      const missing = await act("task_review", { id });
+      assert.ok(!missing.ok && missing.error.code === "REVIEW_REPORT_INVALID");
+      const first = evidence[0];
+      evidence[0] += "\n" + checks[0].source + "#lint-2 reject Excessive scope";
+      const rejected = await act("task_review", { id });
+      assert.ok(!rejected.ok && rejected.error.code === "REVIEW_REPORT_INVALID");
+      evidence[0] = first + "\n" + checks[0].source + "#lint-2 approve Second adapter";
+    }
     const complete = await act("task_review", { id });
     assert.ok(complete.ok, JSON.stringify(complete));
     cli(["review-approve", id], { ...approval, evidence: [" "] }, "VERIFICATION_REQUIRED");
@@ -263,6 +311,10 @@ async function scenario(mode: string) {
     const approved = cli(["review-approve", id], approval);
     assert.equal(approved.history.at(-1).reviewApproval.checkReview.reads.length, 2);
     assert.equal(approved.status, "review");
+    if (exceptions) {
+      const accepted = cli(["accept", id], { revision, targetHead, actor: "manager" });
+      assert.equal(accepted.status, "done");
+    }
   } finally {
     rmSync(root, { recursive: true, force: true, maxRetries: 3 });
     assert.ok(!existsSync(root));

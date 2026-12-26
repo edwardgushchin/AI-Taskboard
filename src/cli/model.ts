@@ -467,7 +467,9 @@ export interface Task {
   result?: { boardChecks?: {
     name: string; program?: string; mode: string; outcome: string; source?: string; sha256?: string;
     rustReview?: number[];
+    lintReview?: string[];
   }[];
+    lintExceptions?: import("./lint-exceptions.ts").LintException[];
     summary: string; checks: string[]; limitations: string[]; noChanges?: { head: string | null };
     artifactEvidence?: { stage: string; output: string; kind: ArtifactKind; source: string; sha256: string }[];
     reviewArtifacts?: { source: string; sha256: string }[];
