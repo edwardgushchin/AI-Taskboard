@@ -1,3 +1,4 @@
+import { rustArchitecture } from "./rust-architecture.ts";
 import { compareLint } from "./lint-comparison.ts";
 import { rustLint } from "./rust-lint.ts";
 import { execFile, spawn } from "node:child_process";
@@ -116,6 +117,9 @@ function lintBase(snapshot: Snapshot) {
 }
 
 function containerScript(rule: Rule) {
+  if (rule.program === "rust-architecture") {
+    return bootstrap + rustArchitecture;
+  }
   return bootstrap + (clippy(rule) ? rustLint : launch);
 }
 
@@ -191,7 +195,7 @@ async function dockerEnvironment(client: Docker, rule: Rule) {
   if (!environment.docker.startsWith("linux/")) {
     throw new Error("Linux Docker Engine required");
   }
-  const cargo = rule.program === "cargo";
+  const cargo = rule.program === "cargo" || rule.program === "rust-architecture";
   const image = runsEslint(rule) ? "ai-taskboard-eslint:9" : cargo ? "ai-taskboard-rust:1.92" : "python:3.12-slim";
   environment.image = await client.command("image", "inspect", "--format", "{{.Id}}", image);
   if (!/^sha256:[0-9a-f]{64}$/.test(environment.image)) {
@@ -304,7 +308,7 @@ async function run(project: string, file: string, report: Result, signal?: Abort
     if (rule.seconds > 2147483) {
       throw new Error("Timeout exceeds timer range");
     }
-    const cargo = rule.program === "cargo";
+    const cargo = rule.program === "cargo" || rule.program === "rust-architecture";
     const eslint = runsEslint(rule);
     const command = eslint
       ? ["/usr/local/bin/node", "/opt/eslint/node_modules/eslint/bin/eslint.js",
