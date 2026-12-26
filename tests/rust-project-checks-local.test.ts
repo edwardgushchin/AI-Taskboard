@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { type ChildProcess, execFileSync, spawnSync } from "node:child_process";
 import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { before, test } from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { fixture } from "./fixtures/integration.ts";
 import { cliProjectChecks, projectChecks, readProjectChecks } from "../src/desktop/project-check-settings.ts";
 import { reviewCheck } from "../src/desktop/project-check-runner.ts";
 import { rustLint } from "../src/desktop/rust-lint.ts";
+import { rustEnvironment } from "../src/desktop/local-rust.ts";
 
 // Avoid starting the Git for Windows launcher for every snapshot command.
 before(() => {
@@ -140,6 +142,62 @@ test("submit probes only Rust rules selected by the current review snapshot", as
 });
 
 if (process.platform === "win32") {
+  test("WSL probe retries only transient faults and releases each process and timer", async t => {
+    const mock = new URL("./fixtures/local-rust.mjs?probe", import.meta.url);
+    const { restore, probes } = await import(mock.href);
+    t.after(restore);
+    const original = process.env.TEST_WSL_FAULT;
+    t.after(() => {
+      if (original === undefined) {
+        delete process.env.TEST_WSL_FAULT;
+      } else {
+        process.env.TEST_WSL_FAULT = original;
+      }
+    });
+    const schedule = globalThis.setTimeout;
+    const timer = t.mock.method(globalThis, "setTimeout", (fn: () => void, ms: number) =>
+      schedule(fn, ms === 30_000 && process.env.TEST_WSL_FAULT === "hang" ? 100 : ms));
+    const timers = () => process.getActiveResourcesInfo().filter(name => name === "Timeout").length;
+    const before = timers();
+    const probe = () => rustEnvironment("WSL Arch");
+    process.env.TEST_WSL_FAULT = "spawn";
+    await assert.rejects(probe(), /Could not start wsl.exe/);
+    assert.equal(probes.length, 1);
+    for (const fault of ["service", "hang", "once", "once"]) {
+      const start = performance.now();
+      const count = probes.length;
+      process.env.TEST_WSL_FAULT = fault;
+      if (fault === "once") {
+        assert.equal((await probe()).versions.rustc, "1.92");
+      } else {
+        await assert.rejects(probe(), error => {
+          assert.match(String(error), fault === "hang" ? /timed out/ : /WSL service/);
+          assert.doesNotMatch(String(error), /private-data|rustc|Python/);
+          return true;
+        });
+      }
+      assert.ok(performance.now() - start >= 950);
+      assert.equal(probes.length, count + 2);
+      await nextTurn();
+      assert.equal(timers(), before);
+      probes.slice(count).forEach((ref: WeakRef<ChildProcess>) => {
+        const child = ref.deref();
+        if (child) {
+          assert.ok(child.exitCode !== null || child.signalCode !== null);
+        }
+      });
+    }
+    if (global.gc) {
+      // The mock records callbacks that close over the process being measured.
+      timer.mock.resetCalls();
+      await nextTurn();
+      global.gc();
+      await nextTurn();
+      global.gc();
+      assert.deepEqual(probes.flatMap((ref: WeakRef<object>, i: number) => ref.deref() ? [i] : []), []);
+    }
+  });
+
   test("Windows and Arch WSL independently gate preview, submission and acceptance", async t => {
     const { project, env, git, setup, cli } = fixture(t);
     const { id, worktree } = await setup(false);
@@ -181,8 +239,11 @@ if (process.platform === "win32") {
     assert.match(unavailable.checks[0].data.output, /rustc.*WSL Arch/);
     assert.equal(existsSync(join(root, "runs")), false);
     await submit(unavailable.token, "CHECKS_REQUIRED");
-    Object.assign(env, { TEST_WSL_MISSING: "", TEST_WSL_EXIT: "1" });
+    Object.assign(env, { TEST_WSL_MISSING: "", TEST_WSL_EXIT: "1", TEST_WSL_FAULT: "once" });
     const failed = await preview();
+    assert.equal(readFileSync(join(root, "runs"), "utf8").trim().split("\n").length, 2);
+    assert.equal(failed.checks[1].data.revision.tree, failed.tree);
+    Object.assign(env, { TEST_WSL_FAULT: "" });
     assert.equal(failed.checks[0].data.outcome, "passed");
     assert.equal(failed.checks[1].data.outcome, "failed");
     await submit(failed.token, "CHECKS_REQUIRED");
