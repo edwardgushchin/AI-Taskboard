@@ -38,17 +38,26 @@ const resetTimeToleranceMs = 5_000;
 const minuteMs = 60_000;
 
 function quotaWindowFor(snapshot: ProviderLimits) {
+  if (snapshot.provider === "Kimi") {
+    const total = snapshot.windows.find(window => window.name === "monthTotal");
+    if (total) {
+      return total;
+    }
+  }
   const week = snapshot.windows.filter(window => window.durationMins === 7 * dayMinutes);
   const canonical = week.filter(window => window.name.toLowerCase() === "codex");
   const weeklyWindow = canonical.length === 1 ? canonical[0] : week.length === 1 ? week[0] : undefined;
-  if (weeklyWindow || snapshot.provider !== "Kimi") return weeklyWindow;
-  return snapshot.windows.find(window => window.name === "monthTotal") ??
-    snapshot.windows.find(window => window.name === "monthCode");
+  if (weeklyWindow || snapshot.provider !== "Kimi") {
+    return weeklyWindow;
+  }
+  return snapshot.windows.find(window => window.name === "monthCode");
 }
 
 function matchesWindow(day: QuotaDay, kimiWindow?: string) {
   // Untagged Kimi plans preferred Code, even when both resets coincided.
-  if (!kimiWindow) return true;
+  if (!kimiWindow) {
+    return true;
+  }
   return day.kimiWindow ? day.kimiWindow === kimiWindow : kimiWindow !== "monthTotal";
 }
 
@@ -138,17 +147,28 @@ export function planAccountQuota(snapshot: ProviderLimits, accounts: Accounts, n
   schedule: { time: string; changedAt: number }) {
   const account = snapshot.resetObservationAccount;
   if (!account) return;
-  // Older versions split one balance across account/HH:MM keys (midnight used the bare account).
-  const keys = Object.keys(accounts).filter(key => key === account ||
-    (key.startsWith(account + "/") && scheduleTimePattern.test(key.slice(account.length + 1))));
-  let previous: QuotaDay | undefined;
   const kimiWindow = snapshot.provider === "Kimi" ? quotaWindowFor(snapshot)?.name : undefined;
+  // Keep the active plan under the account and temporarily absent windows under account/window.
+  // Older versions split one balance across account/HH:MM keys.
+  const keys = Object.keys(accounts).filter(key => key === account ||
+    (key.startsWith(account + "/") && scheduleTimePattern.test(key.slice(account.length + 1))) ||
+    (kimiWindow && accounts[key].kimiWindow && key === account + "/" + accounts[key].kimiWindow));
+  const next = { ...accounts };
+  for (const key of keys) {
+    delete next[key];
+  }
+  let previous: QuotaDay | undefined;
   for (const key of keys) {
     const saved = accounts[key];
-    if (!matchesWindow(saved, kimiWindow)) continue;
     const endsAt = saved.startedAt <= schedule.changedAt && schedule.changedAt < saved.endsAt
       ? Math.min(saved.resetsAt, dailyWindow(schedule.changedAt, schedule.time).resetsAt) : saved.endsAt;
     if (endsAt <= now) continue;
+    if (!matchesWindow(saved, kimiWindow)) {
+      if (saved.kimiWindow) {
+        next[account + "/" + saved.kimiWindow] = { ...saved, endsAt };
+      }
+      continue;
+    }
     const first: QuotaDay = !previous || saved.startedAt < previous.startedAt ? { ...saved, endsAt } : previous;
     const last = Math.max(saved.lastObservedAt ?? saved.startedAt, previous?.lastObservedAt ?? previous?.startedAt ?? 0);
     previous = { ...first, lowestBalance: Math.min(saved.lowestBalance, previous?.lowestBalance ?? saved.lowestBalance) };
@@ -158,8 +178,6 @@ export function planAccountQuota(snapshot: ProviderLimits, accounts: Accounts, n
   }
   const plan = planCodexQuota(snapshot, previous, now, schedule.time);
   if (!plan) return;
-  const next = { ...accounts };
-  for (const key of keys) delete next[key];
   next[account] = plan.day;
   return { accounts: next, view: plan.view };
 }

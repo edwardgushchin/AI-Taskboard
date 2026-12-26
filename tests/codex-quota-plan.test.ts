@@ -104,16 +104,51 @@ test("Kimi waits for a fresh total at reset instead of switching to Code", () =>
   assert.equal(planCodexQuota(updated, renewed.day, at + minute), undefined);
 });
 
-test("Kimi legacy weekly quota takes precedence over monthly windows", () => {
-  const snapshot: ProviderLimits = {
-    provider: "Kimi", state: "ready", observedAt: enabledAt, resetObservationAccount: "kimi-managed",
-    windows: [
-      { name: "limit7d", durationMins: 10080, remaining: 30, resetsAt: reset },
-      { name: "monthTotal", period: "month", remaining: 0, resetsAt: reset },
-      { name: "monthCode", period: "month", remaining: 0, resetsAt: reset + 7 * 24 * hour },
-    ],
-  };
-  assert.equal(planCodexQuota(snapshot, undefined, enabledAt)?.day.openingBalance, 30);
+test("Kimi uses a weekly window only when the total is absent", () => {
+  const week = { name: "limit7d", durationMins: 10080, remaining: 30, resetsAt: reset + hour };
+  const legacy = monthly(undefined, 47);
+  legacy.windows.push(week);
+  const weekly = planCodexQuota(legacy, undefined, enabledAt)!;
+  assert.equal(weekly.day.openingBalance, 30);
+  for (const remaining of [0, 80]) {
+    const snapshot = monthly(remaining, 47);
+    const expected = planCodexQuota(snapshot, undefined, enabledAt)!;
+    snapshot.windows.unshift(week);
+    assert.deepEqual(planCodexQuota(snapshot, weekly.day, enabledAt), expected);
+    snapshot.windows.reverse();
+    assert.deepEqual(planCodexQuota(snapshot, weekly.day, enabledAt), expected);
+    assert.equal(quotaViewPaused(expected.view, enabledAt), remaining === 0);
+  }
+  const expired = monthly(0, 47, enabledAt, enabledAt);
+  expired.windows.push(week);
+  assert.equal(planCodexQuota(expired, weekly.day, enabledAt), undefined);
+});
+
+test("Kimi restores the spent total after temporary Code or weekly snapshots and JSON reloads", () => {
+  const schedule = { time: "09:00", changedAt: 0 };
+  const first = planAccountQuota(monthly(80, 47), {}, enabledAt, schedule)!;
+  for (const weekly of [false, true]) {
+    for (const balance of [78, 50]) {
+      const at = enabledAt + minute;
+      const spent = planAccountQuota(monthly(balance, 47, at), first.accounts, at, schedule)!;
+      const fallback = monthly(undefined, 47, at + minute);
+      if (weekly) {
+        fallback.windows.push({ name: "limit7d", durationMins: 10080, remaining: 30, resetsAt: reset });
+      }
+      const temporary = planAccountQuota(fallback, spent.accounts, at + minute, schedule)!;
+      assert.equal(temporary.accounts["kimi-managed"].openingBalance, weekly ? 30 : 47);
+      const reload = JSON.parse(JSON.stringify(temporary.accounts));
+      const repeated = planAccountQuota(fallback, reload, at + minute, schedule)!;
+      assert.deepEqual(repeated, temporary);
+      const now = at + 2 * minute;
+      const restored = planAccountQuota(monthly(balance, 46, now), repeated.accounts, now, schedule)!;
+      assert.equal(restored.view.remaining, spent.view.remaining);
+      assert.equal(quotaViewPaused(restored.view, now), balance === 50);
+      assert.deepEqual(restored.accounts["kimi-managed"], spent.accounts["kimi-managed"]);
+      const tomorrow = planAccountQuota(monthly(balance, 46, nextMorning), reload, nextMorning, schedule)!;
+      assert.equal(tomorrow.accounts["kimi-managed"].startedAt, nextMorning);
+    }
+  }
 });
 
 test("new usage lowers the same shared allowance and a restart cannot renew it", () => {
