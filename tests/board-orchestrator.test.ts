@@ -1460,7 +1460,7 @@ test("draft technical threshold routes agreement to the manager unless reserved 
   for (const route of ["delegated", "mail", "fallback", "owner"]) {
     const delegated = route === "delegated";
     const owner = route === "owner";
-    const context = delegated ? "Владелец получит только отчёт. " : "";
+    const context = delegated ? "Владелец получит только отчёт. Для замера не требуется согласие владельца. " : "";
     const description = context + "До пробного замера согласовать предложенный порог задержки 80 мс." +
       (owner ? " Решение принимает только владелец." : "");
     const task = await cli(["create"], plannedDraft({ title: "Замер задержки", description, workingDirectory: f.project }));
@@ -8160,7 +8160,7 @@ test("resume owner question links only the selected answer and dispatches the sa
   const criteria = ["Publish and archive"];
   const { id } = await cli(["create"], plannedDraft({
     title: "Publish report",
-    description: "Владелец получит только отчёт.",
+    description: "Владелец получит только отчёт. Для замера не требуется согласие владельца.",
     criteria,
   }));
   const ready = await cli(["approve", id]);
