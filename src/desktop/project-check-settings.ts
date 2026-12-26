@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
 import { join, matchesGlob } from "node:path";
 import { directory, readJson, withLock, writeJson } from "../cli/storage.ts";
+import { defaultDesktopProfile } from "./agent-limits.ts";
+import { TaskboardError } from "../cli/model.ts";
 import localization from "./localization.cjs";
 
 type Stage = "review" | "merge";
@@ -102,8 +104,51 @@ export function checkSettingsKey(project: string) {
   return createHash("sha256").update([root, stat.dev, stat.ino].join("\0")).digest("hex");
 }
 
+export function checkProfile() {
+  return process.env.AI_TASKBOARD_CHECK_PROFILE || defaultDesktopProfile();
+}
+
+// The board stores only a fingerprint. Never use a project-supplied path or command.
+function reviewFingerprint(identity: string, settings: Settings) {
+  return createHash("sha256").update(JSON.stringify([identity, settings])).digest("hex");
+}
+
+export function submissionSettings(project: string) {
+  const profile = checkProfile();
+  const settings = readProjectChecks(profile, project);
+  const marker = join(project, ".tasks", "review-checks.json");
+  if (!existsSync(marker) && profile !== defaultDesktopProfile()) {
+    // A direct CLI invocation can precede the first desktop launch after upgrade.
+    readProjectChecks(defaultDesktopProfile(), project);
+  }
+  if (existsSync(marker)) {
+    const identity = checkSettingsKey(project);
+    const saved = readJson(marker) as { identity: string; fingerprint: string };
+    if (saved.identity === identity && saved.fingerprint !== reviewFingerprint(identity, settings)) {
+      throw new TaskboardError("CHECKS_REQUIRED", "Use the desktop profile that saved the project checks.");
+    }
+  }
+  return settings;
+}
+
 export function readProjectChecks(profile: string, project: string) {
-  return readSettings(join(profile, "project-checks", checkSettingsKey(project) + ".json"));
+  const identity = checkSettingsKey(project);
+  const dir = join(profile, "project-checks");
+  const file = join(dir, identity + ".json");
+  const settings = readSettings(file);
+  const board = join(project, ".tasks");
+  const marker = join(board, "review-checks.json");
+  if (settings.version && !existsSync(marker) && existsSync(join(board, "board.json"))) {
+    directory(board);
+    return withLock(dir, () => {
+      const current = readSettings(file);
+      if (current.version && !existsSync(marker)) {
+        writeJson(marker, { identity, fingerprint: reviewFingerprint(identity, current) });
+      }
+      return current;
+    }, 0);
+  }
+  return settings;
 }
 
 function rustRules(preset: unknown, cwd: unknown, extra: unknown): Rule[] {
@@ -141,7 +186,7 @@ export async function projectChecks(profile: string, active: () => string | unde
   const identity = checkSettingsKey(project);
   const dir = join(profile, "project-checks");
   const file = join(dir, identity + ".json");
-  const current = readSettings(file);
+  const current = readProjectChecks(profile, project);
   if (request === undefined) {
     return current;
   }
@@ -198,6 +243,11 @@ export async function projectChecks(profile: string, active: () => string | unde
     }
     current.rules.splice(index, 1, ...next);
     current.version++;
+    const board = join(project, ".tasks");
+    if (existsSync(join(board, "board.json"))) {
+      directory(board);
+      writeJson(join(board, "review-checks.json"), { identity, fingerprint: reviewFingerprint(identity, current) });
+    }
     writeJson(file, current);
     return current;
   }, 0);

@@ -498,6 +498,33 @@ app.whenReady().then(async () => {
       await settle();
       await check(`planWrites.length === 2 && planWrites[1].join(":") === "Codex:false"`,
         "Codex pacing is saved independently from Kimi");
+      await evaluate(`
+        window.fixture = [{
+          provider: "Kimi", state: "ready", observedAt: Date.now(), windows: [
+            { name: "limit5h", remaining: 63, durationMins: 300, resetsAt: Date.now() + 3600000 },
+            { name: "monthTotal", remaining: 0, period: "month", resetsAt: Date.now() + 86400000 },
+            { name: "monthCode", remaining: 47, period: "month", resetsAt: Date.now() + 172800000 },
+          ],
+        }];
+        renderProviderLimits(undefined, undefined, undefined, undefined, undefined, {
+          enabled: true, reason: "exhausted", allowance: 0, remaining: 0,
+          observedAt: Date.now(), nextAt: Date.now() + 3600000,
+        });
+        refreshFixture(true);
+        void 0;
+      `);
+      await settle();
+      await check(`(() => {
+        const plan = query("#limits-quota-plan-switch-kimi").closest(".limits-quota-plan");
+        return plan.querySelector("meter").value === 0 &&
+          plan.querySelector(".limits-budget-remaining").textContent.includes("На сегодня осталось 0 из 0 п. п.") &&
+          plan.querySelector("[role=status]").textContent.includes("На сегодня квота закончилась.");
+      })()`, "Kimi shows zero points and exhaustion alongside a positive Code balance");
+      const area = await evaluate("JSON.parse(JSON.stringify(popup.getBoundingClientRect()))");
+      writeFileSync(join(artifacts, "kimi-exhausted.png"), (await page.capturePage({
+        x: Math.floor(area.x), y: Math.floor(area.y),
+        width: Math.ceil(area.width), height: Math.ceil(area.height),
+      })).toPNG());
       await evaluate(`window.fixture = ${JSON.stringify([{ provider: "Kimi", state: "unsupported", windows: [] }])};
         renderProviderLimits(undefined, undefined, undefined, undefined, undefined, { enabled: true, reason: "unsupported" });
         refreshFixture(true); void 0;`);
