@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { test, type TestContext } from "node:test";
+import { suite, test, type TestContext } from "node:test";
+import { promisify } from "node:util";
 import { deslopBinary } from "../src/desktop/deslop-please.ts";
-import { runRequiredChecks } from "../src/desktop/project-check-runner.ts";
+import { runProjectCheck, runRequiredChecks } from "../src/desktop/project-check-runner.ts";
 import { planProjectChecks, projectChecks, readProjectChecks } from "../src/desktop/project-check-settings.ts";
 
 const cwd = "src/generator";
@@ -58,10 +59,7 @@ test("only owner confirmation installs the entire preset and covers both sides o
 });
 
 const image = "ai-taskboard-rust:1.92";
-test("isolated Cargo workspace and full deslop gate", async t => {
-  if (spawnSync("docker", ["image", "inspect", image], options).status !== 0 || !existsSync(deslopBinary)) {
-    return t.skip("Requires local Linux Docker with ai-taskboard-rust:1.92 and deslop-please 0.3.0");
-  }
+async function cargoFixture(t: TestContext) {
   const { profile, project, workspace, save } = fixture(t);
   const git = (...args: string[]) => execFileSync("git", args, { ...options, cwd: project }).trim();
   git("init", "-q");
@@ -76,8 +74,22 @@ test("isolated Cargo workspace and full deslop gate", async t => {
     "Cargo.lock": 'version = 4\n[[package]]\nname = "client"\nversion = "1.0.0"\ndependencies = ["library"]\n' +
       '[[package]]\nname = "library"\nversion = "1.0.0"\n',
     "build.rs": "fn main() {\n    println!(\"cargo:rerun-if-changed=build.rs\");\n}\n",
-    [lib]: "pub const ANSWER: i32 = 42;\n",
-    [client]: "#[test]\nfn answer() {\n    assert_eq!(library::ANSWER, 42);\n}\n",
+    [lib]: [
+      "/// ```",
+      "/// assert_eq!(library::ANSWER, 42);",
+      "/// ```",
+      "pub const ANSWER: i32 = 42;",
+      "",
+    ].join("\n"),
+    [client]: [
+      "#[test]",
+      "fn answer() {",
+      '    assert_eq!(option_env!("CARGO_INCREMENTAL"), Some("0"));',
+      '    assert_eq!(option_env!("CARGO_PROFILE_TEST_DEBUG"), Some("0"));',
+      "    assert_eq!(library::ANSWER, 42);",
+      "}",
+      "",
+    ].join("\n"),
   };
   await save(request);
   const snapshot = (changes: Record<string, string>) => {
@@ -91,11 +103,6 @@ test("isolated Cargo workspace and full deslop gate", async t => {
   };
   const base = snapshot({});
   const target = { taskId: "T-0001", head: base, targetHead: base, tree: base, paths: [cwd + "/" + lib] };
-  const article = await runRequiredChecks(profile, project, {
-    ...target, stage: "review", token: base, paths: ["docs/article.md"],
-  });
-  assert.equal(article.results.length, 0);
-  console.log("docs/article.md", article.results.length, "commands");
   async function check(label: string, changes: Record<string, string>, failures: number[], stage = "review") {
     const previous = label === "old" || label === "clippy" ? snapshot(changes) : base;
     const tree = snapshot(previous === base ? changes : { ...changes, "build.rs": "fn main() {}\n" });
@@ -114,6 +121,7 @@ test("isolated Cargo workspace and full deslop gate", async t => {
     assert.equal(results.length, 4);
     assert.equal(allowed, failures.length === 0);
     results.forEach((result, i) => {
+      assert.equal(result.resourceHint, undefined);
       assert.equal(result.outcome, failures.includes(i) ? "failed" : "passed", result.output);
       assert.equal(result.exitCode === 0, !failures.includes(i));
     });
@@ -122,31 +130,70 @@ test("isolated Cargo workspace and full deslop gate", async t => {
     }
     return results.map(result => result.output);
   }
-  await check("clean", {}, []);
-  const fmt = await check("format", { [lib]: "pub const ANSWER:i32=42;\n" }, [0]);
-  assert.match(fmt[0], /library.*lib.rs/);
-  const warning = clean[client].replace("library::ANSWER", "library::ANSWER + 0");
-  const lint = await check("clippy", { [client]: warning }, [1]);
-  assert.match(lint[1], /identity_op|identity-op/);
-  const failed = await check("test", { [client]: clean[client].replace("42", "43") }, [2]);
-  assert.match(failed[2], /answer.*FAILED/);
-  const stale = await check("lock", { "Cargo.lock": clean["Cargo.lock"].replaceAll("1.0.0", "0.1.0") }, [1, 2]);
-  assert.match(stale[2], /--locked/);
-  const old = await check("old", { [lib]: "// line\n".repeat(2001) + clean[lib] }, [3]);
-  assert.equal(JSON.parse(old[3]).allFindings[0].isNew, false);
-  await check("fixed", {}, [], "merge");
+  return { profile, project, workspace, target, base, check, snapshot, lib, client, clean };
+}
 
-  const missing = execFileSync(process.execPath, ["--input-type=module", "-e", `
-    import { runRequiredChecks } from "./src/desktop/project-check-runner.ts";
-    const result = await runRequiredChecks(...JSON.parse(process.argv[1]));
-    console.log(JSON.stringify(result));
-  `, JSON.stringify([profile, project, { ...target, stage: "review", token: base }])], {
-    ...options, env: { ...process.env, HOME: workspace, USERPROFILE: workspace },
+const available = spawnSync("docker", ["image", "inspect", image], options).status === 0 && existsSync(deslopBinary);
+suite("isolated Cargo workspace and full deslop gate", {
+  concurrency: 4,
+  skip: available ? false : "Requires local Linux Docker with ai-taskboard-rust:1.92 and deslop-please 0.3.0",
+}, () => {
+  test("run doctests and distinguish resource diagnostics from test failures", async t => {
+    const { profile, project, target, base, check, snapshot, lib, client, clean } = await cargoFixture(t);
+    const article = await runRequiredChecks(profile, project, {
+      ...target, stage: "review", token: base, paths: ["docs/article.md"],
+    });
+    assert.equal(article.results.length, 0);
+    console.log("docs/article.md", article.results.length, "commands");
+    const passed = await check("clean", {}, []);
+    assert.match(passed[2], /Doc-tests library[\s\S]*1 passed/);
+    const testRule = readProjectChecks(profile, project).rules[2];
+    for (const message of ["No space left on device", "ld terminated with signal 7"]) {
+      const tree = snapshot({ [lib]: 'compile_error!("' + message + '");\n' });
+      const result = await runProjectCheck(profile, project, {
+        ...target, stage: "review", tree, token: tree,
+      }, testRule.name);
+      assert.equal(result.outcome, "failed");
+      assert.equal(result.exitCode, 101);
+      assert.match(result.resourceHint ?? "", /tmpfs/);
+    }
+    const failed = await check("test", { [client]: clean[client].replace("42", "43") }, [2]);
+    assert.match(failed[2], /answer.*FAILED/);
   });
-  const { allowed, results }: Awaited<ReturnType<typeof runRequiredChecks>> = JSON.parse(missing);
-  console.log("missing", allowed, results.map(({ rule, outcome, exitCode, output }) =>
-    [rule.name, outcome, exitCode, output]));
-  assert.equal(allowed, false);
-  assert.deepEqual(results.map(r => r.outcome), ["passed", "passed", "passed", "start-error"]);
-  assert.match(results[3].output, /unavailable/);
+
+  test("enforce formatting and clippy", async t => {
+    const { check, lib, client, clean } = await cargoFixture(t);
+    const fmt = await check("format", { [lib]: "pub const ANSWER:i32=42;\n" }, [0]);
+    assert.match(fmt[0], /library.*lib.rs/);
+    const warning = clean[client].replace("library::ANSWER", "library::ANSWER + 0");
+    const lint = await check("clippy", { [client]: warning }, [1]);
+    assert.match(lint[1], /identity_op|identity-op/);
+  });
+
+  test("reject a stale lock and require a clean merge", async t => {
+    const { check, clean } = await cargoFixture(t);
+    const stale = await check("lock", { "Cargo.lock": clean["Cargo.lock"].replaceAll("1.0.0", "0.1.0") }, [1, 2]);
+    assert.match(stale[2], /--locked/);
+    await check("fixed", {}, [], "merge");
+  });
+
+  test("reject existing findings and unavailable deslop", async t => {
+    const { profile, project, workspace, target, base, check, lib, clean } = await cargoFixture(t);
+    const old = await check("old", { [lib]: "// line\n".repeat(2001) + clean[lib] }, [3]);
+    assert.equal(JSON.parse(old[3]).allFindings[0].isNew, false);
+
+    const { stdout } = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", `
+      import { runRequiredChecks } from "./src/desktop/project-check-runner.ts";
+      const result = await runRequiredChecks(...JSON.parse(process.argv[1]));
+      console.log(JSON.stringify(result));
+    `, JSON.stringify([profile, project, { ...target, stage: "review", token: base }])], {
+      ...options, env: { ...process.env, HOME: workspace, USERPROFILE: workspace },
+    });
+    const { allowed, results }: Awaited<ReturnType<typeof runRequiredChecks>> = JSON.parse(stdout);
+    console.log("missing", allowed, results.map(({ rule, outcome, exitCode, output }) =>
+      [rule.name, outcome, exitCode, output]));
+    assert.equal(allowed, false);
+    assert.deepEqual(results.map(r => r.outcome), ["passed", "passed", "passed", "start-error"]);
+    assert.match(results[3].output, /unavailable/);
+  });
 });
