@@ -26,6 +26,7 @@ import { responseLanguageInstructions, boardAgentInstructions, boardCodexArgs, m
 import { withBoardMcp } from "../src/desktop/board-mcp.ts";
 import { executorExpertTools, expertCommands, leadInstructions, phaseStageReporter, subagentInstructions } from "../src/desktop/expert-tools.ts";
 import { githubReadTool } from "../src/desktop/github-read.ts";
+import { reviewCheckTool } from "../src/desktop/project-check-runner.ts";
 import { runActivity, runLog } from "../src/desktop/run-activity.ts";
 import type { RunActivity } from "../src/cli/model.ts";
 import type { AgentControl } from "../src/desktop/codex-rpc.ts";
@@ -354,7 +355,7 @@ test("task discussion streams task usage before success, provider failure, or a 
       randomUUID, stopCodexProcess, isRoutingDiscoveryFailure, findQueuedTurn, missingCodexThread, codexThreadPattern, threadAgentProvider, universalSessionHistory, withUniversalHistory,
       CodexQuotaExceeded, CodexRpcRejection, codexOverload, dailyBudgetInterruption, DesktopRestartInterruption, isCodexQuotaError, turnControl,
       executorExpertTools, expertCommands, trackActiveRun, trackProvider, claimDiscussion, spawn, codexRpc, CodexTokenUsage, manualContext: () => "", readBoardSettings: () => ({}), locateBoard: (path: string) => path, responseLanguageInstructions, boardAgentInstructions, boardCodexArgs, managerCodexArgs, providerActions, boardWorklog, worklogReminder, worklogTool, withBoardMcp, process, setTimeout, clearTimeout, runActivity, runLog,
-      githubReadTool, leadInstructions, AbortController, AbortSignal, performance, phaseStageReporter, subagentInstructions,
+      githubReadTool, reviewCheckTool, leadInstructions, AbortController, AbortSignal, performance, phaseStageReporter, subagentInstructions,
       leadSkillInstructions: async () => [], watchTeamMail: () => () => {},
       callCli: async (_project: string, args: string[]) => {
         assert.equal(args[0], "expert-context");

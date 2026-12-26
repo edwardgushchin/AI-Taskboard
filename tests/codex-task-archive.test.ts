@@ -159,7 +159,13 @@ test("acceptance archives dedicated Codex threads after their writers release th
       ...store.card(id), workingDirectory: project, codexThreadId: service,
       result: { summary: "Checked", checks: [], limitations: [], noChanges: { head: null } },
     }, "submit", "agent", "review");
-    return applyAcceptance(store, review, { revision: review.revision });
+    const approved = record(review, "review-approve", "reviewer", "review");
+    approved.history.at(-1)!.reviewApproval = {
+      revision: review.revision,
+      targetHead: null,
+      evidence: ["Verified the submission"],
+    };
+    return applyAcceptance(store, { ...approved, revision: review.revision }, { revision: review.revision });
   });
   assert.equal(done.status, "done");
   assert.deepEqual(done.codexArchivePending, [service, reviewer]);
