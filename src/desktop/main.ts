@@ -8256,6 +8256,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
   let invalidReportBinding: { binding: string; reportBinding: string } | undefined;
   const review = boardActions(project, [], [], signal, async () => cliFailure("INVALID_INPUT", t("errors.6c4fab5f39631a35")),
     () => undefined, id => executorBusy(project, id), () => () => {}, async () => false, undefined, () => signal, {
+    profile: app.getPath("userData"),
     resumeStagePause,
     run(settings, context, call, reviewSignal, submissionSequence) {
       const evidence = JSON.parse(context);
@@ -10368,7 +10369,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       };
     };
     const run = kimiClient
-      ? await releaseSlot.run(() => startKimiRun(kimiClient!, project, cwd, task, trackRunActivity, signal, linkRunThread))
+      ? await releaseSlot.run(() => startKimiRun(kimiClient!, project, cwd, task, trackRunActivity, signal, linkRunThread, desktopProfile))
       : await releaseSlot.run(() => startCodexRun(client!, project, cwd, task, trackRunActivity,
         usageWriter(project, report => saveTaskTokenUsage(project, id, role, report)), signal, linkRunThread, desktopProfile, recoveringThreadId,
     fallbackHistory === undefined && Boolean(unsentThreadId || returnTask || restart || earlyThreadId ||

@@ -78,7 +78,9 @@ import { expertActions, expertCommands, leadInstructions, phaseStageReporter } f
 import { executorFullAccess, managerAccess, setTaskExecutorAccess } from "../src/desktop/codex.ts";
 import { CodexProviderOverload, CodexQuotaExceeded, CodexRpcRejection, codexOverload, dailyBudgetInterruption, DesktopRestartInterruption,
   isCodexQuotaError, isCodexTransportClosed, ProjectClosed } from "../src/desktop/codex-rpc.ts";
-import { deslopBinary, deslopReview } from "../src/desktop/deslop-please.ts";
+import { recordExecutorResult } from "../src/desktop/executor-results.ts";
+import { projectChecks } from "../src/desktop/project-check-settings.ts";
+import { deslopBinary, deslopChecks } from "../src/desktop/deslop-please.ts";
 import { CodexRoutingRetry, routingRetryDelayMs } from "../src/desktop/codex-routing-retry.ts";
 import { saveManagerImage } from "../src/desktop/manager-images.ts";
 import { boardIsVisible, OwnerNotifications, windowsOwnerToast } from "../src/desktop/owner-notifications.ts";
@@ -133,7 +135,7 @@ const handlerSource = stripTypeScriptTypes(main.statements.map(node => node.getT
   text.startsWith("function managerRecoveryStoppedReason(") ||
   text.startsWith('ipcMain.handle("board:retryReview",') ||
   text.startsWith("function interruptedForLimit(") || text.startsWith("function dailyBudgetFailure(") ||
-  /^(?:(?:async )?function (?:frame|boardUnread|publishManagerUnread|managerQuestion|publishReviewActivity|isPastedFile|readBoardThread|saveBoardGoal|recordDialogueGoalConflict|parseOwnerGoalEdit|addToGoalPoint|goalDirectionTerms|goalDirectionClauses|goalDirectionSubject|namesGoalDirection|contextualGoalEdit|objectiveForGoalDirection|goalIterationAuthority|changeBoardGoal|resumeBoardGoal|boardThreadPath|broadcastBoardChat|prepareBoardAttachments|runBoardRequest|executorBusy|canScheduleAutoReview|reviewQuotaProvider|reviewTaskPaused|autoReviewTab|availableReviewSlots|reviewAttempt|readyReviews|scheduleAutoReview|reviewSubmission|saveTaskTokenUsage|reserveAgent|scheduleReleaseMaintenance|scheduleAgentWork|continueAcceptance|returnTaskToDraft|scheduleMaintenance|scheduleRecurringTasks|taskRunLimit|readQueuedMessage|queuedFiles|listQueuedMessages)\(|const (?:imageExtensions|imageTypes|boardRequests|boardGoalClears|boardGoalResumes|boardWorkRequests|backgroundManagerRequests|maintenanceRequests|goalReadTool|goalChatTools|goalWorkTools|deferredExecutors|acceptanceWork|maintenanceWork|releaseMaintenance|returningDrafts|reviewOperations|managerReviewOperations|taskOperations|steeringOperations) =|let schedulingAgentWork =|imageTypes\.set\(|ipcMain\.handle\("board:(?:queue|request|stopOrchestrator|answerQuestion|goal|history|readManagerMessages)",)/.test(text)).join("\n"));
+  /^(?:(?:async )?function (?:frame|boardUnread|publishManagerUnread|managerQuestion|publishReviewActivity|isPastedFile|readBoardThread|saveBoardGoal|recordDialogueGoalConflict|parseOwnerGoalEdit|addToGoalPoint|goalDirectionTerms|goalDirectionClauses|goalDirectionSubject|namesGoalDirection|contextualGoalEdit|objectiveForGoalDirection|goalIterationAuthority|changeBoardGoal|resumeBoardGoal|boardThreadPath|broadcastBoardChat|prepareBoardAttachments|runBoardRequest|executorBusy|canScheduleAutoReview|reviewQuotaProvider|dailyShareReview|reviewTaskPaused|autoReviewTab|availableReviewSlots|reviewAttempt|readyReviews|scheduleAutoReview|reviewSubmission|saveTaskTokenUsage|reserveAgent|scheduleReleaseMaintenance|scheduleAgentWork|continueAcceptance|returnTaskToDraft|scheduleMaintenance|scheduleRecurringTasks|taskRunLimit|readQueuedMessage|queuedFiles|listQueuedMessages)\(|const (?:imageExtensions|imageTypes|boardRequests|boardGoalClears|boardGoalResumes|boardWorkRequests|backgroundManagerRequests|maintenanceRequests|goalReadTool|goalChatTools|goalWorkTools|deferredExecutors|acceptanceWork|maintenanceWork|releaseMaintenance|returningDrafts|reviewOperations|managerReviewOperations|taskOperations|steeringOperations) =|let schedulingAgentWork =|imageTypes\.set\(|ipcMain\.handle\("board:(?:queue|request|stopOrchestrator|answerQuestion|goal|history|readManagerMessages)",)/.test(text)).join("\n"));
 const cliSource = fileURLToPath(new URL("../src/cli/main.ts", import.meta.url));
 let cliDirectory: string | undefined;
 let cliEntry: Promise<string> | undefined;
@@ -214,7 +216,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
   const { autoReviewInstructions, autoReviewReadTools, autoReviewTaskTools, boardActions, boardInstructions, boardMcpTools, boardTools,
     manualReviewInstructions, reviewerTools, reviewReportProblem } = runInNewContext(
     boardSource + "\n({ autoReviewInstructions, autoReviewReadTools, autoReviewTaskTools, boardActions, boardInstructions, boardMcpTools, boardTools, manualReviewInstructions, reviewerTools, reviewReportProblem })",
-    { AbortSignal, CodexRoutingRetry, deslopReview, expertActions, expertCommands, leadInstructions, autoQueueSettings, earliestOpenRelease, releaseWait, isManual, manualContext, locateBoard, readBoardSettings, boardReviewMode, usesIndependentReviewer, callCli, cliFailure, commitFileHashes, defaultBoardAgents, hexTagColor, inspectProjectPath, managerInbox, needsManagerAttention, projectSha256, reviewVerifier, russianWriting, TaskboardError, taskAgentSettings, taskIdPattern,
+    { AbortSignal, CodexRoutingRetry, deslopChecks, expertActions, expertCommands, leadInstructions, autoQueueSettings, earliestOpenRelease, releaseWait, isManual, manualContext, locateBoard, readBoardSettings, boardReviewMode, usesIndependentReviewer, callCli, cliFailure, commitFileHashes, defaultBoardAgents, hexTagColor, inspectProjectPath, managerInbox, needsManagerAttention, projectSha256, reviewVerifier, russianWriting, TaskboardError, taskAgentSettings, taskIdPattern,
       DOMException, deleteGitHubMilestone: (_location: unknown, input: Record<string, unknown>, signal: AbortSignal) => milestoneDeletion.run!(input, signal),
       taskFields: { title: {}, description: {}, criteria: {}, tags: {} },
     },
@@ -6165,24 +6167,56 @@ test("independent reviewer reads deslop findings through task_review_artifact", 
 }, async t => {
   const { f, git, cli } = await noChangesReviewFixture(t);
   await writeFile(join(f.project, "package.json"), '{"name":"ai-taskboard"}');
-  git("add", "package.json");
+  await writeFile(join(f.project, "old.ts"), "void 0;\n".repeat(2001));
+  git("add", "package.json", "old.ts");
   git("commit", "-m", "Set up pilot");
   const task = await cli(["create"], plannedDraft({ title: "Review scripts", criteria: ["Checked"] }));
   await cli(["approve", task.id]);
   const started = await cli(["start", task.id]);
   await writeFile(join(started.worktree, "new.ts"), "void 0;\n".repeat(2001));
-  const { token } = await cli(["preview", task.id]);
-  await cli(["submit", task.id], {
-    token, message: "feat: add script", summary: "Ready", checks: ["Checked"],
-  });
+  await projectChecks(f.folder, () => f.project, f.project, {
+    version: 0, index: 0, rule: {
+      name: "Lint", mode: "required", stages: ["review"], cwd: ".", program: "deslop-please",
+      args: [], seconds: 60, patterns: ["**/*.ts"],
+    },
+  }, async () => true);
+  const submit = async () => {
+    const { token } = await cli(["preview", task.id]);
+    return recordExecutorResult(f.project, task.id, {
+      action: "submit", input: { token, message: "feat: add script", summary: "Ready", checks: ["Checked"] },
+    }, undefined, f.folder);
+  };
+  const refused = await submit();
+  assert.ok(!refused.ok, JSON.stringify(refused));
+  assert.equal(refused.error.code, "DESLOP_REQUIRED", JSON.stringify(refused));
+  const details = refused.error.details as { reports: { tree: string; total: number; allFindings: { file: string }[] }[] };
+  assert.equal(details.reports[0].total, 2);
+  assert.deepEqual(details.reports[0].allFindings.map(d => d.file).sort(), ["new.ts", "old.ts"]);
+  assert.equal((await cli(["show", task.id])).status, "in_progress");
+  await writeFile(join(started.worktree, "new.ts"), "void 0;");
+  const previousOnly = await submit();
+  assert.ok(!previousOnly.ok && previousOnly.error.code === "DESLOP_REQUIRED");
+  assert.match(previousOnly.error.message, /remaining: 1/);
+  await writeFile(join(started.worktree, "old.ts"), "void 0;");
+  const submittedResult = await submit();
+  assert.ok(submittedResult.ok, JSON.stringify(submittedResult));
   let read = false;
   f.setReviewer(async ({ id, revision, targetHead, submitted, artifacts }, call) => {
     const [{ source, sha256 }] = artifacts;
     const page = await call("task_review_artifact", { id, revision, source, sha256, format: "text" });
+    assert.equal(createHash("sha256").update(page.data.text).digest("hex"), sha256);
     const report = JSON.parse(page.data.text);
     assert.equal(report.targetHead, targetHead);
     assert.equal(report.submitted, submitted);
-    assert.equal(report.findings[0].file, "new.ts");
+    assert.equal(source, "deslop-please.json");
+    assert.equal(report.tree, git("rev-parse", submitted + "^{tree}").trim());
+    assert.equal(report.status, "passed");
+    assert.equal(report.total, 0);
+    assert.equal(report.version, "0.3.0");
+    assert.equal(report.revision, revision);
+    assert.notEqual(report.tree, details.reports[0].tree);
+    const stale = await call("task_review_artifact", { id, revision: revision + 1, source, sha256, format: "text" });
+    assert.equal(stale.ok, false);
     read = true;
     return { summary: "Reviewed", needsHuman: false, findings: [], evidence: ["Checked"] };
   });

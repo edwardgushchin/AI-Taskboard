@@ -102,6 +102,10 @@ function checkSettingsKey(project: string) {
   return createHash("sha256").update([root, stat.dev, stat.ino].join("\0")).digest("hex");
 }
 
+export function readProjectChecks(profile: string, project: string) {
+  return readSettings(join(profile, "project-checks", checkSettingsKey(project) + ".json"));
+}
+
 // Only the main process supplies the active tab, profile and native confirmation.
 export async function projectChecks(profile: string, active: () => string | undefined, project: unknown,
   request: unknown, confirm: (detail: string) => Promise<boolean>) {

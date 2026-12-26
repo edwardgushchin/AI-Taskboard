@@ -1,4 +1,5 @@
 import { artifactTextPage } from "../cli/artifacts.ts";
+import { planProjectChecks, readProjectChecks } from "./project-check-settings.ts";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -55,7 +56,17 @@ async function prepare(root: string, language: Language, files: Blob[]) {
 }
 
 type Diagnostic = { lint: string; key: string; file: string | null; line: number | null; message: string };
-type Review = { id: string; revision: number; paths?: string[]; targetHead: string | null; submitted?: string };
+type Rule = Parameters<typeof planProjectChecks>[0][number];
+type Review = {
+  id: string;
+  revision?: number;
+  paths?: string[];
+  targetHead: string | null;
+  submitted?: string;
+  tree?: string;
+  stage?: "review" | "merge";
+  rule?: Rule;
+};
 
 // Read raw blobs without checkout filters, hooks, symlinks or submitted build scripts.
 async function tree(project: string, commit: string, signal: AbortSignal) {
@@ -103,7 +114,7 @@ async function materialize(project: string, root: string, files: Blob[], signal:
   }
 }
 
-async function scan(cwd: string, language: Language, executable: string, signal: AbortSignal): Promise<Diagnostic[]> {
+async function lint(executable: string, cwd: string, language: Language, signal: AbortSignal) {
   const options = { cwd, windowsHide: true, signal, maxBuffer: 8 * 1024 * 1024 };
   const { stdout } = await run(executable, ["--lang", language, "--json"], options).catch(error => {
     if (error.code !== 1) {
@@ -111,12 +122,16 @@ async function scan(cwd: string, language: Language, executable: string, signal:
     }
     return error;
   });
+  return stdout;
+}
+
+function diagnostics(stdout: string): Diagnostic[] {
   const result = JSON.parse(stdout);
   if (!Array.isArray(result.diagnostics) || result.count !== result.diagnostics.length) {
     throw new Error("Invalid deslop output");
   }
   for (const diagnostic of result.diagnostics) {
-    if (typeof diagnostic?.key !== "string" || typeof diagnostic.lint !== "string" ||
+    if (typeof diagnostic?.key !== "string" || !diagnostic.key.trim() || typeof diagnostic.lint !== "string" ||
         typeof diagnostic.message !== "string" || (diagnostic.file != null && typeof diagnostic.file !== "string") ||
         (diagnostic.line != null && (!Number.isSafeInteger(diagnostic.line) || diagnostic.line < 1))) {
       throw new Error("Invalid deslop diagnostic");
@@ -126,7 +141,7 @@ async function scan(cwd: string, language: Language, executable: string, signal:
 }
 
 async function analyzeTree(project: string, root: string, treeFiles: Blob[], language: Language,
-  executable: string, signal: AbortSignal): Promise<Diagnostic[]> {
+  executable: string, signal: AbortSignal, scan: typeof lint): Promise<Diagnostic[]> {
   const files = treeFiles.filter(({ path }) => sources[language].test(path) ||
     (language === "typescript" && /(^|\/)(package\.json|pnpm-workspace\.yaml)$/.test(path)));
   if (!files.some(({ path }) => sources[language].test(path) &&
@@ -139,42 +154,84 @@ async function analyzeTree(project: string, root: string, treeFiles: Blob[], lan
   try {
     await materialize(project, cwd, files, signal);
     await prepare(cwd, language, files);
-    return await scan(cwd, language, executable, signal);
+    return diagnostics(await scan(executable, cwd, language, signal));
   } finally {
     await rm(cwd, { recursive: true, force: true, maxRetries: 3 });
   }
 }
 
-export async function deslopReview(project: string, review: Review, parent: AbortSignal,
-  executable = deslopBinary, timeout = 60_000) {
-  const { targetHead, submitted, id, revision } = review;
-  const languages = (Object.keys(sources) as Language[]).filter(language =>
-    review.paths?.some(path => sources[language].test(path)));
-  if (!targetHead || !submitted || !languages.length) {
-    return;
+export function deslopRules(project: string, profile: string) {
+  return readProjectChecks(profile, project).rules.filter(rule => rule.program === "deslop-please");
+}
+
+export async function deslopChecks(project: string, review: Review, signal: AbortSignal, profile?: string) {
+  const rules = profile ? deslopRules(project, profile) : [];
+  if (!rules.length) {
+    return review.stage === "merge" ? [] : [await deslopReview(project, review, signal)];
   }
-  const deadline = AbortSignal.timeout(timeout);
+  const results = [];
+  for (const rule of rules) {
+    if (rule.stages.includes(review.stage ?? "review")) {
+      results.push(await deslopReview(project, { ...review, rule }, signal));
+    }
+  }
+  return results;
+}
+
+export async function deslopReview(project: string, review: Review, parent: AbortSignal,
+  executable = deslopBinary, timeout = 60_000, scan = lint) {
+  const { targetHead, submitted, id, revision, rule, stage = "review", paths = [] } = review;
+  const mode = rule?.mode ?? "advisory";
+  const required = mode === "required";
+  const identity = { id, revision, version, targetHead, submitted, stage, mode, name: rule?.name };
+  const skip = (reason: string) => ({ ...identity, status: "skipped", reason, blocking: false });
+  if (rule) {
+    const [ignored] = planProjectChecks([rule], paths.map(path => ({ path }))).skipped;
+    if (ignored) {
+      return skip(ignored.reason);
+    }
+  }
+  const allLanguages = Object.keys(sources) as Language[];
+  const changed = allLanguages.filter(language => paths.some(path => sources[language].test(path)));
+  if (!changed.length && !(required && rule?.patterns.length)) {
+    return skip("no-source");
+  }
+  const snapshot = review.tree ?? submitted;
+  const failure = (status: string) => ({ ...identity, status, blocking: required, complete: false });
+  if (!targetHead || !snapshot || (stage === "merge" && !review.tree) || rule?.args.length) {
+    return failure("failed");
+  }
+  const deadline = AbortSignal.timeout(rule ? Math.min(rule.seconds * 1000, 2_147_483_647) : timeout);
   const signal = AbortSignal.any([parent, deadline]);
-  const identity = { version, targetHead, submitted };
   try {
     const { stdout } = await run(executable, ["--version"], { windowsHide: true, signal });
     if (stdout.trim() !== "deslop-please " + version) {
-      return { ...identity, status: "version-mismatch" };
+      return failure("version-mismatch");
     }
+    const resolved = await run("git", ["rev-parse", "--verify", "--end-of-options", snapshot + "^{tree}"],
+      { cwd: project, windowsHide: true, signal });
+    const treeId = resolved.stdout.trim();
     const root = await mkdtemp(join(tmpdir(), "deslop-"));
     try {
-      const target = await tree(project, targetHead, signal);
-      const submission = await tree(project, submitted, signal);
+      const prefix = rule && rule.cwd !== "." ? rule.cwd + "/" : "";
+      const scoped = async (ref: string) => (await tree(project, ref, signal)).filter(file => file.path.startsWith(prefix));
+      const target = await scoped(targetHead);
+      const submission = await scoped(treeId);
+      const languages = required ? allLanguages.filter(language =>
+        submission.some(file => sources[language].test(file.path)) ||
+        target.some(file => sources[language].test(file.path))) : changed;
       const failures: Partial<Record<Language, string>> = {};
       const findings = [];
+      const allFindings = [];
       let withoutLocation = 0;
       let completed = 0;
       for (const language of languages) {
-        const analyze = (files: Blob[]) => analyzeTree(project, root, files, language, executable, signal);
+        const analyze = (files: Blob[]) => analyzeTree(project, root, files, language, executable, signal, scan);
         try {
           signal.throwIfAborted();
           const key = (d: Diagnostic) => JSON.stringify([d.lint, d.key, d.file]);
-          const seen = new Set((await analyze(target)).map(key));
+          const baseline = new Set((await analyze(target)).map(key));
+          const seen = new Set<string>();
           for (const d of await analyze(submission)) {
             const fingerprint = key(d);
             if (seen.has(fingerprint)) {
@@ -182,11 +239,15 @@ export async function deslopReview(project: string, review: Review, parent: Abor
             }
             seen.add(fingerprint);
             const { lint, file, line, message } = d;
-            if (file && line) {
-              const label = language === "typescript" && /\.[cm]?jsx?$/i.test(file) ? "javascript" : language;
-              findings.push({ language: label, lint, file, line, message });
-            } else {
-              withoutLocation++;
+            const label = language === "typescript" && file && /\.[cm]?jsx?$/i.test(file) ? "javascript" : language;
+            const isNew = !baseline.has(fingerprint);
+            allFindings.push({ language: label, lint, key: d.key, file, line, message, isNew });
+            if (isNew) {
+              if (file && line) {
+                findings.push({ language: label, lint, file, line, message });
+              } else {
+                withoutLocation++;
+              }
             }
           }
           completed++;
@@ -196,30 +257,44 @@ export async function deslopReview(project: string, review: Review, parent: Abor
         }
       }
       parent.throwIfAborted();
-      const status = deadline.aborted ? "timeout" : completed === languages.length ? "informational" : "failed";
-      if (!completed) {
-        return { ...identity, status, failures };
+      const complete = !deadline.aborted && completed === languages.length;
+      const total = allFindings.length;
+      const newCount = findings.length + withoutLocation;
+      const blocking = required && (!complete || total > 0);
+      let status = "informational";
+      if (!complete) {
+        status = deadline.aborted ? "timeout" : "failed";
+      } else if (required) {
+        status = total ? "findings" : "passed";
       }
-      const text = JSON.stringify({ ...identity, findings, withoutLocation, failures }, null, 2);
+      const summary = { ...identity, tree: treeId, status, complete, blocking, total, newCount, failures };
+      if (!completed && !complete) {
+        return summary;
+      }
+      const text = JSON.stringify({ ...summary, findings, withoutLocation, allFindings }, null, 2);
       const source = "deslop-please.json";
       const sha256 = createHash("sha256").update(text).digest("hex");
       const artifact = { source, sha256, format: "text" };
       const read = (args: Record<string, unknown>) => {
-        if (args.id !== id || args.revision !== revision || args.source !== source ||
-            args.sha256 !== sha256 || args.format !== "text") return;
+        if (revision === undefined || args.id !== id || args.revision !== revision || args.source !== source ||
+            args.sha256 !== sha256 || args.format !== "text") {
+          return;
+        }
         const offset = args.offset ?? 0;
         if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0 ||
-            offset > text.length || /[\uDC00-\uDFFF]/.test(text.charAt(offset))) return;
+            offset > text.length || /[\uDC00-\uDFFF]/.test(text.charAt(offset))) {
+          return;
+        }
         return artifactTextPage(source, sha256, text, offset);
       };
-      return { ...identity, status, failures, artifact, read };
+      return { ...summary, artifact, read, text };
     } finally {
       await rm(root, { recursive: true, force: true, maxRetries: 3 });
     }
   } catch (error) {
     parent.throwIfAborted();
-    const failure = error as NodeJS.ErrnoException;
-    const missing = failure.code === "ENOENT" && failure.path === executable;
-    return { ...identity, status: deadline.aborted ? "timeout" : missing ? "unavailable" : "failed" };
+    const cause = error as NodeJS.ErrnoException;
+    const missing = cause.code === "ENOENT" && cause.path === executable;
+    return failure(deadline.aborted ? "timeout" : missing ? "unavailable" : "failed");
   }
 }
