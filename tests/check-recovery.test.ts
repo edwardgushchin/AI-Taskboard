@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { test } from "node:test";
+import { after, test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { fixture } from "./fixtures/integration.ts";
 import { locateBoard, onBoard } from "../src/cli/storage.ts";
@@ -28,20 +28,67 @@ test("only explicit executor environment blocks can be armed", async t => {
 });
 
 if (process.platform === "win32") {
-  test("five blocks survive partial recovery, duplicate watches and restart with one start per eligible card", async t => {
+  const mock = new URL("./fixtures/local-rust.mjs", import.meta.url);
+  const { restore } = await import(mock.href);
+  after(restore);
+
+  async function rustBoard(t: TestContext) {
     const { project, env, git, setup, cli } = fixture(t);
     const { id, worktree } = await setup(false);
     const profile = env.AI_TASKBOARD_CHECK_PROFILE;
-    const mock = new URL("./fixtures/local-rust.mjs", import.meta.url);
     Object.assign(env, { NODE_OPTIONS: "--import=" + mock.href });
-    const { restore } = await import(mock.href);
-    t.after(restore);
     const rule = {
       name: "tests", program: "cargo", args: ["test"], cwd: ".", patterns: ["**/*.rs"],
       stages: ["review", "merge"], mode: "required", seconds: 30,
     };
     await projectChecks(profile, () => project, project, { version: 0, index: 0, rule }, async () => true);
     await cli(["settings"], { autoMode: true });
+    return { project, env, git, cli, id, worktree, rule, profile };
+  }
+
+  test("a required failure guards its block but not a new block after successful submission", async t => {
+    const { project, env, cli, id, worktree, profile } = await rustBoard(t);
+    const edit = { version: 1, trustedRustWsl: "Arch" };
+    const plan = await cliProjectChecks(profile, project, "preview", edit, async () => false);
+    assert.ok(plan && "token" in plan);
+    await cliProjectChecks(profile, project, "apply", { ...edit, token: plan.token }, async () => true);
+    const file = join(worktree, "main.rs");
+    const submit = async (error?: string) => {
+      const preview = await cli(["preview", id, "--compact"], { runChecks: true });
+      return cli(["submit", id], {
+        token: preview.token, message: "fix: correct snapshot", summary: "Updated", checks: ["Cargo"],
+      }, error);
+    };
+    writeFileSync(file, "fn snapshot() { panic!() }");
+    Object.assign(env, { TEST_WSL_EXIT: "1" });
+    await submit("CHECKS_REQUIRED");
+    const failed = await cli(["show", id]);
+    assert.equal(failed.lastCheckAttempt.revision, failed.revision);
+    assert.equal(failed.lastCheckAttempt.checks[1].outcome, "failed");
+    await cli(["block", id], { ...block, recovery }, "INVALID_TRANSITION");
+    const stopped = await cli(["block", id], block);
+    await cli(["retry-checks", id], { revision: stopped.revision, recovery }, "INVALID_TRANSITION");
+    const noted = await cli(["comment", id], { text: "Check again" });
+    await cli(["retry-checks", id], { revision: noted.revision, recovery }, "INVALID_TRANSITION");
+
+    await cli(["resume", id], { reason: "Fix failing test" });
+    writeFileSync(file, "fn snapshot() {}");
+    Object.assign(env, { TEST_WSL_EXIT: "0" });
+    const reviewed = await submit();
+    assert.equal(reviewed.status, "review");
+    await cli(["request-changes", id], { revision: reviewed.revision, reason: "Add coverage", actor: "user" });
+    Object.assign(env, { TEST_WSL_MISSING: "1" });
+    const waiting = await cli(["block", id], { ...block, recovery });
+    const partial = await cli(["retry-checks", id], { revision: waiting.revision });
+    assert.match(partial.blocked.condition, /WSL Arch/);
+    Object.assign(env, { TEST_WSL_MISSING: "" });
+    const ready = await cli(["retry-checks", id], { revision: partial.revision });
+    assert.equal(ready.status, "ready");
+    assert.equal((await cli(["show", id])).git.submission.sha, reviewed.git.submission.sha);
+  });
+
+  test("five blocks survive partial recovery, duplicate watches and restart with one start per eligible card", async t => {
+    const { project, env, git, cli, id, worktree, rule, profile } = await rustBoard(t);
     const qa = join(worktree, ".tasks", "qa");
     mkdirSync(qa, { recursive: true });
     const files = Array.from({ length: 19 }, (_, index) => join(qa, index + ".txt"));

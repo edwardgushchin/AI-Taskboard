@@ -28,10 +28,13 @@ export function armRecovery(project: string, task: Task, kind: unknown) {
   }
   const block = task.blocked;
   const event = task.history.findLast(entry => entry.to === "blocked");
+  // Blocking increments the revision. Comments can increment it again before retry-checks.
+  const attempt = task.lastCheckAttempt;
+  const failed = attempt?.revision === (block?.workRevision ?? task.revision - 1) &&
+    attempt.checks?.some(check => check.mode === "required" && ["failed", "findings"].includes(check.outcome));
   if (task.status !== "blocked" || !block || event?.actor !== "agent" || event.from !== "in_progress" ||
       block.executorStopped || block.unconfirmedTurn || block.retryExecutor || block.skillCommand ||
-      !task.git?.worktree || task.acceptanceRepair || task.expertStage ||
-      task.lastCheckAttempt?.checks?.some(check => check.mode === "required" && ["failed", "findings"].includes(check.outcome))) {
+      !task.git?.worktree || task.acceptanceRepair || task.expertStage || failed) {
     throw new TaskboardError("INVALID_TRANSITION", "Expected an executor blocked only by the Rust check environment.");
   }
   const condition = block.recovery?.condition ?? block.condition;
