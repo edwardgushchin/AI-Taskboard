@@ -193,7 +193,7 @@ export async function deslopReview(project: string, review: Review, parent: Abor
   }
   const allLanguages = Object.keys(sources) as Language[];
   const changed = allLanguages.filter(language => paths.some(path => sources[language].test(path)));
-  if (!changed.length && !(required && rule?.patterns.length)) {
+  if (!required && !changed.length) {
     return skip("no-source");
   }
   const snapshot = review.tree ?? submitted;

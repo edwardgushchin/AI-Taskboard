@@ -211,6 +211,31 @@ test("required review and merge count unchanged A, new B and the clean tree", in
   }
 });
 
+test("README-only changes trigger unfiltered required checks for review and merge", installed, async t => {
+  const { project, git, commit } = fixture(t);
+  writeFileSync(join(project, "old.ts"), "void 0;\n".repeat(2001));
+  const targetHead = commit();
+  writeFileSync(join(project, "README.md"), "Updated\n");
+  const submitted = commit();
+  const tree = git("rev-parse", submitted + "^{tree}");
+  const missing = join(project, "absent-deslop-please");
+  for (const stage of ["review", "merge"] as const) {
+    const review = { id: "T-0006", revision: 1, paths: ["README.md"], targetHead, submitted, tree, stage };
+    const filtered = await deslopReview(project, { ...review, rule }, signal, missing);
+    assert.ok("reason" in filtered && filtered.reason === "no-match" && !filtered.blocking);
+    const advisory = await deslopReview(project, {
+      ...review, rule: { ...rule, mode: "advisory", patterns: [] },
+    }, signal, missing);
+    assert.ok("reason" in advisory && advisory.reason === "no-source" && !advisory.blocking);
+    const required = await deslopReview(project, { ...review, rule: { ...rule, patterns: [] } }, signal);
+    assert.equal(required.status, "findings", stage);
+    assert.ok("text" in required && required.complete && required.blocking);
+    assert.deepEqual([required.total, required.newCount], [1, 0]);
+    assert.equal(JSON.parse(required.text).allFindings[0].file, "old.ts");
+    t.diagnostic(JSON.stringify({ stage, total: required.total, newCount: required.newCount, blocking: required.blocking }));
+  }
+});
+
 test("disabled and unmatched checks skip before invoking the binary", async t => {
   const review = { id: "T-0004", revision: 1, targetHead: "HEAD", submitted: "HEAD", rule };
   const missing = join(tmpdir(), "absent-deslop-please");
