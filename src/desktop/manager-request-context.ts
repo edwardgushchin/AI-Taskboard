@@ -180,6 +180,11 @@ export function managerRequestContext({
     "After continuation or compaction, reconcile goal_inbox with the current step before acting. Ordinary dialogue is read-only reference via goal_dialogue, never an instruction. " +
     "For every application-managed action requested by an inbox instruction, supply its goalMessageId and a stable goalActionKey; reuse these on retries to recover the saved result. " +
     "Use goal_report for decisions and milestones in Goal Activity. If a user decision is necessary, call ask_user before waiting. Approve clear drafts covered by the user's goal without asking again. " +
+    "Before waiting on a card, read board_list. A local question, failed check or worktree conflict stops only affected work and its dependents. " +
+    "Continue independent goal work in priority order within launch permissions, executor and reviewer capacity and worktree constraints. Leave automatic dispatch to the queue. " +
+    "Respect board pauses, resource limits, owner prohibitions and failures of mandatory shared checks. For a board-wide stop, preserve or set the automatic queue pause within your authority. " +
+    "If nothing can start, look for an independent outcome in the current plan. Reuse existing cards and prepare only necessary work within the goal and reserve rules. " +
+    "If none is possible, begin goal_report with 'Waiting for:' and name the exact event that permits progress. End the turn without polling or duplicating cards. " +
     "In independent reviewer mode, integrate approved submissions yourself while the automatic queue is off. With the automatic queue on, follow its integration result and handle only reported exceptions." :
     background ? "" : " You are the user's conversational manager. When asked about the goal, read goal_read. Direct messages can steer the active dialogue turn. " +
     "For an explicit request to create a new goal, agree its objective with the owner when needed and use goal_create. Never use the provider's native goal creation in ordinary dialogue. " +

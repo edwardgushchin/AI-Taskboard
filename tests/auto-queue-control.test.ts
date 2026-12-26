@@ -7,6 +7,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { onBoard } from "../src/cli/storage.ts";
+import { nextReadyTask } from "../src/desktop/auto-queue.ts";
+import { goalQueueCondition } from "../src/desktop/iterative-goal.ts";
 import { matchesQueuedExecutor, runtimeEntries } from "../src/desktop/board-runtime.ts";
 
 test("queue controls persist, reject stale edits and gate an automatic start under the board lock", t => {
@@ -43,7 +45,26 @@ test("queue controls persist, reject stale edits and gate an automatic start und
   assert.equal(cli(["auto-queue"], { revision: 2, paused: true }).ok, true);
   assert.equal(cli(["start", task.id], { revision: ready.revision, autoMode: true, autoQueueRevision: 3 }).error.code, "AUTO_QUEUE_PAUSED");
   assert.equal(cli(["auto-queue"], { revision: 3, paused: false, order: [] }).ok, true);
-  assert.equal(cli(["start", task.id], { revision: ready.revision, autoMode: true, autoQueueRevision: 4 }).ok, true);
+  const setQuestion = (waiting: boolean) => onBoard({ root: project, directory: join(project, ".tasks"), repository: null },
+    store => store.save({ ...store.card(task.id), awaitingAnswer: waiting, awaitingOwnerAnswer: waiting }));
+  const waiting = setQuestion(true);
+  const start = (revision: number) => cli(["start", task.id], { revision, autoMode: true, autoQueueRevision: 4 });
+  assert.equal(start(waiting.revision).error.code, "INVALID_TRANSITION");
+  const snapshot = () => cli(["list", "--compact"]).data.tasks;
+  const empty = snapshot();
+  assert.equal(empty[0].questionAudience, "owner");
+  assert.equal(nextReadyTask(empty, new Map(), () => false), undefined);
+  const reserve = (tasks: typeof empty) => goalQueueCondition(tasks, tasks, new Set(), 4, Date.now());
+  const condition = reserve(empty);
+  assert.equal(condition.ready, 0);
+  assert.ok(condition.waitFor);
+  assert.equal(reserve(snapshot()).waitFor, condition.waitFor);
+  const answered = setQuestion(false);
+  const available = snapshot();
+  assert.equal(reserve(available).ready, 1);
+  assert.equal(nextReadyTask(available, new Map(), () => false)?.id, task.id);
+  assert.equal(start(answered.revision).ok, true);
+  assert.equal(nextReadyTask(snapshot(), new Map(), () => false), undefined);
   assert.equal(cli(["auto-queue"], { revision: 4, hold: [task.id] }).error.code, "INVALID_TRANSITION");
 
   const reviewed = onBoard({ root: project, directory: join(project, ".tasks"), repository: null }, store =>

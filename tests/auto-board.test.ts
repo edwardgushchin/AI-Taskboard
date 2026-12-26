@@ -630,6 +630,47 @@ test("executor recovery distinguishes an absent request from an unfinished newer
   await assert.rejects(confirm(), /has not confirmed the completion of a newer turn/);
 });
 
+test("a local question leaves independent work runnable under the executor and reviewer limits", async () => {
+  const f = fixture();
+  const limits = { executor: 4, reviewer: 1 };
+  f.board.settings.taskLimits = limits;
+  const releaseReviewer = f.slots.acquire("project", "reviewer", limits)!;
+  const releaseExecutor = f.slots.acquire("project", "executor", limits)!;
+  f.add("T-0001", { priority: "urgent", questionAudience: "owner" });
+  f.add("T-0002", { dependencies: ["T-0001"] });
+  f.add("T-0003");
+  f.add("T-0004", { priority: "urgent" });
+  f.add("T-0005");
+  f.add("T-0006", { mergeRepair: true });
+  f.board.settings.autoQueue = { paused: true, held: [], order: [], revision: 1 };
+  await f.tick();
+  assert.deepEqual(f.launches, []);
+  f.board.settings.autoQueue = { paused: false, held: [], order: [], revision: 2 };
+  await f.tick();
+  assert.deepEqual(f.launches, ["T-0004", "T-0003", "T-0005"]);
+  assert.equal(f.slots.available("project", "executor", limits), 0);
+  const waiting = f.board.tasks[0];
+  waiting.questionAudience = "manager";
+  waiting.revision++;
+  await f.tick();
+  assert.equal(f.launches.length, 3);
+  releaseExecutor();
+  await f.tick();
+  assert.equal(f.launches.length, 3);
+  delete waiting.questionAudience;
+  waiting.revision++;
+  await f.tick();
+  await f.tick();
+  assert.deepEqual(f.launches, ["T-0004", "T-0003", "T-0005", "T-0001"]);
+  releaseReviewer();
+  await f.tick();
+  assert.equal(f.launches.at(-1), "T-0006");
+  assert.deepEqual(f.errors, []);
+  for (const id of f.launches) {
+    f.finish(id);
+  }
+});
+
 test("a free executor slot goes to the eligible urgent card across ready and persisted starts", async () => {
   for (const urgentReturn of [false, true]) {
     const f = fixture();
