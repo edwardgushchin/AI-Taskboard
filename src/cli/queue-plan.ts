@@ -97,6 +97,10 @@ export function planQueue(store: BoardStore, tasks: Task[], entries: RuntimeEntr
       return wait("expert-plan");
     }
     if (status === "in_progress") {
+      const pendingReturn = entries.find(entry => entry.reviewReturn && matchesQueuedExecutor(entry, task));
+      if (pendingReturn?.reviewReturnFailure) {
+        return wait("review-return-block-pending");
+      }
       try {
         const ready = readiness(store, task);
         if (ready?.answered) {
@@ -114,7 +118,7 @@ export function planQueue(store: BoardStore, tasks: Task[], entries: RuntimeEntr
       if (busy.has(id)) {
         return wait("running");
       }
-      if (!task.reviewReturn || !entries.some(entry => entry.reviewReturn && matchesQueuedExecutor(entry, task))) {
+      if (!pendingReturn) {
         return wait("executor-confirmation-required");
       }
       if (executorFull) {

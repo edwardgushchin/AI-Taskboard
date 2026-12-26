@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { onBoard } from "../src/cli/storage.ts";
-import { matchesQueuedExecutor, runtimeEntries } from "../src/desktop/board-runtime.ts";
+import { matchesQueuedExecutor, recordReviewReturnFailure, runtimeEntries } from "../src/desktop/board-runtime.ts";
 
 test("queue controls persist, reject stale edits and gate an automatic start under the board lock", t => {
   const project = mkdtempSync(join(tmpdir(), "taskboard-auto-controls-"));
@@ -90,6 +90,20 @@ test("queue controls persist, reject stale edits and gate an automatic start und
   const manual = cli(["create"], plannedDraft({ title: "Manual start and resume", criteria: ["Done"] })).data;
   confirmFixtureDraft(project, manual.id);
   const manualReady = cli(["approve", manual.id]).data;
+  const plan = () => cli(["auto-queue"]).data.plan;
+  const failure = { reason: "CODEX_LAUNCH_FAILED", condition: "Retry after recovery" };
+  const stale = { ...returned.data, reviewReturn: returned.data.reviewReturn - 1 };
+  assert.equal(recordReviewReturnFailure(project, stale, failure), false);
+  assert.equal(plan().next.action, "resume");
+  assert.equal(recordReviewReturnFailure(project, returned.data, failure), true);
+  const recovering = plan();
+  assert.equal(recovering.next.id, manual.id);
+  assert.equal(recovering.next.action, "start");
+  assert.deepEqual(recovering.alternatives, []);
+  assert.deepEqual(recovering.waiting, [{ id: task.id, reason: "review-return-block-pending" }]);
+  assert.deepEqual(plan(), recovering);
+  assert.deepEqual(pending()?.reviewReturnFailure, failure);
+
   assert.equal(cli(["auto-queue"], { revision: 6, paused: true, hold: [manual.id] }).ok, true);
   const started = cli(["start", manual.id], {
     revision: manualReady.revision,
