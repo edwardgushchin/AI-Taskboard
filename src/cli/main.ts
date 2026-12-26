@@ -83,8 +83,10 @@ const help = [
   "Commands: init, list, show, timeline [TASK-ID] [--stdin], create, update, comment, approve, return-to-draft, start, progress,",
   "          pause, block, resume, unblock, build, preview, submit, review, accept, restore-changes, request-changes, cancel, cleanup, cleanup-status, settings, watch, doctor",
   "          auto-queue (read controls), auto-queue --stdin (revision, paused, order, hold, release, replaceHold)",
-  "          project-checks [show|preview|apply] --project PATH [--profile ABSOLUTE_PATH]",
+  "          project-checks [show|preview|request|apply] --project PATH [--profile ABSOLUTE_PATH]",
+  "            request --stdin asks the active desktop to confirm a Rust image preview (version, rustImage, token)",
   "            show [--stdin] accepts {paths}. Preview {version,index,rule}, {version,preset,cwd,extra},",
+  "            {version,trustedRustWsl: \"Arch\"} (trusted Windows + WSL) or null to restore Docker,",
   "            {version,rustImage: \"name:tag\"} (pin local ID) or {version,rustImage:null} (default),",
   "            {version,from,to,indices} or {version,rebind:true}. Apply with --input-file, adding token",
   "            from preview. Review the rules and type APPLY in the owner terminal.",
@@ -2224,6 +2226,23 @@ async function main() {
       const location = locateBoard(values.project);
       if (!existsSync(join(location.directory, "board.json"))) {
         throw new TaskboardError("INVALID_PROJECT", "Select an initialized board.");
+      }
+      if (id === "request") {
+        if (!Object.hasOwn(input, "rustImage") || !Object.hasOwn(input, "token")) {
+          throw new TaskboardError("INVALID_INPUT", "Supply the Rust image edit and its preview token.");
+        }
+        const project = location.root;
+        const result = await requestDesktopControl(profile, {
+          action: "desktop", project, name: "projectChecks", args: [project, input],
+        });
+        if (!result || typeof result !== "object" || !("ok" in result)) {
+          throw new TaskboardError("DESKTOP_CONTROL_FAILED", "Missing project checks reply.");
+        }
+        send(result);
+        if (!result.ok) {
+          process.exitCode = 1;
+        }
+        return;
       }
       const data = await cliProjectChecks(profile, location.root, id ?? "show", input, confirmChecks);
       send({ ok: true, data });

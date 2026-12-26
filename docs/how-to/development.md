@@ -63,7 +63,9 @@ docker build -f scripts/node-check.Dockerfile -t ai-taskboard-node:24 .
 
 ## Включить проверки Rust
 
-Подготовьте локальный Linux Engine в Docker и соберите образ. Сохраните этот Dockerfile в пустом каталоге вне проекта.
+Для [доверенного проекта на Windows](../reference/desktop-cli.md#доверенный-проект-rust-на-windows) пропустите сборку образа. Сохраните набор правил по шагам ниже и включите Windows и WSL перед первым запуском.
+
+Для изолированных проверок подготовьте локальный Linux Engine в Docker и соберите образ. Сохраните этот Dockerfile в пустом каталоге вне проекта.
 
 ```dockerfile
 FROM rust:1.92-bookworm
@@ -91,7 +93,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
-Форматирование проверяется без записи. Устаревший `Cargo.lock` исправьте в рабочей копии до повторной проверки. Если отсутствует компонент, пересоберите образ с rustfmt и Clippy.
+Форматирование проверяется без записи. Устаревший `Cargo.lock` исправьте в рабочей копии до повторной проверки. Если в Docker отсутствует компонент, пересоберите образ с rustfmt и Clippy.
 
 ### Проверить исключения Rust
 

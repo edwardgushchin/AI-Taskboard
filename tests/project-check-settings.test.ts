@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { createHash } from "node:crypto";
@@ -8,6 +8,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { boardActions } from "../src/desktop/board-actions.ts";
+import { dispatchDesktopAction } from "../src/desktop/desktop-actions.ts";
+import { serveDesktopRestart } from "../src/desktop/desktop-restart.ts";
 import { cliProjectChecks, planProjectChecks, projectChecks } from "../src/desktop/project-check-settings.ts";
 import { projectIdentity } from "../src/desktop/project-tabs.ts";
 import { plannedDraft } from "./fixtures/planned-draft.ts";
@@ -343,4 +345,123 @@ test("Rust image changes accept only an explicit local tag or null in the owner 
   assert.ok(reset && "token" in reset);
   assert.deepEqual(reset.after, { version: 1, rules: [] });
   assert.deepEqual(await read(), { version: 0, rules: [] });
+});
+
+test("desktop Rust consent is tied to the active board, preview and local image until commit", async t => {
+  const { profile, project, other, read, save } = fixture(t);
+  cli(project, "init", {});
+  const initial = await save(rust);
+  const edit = { version: 1, rustImage: "repo:1.100.1" };
+  const id = "sha256:" + "1".repeat(64);
+  let local = id;
+  const inspect = async () => local;
+  const plan = await cliProjectChecks(profile, project, "preview", edit, unexpected, inspect);
+  assert.ok(plan && "token" in plan);
+  const input = { ...edit, token: plan.token };
+  let active: string | undefined = project;
+  const request = (confirm: (detail: string) => Promise<boolean>, change: object = input) =>
+    projectChecks(profile, () => active, project, change, confirm, inspect);
+  const stale = { code: "STALE_SNAPSHOT" };
+  await assert.rejects(request(unexpected, { ...input, confirmed: true }), { code: "INVALID_INPUT" });
+  await assert.rejects(request(unexpected, { ...input, rustImage: "repo:other" }), stale);
+  await assert.rejects(request(unexpected, { ...input, token: "wrong" }), stale);
+  const altered = { ...input };
+  await assert.rejects(request(async () => {
+    altered.token = "changed";
+    return true;
+  }, altered), stale);
+  await assert.rejects(projectChecks(other, () => project, project, input, unexpected, inspect));
+  await assert.rejects(projectChecks(profile, () => other, other, input, unexpected, inspect));
+  assert.equal(await request(async detail => {
+    const prompt = JSON.parse(detail);
+    assert.equal(prompt.project, project);
+    assert.equal(prompt.profile, profile);
+    assert.equal(prompt.before.tag, "ai-taskboard-rust:1.92");
+    assert.deepEqual(prompt.after, { tag: edit.rustImage, id });
+    assert.match(prompt.scope, /Cargo.*rust-architecture/);
+    assert.deepEqual(await read(), initial);
+    return false;
+  }), null);
+  for (const next of [other, undefined]) {
+    await assert.rejects(request(async () => {
+      active = next;
+      return true;
+    }), { code: next ? "BOARD_CHANGED" : "WINDOW_CLOSED" });
+    active = project;
+  }
+  await assert.rejects(request(async () => {
+    local = "sha256:" + "2".repeat(64);
+    return true;
+  }), stale);
+  await assert.rejects(request(unexpected), stale);
+  assert.deepEqual(await read(), initial);
+  local = id;
+  await assert.rejects(request(async () => {
+    assert.deepEqual(await request(yes), plan.after);
+    return true;
+  }), stale);
+  await assert.rejects(request(unexpected), stale);
+  assert.deepEqual(await read(), plan.after);
+  const shown = await cliProjectChecks(profile, project, "show", {}, unexpected);
+  assert.ok(shown && "status" in shown);
+  assert.deepEqual(shown.effectiveRustImage, plan.after.rustImage);
+  assert.equal(shown.status, "bound");
+  assert.deepEqual(plan.after.rules, initial?.rules);
+  assert.deepEqual(await projectChecks(profile, () => other, other, undefined, unexpected), { version: 0, rules: [] });
+});
+
+test("CLI request forwards a checked reset to desktop and reports absence, cancellation and replay", async t => {
+  const { profile, project, read } = fixture(t);
+  cli(project, "init", {});
+  const inspect = async () => "sha256:" + "3".repeat(64);
+  const edit = { version: 0, rustImage: "repo:1" };
+  const plan = await cliProjectChecks(profile, project, "preview", edit, unexpected, inspect);
+  assert.ok(plan && "token" in plan);
+  await cliProjectChecks(profile, project, "apply", { ...edit, token: plan.token }, yes, inspect);
+  function run(action: string, input: object, exit = 0) {
+    const args = ["src/cli/main.ts", "--project", project, "--profile", profile, "--json", "project-checks", action, "--stdin"];
+    return new Promise<string>((resolve, reject) => {
+      const child = execFile(process.execPath, args, { windowsHide: true }, (error, stdout) => {
+        if ((error?.code ?? 0) !== exit) {
+          reject(error ?? new Error(stdout));
+          return;
+        }
+        resolve(stdout);
+      });
+      child.stdin!.end(JSON.stringify(input));
+    }).then(stdout => JSON.parse(stdout));
+  }
+  const reset = { version: 1, rustImage: null };
+  const preview = await run("preview", reset);
+  const input = { ...reset, token: preview.data.token };
+  assert.equal((await run("request", input, 1)).error.code, "DESKTOP_CONTROL_UNAVAILABLE");
+  let consent = false;
+  const server = await serveDesktopRestart(profile, unexpected, undefined, async action => {
+    assert.equal(action.action, "desktop");
+    assert.equal(action.project, project);
+    return dispatchDesktopAction(action.name, action.args, async (channel, selected, change) => {
+      assert.equal(channel, "board:projectChecks");
+      const data = await projectChecks(profile, () => project, selected, change, async detail => {
+        const prompt = JSON.parse(detail);
+        assert.equal(prompt.reset, true);
+        assert.deepEqual(prompt.before, plan.after.rustImage);
+        assert.equal(prompt.after.tag, "ai-taskboard-rust:1.92");
+        return consent;
+      }, inspect);
+      return { ok: true, data };
+    });
+  });
+  try {
+    assert.deepEqual(await run("request", input), { ok: true, data: null });
+    assert.deepEqual(await read(), plan.after);
+    consent = true;
+    assert.deepEqual(await run("request", input), { ok: true, data: preview.data.after });
+    assert.equal((await run("request", input, 1)).error.code, "STALE_SNAPSHOT");
+    assert.deepEqual(await read(), preview.data.after);
+    const state = (await run("show", {})).data;
+    assert.equal(state.version, 2);
+    assert.equal(state.effectiveRustImage.tag, "ai-taskboard-rust:1.92");
+  } finally {
+    server.close();
+  }
 });

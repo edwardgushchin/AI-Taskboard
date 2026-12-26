@@ -70,7 +70,46 @@ ai-taskboard --project . --json project-checks apply --input-file edit.json
 
 Проверьте показанные команды и введите `APPLY`. Пустая строка отменяет запись. Подтвердить через канал ввода нельзя. Если проект, профиль, версия или правка изменились, заново запросите настройки и предварительный результат. После сохранения повторите `show` и получите новый предпросмотр сдачи карточки.
 
+### Доверенный проект Rust на Windows
+
+Включайте этот режим только для проекта, в котором доверяете **всем проверяемым изменениям**. Сборочные скрипты, тесты и код из базы сравнения могут обращаться к файлам и сети с правами вашей учётной записи. Для чужого кода оставьте изоляцию Docker.
+
+В Windows нужны `python.exe` и `wsl.exe`, в дистрибутиве WSL нужен `python3`. В обеих средах установите Python 3.11 или новее, Rust, Cargo, rustfmt и Clippy. Для правила `rust-architecture` нужен rustc 1.92.x. Используйте одну версию инструментов в каждой среде для запуска из временной папки и из проекта.
+
+Сохраните правила Cargo или набор StellarDown. Отключите другие контейнерные правила. В файле `edit.json` укажите текущую версию из `show` и зарегистрированное имя дистрибутива, например для Arch Linux.
+
+```json
+{"version": 1, "trustedRustWsl": "Arch"}
+```
+
+Выполните описанные выше `preview` и `apply` в личном терминале. Перед подтверждением проверьте путь проекта и версии обеих сред в `local.platforms`. Если проверка сообщает об отсутствующем инструменте, установите его в указанной среде и повторите просмотр. Включение режима снимает привязку образа. Чтобы вернуться к стандартному образу, повторите процедуру с текущей версией и `"trustedRustWsl": null`.
+
+При изменении параметров сборки, включая `RUSTFLAGS` и `CARGO_BUILD_TARGET`, повторите проверки. Используйте одинаковое окружение при запуске проверок и сдаче. Доска сравнивает отпечатки переменных отдельно для Windows и WSL.
+
 ### Локальный образ Rust
+
+#### Подтверждение в открытой доске
+
+Активируйте вкладку проекта. Агент может запросить смену образа через `project-checks request`. Пример для PowerShell 7 передаёт токен из `preview` в том же сеансе. Для сброса замените значение `$tag` на `$null`. Если приложение запущено с отдельным профилем, укажите один и тот же абсолютный путь в `--profile` во всех командах.
+
+```powershell
+$tag = 'demo-checks:1.100.1'
+$state = ai-taskboard --project . --json project-checks show | ConvertFrom-Json
+if (!$state.ok) { throw $state.error.message }
+$edit = @{ version = $state.data.version; rustImage = $tag }
+$plan = $edit | ConvertTo-Json | ai-taskboard --project . --json project-checks preview --stdin | ConvertFrom-Json
+if (!$plan.ok) { throw $plan.error.message }
+$plan.data.effectiveRustImage
+$edit.token = $plan.data.token
+$edit | ConvertTo-Json | ai-taskboard --project . --json project-checks request --stdin
+ai-taskboard --project . --json project-checks show
+```
+
+Владелец сверяет проект, профиль, старый и новый образы и полный ID в диалоге. При сбросе приложение проверяет локальный ID стандартного образа и снимает закрепление. Выбор касается всех карточек проекта с Cargo и rust-architecture. По умолчанию выбрана отмена. Пока владелец не ответил, настройки не меняются.
+
+При сохранении `data` содержит новую версию и прежние правила. При отмене вернётся `{"ok":true,"data":null}`. Повторное применение, изменение версии или подмена ID дают `STALE_SNAPSHOT`. Повторите просмотр. При смене вкладки вернётся `BOARD_CHANGED`, при закрытии окна — `WINDOW_CLOSED`, при отсутствии приложения — `DESKTOP_CONTROL_UNAVAILABLE`.
+
+#### Подтверждение в личном терминале
 
 Запустите команды из корня проекта в терминале владельца. Пример для PowerShell 7 предполагает, что доверенный образ уже есть в локальном Linux Engine. Сверьте полный ID с известным вам ID образа. Проверьте, что инструменты доступны через `/opt/rust-bin` при очищенном окружении.
 
@@ -267,7 +306,7 @@ ai-taskboard --json desktop view.updateLater
 | `desktop setCodexAuth` | mode, key | Авторизация Codex | Доска или приветствие | `Ответ codex:auth` |
 | `desktop executionModels` | — | Модели исполнения | Доска или приветствие | `Ответ codex:executionModels` |
 | `desktop setTaskAccess` | project, id, createdAt, fullAccess | Права исполнителя | Профиль и проект | `Ответ codex:taskAccess` |
-| `desktop projectChecks` | project, необязательный request с version, preset, cwd, extra, save | Проверки проекта | Профиль и проект | `Ответ board:projectChecks` |
+| `desktop projectChecks` | project, необязательный request с version, preset, cwd, extra, save или с version, rustImage, token | Проверки проекта | Профиль и проект | `Ответ board:projectChecks` |
 | `desktop setManagerAccess` | project, mode | Доступ менеджера | Профиль и проект | `Ответ codex:managerAccess` |
 | `desktop chooseCodex` | — | Выбор Codex | Доска или приветствие | `Ответ codex:choose` |
 | `desktop autoDetectCodex` | — | Поиск Codex | Доска или приветствие | `Ответ codex:auto` |
