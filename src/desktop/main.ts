@@ -9577,6 +9577,12 @@ ipcMain.handle("board:command", async (event, command: unknown, id: unknown, inp
   }
   const fields = input as Record<string, unknown>;
   if (command === "accept" && typeof id === "string" && fields.cancelPending !== true && fields.cancelRepair !== true) {
+    if (fields.recheckRepair === true) {
+      // Only recheck the saved request. Never forward acceptance options here.
+      return callCli(state.project, ["accept", id, "--compact"], {
+        recheckRepair: true, revision: fields.revision, targetHead: fields.targetHead,
+      });
+    }
     return confirmHumanAcceptance(state, state.project, id, fields);
   }
   const selection = state.selection;
