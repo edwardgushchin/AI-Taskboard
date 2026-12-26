@@ -239,6 +239,7 @@ export interface TaskEvent {
   reviewPolicySubmission?: number;
   messageKind?: "question" | "update" | "decision";
   reviewApproval?: { reviewModeVersion?: number; revision: number; targetHead: string | null; evidence: string[] };
+  repairTarget?: { submitted: string; previousHead: string; targetHead: string; result: "waiting" | "checked" | "conflict" };
   reviewEvidence?: { submitted: string; targetHead: string };
   reviewNote?: {
     evidence?: (string | null)[];
