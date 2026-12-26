@@ -90,7 +90,7 @@ import { rememberTaskCodexThread } from "../src/desktop/codex-task-archive.ts";
 import { registerReviewSkillAttempt } from "../src/desktop/skill-evidence.ts";
 import { confirmedQuota, type ProviderLimits, type QuotaWait } from "../src/desktop/provider-limits.ts";
 import { quotaViewPaused, quotaViewState, type QuotaPlanView } from "../src/desktop/codex-quota-plan.ts";
-import { migrateBoardProjectRules, readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-agents.ts";
+import { boardProjectRulesPrompt, migrateBoardProjectRules, readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-agents.ts";
 
 process.env.GIT_CEILING_DIRECTORIES = realpathSync(tmpdir());
 process.env.GIT_CONFIG_NOSYSTEM = "1";
@@ -408,6 +408,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
     process, closingProjects: new Set(), setImmediate, setTimeout, clearTimeout, performance, console, agentSlots, wait,
     hasPendingMaintenance, Date: class extends Date { static now() { return clock ?? Date.now(); } },
     russianWriting, isManual, manualContext, reviewOutcome, runtimeEntries, runtimeLocation, runtimeTransaction, onBoard, readBoardSettings, TaskboardError,
+    boardProjectRulesPrompt,
     availableRoleModel, managerModelChain, roleModelChain, preferredRoleModel: async (role: string, settings: unknown) => {
       if (role === "reviewer" && reviewerProvider) {
         return { ...settings as ChatSettings, provider: reviewerProvider() };
@@ -6239,6 +6240,68 @@ async function submitForAutoReview(f: ReturnType<typeof fixture>, mode: "reviewe
   assert.equal(submission.ok, true, JSON.stringify(submission));
   return submission.data;
 }
+
+test("incompatible review data stops admission until reopen without blocking a neighboring board", async t => {
+  const f = fixture(t);
+  const neighbor = fixture(t);
+  const { id } = await submitForAutoReview(f, "reviewer", false);
+  await submitForAutoReview(neighbor, "reviewer", false);
+  const { data: board } = await f.cli(["list", "--compact"]);
+  const noManager = async () => assert.fail("Unexpected manager run");
+  const open = () => f.schedule(board, noManager);
+  const card = onBoard(locateBoard(f.project), store => store.cardPath(id));
+  const original = readFileSync(card, "utf8");
+  const rules = join(f.project, "AGENTS.md");
+  const compatible = "<!-- ai-taskboard:project-rules:start -->\n## Project rules\n\nKeep tests.\n<!-- ai-taskboard:project-rules:end -->\n";
+  await writeFile(rules, compatible);
+  const futureCard = JSON.stringify({ ...JSON.parse(original), tokenUsage: { version: 99 } });
+  let reviews = 0;
+  f.setReviewer(async () => {
+    reviews++;
+    return { summary: "Verified", needsHuman: false, findings: [], evidence: ["Checked"] };
+  });
+  for (const [path, future, restored, reason] of [
+    [card, futureCard, original, "Invalid token usage"],
+    [rules, compatible.replace("## Project rules", "## Project rules v99"), compatible, "AGENTS.md"],
+  ] as const) {
+    await writeFile(path, future);
+    const watch = open();
+    const before = f.reviewNotices.length;
+    watch.tick();
+    watch.tick();
+    await watch.done();
+    assert.equal(f.reviewNotices.length, before + 1);
+    const notice = f.reviewNotices[before];
+    assert.equal(notice.id, id);
+    assert.ok(notice.error?.includes(reason), notice.error);
+    assert.match(notice.error ?? "", /update AI Taskboard/i);
+    assert.equal(readFileSync(path, "utf8"), future);
+    assert.deepEqual(f.agentSlots.entries(f.project), []);
+    if (path === card) {
+      const other = neighbor.schedule((await neighbor.cli(["list", "--compact"])).data, noManager);
+      other.tick();
+      await other.done();
+      assert.equal((await neighbor.cli(["show", id])).data.history.at(-1).action, "review-approve");
+    }
+    await writeFile(path, restored);
+    watch.tick();
+    await watch.done();
+    assert.equal(reviews, 0);
+  }
+  const reopened = open();
+  const beforeBusy = f.reviewNotices.length;
+  onBoard(locateBoard(f.project), () => reopened.tick());
+  assert.equal(f.reviewNotices.length, beforeBusy);
+  assert.equal(reopened.reviewDone(id), undefined);
+  reopened.tick();
+  reopened.tick();
+  await reopened.done();
+  reopened.tick();
+  await reopened.done();
+  assert.equal(reviews, 1);
+  assert.deepEqual(f.agentSlots.entries(f.project), []);
+  assert.equal((await f.cli(["show", id])).data.history.at(-1).action, "review-approve");
+});
 
 test("reviewer indicator continuity across busy preparation and decision writes", { timeout: 150_000 }, async t => {
   const f = fixture(t);
