@@ -1,6 +1,6 @@
 {
   "checks.title": "Projectcontroles",
-  "checks.hint": "Opdrachten worden nog niet uitgevoerd. Regels hebben geen invloed op acceptatie.",
+  "checks.extra": "Extra invoerpatronen, één per regel",
   "checks.add": "Controle toevoegen",
   "checks.off": "Uit",
   "checks.advisory": "Aanbevolen",

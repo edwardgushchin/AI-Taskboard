@@ -1,6 +1,6 @@
 {
   "checks.title": "Projektprüfungen",
-  "checks.hint": "Befehle werden noch nicht ausgeführt. Regeln beeinflussen die Annahme nicht.",
+  "checks.extra": "Weitere Eingabemuster, eines pro Zeile",
   "checks.add": "Prüfung hinzufügen",
   "checks.off": "Aus",
   "checks.advisory": "Empfohlen",

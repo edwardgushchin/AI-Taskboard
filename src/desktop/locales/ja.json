@@ -1,6 +1,6 @@
 {
   "checks.title": "プロジェクトのチェック",
-  "checks.hint": "コマンドはまだ実行されません。ルールは承認に影響しません。",
+  "checks.extra": "追加の入力パターン（1 行に 1 つ）",
   "checks.add": "チェックを追加",
   "checks.off": "無効",
   "checks.advisory": "推奨",

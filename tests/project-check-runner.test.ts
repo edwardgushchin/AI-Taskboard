@@ -229,7 +229,8 @@ test("board runs immutable preview and merge in a private Linux container", asyn
   await save("", 10, "missing-executable");
   assert.equal((await run()).outcome, "start-error");
   const containers = () => execFileSync("docker", [
-    "--host", docker.endpoint, "ps", "-a", "--filter", "name=taskboard-", "--format", "{{.Names}}",
+    "--host", docker.endpoint, "ps", "-a", "--filter", "name=taskboard-",
+    "--filter", "ancestor=" + first.environment.image, "--format", "{{.Names}}",
   ], options);
   const initial = containers();
   const resources = () => process.getActiveResourcesInfo().filter(type => /Process|Timeout|PipeWrap/.test(type)).sort();
