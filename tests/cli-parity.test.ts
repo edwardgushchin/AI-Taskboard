@@ -381,30 +381,32 @@ test("renderer controls have a registered and documented CLI route", t => {
     ["managerQuestionDialog", "answerBoardQuestion", "skip option form.submit input.input"],
     ["draftComposer", "view.chat", "pin resize.keydown button button field.click"],
     ["draftComposer", "view.work", "dialogueToggle workToggle backgroundToggle log.click"],
-    ["draftComposer", "boardGoal", "saveGoal pauseGoal resumeGoal clearGoal clearDialogueGoal goalText.input goalChip"],
+    ["draftComposer", "boardGoal", "saveGoal pauseGoal resumeGoal clearGoal clearDialogueGoal goalText.input"],
     ["draftComposer", "boardHistory", "workRetry workOlder olderHistory"],
     ["draftComposer", "view.task", "item"],
-    ["draftComposer", "view.search", "taskSearch.input"],
-    ["draftComposer", "view.search", "pickTasks"],
+    ["draftComposer", "view.draft tasks", "taskSearch.input pickTasks"],
     ["draftComposer", "view.panel draft-add", "add.popoverTargetElement"],
-    ["draftComposer", "boardRequest", "pickFiles"],
-    ["draftComposer", "boardGoal", "pickGoal"],
-    ["draftComposer", "transcribeVoice", "microphone stopVoice"],
-    ["draftComposer", "windowsSpeech", "cancelVoice voiceRow.keydown"],
-    ["draftComposer", "boardRequest", "send.click input.input editor.submit picker.change editor.drop input.paste input.keydown"],
+    ["draftComposer", "view.draft files", "pickFiles picker.change editor.drop input.paste"],
+    ["draftComposer", "view.draft goal", "pickGoal goalChip"],
+    ["draftComposer", "view.draft start", "microphone"],
+    ["draftComposer", "view.draft stop", "stopVoice"],
+    ["draftComposer", "view.draft cancel", "cancelVoice voiceRow.keydown"],
+    ["draftComposer", "view.draft text", "input.input"],
+    ["draftComposer", "boardRequest", "send.click editor.submit input.keydown"],
     ["draftComposer", "answerBoardQuestion", "answer"],
     ["draftComposer", "boardQueue", "queue.drop"],
     ["draftComposer", "showManagerEditMenu", "input.contextmenu"],
     ["renderBackgroundRun", "view.task", "id"],
     ["openBackground", "boardHistory", "older retry"],
-    ["renderTaskResults", "view.search", "button"],
-    ["syncMentions", "boardRequest", "option.click"],
+    ["renderTaskResults", "view.draft task", "button"],
+    ["syncMentions", "view.draft task", "option.click"],
     ["renderHistoryTurns", "boardRequest", "recover"],
     ["renderQueuedAttachmentErrors", "boardQueue", "picker.change replace remove"],
     ["renderQueuedActions", "boardQueue", "ui.retry_553b2066 ui.edit_086d59cf ui.send_now_84358b1c remove"],
     ["editQueuedMessage", "boardQueue", "saveButton cancel edit.input edit.keydown"],
     ["updateQueuedAttachments", "boardQueue", "thumbnail"],
-    ["addFiles", "boardRequest", "remove view"],
+    ["addFiles", "view.draft files", "remove"],
+    ["addFiles", "boardRequest", "view"],
     ["taskEditor", "command update", "scheduleMode.change month.change"],
     ["reviewAttemptsDetails", "reviewerChat", "ui.retry_loading_d44dbc69"],
     ["reviewAttemptsDetails", "command metrics", "details.toggle"],
@@ -502,6 +504,7 @@ test("renderer controls have a registered and documented CLI route", t => {
     ...rows("command").map(action => "command " + action),
     ...rows("view.menu").map(action => "view.menu " + action),
     ...rows("view.panel").map(action => "view.panel " + action),
+    ...rows("view.draft").map(action => "view.draft " + action),
   ]);
   const expected: Record<string, string[]> = {};
   for (const [owner, route, controls] of bindings) {
@@ -555,6 +558,349 @@ test("server window controls and card sections have documented routes", t => {
   verify(serverRenderer);
   assert.throws(() => verify(serverRenderer + '\nelement("missing").addEventListener("click", run);'), /root/);
   t.diagnostic(`${Object.values(expected).flat().length} server bindings`);
+});
+
+function draftWindow() {
+  const project = "board";
+  const frame = {
+    project,
+    board: {
+      tasks: [{ id: "T-0352", title: "Protocol" }],
+      archived: [{ id: "T-0416", title: "Review" }],
+    },
+  };
+  const document: { activeElement?: DraftElement } = {};
+  class DraftElement extends EventTarget {
+    isConnected = true;
+    hidden = false;
+    open = false;
+    private content = "";
+    get value() {
+      return this.content;
+    }
+    set value(text: string) {
+      this.content = text;
+      this.setSelectionRange(text.length, text.length);
+    }
+    textContent = "";
+    selectionStart = 0;
+    selectionEnd = 0;
+    children: DraftElement[] = [];
+    classList = { add() {} };
+    setAttribute() {}
+    removeAttribute() {}
+    scrollIntoView() {}
+    getContext() {}
+    append(...children: DraftElement[]) {
+      this.children.push(...children);
+    }
+    replaceChildren(...children: DraftElement[]) {
+      this.children = children;
+    }
+    matches() {
+      return this.open;
+    }
+    closest() {
+      return null;
+    }
+    showPopover() {
+      this.open = true;
+    }
+    hidePopover() {
+      this.open = false;
+    }
+    focus() {
+      document.activeElement = this;
+    }
+    setSelectionRange(start: number, end: number) {
+      this.selectionStart = start;
+      this.selectionEnd = end;
+    }
+    setRangeText(text: string, start: number, end: number) {
+      this.value = this.value.slice(0, start) + text + this.value.slice(end);
+      this.setSelectionRange(start + text.length, start + text.length);
+    }
+  }
+  const input = new DraftElement();
+  const editor = new DraftElement();
+  const host = { firstChild: editor, hidden: false };
+  const clock = { now: 0 };
+  const attachments = new DraftElement();
+  const files: File[] = [];
+  const pendingPreviews = new Map<File, string>();
+  const requests: string[] = [];
+  const api = {
+    isWindows: true,
+    async windowsSpeech(action: string): Promise<string | undefined> {
+      requests.push(action);
+      return action === "stop" ? "spoken" : undefined;
+    },
+    boardRequest: () => assert.fail("Unexpected send"),
+    boardGoal: () => assert.fail("Unexpected goal change"),
+  };
+  const resources = { tracks: 0, contexts: 0, recorders: 0 };
+  const timers = new Set<() => void>();
+  const animations = new Set<() => void>();
+  const mediaDevices = {
+    async getUserMedia() {
+      resources.tracks++;
+      const track = {
+        stop() {
+          resources.tracks--;
+        },
+      };
+      return { getTracks: () => [track] };
+    },
+  };
+  class AudioContext {
+    constructor() {
+      resources.contexts++;
+    }
+    async resume() {}
+    async close() {
+      resources.contexts--;
+    }
+    createAnalyser() {
+      return { fftSize: 32 };
+    }
+    createMediaStreamSource() {
+      return { connect() {} };
+    }
+  }
+  const recorders: MediaRecorder[] = [];
+  class MediaRecorder {
+    state = "inactive";
+    onstop = () => {};
+    onerror = () => {};
+    start() {
+      this.state = "recording";
+      resources.recorders++;
+      recorders.push(this);
+    }
+    stop() {
+      assert.equal(this.state, "recording");
+      this.state = "inactive";
+      resources.recorders--;
+    }
+  }
+  function released() {
+    assert.deepEqual(resources, { tracks: 0, contexts: 0, recorders: 0 });
+    assert.equal(timers.size, 0);
+    assert.equal(animations.size, 0);
+  }
+  const composer = rendererFunction("draftComposer");
+  function part(start: string, end: string) {
+    const from = composer.indexOf(start);
+    const until = composer.indexOf(end, from);
+    assert.ok(from >= 0 && until > from, start);
+    return composer.slice(from, until);
+  }
+  const control = part("editor.controlDraft =", "\n  };");
+  assert.deepEqual([...control.matchAll(/case "([^"]+)"/g)].map(match => match[1]).sort(), rows("view.draft"));
+  const code = [
+    rendererFunction("desktopView"),
+    rendererFunction("openDesktopPanel"),
+    part("const add = element(", "const send = element("),
+    'function byId(id) { return id === "draft-add" ? add : host; }',
+    part("function setGoalMode(", "const syncAction ="),
+    part("const previewSource =", "const releaseMessagePreviews ="),
+    part("function addFiles(", 'picker.addEventListener("change"'),
+    control + "\n  };",
+    'input.addEventListener("input", syncMentions);',
+    "({ desktopView, goalChip, pickGoal, mentions, taskResults, voiceRow, stopVoice, cancelVoice, microphone, menu })",
+  ];
+  const runtime = runInNewContext(code.join("\n"), {
+    frame, project, input, editor, document, api, files, attachments, pendingPreviews,
+    host, Date: { now: () => clock.now },
+    ArrayBuffer, File, Event, URL, AudioContext, MediaRecorder, navigator: { mediaDevices },
+    goalMode: false, dictation: undefined, savingQueuedMessage: false, localization: { locale: "en" },
+    chat: { id: "chat" }, disposed: false, updateDialog: { open: false },
+    t: (key: string) => key,
+    message() {},
+    openChat() {},
+    syncPrompt() {},
+    syncAction() {},
+    bindLocalized() {},
+    controlLabelForIcon() {},
+    isImageAttachment: () => false,
+    icon: () => new DraftElement(),
+    element: () => new DraftElement(),
+    button(label: string, handler: () => void) {
+      const button = new DraftElement();
+      button.textContent = label;
+      button.addEventListener("click", handler);
+      return button;
+    },
+    setTimeout(fn: () => void) {
+      timers.add(fn);
+      return fn;
+    },
+    clearTimeout: (fn: () => void) => timers.delete(fn),
+    requestAnimationFrame(fn: () => void) {
+      animations.add(fn);
+      return fn;
+    },
+    cancelAnimationFrame: (fn: () => void) => animations.delete(fn),
+  });
+  async function run(...args: unknown[]) {
+    return structuredClone(await dispatchDesktopAction("view.draft", args,
+      (_, ...values) => runtime.desktopView(project, ...values))) as {
+      text: string, goal: boolean, files: string[], voice: string, status: string,
+    };
+  }
+  return {
+    run, runtime, input, files, attachments, pendingPreviews, frame,
+    requests, api, recorders, mediaDevices, released, host, clock,
+  };
+}
+
+test("draft commands match picker, mention and goal controls without sending", async () => {
+  const { run, runtime, input, frame } = draftWindow();
+  assert.deepEqual(await run("state"), { text: "", goal: false, voice: "idle", status: "", files: [] });
+  for (const args of [["task", "T-0352a"], ["goal", "false"], ["tasks", 352], ["text", 12], ["state", 0], ["send"]]) {
+    await assert.rejects(run(...args));
+  }
+  await run("text", "check @35");
+  assert.ok(runtime.mentions.open);
+  assert.equal((await run("task", "T-0352")).text, "check T-0352 ");
+  assert.equal(runtime.mentions.open, false);
+  await run("tasks", "416");
+  assert.ok(runtime.menu.open);
+  assert.deepEqual(runtime.taskResults.children.map((item: { textContent: string }) => item.textContent), ["T-0416 · Review"]);
+  assert.equal((await run("task", "T-0416")).text, "check T-0352 T-0416 ");
+  assert.equal(runtime.menu.open, false);
+  await run("text", "check @35");
+  runtime.mentions.children[0].dispatchEvent(new Event("click"));
+  assert.equal(input.value, "check T-0352 ");
+  input.setSelectionRange(6, 12);
+  assert.equal((await run("task", "T-0416")).text, "check T-0416 ");
+  assert.equal((await run("goal", true)).goal, true);
+  assert.equal(runtime.goalChip.hidden, false);
+  runtime.goalChip.dispatchEvent(new Event("click"));
+  assert.equal((await run("state")).goal, false);
+  runtime.pickGoal.dispatchEvent(new Event("click"));
+  assert.equal((await run("state")).goal, true);
+  assert.equal((await run("goal", false)).goal, false);
+  assert.equal(runtime.goalChip.hidden, true);
+  assert.equal(input.value, "check T-0416 ");
+  frame.project = "other";
+  await assert.rejects(run("text", "wrong board"), /changed/i);
+  assert.equal(input.value, "check T-0416 ");
+});
+
+test("draft attachment replacement validates all bytes before releasing previews", async () => {
+  const { run, files, attachments, pendingPreviews } = draftWindow();
+  const image = { name: "draft.png", type: "image/png", bytes: "AQID" };
+  try {
+    assert.deepEqual((await run("files", [image])).files, [image.name]);
+    assert.equal(pendingPreviews.size, 1);
+    assert.deepEqual([...new Uint8Array(await files[0].arrayBuffer())], [1, 2, 3]);
+    for (const invalid of [{ bytes: "AQI!" }, { name: " " }, { type: 2 }, { link: "forbidden" }]) {
+      await assert.rejects(run("files", [image, { ...image, ...invalid }]));
+      assert.deepEqual((await run("state")).files, [image.name]);
+      assert.equal(pendingPreviews.size, 1);
+    }
+    const note = { name: "note.txt", type: "text/plain", bytes: "b2s=" };
+    assert.deepEqual((await run("files", [note])).files, [note.name]);
+    assert.equal(await files[0].text(), "ok");
+    assert.equal(pendingPreviews.size, 0);
+    assert.equal(attachments.children.length, 1);
+    assert.deepEqual((await run("files", [])).files, []);
+    assert.equal(attachments.hidden, true);
+    assert.equal(attachments.children.length, 0);
+  } finally {
+    for (const url of pendingPreviews.values()) {
+      URL.revokeObjectURL(url);
+    }
+  }
+});
+
+test("draft dictation releases the stream, recorder, audio context and timers on stop, cancel and errors", async () => {
+  const { run, runtime, requests, recorders, mediaDevices, released } = draftWindow();
+  await assert.rejects(run("stop"), /no active/i);
+  for (let cycle = 0; cycle < 2; cycle++) {
+    await run("text", "note");
+    assert.equal((await run("start")).voice, "recording");
+    await assert.rejects(run("start"), /busy/i);
+    await assert.rejects(run("text", "busy"), /busy/i);
+    assert.equal((await run("stop")).voice, "transcribing");
+    released();
+    recorders.at(-1)!.onstop();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.partialDeepStrictEqual(await run("state"), { voice: "idle", text: "note spoken " });
+    assert.deepEqual(requests.splice(0), ["start", "stop", "cancel"]);
+    released();
+  }
+  for (const action of ["cancel", "Escape", "error"]) {
+    await run("start");
+    if (action === "cancel") {
+      await run("cancel");
+    } else if (action === "Escape") {
+      runtime.voiceRow.dispatchEvent(Object.assign(new Event("keydown"), { key: "Escape" }));
+    } else {
+      recorders.at(-1)!.onerror();
+    }
+    recorders.at(-1)!.onstop();
+    const state = await run("state");
+    assert.equal(state.text, "note spoken ");
+    assert.equal(state.voice, "idle");
+    assert.equal(Boolean(state.status), action === "error");
+    assert.deepEqual(requests.splice(0), ["start", "cancel"]);
+    released();
+  }
+  const acquire = mediaDevices.getUserMedia;
+  mediaDevices.getUserMedia = async () => {
+    throw new Error("denied");
+  };
+  await assert.rejects(run("start"), /microphone/i);
+  released();
+  const gate = Promise.withResolvers<void>();
+  mediaDevices.getUserMedia = () => gate.promise.then(acquire);
+  const opening = run("start");
+  assert.equal((await run("state")).voice, "opening");
+  await run("cancel");
+  gate.resolve();
+  await assert.rejects(opening);
+  released();
+  mediaDevices.getUserMedia = acquire;
+  await run("start");
+  await run("stop");
+  await run("cancel");
+  recorders.at(-1)!.onstop();
+  assert.partialDeepStrictEqual(await run("state"), { voice: "idle", text: "note spoken " });
+  released();
+});
+
+test("draft refuses late microphone access and allows cleanup after switching to the archive", async () => {
+  const { host, clock, run, mediaDevices, recorders, released, api } = draftWindow();
+  const acquire = mediaDevices.getUserMedia;
+  for (const delay of [25_000, 25_001, 24_999]) {
+    mediaDevices.getUserMedia = async () => {
+      clock.now += delay;
+      return acquire();
+    };
+    if (delay >= 25_000) {
+      await assert.rejects(run("start"));
+      assert.equal(recorders.length, 0);
+      released();
+    } else {
+      assert.equal((await run("start")).voice, "recording");
+    }
+  }
+  host.hidden = true;
+  assert.equal((await run("state")).voice, "recording");
+  await assert.rejects(run("text", "wrong view"), /unavailable/i);
+  const result = Promise.withResolvers<string>();
+  api.windowsSpeech = async action => action === "stop" ? result.promise : undefined;
+  await run("stop");
+  recorders.at(-1)!.onstop();
+  assert.equal((await run("state")).voice, "transcribing");
+  await run("cancel");
+  result.resolve("late");
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.partialDeepStrictEqual(await run("state"), { text: "", voice: "idle" });
+  await assert.rejects(run("start"), /unavailable/i);
+  released();
 });
 
 test("renderer view actions apply filters, browse results and reject stale requests", async () => {

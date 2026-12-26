@@ -101,6 +101,7 @@ export const desktopActions = new Map<string, string>([
   ["serverBoards.execution", "serverBoards:execution"],
   ["about.copy", "about:copy"],
   ["about.close", "about:close"],
+  ["view.draft", "view:action"],
   ["view.chat", "view:action"],
   ["view.panel", "view:action"],
   ["view.dismiss", "view:action"],
@@ -130,6 +131,9 @@ export async function dispatchDesktopAction(name: string, args: unknown[],
       throw new TaskboardError("INVALID_INPUT", "Supply finite audio samples.");
     }
     values[0] = Float32Array.from(values[0]);
+  }
+  if (name === "view.draft" && values[0] === "files") {
+    values[1] = decodeFiles(values[1]);
   }
   if (name === "boardRequest") values[1] = decodeFiles(values[1]);
   if (name === "boardQueue") values[5] = decodeFiles(values[5]);

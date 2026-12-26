@@ -80,6 +80,8 @@ const help = [
   "          auto-queue (read controls), auto-queue --stdin (revision, paused, order, hold, release, replaceHold)",
   "          desktop [NAME] [--profile ABSOLUTE_PATH] [--stdin] (JSON args array in an object)",
   "            ai-taskboard --project . --json desktop view.state",
+  '            ai-taskboard --project . --json desktop view.draft --stdin (state, text, files, tasks, task, goal, start, stop, cancel)',
+  '            Draft examples: {"args":["task","T-0352"]}, {"args":["goal",true]}, {"args":["start"]} (microphone)',
   "            ai-taskboard --json desktop openServerBoards (also from the welcome window)",
   "            ai-taskboard --json desktop backupStatus (also from the welcome window)",
   "            ai-taskboard --json desktop view.updateDetails (show release notes without downloading)",

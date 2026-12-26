@@ -795,6 +795,14 @@ async function desktopView(project, action, ...args) {
       }
       break;
     }
+    case "draft": {
+      const host = byId("board-composer");
+      const editor = host.firstChild;
+      if (!editor?.controlDraft || (host.hidden && !["state", "stop", "cancel"].includes(value))) {
+        throw new Error("Draft unavailable.");
+      }
+      return editor.controlDraft(...args);
+    }
     case "chat": {
       const editor = byId("board-composer").firstChild;
       if (!editor?.configureChat) throw new Error("Chat unavailable.");
@@ -3552,13 +3560,14 @@ function draftComposer() {
     menu.hidePopover();
     picker.click();
   });
-  const pickTasks = menuItem("tasklist", () => {
+  function showDraftTasks(query) {
     menuActions.hidden = true;
     taskPicker.hidden = false;
-    taskSearch.value = "";
+    taskSearch.value = query;
     renderTaskResults();
     taskSearch.focus();
-  });
+  }
+  const pickTasks = menuItem("tasklist", () => showDraftTasks(""));
   const pickGoal = menuItem("target", () => {
     menu.hidePopover();
     setGoalMode(!goalMode);
@@ -3682,6 +3691,8 @@ function draftComposer() {
   function releaseMicrophone(recording) {
     clearTimeout(recording.timeout);
     cancelAnimationFrame(recording.animation);
+    recording.timeout = undefined;
+    recording.animation = undefined;
     recording.stream?.getTracks().forEach(track => track.stop());
     recording.stream = undefined;
     if (recording.audio?.state !== "closed") void recording.audio?.close().catch(() => {});
@@ -3706,6 +3717,7 @@ function draftComposer() {
     if (recording.windowsSpeech) recording.windowsText = api.windowsSpeech("stop").catch(() => undefined);
     if (document.activeElement === stopVoice) cancelVoice.focus({ preventScroll: true });
     recording.recorder.stop();
+    releaseMicrophone(recording);
     voiceMessage(t("ui.transcribing_b8676524"));
   }
   function drawWaveform(recording, analyser) {
@@ -3780,7 +3792,7 @@ function draftComposer() {
       endDictation(recording, failed, true);
     }
   }
-  async function startDictation() {
+  async function startDictation(deadline) {
     if (dictation) return;
     if (!["en", "ru"].includes(localization.locale)) { message(t("speech.unsupported")); return; }
     const recording = { language: localization.locale };
@@ -3793,8 +3805,17 @@ function draftComposer() {
     voiceMessage(t("ui.opening_microphone_fc24ba14"));
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1 } });
-      if (dictation !== recording) return stream.getTracks().forEach(track => track.stop());
+      if (dictation !== recording) {
+        for (const track of stream.getTracks()) {
+          track.stop();
+        }
+        return;
+      }
       recording.stream = stream;
+      if (typeof deadline === "number" && Date.now() >= deadline) {
+        endDictation(recording, t("ui.could_not_access_the_microphone_check_your_devic_60f388b4"));
+        return;
+      }
       const recorder = recording.recorder = new MediaRecorder(stream);
       const audio = recording.audio = new AudioContext();
       void audio.resume().catch(() => {});
@@ -3815,6 +3836,7 @@ function draftComposer() {
       voiceMessage(t("ui.recording_c802bab3"));
       drawWaveform(recording, analyser);
       recording.timeout = setTimeout(() => stopDictation(recording), 120_000);
+      return recording;
     } catch {
       endDictation(recording, t("ui.could_not_access_the_microphone_check_your_devic_60f388b4"), true);
     }
@@ -3937,6 +3959,109 @@ function draftComposer() {
     if (question && !questionDialog?.open) questionDialog = managerQuestionDialog(question, answer);
   };
   const answer = button("", openQuestion, "quiet manager-question-trigger");
+  editor.controlDraft = async (action, ...args) => {
+    const [value] = args;
+    const needsValue = ["text", "tasks", "task", "goal", "files"].includes(action);
+    if (args.length !== (needsValue ? 1 : 0)) {
+      throw new Error("Invalid draft arguments.");
+    }
+    if (disposed || project !== frame.project) {
+      throw new Error("Draft changed.");
+    }
+    if ((needsValue || action === "start") && (savingQueuedMessage || dictation || updateDialog.open)) {
+      throw new Error("Draft busy.");
+    }
+    switch (action) {
+      case "state":
+        break;
+      case "text":
+        if (typeof value !== "string") {
+          throw new Error("Supply draft text.");
+        }
+        input.value = value;
+        input.focus();
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        break;
+      case "tasks":
+        if (typeof value !== "string") {
+          throw new Error("Supply a task query.");
+        }
+        await openDesktopPanel("draft-add");
+        showDraftTasks(value);
+        break;
+      case "task": {
+        const task = frame.board.tasks.find(item => item.id === value)
+          ?? frame.board.archived.find(item => item.id === value);
+        if (!task) {
+          throw new Error("Unknown draft task.");
+        }
+        if (menu.matches(":popover-open")) {
+          menu.hidePopover();
+        }
+        const range = mention;
+        closeMentions();
+        insertDraftText(task.id, range);
+        break;
+      }
+      case "goal":
+        if (typeof value !== "boolean") {
+          throw new Error("Supply a boolean goal mode.");
+        }
+        if (menu.matches(":popover-open")) {
+          menu.hidePopover();
+        }
+        setGoalMode(value);
+        input.focus();
+        break;
+      case "files": {
+        if (!Array.isArray(value) || value.some(file => typeof file?.name !== "string" ||
+            !file.name.trim() || typeof file.type !== "string" || file.link !== undefined ||
+            !(file.bytes instanceof ArrayBuffer) || file.bytes.byteLength > 64 * 1024 * 1024)) {
+          throw new Error("Invalid draft attachment.");
+        }
+        const next = value.map(file => new File([file.bytes], file.name, { type: file.type }));
+        for (const file of files.splice(0)) {
+          releasePreview(file);
+        }
+        attachments.replaceChildren();
+        addFiles(next);
+        break;
+      }
+      case "start": {
+        // Do not start capturing after the 30-second controlView request expires.
+        const recording = await startDictation(Date.now() + 25_000);
+        if (!recording || recording !== dictation) {
+          throw new Error(voiceStatus.textContent || "Microphone unavailable.");
+        }
+        break;
+      }
+      case "stop":
+        if (dictation?.recorder?.state !== "recording") {
+          throw new Error("No active recording.");
+        }
+        stopDictation(dictation);
+        break;
+      case "cancel":
+        endDictation(dictation, "", true);
+        break;
+      default:
+        throw new Error("Unknown draft action.");
+    }
+    let voice = "idle";
+    if (dictation) {
+      voice = "opening";
+      if (dictation.recorder) {
+        voice = dictation.recorder.state === "recording" ? "recording" : "transcribing";
+      }
+    }
+    return {
+      text: input.value,
+      goal: goalMode,
+      files: files.map(file => file.name),
+      voice,
+      status: voiceStatus.textContent,
+    };
+  };
   editor.configureChat = (values = {}) => {
     if (!values || typeof values !== "object" || Array.isArray(values) ||
         Object.keys(values).some(key => !["pinned", "height", "open", "quotes"].includes(key)) ||
