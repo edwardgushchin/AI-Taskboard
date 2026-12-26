@@ -36,18 +36,29 @@ def mask(source):
         result[match.start():pos] = re.sub(r"[^\n]", fill, source[match.start():pos])
     return "".join(result)
 
-def attributes(value, condition=""):
+def attributes(value, source, conditions=()):
+    # Slice masked and original text together so sibling attributes cannot share a reason.
+    cursor = 0
     for part in split_args(value):
+        start = value.index(part, cursor)
+        cursor = start + len(part)
         m = re.fullmatch(r"(allow|expect|cfg_attr)\s*\((.*)\)", part, re.S)
         if not m:
             continue
-        args = list(split_args(m[2]))
+        args = m[2]
+        original = source[start+m.start(2):start+m.end(2)]
         if m[1] == "cfg_attr":
-            yield from attributes(",".join(args[1:]), ",".join(filter(None, [condition, args[0]])))
-        else:
-            for arg in args:
-                if "=" not in arg:
-                    yield m[1], re.sub(r"\s", "", arg), condition
+            condition = next(split_args(args))
+            end = args.index(condition) + len(condition)
+            tail = args.find(",", end) + 1
+            if tail:
+                yield from attributes(args[tail:], original[tail:], conditions + (original[:end].strip(),))
+            continue
+        reason = re.search(r"\breason\s*=\s*(_+)", args)
+        why = original[reason.start(1):reason.end(1)].strip('" ') if reason else ""
+        for arg in split_args(args):
+            if "=" not in arg:
+                yield m[1], re.sub(r"\s", "", arg), conditions, why
 
 def item_end(code, start):
     depth = 0
@@ -63,7 +74,7 @@ def item_end(code, start):
                 return i + 1
     return len(code)
 
-def scan(path, source, targets):
+def scan(path, source, targets, modules, platform, triple):
     lines = source.splitlines()
     def entry(rule, kind, scope, line, condition="", reason=""):
         if not reason and line > 1:
@@ -77,6 +88,15 @@ def scan(path, source, targets):
         pattern = re.compile(r"#\s*(!?)\s*\[([^\]]*)\]")
         gates = []
         matches = list(pattern.finditer(code))
+        blocks = []
+        for mod in re.finditer(r"\bmod\s+(?:r#)?(\w+)\s*([{;])", code):
+            parents = [name for name, start, end in blocks if start < mod.start() < end]
+            if mod[2] == "{":
+                blocks.append((mod[1], mod.start(), item_end(code, mod.start())))
+            else:
+                override = re.search(r'#\s*\[\s*path\s*=\s*(_+)\s*\]\s*(?:#\s*\[[^\]]*\]\s*)*(?:pub\s+)?$', code[:mod.start()])
+                filename = source[override.start(1):override.end(1)].strip('"') if override else None
+                modules.append((mod.start(), parents, mod[1], filename))
         for match in matches:
             gate = re.fullmatch(r"\s*cfg\s*\((.*)\)\s*", match[2], re.S)
             if gate:
@@ -84,33 +104,36 @@ def scan(path, source, targets):
                 expr = source[match.start(2)+a:match.start(2)+b]
                 prefix = re.search(r"(?:#\s*\[[^\]]*\]\s*)+$", code[:match.start()])
                 start = prefix.start() if prefix else match.start()
-                end = len(code) if match[1] else item_end(code, match.end())
+                if match[1]:
+                    end = min((b for _, a, b in blocks if a < start < b), default=len(code))
+                else:
+                    end = item_end(code, match.end())
                 gates.append((start, end, expr))
+        def selected_at(pos, extra=()):
+            conditions = [expr for a, b, expr in gates if a <= pos < b]
+            conditions.extend(extra)
+            names = [name for name in targets if all(enabled(c, configs[name]) for c in conditions)]
+            return names, ", ".join(conditions)
+
+        modules[:] = [(pos, parents, name, filename, selected_at(pos)[0])
+                      for pos, parents, name, filename in modules]
         for match in matches:
             if not re.search(r"\b(allow|expect)\b", match[2]):
                 continue
             start, end = match.span()
-            original = source[start:end]
-            # Recover literal cfg values and reasons only at real metadata positions.
-            reason = re.search(r"\breason\s*=\s*(_+)", match[2])
-            why = ""
-            if reason:
-                a,b = reason.span(1)
-                why = source[match.start(2)+a:match.start(2)+b].strip('" ')
-            stop = len(code) if match[1] else item_end(code, end)
-            scope = "file" if match[1] else re.sub(r"^(?:\s*#\s*\[[^\]]*\])*\s*", "", code[end:stop])
-            scope = re.split(r"[\n{;(]", scope)[0].strip()[:120] or "item"
-            for kind, rule, condition in attributes(match[2]):
-                if condition:
-                    offset = match[2].find(condition)
-                    if offset < 0:
-                        raise ValueError("Unsupported nested cfg_attr")
-                    condition = original[match.start(2)-start+offset:][:len(condition)]
-                conditions = [expr for a, b, expr in gates if a <= start < b]
-                if condition:
-                    conditions.append(condition)
-                condition = ", ".join(conditions)
-                selected = [name for name in targets if all(enabled(c, configs[name]) for c in conditions)]
+            parents = [(name, b) for name, a, b in blocks if a < start < b]
+            if match[1]:
+                stop = parents[-1][1] if parents else len(code)
+                scope = "mod " + "::".join(name for name, _ in parents) if parents else "file"
+            else:
+                stop = item_end(code, end)
+                header = re.sub(r"^(?:\s*#\s*\[[^\]]*\])*\s*", "", code[end:stop])
+                scope = re.split(r"[\n{;(]", header)[0].strip()[:120] or "item"
+                if parents:
+                    scope = "::".join([name for name, _ in parents] + [scope])
+            original = source[match.start(2):match.end(2)]
+            for kind, rule, extra, why in attributes(match[2], original):
+                selected, condition = selected_at(start, extra)
                 if not selected:
                     continue
                 item = entry(rule, kind, scope, code.count("\n",0,start)+1, condition, why)
@@ -130,7 +153,24 @@ def scan(path, source, targets):
                         rule = key if group == "rust" else group+"::"+key
                         yield entry(rule, "allow", section, location(key))
         return
-    for section, table in [("build",data.get("build",{})), ("env", data.get("env",{})), *data.get("target",{}).items()]:
+    sections = []
+    for section, table in data.get("target", {}).items():
+        gate = re.fullmatch(r"cfg\((.*)\)", section)
+        if section == triple or (gate and enabled(gate[1], platform)):
+            sections.append((section, table))
+    if not any("rustflags" in table for _, table in sections):
+        sections.append(("build", data.get("build", {})))
+    sections.append(("env", data.get("env", {})))
+    # Match the key in its own table, including quoted target selectors.
+    positions = {}
+    section_name = ""
+    for number, line in enumerate(lines, 1):
+        if line.lstrip().startswith("["):
+            header = tomllib.loads(line)
+            section_name = next(iter(header.get("target", header)), "")
+        elif "=" in line:
+            positions[section_name, line.split("=", 1)[0].strip().strip("'\"")] = number
+    for section, table in sections:
         for key, value in table.items():
             if key.lower() not in ("rustflags","cargo_encoded_rustflags","cargo_build_rustflags","rustdocflags"):
                 continue
@@ -138,7 +178,7 @@ def scan(path, source, targets):
                 value = value["value"]
             flags = shlex.split(value.replace("\x1f", " ")) if isinstance(value,str) else value
             for m in re.finditer(r"(?:^|\s)(-A|--allow|--cap-lints)[ =]*([^\s]+)", " ".join(flags)):
-                yield entry(m[2], m[1], section+"."+key, location(key))
+                yield entry(m[2], m[1], section+"."+key, positions.get((section, key), location(key)))
 
 def enabled(expr, cfg):
     expr = expr.strip()
@@ -150,12 +190,59 @@ def enabled(expr, cfg):
         return all(values) if group[1]=="all" else any(values)
     return re.sub(r"\s*=\s*", "=", expr) in cfg
 
-def collect(files, active):
+def collect(files, roots, platform, triple, dependencies=None):
+    # Follow declarations in each snapshot independently. Never execute base sources.
     result = []
-    for path, source in files.items():
-        if path in active:
-            result.extend(scan(path,source,active[path]))
+    pending = [(path, targets, Path(path).parent) for path, targets in roots.items() if path in files]
+    seen = set()
+    while pending or dependencies:
+        if not pending:
+            # Keep compiler-discovered files (for example include!) in the current inventory.
+            pending.extend((path, targets, Path(path).parent) for path, targets in dependencies.items()
+                           if path in files)
+            dependencies = None
+            continue
+        path, targets, folder = pending.pop()
+        targets = sorted(name for name in targets if (path, name) not in seen)
+        if not targets:
+            continue
+        seen.update((path, name) for name in targets)
+        source = files[path]
+        modules = []
+        items = list(scan(path, source, targets, modules, platform, triple))
+        result.extend(items)
+        for pos, parents, name, filename, selected in modules:
+            directory = folder.joinpath(*parents, name)
+            candidates = [str(directory) + ".rs", str(directory / "mod.rs")]
+            if filename:
+                parent = directory.parent if parents else Path(path).parent
+                candidates = [os.path.normpath(parent / filename)]
+                directory = Path(candidates[0]).parent
+            for child in candidates:
+                if child not in files or not selected:
+                    continue
+                pending.append((child, selected, directory))
+                offset = len(source[:pos].encode())
+                for item in items:
+                    if item["start"] <= offset < item["end"]:
+                        item.setdefault("modules", []).append(child)
+                break
     return result
+
+def covers(item, diagnostic):
+    if item["rule"] != diagnostic["rule"] or not set(item["targets"]).intersection(diagnostic["targets"]):
+        return False
+    if "start" not in item:
+        return True
+    if item["file"] == diagnostic["file"]:
+        return item["start"] <= diagnostic["start"] < item["end"]
+    for child in item.get("modules", []):
+        folder = Path(child).with_suffix("")
+        if folder.name == "mod":
+            folder = folder.parent
+        if diagnostic["file"] == child or Path(diagnostic["file"]).is_relative_to(folder):
+            return True
+    return False
 
 def compare(old, current):
     for item in current:
@@ -185,13 +272,29 @@ def audit():
     report = dict(normal=log, exceptions=[], suppressed=None, missing=[], complete=False)
     try:
         opts = command[:command.index("--")] if "--" in command else command
-        cfg_args = ["rustc", "--print", "cfg"]
+        triple = cargo(["rustc", "-vV"]).split("host: ")[1].splitlines()[0]
+        for folder in [Path.cwd(), *Path.cwd().parents]:
+            if not folder.is_relative_to(root):
+                break
+            config = next((inputs[str((folder / file).relative_to(root))]
+                           for file in (".cargo/config", ".cargo/config.toml")
+                           if str((folder / file).relative_to(root)) in inputs), None)
+            if config:
+                configured = tomllib.loads(config).get("build", {}).get("target")
+                if configured:
+                    triple = configured
+                    break
         for i, opt in enumerate(opts):
             if opt == "--target":
-                cfg_args.extend([opt, opts[i+1]])
+                triple = opts[i+1]
             if opt.startswith("--target="):
-                cfg_args.append(opt)
-        cfg = set(cargo(cfg_args).splitlines()) | {"clippy"}
+                triple = opt.split("=", 1)[1]
+        if isinstance(triple, list):
+            if len(triple) != 1:
+                raise ValueError("Expected one Cargo target platform")
+            triple = triple[0]
+        platform = set(cargo(["rustc", "--print", "cfg", "--target", triple]).splitlines())
+        cfg = platform | {"clippy"}
         def probe(flags):
             output = cargo([*opts,"--message-format=json","--",*flags])
             events = [json.loads(line) for line in output.splitlines()]
@@ -200,10 +303,11 @@ def audit():
             return events
         events = probe([])
         active = {}
-        def include(path, name):
+        dependencies = {}
+        def include(path, name, inventory=active):
             path = path.resolve()
             if path.is_relative_to(root):
-                names = active.setdefault(str(path.relative_to(root)),[])
+                names = inventory.setdefault(str(path.relative_to(root)),[])
                 if name not in names:
                     names.append(name)
         for event in events:
@@ -222,15 +326,15 @@ def audit():
                 if dep.exists():
                     for line in dep.read_text().splitlines():
                         if line.endswith(".rs:"):
-                            include(Path(line[:-1]),name)
+                            include(Path(line[:-1]), name, dependencies)
             for folder in [Path.cwd(), *Path.cwd().parents]:
                 for file in ["Cargo.toml",".cargo/config",".cargo/config.toml"]:
                     include(folder / file,name)
         if not configs:
             raise ValueError("No compiled targets")
-        current = collect(inputs,active)
+        current = collect(inputs, active, platform, triple, dependencies)
         report["exceptions"] = current
-        report["removed"] = compare(collect(base,active),current)
+        report["removed"] = compare(collect(base, active, platform, triple),current)
         rules = set()
         for item in current:
             rule = item["rule"]
@@ -286,9 +390,7 @@ def audit():
             if re.search("temporary|временн|remove when",why,re.I):
                 if not re.search(r"remove when:\s*\w",why,re.I):
                     missing.append(where+" remove when: condition required")
-                if not any(d["rule"] == item["rule"] and set(d["targets"]).intersection(item["targets"])
-                           and ("start" not in item or (d["file"] == item["file"] and
-                                item["start"] <= d["start"] < item["end"])) for d in found.values()):
+                if not any(covers(item, d) for d in found.values()):
                     missing.append(where+" remove obsolete temporary exception")
         report.update(complete=True)
     except Exception as error:

@@ -105,6 +105,49 @@ test("board Clippy counts exceptions separately, binds reports and requires remo
   const adjacent = tree('#[allow(dead_code, reason="temporary hook, remove when: called")] fn a(){}\n' +
     '#[allow(dead_code, reason="generated hook")] fn b(){}\npub fn run(){a();}');
   assert.match((await check(adjacent, false)).missing.join(), /obsolete/);
+  const hooks = join(project, "src/hooks.rs");
+  writeFileSync(hooks, '#![allow(dead_code, reason="hooks")]\n' + funcs);
+  writeFileSync(join(project, "src/unused.rs"), "#![allow(dead_code)]\n");
+  const withHooks = tree("mod hooks;\n#[cfg(test)] mod unused;");
+  rmSync(hooks);
+  rmSync(join(project, "src/unused.rs"));
+  const deleted = await check(tree("pub fn run() {}"), true, withHooks);
+  assert.deepEqual(deleted.removed.map((item: { file: string }) => item.file), ["src/hooks.rs"]);
+
+  const permission = '#![allow(dead_code, reason="hooks")]';
+  const inner = tree("mod outer { mod hooks { " + permission + funcs + "} }");
+  const wider = await check(tree(permission + "\nmod outer { mod hooks { " + funcs + "} }"), true, inner);
+  assert.equal(wider.exceptions[0].status, "expanded");
+  assert.equal(wider.exceptions[0].previous.scope, "mod outer::hooks");
+  assert.equal(wider.exceptions[0].scope, "file");
+
+  const multiple = '#[cfg_attr(unix, allow(dead_code, reason="hooks"), allow(unused_variables))]\nfn f(x:i32){}';
+  const incomplete = await check(tree(multiple), false);
+  assert.equal(incomplete.missing.length, 1);
+  assert.match(incomplete.missing[0], /unused_variables/);
+  const explained = multiple.replace("unused_variables", 'unused_variables, reason="ABI parameter"');
+  const reasons = await check(tree(explained), true);
+  assert.deepEqual(reasons.exceptions.map((item: { reason: string }) => item.reason), ["hooks", "ABI parameter"]);
+
+  const external = '#[allow(dead_code, reason="temporary hooks, remove when: connected")] mod hooks;\n';
+  writeFileSync(hooks, "pub fn first() {}\npub fn second() {}\n");
+  const pending = tree(external);
+  assert.equal((await check(pending, true)).suppressed, 2);
+  const connected = "pub fn run() { hooks::first(); hooks::second(); }";
+  assert.match((await check(tree(external + connected), false)).missing.join(), /obsolete/);
+  const finished = await check(tree("mod hooks;\n" + connected), true, pending);
+  assert.deepEqual([finished.count, finished.suppressed, finished.removed.length], [0, 0, 1]);
+  rmSync(hooks);
+  mkdirSync(join(project, "src/hooks"));
+  const nested = join(project, "src/hooks/mod.rs");
+  writeFileSync(nested, funcs);
+  assert.equal((await check(tree(external), true)).suppressed, 2);
+  rmSync(nested);
+  const alternate = join(project, "src/alternate.rs");
+  writeFileSync(alternate, funcs);
+  const custom = tree('#[path="alternate.rs"]\n' + external);
+  assert.equal((await check(custom, true)).suppressed, 2);
+  rmSync(alternate);
   await save({ version: 1, index: 0, rule });
   assert.equal(latestCheck(profile, project, snapshot(one), rule, 2), undefined);
   const both = await check(tree(attr + funcs + "#[cfg(test)] fn c(){}"), true);
@@ -127,6 +170,18 @@ test("board Clippy counts exceptions separately, binds reports and requires remo
   const flags = await check(tree(funcs), true);
   assert.equal(flags.exceptions[0].file, config);
   assert.equal(flags.suppressed, 2);
+  const windows = '[target."cfg(windows)"]\nrustflags = ["-Aunused_variables"]\n' +
+    '[target.x86_64-pc-windows-msvc]\nrustflags = ["-Adead_code"]\n';
+  writeFileSync(join(project, config), windows);
+  git("add", config);
+  assert.equal((await check(tree("pub fn run() {}"), true)).count, 0);
+  writeFileSync(join(project, config), windows +
+    "[target.'cfg(all(unix, target_os = \"linux\"))']\n# reason: linux hooks\nrustflags = [\"-Adead_code\"]\n");
+  git("add", config);
+  const linux = await check(tree(funcs), true);
+  assert.equal(linux.count, 1);
+  assert.equal(linux.exceptions[0].reason, "linux hooks");
+  assert.equal(linux.suppressed, 2);
   const path = process.env.PATH;
   try {
     process.env.PATH = root;
