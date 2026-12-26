@@ -380,7 +380,11 @@ def baseline_features(opts, triple, same_platform):
 
 def audit():
     command = sys.argv[2:]
-    normal = subprocess.run(command, capture_output=True, text=True)
+    strict = command[-3:] == ["--", "-D", "warnings"] or command[-2:] == ["--", "-Dwarnings"]
+    args = list(command)
+    if strict:
+        args.insert(args.index("--"), "--message-format=json")
+    normal = subprocess.run(args, capture_output=True, text=True)
     log = normal.stderr + normal.stdout
     report = dict(normal=log, exceptions=[], suppressed=None, missing=[], complete=False)
     try:
@@ -395,10 +399,49 @@ def audit():
         def probe(flags):
             output = cargo([*opts,"--message-format=json","--",*flags])
             events = [json.loads(line) for line in output.splitlines()]
-            if not events or not events[-1].get("success"):
+            if not events or events[-1]["reason"] != "build-finished" or events[-1]["success"] is not True:
                 raise ValueError("Incomplete Clippy JSON")
             return events
+        denied = []
+        if strict:
+            messages = [json.loads(line) for line in normal.stdout.splitlines()]
+            if not messages or messages[-1]["reason"] != "build-finished" or \
+                    messages[-1]["success"] is not (normal.returncode == 0):
+                raise ValueError("Incomplete strict Clippy report")
+            rendered = []
+            for event in messages:
+                if event["reason"] != "compiler-message":
+                    continue
+                msg = event["message"]
+                rendered.append(msg["rendered"] or msg["message"])
+                if msg["level"] == "error":
+                    denied.append(msg)
+                elif msg["level"] == "warning":
+                    raise ValueError("Unexpected strict warning")
+            report["normal"] = normal.stderr + "".join(rendered)
+            if normal.returncode != (101 if denied else 0) or re.search(r"^warning:(?! build failed, waiting)", normal.stderr, re.M):
+                raise ValueError("Unexpected Cargo failure or warning")
         events = probe([])
+        report["visible"] = []
+        if strict:
+            def finding(msg):
+                code = msg["code"]["code"]
+                spans = [s for s in msg["spans"] if s["is_primary"]]
+                span = spans[0]
+                path = str(Path(span["file_name"]).resolve().relative_to(root))
+                if not code or not msg["message"] or not span["line_start"]:
+                    raise ValueError("Incomplete lint location")
+                return dict(lint=code, file=path, line=span["line_start"],
+                            key=str(span["column_start"]), message=msg["message"], severity="error")
+            for event in events:
+                if event["reason"] == "compiler-message" and event["message"]["level"] == "warning":
+                    report["visible"].append(finding(event["message"]))
+            remaining = report["visible"].copy()
+            for msg in denied:
+                remaining.remove(finding(msg))
+            if bool(denied) != bool(report["visible"]):
+                raise ValueError("Inconsistent Clippy diagnostics")
+            report["strictExit"] = normal.returncode
         previous = baseline_features(opts, base_triple, base_triple == triple)
         configs = {}
         base_configs = {}

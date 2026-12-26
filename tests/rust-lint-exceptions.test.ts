@@ -116,6 +116,22 @@ describe("isolated Clippy reports", {
     assert.equal(status(await merge(clean)), "new");
   });
 
+  test("strict Clippy separates debt from a regression and never waives compilation errors", async t => {
+    const { tree, clean, check, profile, project, snapshot, lib } = await fixture(t);
+    const old = tree(funcs);
+    const shifted = tree("// comment\n" + funcs);
+    const debt = await check(shifted, true, old);
+    assert.deepEqual([debt.strictExit, debt.technicalDebt, debt.newCount], [101, 2, 0]);
+    const merge = (targetHead: string) => integrationCheck(profile, project, {
+      ...snapshot(shifted, targetHead), stage: "merge",
+    }, lib, 1);
+    assert.ok(passedCheck(await merge(old)));
+    assert.ok(!passedCheck(await merge(clean)));
+    assert.equal((await check(shifted, false, clean)).newCount, 2);
+    const broken = tree("pub fn broken() { missing(); }");
+    assert.equal((await check(broken, false, broken)).complete, false);
+  });
+
   test("counts diagnostics, reuses only fresh reports and requires removal", async t => {
     const { check, clean, tree, profile, project, snapshot, lib, rule, save } = await fixture(t);
     const empty = await check(clean, true);

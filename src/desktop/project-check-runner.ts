@@ -1,3 +1,4 @@
+import { compareLint } from "./lint-comparison.ts";
 import { rustLint } from "./rust-lint.ts";
 import { execFile, spawn } from "node:child_process";
 import { createHash, createHmac, randomUUID } from "node:crypto";
@@ -106,7 +107,7 @@ function clippy(rule: Rule) {
   return rule.program === "cargo" && rule.args[0] === "clippy";
 }
 
-function clippyBase(snapshot: Snapshot) {
+function lintBase(snapshot: Snapshot) {
   return snapshot.base ?? snapshot.targetHead;
 }
 
@@ -205,7 +206,7 @@ async function remove(docker: Docker, id: string) {
   }
 }
 
-async function run(project: string, file: string, report: Result, signal?: AbortSignal) {
+async function run(project: string, file: string, report: Result, signal?: AbortSignal, baseline = false) {
   const { rule, id, environment } = report;
   const name = "taskboard-" + id;
   const output: Buffer[] = [];
@@ -238,7 +239,7 @@ async function run(project: string, file: string, report: Result, signal?: Abort
       }
       const snapshot = report.snapshot;
       const analysis = await deslopReview(project, {
-        id: snapshot.taskId, targetHead: snapshot.targetHead, tree: snapshot.tree,
+        id: snapshot.taskId, targetHead: lintBase(snapshot), tree: snapshot.tree,
         paths: snapshot.paths, stage: snapshot.stage, rule,
       }, controller.signal);
       const text = "text" in analysis ? analysis.text : JSON.stringify(analysis);
@@ -255,8 +256,8 @@ async function run(project: string, file: string, report: Result, signal?: Abort
       } else if (analysis.status === "timeout") {
         report.outcome = "timeout";
       }
-      if ("exitCodes" in analysis && analysis.exitCodes.length) {
-        report.exitCode = Math.max(...analysis.exitCodes);
+      if ("exitCodes" in analysis) {
+        report.exitCode = analysis.status === "passed" ? 0 : Math.max(0, ...analysis.exitCodes);
       }
     } else {
       await runContainer();
@@ -277,7 +278,7 @@ async function run(project: string, file: string, report: Result, signal?: Abort
     environment.endpoint = client.endpoint;
     const files = await manifest(project, report.snapshot);
     const previous = clippy(rule) ? await manifest(project, {
-      ...report.snapshot, tree: clippyBase(report.snapshot),
+      ...report.snapshot, tree: lintBase(report.snapshot),
     }, true) : [];
     const records = [...files, ...previous.filter(([path]) =>
       /(?:\.rs|(?:^|\/)(?:Cargo\.toml|\.cargo\/config(?:\.toml)?))$/.test(path)
@@ -352,6 +353,14 @@ async function run(project: string, file: string, report: Result, signal?: Abort
     report.truncated ||= report.output.length > limit;
     report.output = report.output.slice(0, limit);
   }
+  if (clippy(rule) && !baseline && !report.truncated && report.exitCode === 101) {
+    try {
+      await compareClippy(project, file, report, controller.signal);
+    } catch (error) {
+      report.outcome = signal?.aborted ? "cancelled" : "start-error";
+      report.output = redactSecrets(String(error));
+    }
+  }
   if (clippy(rule) && !report.output.startsWith('{"normal":')) {
     report.output = JSON.stringify({ complete: false, suppressed: null, unavailable: report.output });
   }
@@ -360,6 +369,47 @@ async function run(project: string, file: string, report: Result, signal?: Abort
   writeJson(file, report);
   removeFile(file + ".pending");
   return report;
+}
+
+async function compareClippy(project: string, file: string, report: Result, signal: AbortSignal) {
+  const current = JSON.parse(report.output);
+  if (!current.complete || current.missing.length || current.strictExit !== 101 || !current.visible.length) {
+    return;
+  }
+  const { snapshot, rule, version } = report;
+  const base = lintBase(snapshot);
+  const tree = (await execute("git", ["--no-replace-objects", "rev-parse", "--verify", base + "^{tree}"],
+    { ...options, cwd: project, signal })).stdout.trim();
+  const previous = newReport({ ...snapshot, tree }, rule, version);
+  const path = file.replace(report.id, previous.id);
+  running.add(previous.id);
+  try {
+    await run(project, path, previous, signal, true);
+    if (previous.truncated || !isDeepStrictEqual(previous.environment, report.environment) ||
+        ![0, 101].includes(previous.exitCode ?? -1)) {
+      throw new Error("Cannot verify Clippy baseline: " + previous.output);
+    }
+    const prior = JSON.parse(previous.output);
+    if (!prior.complete || prior.strictExit !== previous.exitCode || !Array.isArray(prior.visible)) {
+      throw new Error("Incomplete Clippy baseline: " + previous.output);
+    }
+    const added = await compareLint(project, tree, snapshot.tree, prior.visible, current.visible, signal);
+    current.visible.forEach((item: { isNew: boolean }, index: number) => {
+      item.isNew = added[index];
+    });
+    current.newCount = added.filter(Boolean).length;
+    current.technicalDebt = added.length - current.newCount;
+    current.base = base;
+    report.output = JSON.stringify(current);
+    report.truncated = report.output.length > limit;
+    if (!current.newCount && !report.truncated) {
+      report.outcome = "passed";
+      report.exitCode = 0;
+    }
+  } finally {
+    running.delete(previous.id);
+    removeFile(path);
+  }
 }
 
 export function reports(profile: string, project: string, create = true) {
@@ -446,10 +496,9 @@ export function latestCheck(profile: string, project: string, snapshot: Snapshot
 // A profile-local signature binds the complete outcome, including its exit status.
 // Sharded SQLite locks also coalesce requests from independent CLI processes.
 function cacheBucket(dir: string, snapshot: Snapshot, rule: Rule, version: number) {
-  const comparison = rule.program === "deslop-please" ? [snapshot.targetHead, snapshot.base]
-    : clippy(rule) ? clippyBase(snapshot) : null;
+  const comparison = rule.program === "deslop-please" || clippy(rule) ? lintBase(snapshot) : null;
   const key = digest(JSON.stringify([
-    dir, snapshot.tree, comparison, version, rule, containerScript(rule), process.version, process.arch, 1,
+    dir, snapshot.tree, comparison, version, rule, containerScript(rule), process.version, process.arch, 2,
   ]));
   const folder = join(dir, "merge-" + key[0]);
   directory(folder, true);
@@ -585,7 +634,7 @@ export async function runProjectCheck(profile: string, project: string, source: 
   const dir = reports(profile, project);
   if (clippy(rule) && !rule.stages.includes("merge")) {
     const prior = latestCheck(profile, project, snapshot, rule, settings.version);
-    if (prior && passedCheck(prior)) {
+    if (prior && passedCheck(prior) && isDeepStrictEqual(prior.environment, await checkEnvironment(rule))) {
       return prior;
     }
   }
@@ -637,7 +686,10 @@ export async function runPreviewChecks(profile: string, project: string, snapsho
     if (!rule.stages.includes("review")) continue;
     signal?.throwIfAborted();
     const prior = latestCheck(profile, project, snapshot, rule, version);
-    const result = prior && (passedCheck(prior) || signal && rule.mode === "advisory") ? prior : await runProjectCheck(profile, project, snapshot, rule.name, signal);
+    const reusable = prior && (passedCheck(prior) || signal && rule.mode === "advisory") &&
+      (!(clippy(rule) || rule.program === "deslop-please") ||
+        isDeepStrictEqual(prior.environment, await checkEnvironment(rule)));
+    const result = reusable ? prior : await runProjectCheck(profile, project, snapshot, rule.name, signal);
     results.push(reviewCheck(profile, project, snapshot.taskId, { runId: result.id }));
   }
   return results;
@@ -650,7 +702,9 @@ export function passedCheck(result: Result) {
   if (result.rule.program === "deslop-please") {
     try {
       const data = JSON.parse(result.output);
-      return data.complete === true && data.total === 0 && data.allFindings?.length === 0;
+      return data.complete === true && data.newCount === 0 && data.technicalDebt === data.total &&
+        Array.isArray(data.allFindings) && data.allFindings.length === data.total &&
+        data.allFindings.every((item: { isNew: boolean }) => item.isNew === false);
     } catch {
       return false;
     }
@@ -666,6 +720,11 @@ export function passedCheck(result: Result) {
           audit.count !== audit.exceptions.length || !Array.isArray(audit.diagnostics) ||
           audit.suppressed !== audit.diagnostics.length || typeof audit.normal !== "string") {
         return false;
+      }
+      if (audit.strictExit === 101) {
+        return audit.base === lintBase(result.snapshot) && audit.newCount === 0 && audit.technicalDebt > 0 &&
+          Array.isArray(audit.visible) && audit.visible.length === audit.technicalDebt &&
+          audit.visible.every((item: { isNew: boolean }) => item.isNew === false);
       }
       output = audit.normal;
     } catch {
@@ -686,7 +745,7 @@ export async function runRequiredChecks(profile: string, project: string, source
   }
   const allowed = readProjectChecks(profile, project).version === settings.version &&
     results.every(result => result.version === settings.version &&
-      (clippy(result.rule) ? passedCheck(result) : result.outcome === "passed" && result.exitCode === 0));
+      passedCheck(result));
   return { allowed, results };
 }
 
@@ -740,7 +799,8 @@ export function previewChecks(profile: string, project: string, taskId: string) 
         }
         const settings = await projectChecks(profile, () => project, project, undefined, async () => false);
         const plan = planProjectChecks(settings?.rules ?? [], paths.map(path => ({ path })));
-        saved = { taskId, tree, head, targetHead, paths, token, stage: "review" };
+        saved = { taskId, tree, head, targetHead, paths, token, stage: "review",
+          ...(preview.data.base && { base: preview.data.base }) };
         const names = plan.applicable.filter(rule => rule.stages.includes("review")).map(rule => rule.name);
         return { ok: true as const, data: { token, tree, names } };
       }

@@ -1,3 +1,4 @@
+import { compareLint } from "../src/desktop/lint-comparison.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -194,7 +195,7 @@ test("required review and merge count unchanged A, new B and the clean tree", in
       }, signal, profile);
       assert.ok("text" in result, JSON.stringify(result));
       assert.equal(result.complete, true);
-      assert.equal(result.blocking, total > 0);
+      assert.equal(result.blocking, newCount > 0);
       assert.deepEqual([result.total, result.newCount], [total, newCount]);
       const report = JSON.parse(result.text);
       assert.equal(report.tree, tree);
@@ -228,8 +229,8 @@ test("README-only changes trigger unfiltered required checks for review and merg
     }, signal, missing);
     assert.ok("reason" in advisory && advisory.reason === "no-source" && !advisory.blocking);
     const required = await deslopReview(project, { ...review, rule: { ...rule, patterns: [] } }, signal);
-    assert.equal(required.status, "findings", stage);
-    assert.ok("text" in required && required.complete && required.blocking);
+    assert.equal(required.status, "passed", stage);
+    assert.ok("text" in required && required.complete && !required.blocking);
     assert.deepEqual([required.total, required.newCount], [1, 0]);
     assert.equal(JSON.parse(required.text).allFindings[0].file, "old.ts");
     t.diagnostic(JSON.stringify({ stage, total: required.total, newCount: required.newCount, blocking: required.blocking }));
@@ -251,7 +252,7 @@ test("disabled and unmatched checks skip before invoking the binary", async t =>
   }
 });
 
-test("locationless diagnostics deduplicate per language and malformed responses fail closed", installed, async t => {
+test("locationless diagnostics retain duplicates per language and malformed responses fail closed", installed, async t => {
   const { project, commit } = fixture(t);
   writeFileSync(join(project, "a.ts"), "void 0;");
   const targetHead = commit();
@@ -260,9 +261,9 @@ test("locationless diagnostics deduplicate per language and malformed responses 
   const output = (key: unknown) => JSON.stringify({ count: 2, diagnostics: [{ ...diagnostic, key }, { ...diagnostic, key }] });
   const valid = async () => output("a");
   const single = await deslopReview(project, review, signal, deslopBinary, undefined, valid);
-  assert.ok("text" in single && single.blocking && single.complete);
-  assert.deepEqual([single.total, single.newCount], [1, 0]);
-  assert.deepEqual(JSON.parse(single.text).allFindings, [{ ...diagnostic, language: "typescript", isNew: false }]);
+  assert.ok("text" in single && !single.blocking && single.complete);
+  assert.deepEqual([single.total, single.newCount], [2, 0]);
+  assert.deepEqual(JSON.parse(single.text).allFindings, Array(2).fill({ ...diagnostic, language: "typescript", isNew: false }));
   writeFileSync(join(project, "other.rs"), "fn main() {}");
   const mixed = { ...review, submitted: commit() };
   for (const bad of ["{", output(1), output(null), output(undefined), output(" ")]) {
@@ -271,12 +272,12 @@ test("locationless diagnostics deduplicate per language and malformed responses 
     assert.ok("text" in partial && partial.blocking && !partial.complete);
     assert.equal(partial.status, "failed");
     assert.deepEqual(partial.failures, { rust: "failed" });
-    assert.equal(partial.total, 1);
+    assert.equal(partial.total, 2);
     t.diagnostic(JSON.stringify({ bad, failures: partial.failures, total: partial.total, blocking: partial.blocking }));
   }
   const repaired = await deslopReview(project, mixed, signal, deslopBinary, undefined, valid);
   assert.ok("text" in repaired && repaired.complete && repaired.blocking);
-  assert.deepEqual([repaired.total, repaired.newCount, JSON.parse(repaired.text).withoutLocation], [2, 1, 1]);
+  assert.deepEqual([repaired.total, repaired.newCount, JSON.parse(repaired.text).withoutLocation], [4, 2, 2]);
   const timed = await deslopReview(project, { ...review, rule: { ...rule, seconds: 1 } }, signal, deslopBinary, undefined,
     async (_, __, ___, deadline) => {
       await new Promise(resolve => setTimeout(resolve, 1050));
@@ -286,4 +287,29 @@ test("locationless diagnostics deduplicate per language and malformed responses 
   assert.ok("complete" in timed && !timed.complete && timed.blocking);
   assert.equal(timed.status, "timeout");
   t.diagnostic(JSON.stringify(timed));
+});
+
+test("match once across renames and line shifts, reject growth, higher severity and reappearance", async t => {
+  const { project, git, commit } = fixture(t);
+  const source = "const a = 1;\nconst b = 2;\nconst c = 3;\n";
+  writeFileSync(join(project, "old.ts"), source);
+  const base = commit();
+  git("mv", "old.ts", "new.ts");
+  writeFileSync(join(project, "new.ts"), "// moved\n" + source);
+  const tree = commit();
+  const old = { lint: "sample", key: "b", file: "old.ts", line: 2, message: "issue", severity: "warning" };
+  const moved = { ...old, file: "new.ts", line: 3 };
+  const compare = (before: typeof old[], after: typeof old[]) =>
+    compareLint(project, base, tree, before, after, signal);
+  assert.deepEqual(await compare([old], [moved, moved]), [false, true]);
+  assert.deepEqual(await compare([old], [{ ...moved, line: 2 }]), [true]);
+  assert.deepEqual(await compare([old], [{ ...moved, severity: "error" }]), [true]);
+  assert.deepEqual(await compare([old], []), []);
+  assert.deepEqual(await compare([], [moved]), [true]);
+  const long = (file: string, lines: number) => ({
+    ...old, lint: "long-file", file, key: file, message: file + " is long: it has " + lines + " lines",
+  });
+  for (const lines of [2001, 2002, 2003]) {
+    assert.deepEqual(await compare([long("old.ts", 2002)], [long("new.ts", lines)]), [lines > 2002]);
+  }
 });
