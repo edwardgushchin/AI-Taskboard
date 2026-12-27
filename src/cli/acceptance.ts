@@ -11,6 +11,7 @@ import { taskCodexThreads } from "./codex-service-threads.ts";
 import { reconcileTaskArtifacts } from "./artifact-lifecycle.ts";
 import { isolatedWorktreesDirectory, excludeBoard, git, inspectMergeTree, isAncestor, localBranch, mergeTree, requireRepository, resolveCommit, scheduleGitMaintenance, skipAutoMaintenance, worktrees } from "./git.ts";
 import type { Repository, Worktree } from "./git.ts";
+import { checkRepairStart } from "./check-recovery.ts";
 import { advancedRepairFailure, taskReviewMode, taskReviewModeVersion, member, number, object, record, requireRevision, requireState, TaskboardError, text } from "./model.ts";
 import type { IntegrationMode, Task, TaskGit } from "./model.ts";
 import { checkPreserveChanges, describeSavedChanges, inspectLocalChanges, restoreSavedChanges, saveLocalChanges } from "./saved-changes.ts";
@@ -416,6 +417,14 @@ export function reopenConflictingReview(store: BoardStore, task: Task, input: Re
     throw new TaskboardError("TARGET_CHANGED", "Check the new repair target before starting.");
   }
   const currentPath = usableWorktree(findWorktree(repo, context.branch));
+  if (task.acceptanceRepair?.recovery) {
+    checkRepairStart(store, task);
+    const repair = task.acceptanceRepair;
+    const acceptanceRepair = { ...repair, phase: "running" as const, attempts: repair.attempts + 1,
+      reason: undefined, recovery: undefined };
+    const updated = store.save(record({ ...task, acceptanceRepair }, "resolve-conflicts", "agent"));
+    return { task: updated, worktree: currentPath, target, targetHead: head, resumedRepair: task.acceptanceRepair.recovery.kind };
+  }
   try {
     mergeTree(repo.root, head, context.submission.sha);
   } catch (error) {
@@ -1112,9 +1121,17 @@ function executeAcceptance(store: BoardStore, task: Task, input: Record<string, 
       throw new TaskboardError("REPAIR_UNFINISHED", "Conflict repair has not passed its checks.");
     }
     if (!recovering && (legacy || repair.waitingTarget || input.targetHead !== repair.targetHead)) {
-      const head = verifyReviewDecision(store, task, input.targetHead);
+      const head = repair.recovery && task.git
+        ? resolveCommit(store.location.root, task.git.target)
+        : verifyReviewDecision(store, task, input.targetHead);
+      if (head !== input.targetHead) throw new TaskboardError("TARGET_CHANGED", "Check the latest repair target.");
       if (!head) throw new TaskboardError("TARGET_CHANGED", "A repair needs a Git target.");
       const waiting = repair.waitingTarget;
+      if (repair.recovery) {
+        const acceptanceRepair = { ...repair, phase: "failed" as const,
+          targetHead: repair.recovery.originalTarget, recovery: { ...repair.recovery, issue: "Recheck the changed target." } };
+        return store.save(record({ ...task, acceptanceRepair }, "acceptance-target-changed", "agent"));
+      }
       const pair = { submitted: reviewed(task).submission.sha, previousHead: waiting?.head ?? repair.targetHead, targetHead: head };
       if (waiting?.head !== head) {
         const changed = record({ ...task, acceptanceRepair: {

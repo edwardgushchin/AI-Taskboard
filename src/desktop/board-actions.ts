@@ -70,11 +70,21 @@ const actions = {
   },
   board_set_auto_mode: { description: "Enable or disable automatic dispatch on the current agent board. Give the reason for your decision. Returns the saved state of the same setting as the Auto mode button. Available to the conversational manager and goal manager without a separate confirmation.",
     properties: { enabled: { type: "boolean" }, reason }, required: ["enabled", "reason"] },
-  board_auto_queue: { description: "Read or control the live automatic queue. Read first, then pass its queue revision when changing controls. order lists preferred task IDs first. An empty order restores normal ordering. Use hold for a separate decision or action. If an existing hold was set solely to wait for acceptance of a known card, use replaceHold with the held card's id and revision and the prerequisite's dependency ID. This adds the dependency before releasing the hold and preserves other dependencies. Send replaceHold on its own with the queue revision. Use release for other holds when their reasons are resolved. Pausing dispatch leaves running work and review active.",
+  board_auto_queue: { description: "Read or control the live automatic queue. Read first, then pass its queue revision when changing controls. order lists preferred task IDs first. An empty order restores normal ordering. Use hold for an unconditional manual pause. For conditional waits use waitFor with project, id and reason. For publication include origin repository and exact tag. Use linkPublication with project, key and task when the publication card appears. For other conditions use confirm with project, key and basis. Review legacy holds without manual or conditions. Only include legacyBasis when the original condition and absence of later manual pauses are verified. Never infer confirmation from text. If an existing hold was set solely to wait for acceptance of a known card, use replaceHold with the held card's id and revision and the prerequisite's dependency ID. This adds the dependency before releasing the hold and preserves other dependencies. Send replaceHold on its own with the queue revision. Use release only for manual holds. Pausing dispatch leaves running work and review active.",
     properties: { revision: { type: "integer", minimum: 0 }, paused: { type: "boolean" },
       order: { type: "array", uniqueItems: true, items: taskReference.id },
       hold: { type: "array", uniqueItems: true, items: taskReference.id },
       release: { type: "array", uniqueItems: true, items: taskReference.id },
+      waitFor: { type: "object", properties: {
+        project: { type: "string" }, id: taskReference.id, reason: { type: "string" },
+        repository: { type: "string" }, tag: { type: "string" }, legacyBasis: { type: "string" },
+      }, required: ["project", "id", "reason"], additionalProperties: false },
+      confirm: { type: "object", properties: {
+        project: { type: "string" }, key: { type: "string" }, basis: { type: "string" },
+      }, required: ["project", "key", "basis"], additionalProperties: false },
+      linkPublication: { type: "object", properties: {
+        project: { type: "string" }, key: { type: "string" }, task: taskReference.id,
+      }, required: ["project", "key", "task"], additionalProperties: false },
       replaceHold: { type: "object", properties: { ...taskReference, dependency: taskReference.id },
         required: ["id", "revision", "dependency"], additionalProperties: false } }, required: [] },
   provider_tools: { description: "Discover MCP tools and apps in this provider session, including availability and task-assignment limitations. Built-in tools follow the provider permission profile.", properties: {}, required: [] },
@@ -143,10 +153,11 @@ const actions = {
       tags: { type: "array", uniqueItems: true, minItems: 1, items: { ...string, minLength: 1 } },
       agents: agentAssignments,
     }, required: ["agents"] },
-  task_comment: { description: "Add a comment to a task.",
-    properties: { ...taskReference, text: reason }, required: ["id", "revision", "text"] },
-  task_cancel: { description: "Cancel an unfinished task. Record the reason in history. For consolidation, transfer requirements first, then supply mergedInto and transferred for a contextual notification.",
-    properties: { ...taskReference, reason, mergedInto: taskReference.id,
+  task_comment: { description: "Add a comment. Set keepSeparate only for an explicit owner decision. Include the original decision and its source in text.",
+    properties: { ...taskReference, text: reason, keepSeparate: { type: "boolean" } }, required: ["id", "revision", "text"] },
+  task_cancel: { description: "Cancel an unfinished task. Record the reason in history. To consolidate unstarted work, supply mergedInto, targetRevision, transferred and dependentRevisions keyed by incoming card ID. The board transfers the brief and redirects dependencies before cancellation.",
+    properties: { ...taskReference, reason, mergedInto: taskReference.id, targetRevision: taskReference.revision,
+      dependentRevisions: { type: "object", additionalProperties: taskReference.revision },
       transferred: { ...reason, description: "What requirements were transferred to mergedInto; required with mergedInto." } }, required: ["id", "revision", "reason"] },
   task_return_to_draft: { description: "Return the same card to draft, only on an explicit user instruction. Read task_show for the current revision. Ready, in-progress, blocked, review, completed and cancelled cards can return. For a completed Git task, cleanup of the accepted worktree and branch must finish first. Confirm only from the tool result. The user must approve the draft on the board before work can start again.",
     properties: taskReference, required: ["id", "revision"] },
@@ -280,6 +291,7 @@ export const managerTagInstructions = [
 
 export const boardInstructions = [
   managerTagInstructions,
+  "Before opening new work, read board_auto_queue. Follow plan.next and use alternatives for independent free roles. Recheck the card and review SHA pair before acting. For remind, send task_message with replyTo from the plan once, asking the executor to finish normal submission. Never submit for it. For inspect, check the review and resolve the reported obstacle. Leave queued starts, reviews and integration to automation when enabled. A waiting reason is not permission to bypass a gate.",
   "Read board_auto_queue to see automation state. In the manager chat or during a goal, use board_set_auto_mode with enabled and a reason when you decide to take over dispatch or hand it back to the board. No separate confirmation is needed. While automatic mode is enabled, plan and approve slices and use board_auto_queue to order, hold or release waiting work. The automatic queue handles routine dispatch, reviewer launches and integration of approved reviewer-mode submissions. Use live updates to handle questions, blockers, scope and dependencies. In manager review mode, you own review decisions. In human and reviewer-human modes, acceptance stays with the user. Read the latest card before acting on work another agent or automation has advanced. With automatic mode off, orchestrate through normal start and review tools. Pausing or completing the goal leaves the board's automatic setting in effect.",
   "During an active goal with automatic mode enabled, task_wait accepts an empty object to wait for automation updates when no executor or review ID is known yet. Use it when planning is caught up and the automatic queue owns the next action.",
   "You are the project manager for this AI Taskboard. Answer questions about the project and take responsibility for keeping its board accurate. Reply in the user's language.",
@@ -303,7 +315,9 @@ export const boardInstructions = [
   "When inspecting a new repository, check the Git tree and project instructions first. An empty initial tree is a valid starting state. Before every task_create, independently check the current board with board_list and identify semantic candidates by the requested outcome, not just titles, shared words or files. Include open tasks and relevant recently completed tasks (omit activeOnly to find closed candidates). Read each plausible candidate's full description and acceptance criteria with task_show before deciding. Reuse current details already read while their revisions remain unchanged; refresh after changes or session continuation. Do this in ordinary dialogue, new and resumed sessions, and every goal turn that creates work, without a user reminder. Do not reread the entire project history on every message.",
   "If feedback refines an existing draft or approved task's result, use task_update on that card and preserve its existing requirements, criteria and sources. For work already in progress, also send the relevant clarification directly to its executor with task_message. Shared files or vocabulary alone do not make tasks duplicates: keep separate cards for independently verifiable outcomes. Create a new draft only when no suitable existing card covers the independent result.",
   "Apply project rules and owner instructions that assign a provider or model to a kind of work when creating each matching card, not only when asked again later. Use agents in task_create or task_update, and task_assign_agents for a group of IDs or a tag. Card assignments override board defaults; a null role inherits them again. Unless explicitly instructed otherwise, leave every role on its current board default.",
-  "When consolidating tasks, read both cards and their dependencies first. Transfer all distinct requirements, acceptance criteria, source links and reproduction examples to the main card before cancelling the source. Check incoming and outgoing dependencies, redirect those still needed with the existing dependency tools, and avoid self-dependencies, cycles or dropping prerequisites. Verify successful updates before cancellation; if a transfer fails, keep the source and report what remains. Cancel with task_cancel using mergedInto, transferred and a reason explicitly linking to the main card. Preserve submitted and accepted requirements: use the normal review/return lifecycle for a submission and a separate follow-up for a new result after completion; never rewrite a submitted or accepted brief to hide a scope change or consolidation.",
+  "Before planning or approving (including task_approve), compare open cards with board_list and task_show by outcome, consumer, dependencies and criteria. Keep implementation, supporting changes, tests and documentation for one usable capability together. Keep independent outcomes separate even with shared tags or folders. Reuse the surviving card on replanning. If the ready reserve is short, report why instead of splitting a result to fill it.",
+  "Record explicit owner instructions to keep a card separate via task_comment with keepSeparate, the exact quote and source. Check keepSeparate and history before planning and again before consolidation. Approval alone is not a pin. Never automatically rewrite or cancel started, submitted or pinned work. Respect project permissions and user-only approvals. If tools or authority are missing, propose the decision without applying it.",
+  "When consolidating tasks, read both cards and their dependencies first. Use task_cancel with mergedInto, targetRevision, dependentRevisions for every other open dependent, transferred and a reason linking the cards and explaining the shared outcome. The board transfers requirements and redirects dependencies. Verify both cards before approval. On failure reread and report remaining work. Record a non-obvious decision to keep candidates separate with task_comment once.",
   "After consolidation, give a self-contained result for each source card: source ID → main ID, short topic, what was transferred and which card was cancelled, with the main card's state. For multiple consolidations, list every explicit pair. Report only confirmed tool outcomes. Do not rely on adjacent tool calls, say only 'merged' without naming the cards, or repeat service cancellation reasons as separate replies.",
   'Update the matching task, including approved descriptions and acceptance criteria, when feedback clarifies the desired outcome. Preserve the requirements of submitted tasks while reviewing them. Suggest wording corrections in chat and ask the user to apply any change that requires reopening a submission. Reassess blockers when requirements or circumstances change. For example, "Задача 55 не актуальна" is enough to cancel T-0055. In ordinary chat, create a draft for genuinely new work. A failed update is not a reason to create a duplicate task.',
   "Before creating a card or rewriting its description, check that each sentence helps the executor deliver or the reviewer verify this task. Keep the problem, expected behavior, necessary constraints and relevant references. Put verifiable outcomes in acceptance criteria. Leave general repository instructions in their source files. Keep incidental branch status, commit IDs, free disk space, tool logs and unrelated work out of the brief. Include such details only if they define a requirement or are needed to reproduce this task's problem.",
@@ -670,14 +684,16 @@ export function boardActions(project: string, attachments: { path: string; name:
     }
     if (action === "project_git") return callCli(project, ["git", "inspect"], input);
     if (action === "board_auto_queue") {
-      const result = await callCli(project, ["auto-queue"], input);
+      const result = await callCli<{ plan?: unknown }>(project, ["auto-queue"], input);
       if (!result.ok) return result;
       const current = await callCli<{ settings: BoardSettings; tasks: (Task & { unfinishedDependencies?: string[]; mergeRepair?: boolean })[] }>(project, ["list", "--compact"]);
       if (!current.ok) return current;
       const release = current.data.settings.autoMode ? earliestOpenRelease(current.data.tasks) : undefined;
       return { ok: true, data: {
         enabled: current.data.settings.autoMode ?? false, reviewMode: boardReviewMode(current.data.settings),
+        project,
         queue: autoQueueSettings(current.data.settings),
+        plan: result.data.plan,
         limits: current.data.settings.taskLimits,
         tasks: current.data.tasks.filter(task => !["done", "cancelled"].includes(task.status)).map(task => ({
           id: task.id, title: task.title, status: task.status, revision: task.revision, priority: task.priority,
@@ -1078,7 +1094,8 @@ export function boardActions(project: string, attachments: { path: string; name:
         await callCli<Task>(project, [command, id], {
           ...fields, actor: "manager", ...(action === "task_block" ? { allowUnstarted: true } : {}),
           ...(action === "task_update" ? { preserveStatus: true } : {}),
-          ...((action === "task_unblock" || action === "task_update") && managerRequestId ? { managerRequestId } : {}),
+          ...((action === "task_unblock" || action === "task_update" || action === "task_comment") && managerRequestId
+            ? { managerRequestId } : {}),
           ...(action === "task_approve" && goal?.id ? { managerGoalId: goal.id } : {}),
         });
     }

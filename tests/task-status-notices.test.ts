@@ -162,7 +162,10 @@ test("manual lifecycle actions retain audit history without notices; agents stil
   const target = cli(["create"], plannedDraft({ title: "Main", criteria: ["Checked"] }));
   cli(["cancel", source.id], { actor: "manager", reason, mergedInto: source.id, transferred: "hash wrapping" }, false);
   assert.equal(cli(["show", source.id]).status, "draft");
-  cli(["cancel", source.id], { actor: "manager", reason, mergedInto: target.id, transferred: "hash wrapping" });
+  cli(["cancel", source.id], {
+    actor: "manager", reason, revision: source.revision, mergedInto: target.id,
+    targetRevision: target.revision, transferred: "hash wrapping",
+  });
   assert.equal(syncTaskStatusNotices(root), true);
   const text = readManagerHistory(root)!.turns.at(-1)!.items[0]!.text;
   assert.ok(text.includes(source.id) && text.includes(target.id) && text.includes("Source") && text.includes("Main") && text.includes("hash wrapping"));

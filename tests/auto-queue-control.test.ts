@@ -1,13 +1,19 @@
 import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { onBoard } from "../src/cli/storage.ts";
-import { matchesQueuedExecutor, runtimeEntries } from "../src/desktop/board-runtime.ts";
+import { updateAutoQueue } from "../src/cli/auto-queue.ts";
+import { checkPublications } from "../src/cli/queue-conditions.ts";
+import { planQueue } from "../src/cli/queue-plan.ts";
+import { createTask } from "../src/cli/tasks.ts";
+import { nextReadyTask } from "../src/desktop/auto-queue.ts";
+import { goalQueueCondition } from "../src/desktop/iterative-goal.ts";
+import { initializeBoard, locateBoard, onBoard } from "../src/cli/storage.ts";
+import { matchesQueuedExecutor, recordReviewReturnFailure, runtimeEntries } from "../src/desktop/board-runtime.ts";
 
 test("queue controls persist, reject stale edits and gate an automatic start under the board lock", t => {
   const project = mkdtempSync(join(tmpdir(), "taskboard-auto-controls-"));
@@ -43,9 +49,34 @@ test("queue controls persist, reject stale edits and gate an automatic start und
   assert.equal(cli(["auto-queue"], { revision: 2, paused: true }).ok, true);
   assert.equal(cli(["start", task.id], { revision: ready.revision, autoMode: true, autoQueueRevision: 3 }).error.code, "AUTO_QUEUE_PAUSED");
   assert.equal(cli(["auto-queue"], { revision: 3, paused: false, order: [] }).ok, true);
-  assert.equal(cli(["start", task.id], { revision: ready.revision, autoMode: true, autoQueueRevision: 4 }).ok, true);
+  const setQuestion = (waiting: boolean) => onBoard({ root: project, directory: join(project, ".tasks"), repository: null },
+    store => store.save({ ...store.card(task.id), awaitingAnswer: waiting, awaitingOwnerAnswer: waiting }));
+  const waiting = setQuestion(true);
+  const start = (revision: number) => cli(["start", task.id], { revision, autoMode: true, autoQueueRevision: 4 });
+  assert.equal(start(waiting.revision).error.code, "INVALID_TRANSITION");
+  const snapshot = () => cli(["list", "--compact"]).data.tasks;
+  const empty = snapshot();
+  assert.equal(empty[0].questionAudience, "owner");
+  assert.equal(nextReadyTask(empty, new Map(), () => false), undefined);
+  const reserve = (tasks: typeof empty) => goalQueueCondition(tasks, tasks, new Set(), 4, Date.now());
+  const condition = reserve(empty);
+  assert.equal(condition.ready, 0);
+  assert.ok(condition.waitFor);
+  assert.equal(reserve(snapshot()).waitFor, condition.waitFor);
+  const answered = setQuestion(false);
+  const available = snapshot();
+  assert.equal(reserve(available).ready, 1);
+  assert.equal(nextReadyTask(available, new Map(), () => false)?.id, task.id);
+  assert.equal(start(answered.revision).ok, true);
+  assert.equal(nextReadyTask(snapshot(), new Map(), () => false), undefined);
   assert.equal(cli(["auto-queue"], { revision: 4, hold: [task.id] }).error.code, "INVALID_TRANSITION");
 
+  const { revision, git } = cli(["show", task.id]).data;
+  const readyMessage = cli(["message", task.id], {
+    text: "Ready", readyToSubmit: { revision, head: git.base },
+  });
+  assert.equal(readyMessage.ok, true, readyMessage.error?.message);
+  assert.equal(cli(["auto-queue"]).data.plan.next.replyTo, readyMessage.data.sequence);
   const reviewed = onBoard({ root: project, directory: join(project, ".tasks"), repository: null }, store =>
     store.save({ ...store.card(task.id), status: "review" }));
   const reason = "Carry this feedback into the next turn.";
@@ -54,9 +85,13 @@ test("queue controls persist, reject stale edits and gate an automatic start und
   const pending = () => runtimeEntries(project).find(entry => matchesQueuedExecutor(entry, returned.data));
   const request = pending();
   assert.ok(request?.reviewReturn);
+  assert.equal(cli(["auto-queue"]).data.plan.next.reason, "changes-requested");
+  const oldReminder = cli(["manager-message", task.id], { text: "Submit", replyTo: readyMessage.data.sequence });
+  assert.equal(oldReminder.error.code, "INVALID_TRANSITION");
   assert.equal(cli(["auto-queue"], { revision: 4, order: [task.id] }).error.code, "INVALID_TRANSITION");
   assert.equal(cli(["auto-queue"], { revision: 4, hold: [task.id] }).ok, true);
   assert.deepEqual(cli(["auto-queue"]).data.held, [task.id]);
+  assert.equal(cli(["auto-queue"]).data.plan.waiting[0].reason, "paused");
   assert.deepEqual(pending(), request);
   assert.equal(cli(["show", task.id]).data.history.at(-1).text, reason);
   const dispatch = {
@@ -80,6 +115,20 @@ test("queue controls persist, reject stale edits and gate an automatic start und
   const manual = cli(["create"], plannedDraft({ title: "Manual start and resume", criteria: ["Done"] })).data;
   confirmFixtureDraft(project, manual.id);
   const manualReady = cli(["approve", manual.id]).data;
+  const plan = () => cli(["auto-queue"]).data.plan;
+  const failure = { reason: "CODEX_LAUNCH_FAILED", condition: "Retry after recovery" };
+  const stale = { ...returned.data, reviewReturn: returned.data.reviewReturn - 1 };
+  assert.equal(recordReviewReturnFailure(project, stale, failure), false);
+  assert.equal(plan().next.action, "resume");
+  assert.equal(recordReviewReturnFailure(project, returned.data, failure), true);
+  const recovering = plan();
+  assert.equal(recovering.next.id, manual.id);
+  assert.equal(recovering.next.action, "start");
+  assert.deepEqual(recovering.alternatives, []);
+  assert.deepEqual(recovering.waiting, [{ id: task.id, reason: "review-return-block-pending" }]);
+  assert.deepEqual(plan(), recovering);
+  assert.deepEqual(pending()?.reviewReturnFailure, failure);
+
   assert.equal(cli(["auto-queue"], { revision: 6, paused: true, hold: [manual.id] }).ok, true);
   const started = cli(["start", manual.id], {
     revision: manualReady.revision,
@@ -119,4 +168,148 @@ test("queue controls persist, reject stale edits and gate an automatic start und
   assert.equal(manualRequest()?.restart?.threadId, threadId);
   assert.equal(cli(["auto-queue"]).data.paused, true);
   assert.deepEqual(cli(["auto-queue"]).data.held, [manual.id]);
+});
+
+test("legacy holds require review before release, replacement or reclassification", t => {
+  const project = mkdtempSync(join(tmpdir(), "queue-legacy-"));
+  t.after(() => {
+    rmSync(project, { recursive: true, maxRetries: 3 });
+    assert.equal(existsSync(project), false);
+  });
+  const location = { root: project, directory: join(project, ".tasks"), repository: null };
+  const id = "T-0001";
+  const other = "T-0002";
+  initializeBoard(location, store => {
+    store.index.settings.autoQueue = { held: [id], order: [], paused: false, revision: 1 };
+    for (const task of [id, other]) {
+      store.create(createTask(task, plannedDraft({ title: task, criteria: ["Done"] })));
+    }
+  });
+  const snapshot = () => onBoard(location, store => ({
+    queue: store.index.settings.autoQueue!,
+    task: store.card(id),
+    other: store.card(other),
+  }));
+  const change = (fields: Record<string, unknown>) => onBoard(location, store =>
+    updateAutoQueue(store, { revision: store.index.settings.autoQueue!.revision, ...fields }));
+  const waitFor = { id, project, reason: "Await decision" };
+  const replaceHold = { id, revision: snapshot().task.revision, dependency: other };
+  const original = snapshot();
+  for (const operation of [{ release: [id] }, { replaceHold }, { hold: [id] }, { waitFor }]) {
+    assert.throws(() => change(operation), { code: "INVALID_TRANSITION" });
+    assert.deepEqual(snapshot(), original);
+  }
+  change({ hold: [other] });
+  const mixed = snapshot();
+  assert.throws(() => change({ release: [other, id], paused: true }), { code: "INVALID_TRANSITION" });
+  assert.throws(() => change({ replaceHold }), { code: "INVALID_TRANSITION" });
+  assert.throws(() => change({ waitFor: { ...waitFor, legacyBasis: " " } }), { code: "INVALID_INPUT" });
+  assert.deepEqual(snapshot(), mixed);
+
+  const legacyBasis = "Original decision verified, no subsequent pause";
+  const key = change({ waitFor: { ...waitFor, legacyBasis } }).conditions![0].key;
+  change({ hold: [id] });
+  const basis = "Decision approved by manager";
+  assert.deepEqual(change({ confirm: { project, key, basis } }).held, [id, other]);
+  const decision = snapshot().task.history.at(-1)!;
+  assert.equal(decision.actor, "manager");
+  for (const detail of [key, legacyBasis, basis]) {
+    assert.ok(decision.text?.includes(detail));
+  }
+  assert.deepEqual(change({ release: [id] }).held, [other]);
+});
+
+test("T-0558 resumes after publication, preserving other gates and rejecting unrelated evidence", async t => {
+  const project = mkdtempSync(join(tmpdir(), "queue publication "));
+  t.after(() => {
+    rmSync(project, { recursive: true, maxRetries: 3 });
+    assert.equal(existsSync(project), false);
+  });
+  const repository = "example/board";
+  const tag = "v0.2.0-alpha";
+  const id = "T-0558";
+  const task = "T-0722";
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: project, windowsHide: true });
+  git("init", "-q");
+  git("remote", "add", "origin", "https://github.com/" + repository + ".git");
+  const location = locateBoard(project, true);
+  const card = createTask(id, plannedDraft({ title: "Continue after release", criteria: ["Done"] }));
+  initializeBoard(location, store => {
+    store.index.settings.autoMode = true;
+    store.index.settings.autoQueue = { held: [id], order: [], paused: false, revision: 1 };
+    store.create({ ...card, status: "ready", summary: "checkpoint" });
+  });
+  const read = () => onBoard(location, store => store.index.settings.autoQueue!);
+  const change = (fields: Record<string, unknown>) => onBoard(location, store =>
+    updateAutoQueue(store, { revision: store.index.settings.autoQueue!.revision, ...fields }));
+  const reason = "Await publication";
+  const waitFor = { id, project, repository, tag, reason, legacyBasis: "Verified original manager instruction and no later pause" };
+  for (const invalid of [{ project: project + "2" }, { repository: "other/board" }, { tag: "v0.2.0-alpha/1" }]) {
+    assert.throws(() => change({ waitFor: { ...waitFor, ...invalid } }));
+  }
+  const key = change({ waitFor }).conditions![0].key;
+  assert.throws(() => change({ confirm: { project, key, basis: "Published" } }));
+  const published = {
+    tag_name: tag, html_url: "https://github.com/" + repository + "/releases/tag/" + tag,
+    draft: false, published_at: "2026-12-01T10:00:00Z",
+  };
+  const check = (response: unknown) => checkPublications(locateBoard(project), () => async endpoint => {
+    assert.equal(endpoint, "repos/" + repository + "/releases/tags/" + tag);
+    return response;
+  });
+  await checkPublications(location, () => async () => {
+    throw new Error("offline");
+  });
+  for (const response of [
+    { tag_name: tag }, { ...published, draft: true }, { ...published, published_at: null },
+    { ...published, tag_name: "v0.2.1-alpha" }, { ...published, html_url: published.html_url.replace("example", "other") },
+  ]) {
+    await check(response);
+    assert.deepEqual(read().held, [id]);
+  }
+  onBoard(location, store => {
+    store.create({ ...createTask(task, plannedDraft({ title: "Publish", criteria: ["Published"] })),
+      milestone: { repository, number: 1, title: tag.slice(1) }, status: "done" });
+  });
+  assert.equal(change({ linkPublication: { project, key, task } }).conditions![0].publication?.task, task);
+  const before = read().revision;
+  const plan = () => onBoard(location, store =>
+    planQueue(store, store.snapshot().tasks, [], { manager: 0, executor: 1, reviewer: 1 }));
+  assert.deepEqual(plan().waiting, [{ id, reason: "paused" }]);
+  await Promise.all([check(published), check(published)]);
+  await check(published);
+  assert.equal(read().revision, before + 1);
+  assert.equal(plan().next?.id, id);
+  assert.deepEqual(read().held, []);
+  const resumed = onBoard(location, store => store.card(id));
+  assert.equal(resumed.summary, "checkpoint");
+  assert.ok(resumed.history.at(-1)?.text?.includes(published.html_url));
+  const next = (busy: boolean, unfinishedDependencies: string[]) =>
+    nextReadyTask([{ ...resumed, unfinishedDependencies }], new Map(), () => busy, Date.now(), read());
+  assert.equal(next(true, []), undefined);
+  assert.equal(next(false, [task]), undefined);
+  assert.equal(next(false, [])?.id, id);
+
+  change({ waitFor: { project, id, reason, repository, tag } });
+  await checkPublications(location, () => async () => {
+    change({ hold: [id], paused: true });
+    return published;
+  });
+  assert.deepEqual(read().held, [id]);
+  assert.throws(() => change({ waitFor }));
+  change({ release: [id] });
+  assert.equal(next(false, []), undefined);
+  change({ paused: false });
+  const first = change({ waitFor: { project, id, reason } }).conditions![0].key;
+  const second = change({ waitFor: { project, id, reason } }).conditions![1].key;
+  const confirm = { project, key: first, basis: "Manager verified the decision" };
+  assert.throws(() => change({ confirm: { ...confirm, project: project + "2" } }));
+  assert.throws(() => change({ confirm: { ...confirm, basis: " " } }));
+  change({ confirm });
+  assert.throws(() => change({ confirm }));
+  assert.deepEqual(read().held, [id]);
+  assert.equal(plan().next, null);
+  change({ confirm: { ...confirm, key: second } });
+  assert.equal(plan().next?.id, id);
+  assert.equal(next(false, [])?.id, id);
 });

@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { TaskboardError } from "../cli/model.ts";
 import { directory, readJson, withLock, writeJson } from "../cli/storage.ts";
-import { boundCheckSnapshot, checkSettingsKey, cliProjectChecks } from "./project-check-settings.ts";
+import { checkSettingsKey, cliProjectChecks, projectCheckState } from "./project-check-settings.ts";
 
 const enable = /^переключи проверки на Windows и WSL archlinux(?: после готовности обеих сред)?[.!]?$/iu;
 const cancel = /^отмени переключение проверок на Windows и WSL archlinux[.!]?$/iu;
@@ -31,6 +31,14 @@ function storage(profile: string, project: string) {
 
 function stale(): never {
   throw new TaskboardError("STALE_SNAPSHOT", "The order or project checks changed.");
+}
+
+function boundCheckSnapshot(profile: string, project: string) {
+  const { state } = projectCheckState(profile, project);
+  if (state.status !== "bound") {
+    stale();
+  }
+  return state;
 }
 
 // Called only for a new, unquoted dialogue message from the application frame.

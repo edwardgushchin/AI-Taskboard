@@ -186,6 +186,11 @@ export async function deslopChecks(project: string, review: Review, signal: Abor
   return results;
 }
 
+export async function probeDeslop(signal: AbortSignal, executable = deslopBinary) {
+  const { stdout } = await run(executable, ["--version"], { windowsHide: true, signal });
+  return stdout.trim() === "deslop-please " + version;
+}
+
 export async function deslopReview(project: string, review: Review, parent: AbortSignal,
   executable = deslopBinary, timeout = 60_000, scan = lint) {
   const { targetHead, submitted, id, revision, rule, stage = "review", paths = [] } = review;
@@ -212,8 +217,7 @@ export async function deslopReview(project: string, review: Review, parent: Abor
   const deadline = AbortSignal.timeout(rule ? Math.min(rule.seconds * 1000, 2_147_483_647) : timeout);
   const signal = AbortSignal.any([parent, deadline]);
   try {
-    const { stdout } = await run(executable, ["--version"], { windowsHide: true, signal });
-    if (stdout.trim() !== "deslop-please " + version) {
+    if (!await probeDeslop(signal, executable)) {
       return failure("version-mismatch");
     }
     const resolved = await run("git", ["rev-parse", "--verify", "--end-of-options", snapshot + "^{tree}"],

@@ -220,6 +220,7 @@ export interface TaskEvent {
   expertMessage?: { from: string; to: string; replyTo?: number; ownerAnswerSequence?: number; targetHead?: string };
   targetChanged?: true;
   targetReplyHead?: string;
+  readyToSubmit?: { revision: number; head: string | null };
   expertSkill?: { expertId: string; skillId: string; name: string; source: "plan" | "tool" };
   expertSkillProof?: { phase: "work" | "review"; key?: string; targetHead?: string | null;
     agentId: string; sessionId: string; expertId: string; expertRevision: number; items: Record<string, string>;
@@ -371,6 +372,7 @@ export type DraftDiscussion = (
 };
 
 export interface Task {
+  keepSeparate?: { sequence: number; decision: string };
   awaitingAnswer?: boolean;
   awaitingOwnerAnswer?: boolean;
   deferredOwnerQuestions?: { question: number; review?: number }[];
@@ -415,6 +417,12 @@ export interface Task {
     message: string;
     reason?: string;
     waitingTarget?: { head: string; notBefore: number };
+    recovery?: NonNullable<Task["blocked"]>["recovery"] & {
+      reason: string;
+      issue?: string;
+      originalTarget: string;
+      version?: number;
+    };
   };
   acceptanceWait?: {
     fingerprint: string;
@@ -466,12 +474,13 @@ export interface Task {
   reviewReturn?: number;
   childWork?: { key: string; basis: string; id: string }[];
   blocked?: { reason: string; condition: string; previousStatus?: "draft" | "ready"; retryExecutor?: true; unconfirmedTurn?: true; executorStopped?: true;
-    recovery?: { kind: "windows-wsl"; condition: string; required: string[] };
+    recovery?: { kind: "windows-wsl" | "deslop-please"; project?: string; condition: string; required: string[] };
     skillCommand?: Task["skillCommandFailure"];
     turnRequest?: { threadId: string; clientId: string; turnId?: string } };
   lastCheckAttempt?: { revision: number; checks: NonNullable<Task["result"]>["boardChecks"]; priorFailure?: true };
   result?: { boardChecks?: {
     name: string; program?: string; mode: string; outcome: string; source?: string; sha256?: string;
+    reuse?: { source: string; head: string; tree: string; started: number; reason: string };
     rustReview?: number[];
     lintReview?: string[];
   }[];
@@ -483,6 +492,16 @@ export interface Task {
   artifacts?: { source: string; file: string; sha256: string }[];
   git?: TaskGit;
   history: TaskEvent[];
+}
+
+export interface QueueCondition {
+  key: string;
+  project: string;
+  id: string;
+  source: "manager";
+  reason: string;
+  legacyBasis?: string;
+  publication?: { repository: string; tag: string; task?: string };
 }
 
 export interface BoardSettings {
@@ -504,7 +523,8 @@ export interface BoardSettings {
   autoMode?: boolean;
   autoModeEnabledAt?: number;
   iterativeGoal?: string;
-  autoQueue?: { revision: number; paused: boolean; order: string[]; held: string[] };
+  autoQueue?: { revision: number; paused: boolean; order: string[]; held: string[];
+    manual?: string[]; conditions?: QueueCondition[] };
 }
 
 export const defaultBoardAgents = {
@@ -546,7 +566,7 @@ export function taskReviewModeVersion(task: Pick<Task, "reviewModeOverride">, se
 export const advancedRepairReason = "The target advanced after repair checks. Verify the new target before accepting.";
 
 export function advancedRepairFailure(repair: Task["acceptanceRepair"]) {
-  return repair?.phase === "failed" && repair.reason === advancedRepairReason;
+  return repair?.phase === "failed" && !repair.recovery && repair.reason === advancedRepairReason;
 }
 
 export function reviewsAcceptanceRepair(task: Pick<Task, "acceptanceRepair" | "reviewModeOverride">, settings: BoardSettings): boolean {

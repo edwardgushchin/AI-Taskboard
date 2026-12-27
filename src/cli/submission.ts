@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { join } from "node:path";
 import { checkProfile, planProjectChecks, readProjectChecks, submissionSettings } from "../desktop/project-check-settings.ts";
-import { checkEnvironment, usesRust, latestCheck, passedCheck, reports } from "../desktop/project-check-runner.ts";
+import { checkEnvironment, usesRust, runsEslint, latestCheck, passedCheck, reports } from "../desktop/project-check-runner.ts";
 import { redactSecrets } from "./redact.ts";
 import { createHash } from "node:crypto";
 import { git, isAncestor, mergeTree, requireRepository, resolveCommit, skipAutoMaintenance, type Worktree } from "./git.ts";
@@ -143,6 +143,18 @@ function reusableQaArtifacts(store: BoardStore, task: Task, path: string, input:
   return verified;
 }
 
+export function checkRepairArtifacts(store: BoardStore, task: Task, path: string) {
+  const reuse = new Map<string, string>();
+  for (const { source, sha256 } of task.result?.qaArtifacts ?? []) {
+    if (!artifactSourceExists(path, source)) {
+      const kind = task.result?.artifactEvidence?.find(item => item.source === source)?.kind;
+      verifySavedArtifact(store, task.id, source, sha256, kind);
+      reuse.set(source, sha256);
+    }
+  }
+  captureArtifactEvidence(task, path, reuse);
+}
+
 function withArtifactEvidence(store: BoardStore, task: Task, path: string, input: Record<string, unknown>,
   result: SubmitIntent["result"], evidence: SubmitIntent["result"]["artifactEvidence"]): SubmitIntent["result"] {
   const reuse = reusableQaArtifacts(store, task, path, input);
@@ -279,14 +291,44 @@ function directorySubmissionSnapshot(task: Task) {
 
 type Environments = Map<string, Awaited<ReturnType<typeof checkEnvironment>> | TaskboardError>;
 
-// Probe installed tools outside the board lock, including for direct CLI submissions.
-export async function lintEnvironments(project: string) {
+type ReviewRules = ReturnType<typeof submissionSettings>["rules"];
+
+function reviewPlan(rules: ReviewRules, paths: string[]) {
+  return planProjectChecks(rules.filter(rule => rule.stages.includes("review")), paths.map(path => ({ path })));
+}
+
+function environmentKey(rule: ReviewRules[number]) {
+  if (rule.localPlatform) {
+    return "local:" + rule.name;
+  }
+  return runsEslint(rule) ? "eslint" : rule.program;
+}
+
+// Read the card under the lock, then capture and probe outside it. submitTask
+// rechecks the snapshot and settings before using any results.
+export async function lintEnvironments(project: string, input: Record<string, unknown>,
+  readTask: () => { store: BoardStore; task: Task }) {
   const environments: Environments = new Map();
   const { rules, rustImage } = submissionSettings(project);
-  for (const rule of rules) {
-    const key = rule.localPlatform ? rule.name : rule.program;
-    if (rule.mode === "off" || !rule.stages.includes("review") || environments.has(key) ||
-        !(rule.program === "deslop-please" || usesRust(rule))) {
+  if (!rules.some(rule => rule.mode !== "off" && rule.stages.includes("review"))) {
+    return environments;
+  }
+  const { store, task } = readTask();
+  if (!task.git) {
+    return environments;
+  }
+  let snapshot = readIntent(store.pendingPath(task.id), task)?.snapshot;
+  if (!snapshot) {
+    const { path } = taskCheckout(store, task);
+    const reuse = reusableQaArtifacts(store, task, path, input);
+    snapshot = capture(store, task, path, false, undefined, reuse);
+    if (snapshot.token !== input.token) {
+      return environments;
+    }
+  }
+  for (const rule of reviewPlan(rules, snapshot.paths).applicable) {
+    const key = environmentKey(rule);
+    if (environments.has(key)) {
       continue;
     }
     try {
@@ -301,10 +343,60 @@ export async function lintEnvironments(project: string) {
   return environments;
 }
 
+const revisionActions = new Set([
+  "create", "comment", "update", "checklist", "progress", "milestone", "attach", "chat", "cover", "check-environment",
+]);
+
+function supersededCheckFailure(task: Task, attempt: NonNullable<Task["lastCheckAttempt"]>) {
+  const result = task.result;
+  if (!Number.isSafeInteger(attempt.revision) || attempt.revision < 1 || attempt.revision >= task.revision ||
+      !task.git?.submission || !result?.boardChecks?.length) {
+    return false;
+  }
+
+  // Legacy events have no revision. Count only known revision changes up to the
+  // last submission. Log entries and team messages can share a card revision.
+  const submitted = task.history.findLastIndex(event => event.action === "submit");
+  if (task.history[submitted]?.to !== "review") {
+    return false;
+  }
+  let minimumRevision = 0;
+  for (let index = 0; index <= submitted; index++) {
+    const event = task.history[index];
+    if (event.to || revisionActions.has(event.action) || event.action.startsWith("draft-discussion-")) {
+      minimumRevision++;
+    }
+    const reviewRevision = event.expertReviewAttempt?.revision ?? event.reviewNote?.revision ?? event.reviewApproval?.revision;
+    if (reviewRevision !== undefined) {
+      minimumRevision = Math.max(minimumRevision, reviewRevision);
+    }
+  }
+  if (minimumRevision <= attempt.revision) {
+    return false;
+  }
+
+  const required = result.boardChecks.filter(check => check.mode === "required");
+  const passed = new Set<string>();
+  for (const check of required) {
+    if (check.outcome === "merge" || check.outcome === "disabled" || check.outcome === "no-match") {
+      continue;
+    }
+    if (check.outcome !== "passed" || !check.source || !check.sha256 ||
+        !result.reviewArtifacts?.some(file => file.source === check.source && file.sha256 === check.sha256)) {
+      return false;
+    }
+    passed.add(check.name);
+  }
+  const previous = attempt.checks?.filter(check => check.mode === "required" &&
+    !["merge", "disabled", "no-match"].includes(check.outcome));
+  return !!previous?.length && previous.every(check => passed.has(check.name));
+}
+
 export function hasUnresolvedCheckFailure(task: Task) {
   const attempt = task.lastCheckAttempt;
-  return attempt?.priorFailure || attempt?.checks?.some(check =>
+  const failed = attempt?.priorFailure || attempt?.checks?.some(check =>
     check.mode === "required" && (check.outcome === "failed" || check.outcome === "findings"));
+  return !!attempt && !!failed && !supersededCheckFailure(task, attempt);
 }
 
 function verifyChecks(store: BoardStore, task: Task, snapshot: Snapshot, targetHead: string,
@@ -321,11 +413,11 @@ function verifyChecks(store: BoardStore, task: Task, snapshot: Snapshot, targetH
     verifyDecisionLinks(project, snapshot.tree, result.lintExceptions);
   }
   if (!rules.length && !result.boardChecks && !requests.size) return;
-  const plan = planProjectChecks(rules.filter(rule => rule.stages.includes("review")),
-    snapshot.paths.map(path => ({ path })));
+  const plan = reviewPlan(rules, snapshot.paths);
   const checks: NonNullable<typeof result.boardChecks> = [];
   const failures = [];
   const files = new Map<string, string>();
+  const evidence = new Map<string, object>();
   const { tree, head, paths, token } = snapshot;
   const preview = { stage: "review" as const, taskId: task.id, tree, head, targetHead, paths, token,
     ...comparisonBase(project, head, targetHead) };
@@ -337,12 +429,11 @@ function verifyChecks(store: BoardStore, task: Task, snapshot: Snapshot, targetH
       continue;
     }
     const run = latestCheck(profile, project, preview, rule, version);
-    const environment = environments?.get(rule.localPlatform ? rule.name : rule.program);
+    const environment = environments?.get(environmentKey(rule));
     if (environment instanceof TaskboardError && mode === "required") {
       throw environment;
     }
-    const verifyEnvironment = rule.program === "deslop-please" || usesRust(rule);
-    const current = run && (!verifyEnvironment || isDeepStrictEqual(run.environment, environment));
+    const current = run && isDeepStrictEqual(run.environment, environment);
     const passed = current && passedCheck(run);
     const candidates = current && !passed ? lintCandidates(run) : [];
     const pending = candidates.length > 0 && candidates.every(item => requests.has(item.id));
@@ -355,7 +446,7 @@ function verifyChecks(store: BoardStore, task: Task, snapshot: Snapshot, targetH
       run.outcome === "passed" && !passed ? "findings" : run.outcome;
     const report = { name, mode, outcome, lintExceptions: exceptions.length ? exceptions : undefined, cwd: rule.cwd, command: [rule.program, ...rule.args.map(redactSecrets)],
       expected: "Complete successful check with no new or worsened diagnostics", runId: run?.id, output: run?.output,
-      exitCode: run?.exitCode, ...(usesRust(rule) && { environment: run?.environment }), version, preview };
+      reuse: run?.reuse, exitCode: run?.exitCode, ...(usesRust(rule) && { environment: run?.environment }), version, preview };
     if (!passed && !pending && mode === "required") {
       failures.push(report);
     }
@@ -369,10 +460,10 @@ function verifyChecks(store: BoardStore, task: Task, snapshot: Snapshot, targetH
       ? JSON.parse(run.output).exceptions.flatMap(({ status }: { status: string }, index: number) =>
         status === "existing" ? [] : [index + 1])
       : undefined;
-    checks.push({ name, mode, outcome, source, sha256, program: rule.program, rustReview, lintReview });
+    checks.push({ name, mode, outcome, source, sha256, ...(run.reuse && { reuse: run.reuse }), program: rule.program, rustReview, lintReview });
     files.set(source, sha256);
     if (!result.boardChecks) {
-      writeJson(join(reports(profile, project), source), report);
+      evidence.set(source, report);
     }
   }
   if (requests.size) {
@@ -393,8 +484,18 @@ function verifyChecks(store: BoardStore, task: Task, snapshot: Snapshot, targetH
     return;
   }
   if (files.size) {
-    const saved = saveArtifacts(store, task.id, reports(profile, project), [...files.keys()], false, files);
-    result.reviewArtifacts = [...result.reviewArtifacts ?? [], ...saved];
+    const dir = reports(profile, project);
+    try {
+      for (const [source, report] of evidence) {
+        writeJson(join(dir, source), report);
+      }
+      const saved = saveArtifacts(store, task.id, dir, [...files.keys()], false, files);
+      result.reviewArtifacts = [...result.reviewArtifacts ?? [], ...saved];
+    } finally {
+      for (const source of evidence.keys()) {
+        removeFile(join(dir, source));
+      }
+    }
   }
   result.boardChecks = checks;
 }

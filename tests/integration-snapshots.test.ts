@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
-import { readdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { cpSync, existsSync, readdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { createHmac, randomUUID } from "node:crypto";
 import { suite, test } from "node:test";
 import { addition, fixture, middle, skip } from "./fixtures/integration.ts";
-import { reports, reviewCheck, runProjectCheck } from "../src/desktop/project-check-runner.ts";
-import { execFile } from "node:child_process";
+import { reports, reviewCheck, previewChecks, runProjectCheck } from "../src/desktop/project-check-runner.ts";
+import { recordExecutorResult } from "../src/desktop/executor-results.ts";
 
-suite("integration snapshots", { concurrency: true }, () => {
+suite("integration snapshots", { concurrency: 2 }, () => {
   test("CLI checks debt before submission and compares the merge with the updated target", { skip }, async t => {
     const { setup, project, git, cli, rule, saved } = fixture(t);
     const { id, submit } = await setup();
@@ -75,57 +76,150 @@ suite("integration snapshots", { concurrency: true }, () => {
     disposed(4);
   });
 
-  test("identical preview and integration environments reuse the checked tree", { skip }, async t => {
-    const { setup, project, env, git, cli, rule, started, saved, disposed } = fixture(t);
+  test("parallel previews share success, force and integration run independently", { skip }, async t => {
+    const { setup, project, env, git, cli, rule, saved, disposed } = fixture(t);
     const { id, submit } = await setup();
     await rule(30, ["review", "merge"]);
-    const snapshot = await cli(["preview", id, "--compact"]);
-    const preview = cli(["preview", id, "--compact"], { runChecks: true });
-    await started(1);
-    const concurrent = new Promise<void>((resolve, reject) => {
-      const code = [
-        'import { integrationCheck } from "./src/desktop/project-check-runner.ts";',
-        'import { readProjectChecks } from "./src/desktop/project-check-settings.ts";',
-        'const [profile, project, input] = process.argv.slice(1);',
-        'const { version, rules } = readProjectChecks(profile, project);',
-        'const result = await integrationCheck(profile, project, JSON.parse(input), rules[0], version);',
-        'if (result.exitCode !== 0) throw Error(result.output);',
-      ].join("\n");
-      execFile(process.execPath, [
-        "--input-type=module", "-e", code, env.AI_TASKBOARD_CHECK_PROFILE, project,
-        JSON.stringify({ ...snapshot, taskId: id, stage: "merge" }),
-      ], { windowsHide: true, env }, error => {
-        if (error) {
-          reject(error);
-        } else {
-          resolve();
-        }
-      });
-    });
-    await Promise.all([preview, concurrent]);
-    const profile = env.AI_TASKBOARD_CHECK_PROFILE;
-    const dir = reports(profile, project);
-    const count = () => readdirSync(dir).filter(file => file.endsWith(".json")).length;
-    const original = saved()[0].item.report;
-    const repeat = (token: string) => runProjectCheck(profile, project, {
-      ...original.snapshot, token,
-    }, "Compatibility");
-    for (let i = 0; i < 5; i++) {
-      assert.equal((await repeat(snapshot.token)).id, original.id);
-      assert.equal(count(), 1);
-      const copy = await repeat(snapshot.token + i);
-      assert.equal(count(), 2);
-      assert.equal(reviewCheck(profile, project, id, { runId: copy.id }).ok, true);
-    }
-    assert.equal((await repeat(snapshot.token)).id, original.id);
-    assert.equal(count(), 1);
-    assert.equal(reviewCheck(profile, project, id, { runId: original.id }).ok, true);
-    t.diagnostic("11 cache hits, reports=1, peak=2");
-    const task = await submit();
-    assert.equal(task.result.boardChecks[0].source, "check-" + original.id + ".json");
-    await cli(["accept", id], { revision: task.revision, targetHead: git("rev-parse", "HEAD") });
-    assert.equal(git("rev-parse", "HEAD^{tree}"), saved()[0].item.report.snapshot.tree);
+    const preview = ["preview", id, "--compact"];
+    const [a, b] = await Promise.all([cli(preview, { runChecks: true }), cli(preview, { runChecks: true })]);
+    const first = a.checks[0].data;
+    const second = b.checks[0].data;
+    assert.equal(first.runId, second.runId);
+    const reuse = second.reuse ?? first.reuse;
+    assert.equal(reuse.source, first.runId);
+    assert.equal(reuse.started, first.started);
+    assert.equal(reuse.tree, a.tree);
+    assert.equal(reuse.head, a.head);
+    assert.match(reuse.reason, /24 hours/);
     disposed(1);
+    await cli(preview, { runChecks: true, force: "true" }, "INVALID_INPUT");
+    const forced = await cli(preview, { runChecks: true, force: true });
+    assert.notEqual(forced.checks[0].data.runId, first.runId);
+    const again = await cli(preview, { runChecks: true });
+    const evidence = again.checks[0].data.reuse;
+    assert.equal(evidence.source, forced.checks[0].data.runId);
+    const report = reviewCheck(env.AI_TASKBOARD_CHECK_PROFILE, project, id, { runId: evidence.source });
+    assert.ok(report.ok);
+    assert.deepEqual(report.data.reuse, evidence);
+    disposed(2);
+    const task = await submit();
+    assert.deepEqual(task.result.boardChecks[0].reuse, evidence);
+    await cli(["accept", id], { revision: task.revision, targetHead: git("rev-parse", "HEAD") });
+    assert.ok(saved().some(row => row.item.report.snapshot.stage === "merge"));
+    disposed(3);
+  });
+
+  test("review-only rule validates signed evidence and executor reuse", { skip }, async t => {
+    const { setup, project, env, cli, rule, saved } = fixture(t);
+    const { id } = await setup();
+    const profile = env.AI_TASKBOARD_CHECK_PROFILE;
+    await rule(30, ["review"]);
+    const previous = process.env.AI_TASKBOARD_CHECK_PROFILE;
+    process.env.AI_TASKBOARD_CHECK_PROFILE = profile;
+    t.after(() => {
+      if (previous === undefined) {
+        delete process.env.AI_TASKBOARD_CHECK_PROFILE;
+      } else {
+        process.env.AI_TASKBOARD_CHECK_PROFILE = previous;
+      }
+    });
+    const check = previewChecks(profile, project, id);
+    const listing = await check({});
+    assert.ok(listing.ok && "token" in listing.data);
+    const args = { token: listing.data.token, name: "Compatibility" };
+    const first = await check(args);
+    assert.ok(first.ok && "runId" in first.data);
+    const again = await check(args);
+    assert.ok(again.ok && "runId" in again.data);
+    assert.equal(again.data.reuse?.source, first.data.runId);
+    assert.equal((await check({ ...args, force: "1" })).ok, false);
+    const forced = await check({ ...args, force: true });
+    assert.ok(forced.ok && "runId" in forced.data);
+    assert.notEqual(forced.data.runId, first.data.runId);
+    const { file, entries, item } = saved()[0];
+    item.report.started++;
+    writeFileSync(file, JSON.stringify(entries));
+    const run = () => runProjectCheck(profile, project, item.report.snapshot, args.name);
+    const repaired = await run();
+    assert.notEqual(repaired.id, forced.data.runId);
+    const secret = JSON.parse(readFileSync(join(dirname(file), "key.json"), "utf8"));
+    let current = repaired;
+    for (const change of [
+      { started: Date.now() - 86400000 }, { pending: true }, { truncated: true },
+      { outcome: "cancelled" }, { outcome: "failed", exitCode: 1 },
+    ]) {
+      const report = { ...current, ...change };
+      const signature = createHmac("sha256", secret).update(JSON.stringify([item.key, report])).digest("hex");
+      writeFileSync(file, JSON.stringify([{ key: item.key, report, signature }]));
+      current = await run();
+      assert.notEqual(current.id, report.id);
+      assert.equal(current.outcome, "passed", current.output);
+    }
+    const reply = await recordExecutorResult(project, id, { action: "submit", input: {
+      token: args.token, message: "test: check reuse", summary: "Updated", checks: ["Compatibility"],
+    } }, undefined, profile);
+    assert.ok(reply.ok, JSON.stringify(reply));
+    const task = await cli(["show", id]);
+    assert.equal(task.result.boardChecks[0].reuse.source, current.id);
+    const dir = reports(profile, project);
+    const { source, sha256 } = task.result.boardChecks[0];
+    assert.equal(existsSync(join(dir, source)), false);
+    const submittedFile = join(dir, current.id + ".json");
+    utimesSync(submittedFile, 1, 1);
+    // Fill the history to its limit without launching the analyzer 128 times.
+    const files = () => readdirSync(dir).filter(name => name.endsWith(".json"));
+    for (let i = files().length; i < 128; i++) {
+      const id = randomUUID();
+      writeFileSync(join(dir, id + ".json"), JSON.stringify({ ...current, id }));
+    }
+    for (const token of [args.token, args.token, args.token + "changed"]) {
+      const next = await runProjectCheck(profile, project, { ...item.report.snapshot, token }, args.name, undefined, true);
+      assert.equal(next.outcome, "passed", next.output);
+      assert.equal(files().length, 128);
+      assert.ok(existsSync(join(dir, next.id + ".json")));
+    }
+    assert.equal(existsSync(submittedFile), false);
+    const artifact = await cli(["review-artifact", id], { revision: task.revision, source, sha256, format: "text" });
+    assert.equal(JSON.parse(artifact.text).runId, current.id);
+  });
+
+  test("review cache binds the project and inputs and prunes each bucket", { skip }, async t => {
+    const board = fixture(t);
+    const { id } = await board.setup();
+    await board.rule(30, ["review"]);
+    const profile = board.env.AI_TASKBOARD_CHECK_PROFILE;
+    const preview = await board.cli(["preview", id, "--compact"], { runChecks: true });
+    const { item, file } = board.saved()[0];
+    const snapshot = item.report.snapshot;
+    const run = (changes = {}) => runProjectCheck(profile, board.project, { ...snapshot, ...changes }, "Compatibility");
+    const full = Array.from({ length: 8 }, (_, index) => ({ ...item, key: String(index) }));
+    writeFileSync(file, JSON.stringify(full));
+    const replaced = await run();
+    assert.notEqual(replaced.id, preview.checks[0].data.runId);
+    const saved = JSON.parse(readFileSync(file, "utf8"));
+    assert.equal(saved.length, 8);
+    assert.equal(saved[0].report.id, replaced.id);
+    assert.equal(saved[7].key, "6");
+    const other = fixture(t);
+    await other.setup();
+    await other.rule(30, ["review"]);
+    const otherProfile = other.env.AI_TASKBOARD_CHECK_PROFILE;
+    cpSync(reports(profile, board.project), reports(otherProfile, other.project), { recursive: true });
+    const foreign = await runProjectCheck(otherProfile, other.project, snapshot, "Compatibility");
+    assert.notEqual(foreign.id, replaced.id);
+    assert.equal(foreign.reuse, undefined);
+    board.git("commit", "--allow-empty", "-m", "new base");
+    const targetHead = board.git("rev-parse", "HEAD");
+    for (const change of [
+      { targetHead }, { head: targetHead }, { token: snapshot.token + "1" },
+      { tree: board.git("rev-parse", "HEAD^{tree}") }, { paths: ["other.ts"] },
+    ]) {
+      const changed = await run(change);
+      assert.notEqual(changed.id, replaced.id);
+      assert.equal(changed.reuse, undefined);
+    }
+    await board.rule(31, ["review"]);
+    assert.notEqual((await run()).id, replaced.id);
   });
 
   test("an edited index after analysis cannot advance the target, recovery checks the prepared merge", { skip }, async t => {

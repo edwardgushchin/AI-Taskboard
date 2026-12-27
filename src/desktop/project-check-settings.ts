@@ -174,16 +174,6 @@ function reviewFingerprint(identity: string, settings: Settings) {
   return createHash("sha256").update(JSON.stringify([identity, settings])).digest("hex");
 }
 
-export function boundCheckSnapshot(profile: string, project: string) {
-  const identity = checkSettingsKey(project);
-  const current = readSettings(join(profile, "project-checks", identity + ".json"));
-  const saved = binding(join(project, ".tasks", "review-checks.json"));
-  if (!current.version || saved?.identity !== identity || saved.fingerprint !== reviewFingerprint(identity, current)) {
-    throw new TaskboardError("STALE_SNAPSHOT", localization.text("checks.stale"));
-  }
-  return { ...current, fingerprint: saved.fingerprint };
-}
-
 export function submissionSettings(project: string) {
   const profile = checkProfile();
   const settings = readProjectChecks(profile, project);
@@ -329,9 +319,7 @@ async function inspectImage(tag: string) {
   return localImageId(await localDocker(), tag);
 }
 
-export async function cliProjectChecks(profile: string, project: string, action: string,
-  input: Record<string, unknown>, confirm: Confirmation, inspect = inspectImage, checkActive?: () => void,
-  verifyOrder?: () => void) {
+export function projectCheckState(profile: string, project: string) {
   const identity = checkSettingsKey(project);
   const file = join(profile, "project-checks", identity + ".json");
   const marker = join(project, ".tasks", "review-checks.json");
@@ -352,6 +340,14 @@ export async function cliProjectChecks(profile: string, project: string, action:
   }
   const effectiveRustImage = current.trustedRustWsl ? null : current.rustImage ?? { tag: defaultRustImage };
   const state = { effectiveRustImage, project, profile, identity, fingerprint, saved, status, ...current };
+  return { state, hint, current };
+}
+
+export async function cliProjectChecks(profile: string, project: string, action: string,
+  input: Record<string, unknown>, confirm: Confirmation, inspect = inspectImage, checkActive?: () => void,
+  verifyOrder?: () => void) {
+  const { state, hint, current } = projectCheckState(profile, project);
+  const { identity, saved, status, effectiveRustImage } = state;
   if (action === "show") {
     fields(input, Object.hasOwn(input, "paths") ? "paths" : "");
     return { ...state, ...diagnostics(project, current, input.paths), hint };

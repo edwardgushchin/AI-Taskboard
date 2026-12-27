@@ -1,10 +1,22 @@
-import { priorities } from "../cli/model.ts";
+import { priorities, taskReviewMode } from "../cli/model.ts";
 import type { BoardSettings, Task } from "../cli/model.ts";
 import { earliestOpenRelease, releaseWait } from "../cli/auto-queue.ts";
 
 export type QueueTask = Pick<Task, "id" | "status" | "priority" | "dueDate" | "milestone" | "schedule" | "launchRequested"> & {
+  questionAudience?: "owner" | "manager";
   readySince?: string; unfinishedDependencies?: string[]; mergeRepair?: boolean;
 };
+
+export type DispatchTask = QueueTask & Pick<Task, "expertStage" | "reviewModeOverride"> & {
+  expertPlanPending?: true;
+  expertWorkPlanned?: boolean;
+  expertReviewPlanned?: boolean;
+};
+
+export function hasDispatchPlan(task: DispatchTask, settings: BoardSettings) {
+  return task.mergeRepair || task.expertStage || (!task.expertPlanPending && task.expertWorkPlanned &&
+    (task.schedule || taskReviewMode(task, settings) === "human" || task.expertReviewPlanned));
+}
 
 type PlanningTask = QueueTask & Pick<Task, "expertLaunchRequested"> & { expertPlanPending?: true; expertPlanMissing?: string };
 
@@ -32,7 +44,8 @@ export function launchableTasks<T extends QueueTask>(tasks: T[], now: number, qu
   boardTasks: readonly QueueTask[] = tasks) {
   if (queue?.paused) return [];
   const release = earliestOpenRelease(boardTasks);
-  return tasks.filter(task => task.status === "ready" && !queue?.held.includes(task.id) && !releaseWait(task, release) &&
+  return tasks.filter(task => task.status === "ready" && !task.questionAudience &&
+    !queue?.held.includes(task.id) && !releaseWait(task, release) &&
     !task.unfinishedDependencies?.length && (!task.schedule || (!task.schedule.paused && Date.parse(task.schedule.nextAt) <= now)));
 }
 

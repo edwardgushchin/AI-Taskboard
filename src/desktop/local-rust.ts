@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
+import { setTimeout as delay } from "node:timers/promises";
 import { TaskboardError } from "../cli/model.ts";
 import { stopChildProcess } from "./stop-child-process.ts";
 
@@ -39,27 +40,71 @@ def versions():
     return result
 `;
 
+async function probeVersions(platform: string) {
+  const launchError = platform === "Windows"
+    ? "Could not start python.exe on Windows."
+    : "Could not start wsl.exe. Check WSL availability.";
+  let child;
+  try {
+    child = startRustPython(platform, tmpdir(), ["-c", rustTools + "print(json.dumps(versions()))"]);
+  } catch {
+    throw new TaskboardError("CHECKS_REQUIRED", launchError);
+  }
+  const stop = stopChildProcess(child);
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    void stop();
+  }, 30_000);
+  try {
+    let output = "";
+    let diagnostic = "";
+    child.stdout.setEncoding("utf8").on("data", chunk => {
+      output += chunk.slice(0, 8192 - output.length);
+    });
+    child.stderr.setEncoding("utf8").on("data", chunk => {
+      diagnostic += chunk.slice(0, 8192 - diagnostic.length);
+    });
+    child.stdin.end();
+    let failed = false;
+    const code = await new Promise<number | null>(resolve => {
+      child.once("error", () => {
+        failed = true;
+      });
+      child.once("close", resolve);
+    });
+    if (timedOut) {
+      return { transient: platform + " tool probe timed out after 30 seconds." };
+    }
+    if (failed) {
+      throw new TaskboardError("CHECKS_REQUIRED", launchError);
+    }
+    // wsl.exe can write UTF-16LE diagnostics to either stream. Never expose their contents.
+    if (platform !== "Windows" && code !== 0 && /Wsl\/Service\//i.test((diagnostic + "\n" + output).replaceAll("\0", ""))) {
+      return { transient: "WSL service failed to start the tool probe. Check WSL availability." };
+    }
+    return { code, output };
+  } finally {
+    clearTimeout(timer);
+    await stop();
+  }
+}
+
 export async function rustEnvironment(platform: string) {
-  const hint = "Check Python 3.11+, rustc, cargo, rustfmt and Clippy in " + platform + ".";
   if (process.platform !== "win32") {
     throw new TaskboardError("CHECKS_REQUIRED", "Trusted Windows + WSL checks require Windows.");
   }
-  const child = startRustPython(platform, tmpdir(), ["-c", rustTools + "print(json.dumps(versions()))"]);
-  const stop = stopChildProcess(child);
-  const timer = setTimeout(stop, 30000);
+  let result = await probeVersions(platform);
+  if (result.transient && platform !== "Windows") {
+    await delay(1000);
+    result = await probeVersions(platform);
+  }
+  if (result.transient !== undefined) {
+    throw new TaskboardError("CHECKS_REQUIRED", result.transient);
+  }
+  const hint = "Check Python 3.11+, rustc, cargo, rustfmt and Clippy in " + platform + ".";
   try {
-    let output = "";
-    child.stdout.setEncoding("utf8").on("data", chunk => {
-      if (output.length < 8192) {
-        output += chunk;
-      }
-    });
-    child.stdin.end();
-    child.stderr.resume();
-    const code = await new Promise<number | null>((resolve, reject) => {
-      child.once("error", reject);
-      child.once("close", resolve);
-    });
+    const { code, output } = result;
     const versions: Record<string, string> = JSON.parse(output);
     const expected = platform === "Windows" ? "-windows-" : "-linux-";
     if (code !== 0 || !versions.host.includes(expected) || !/^[0-9a-f]{64}$/.test(versions.buildEnvironment) ||
@@ -69,12 +114,15 @@ export async function rustEnvironment(platform: string) {
     return { host: platform, docker: "", image: "", versions };
   } catch {
     throw new TaskboardError("CHECKS_REQUIRED", hint);
-  } finally {
-    clearTimeout(timer);
-    await stop();
   }
 }
 
-export function probeRust(distro: string) {
-  return Promise.all(["Windows", "WSL " + distro].map(rustEnvironment));
+export async function probeRust(distro: string) {
+  const results = await Promise.allSettled(["Windows", "WSL " + distro].map(rustEnvironment));
+  return results.map(result => {
+    if (result.status === "rejected") {
+      throw result.reason;
+    }
+    return result.value;
+  });
 }

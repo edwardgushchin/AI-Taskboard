@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { locateBoard, onBoard } from "../src/cli/storage.ts";
+import { projectChecks } from "../src/desktop/project-check-settings.ts";
+import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
 import test from "node:test";
-import { acknowledgeInterval, advanceInterval, goalEventConditions, goalQueueCondition, goalReserveTarget, intervalDeadline,
+import { goalDecision, sameGoalDecision, verifyGoalDecision, readIterativeGoal, saveIterativeGoal, acknowledgeInterval, advanceInterval, goalEventConditions, goalQueueCondition, goalReserveTarget, intervalDeadline,
   normalizeGoalRules, ownerIterationDirective, type IterativeGoalState } from "../src/desktop/iterative-goal.ts";
 import { taskActivity } from "../src/cli/task-activity.ts";
 import type { TaskEvent } from "../src/cli/model.ts";
@@ -146,4 +153,84 @@ test("late launches keep their phase, resume starts a full interval and missed d
   assert.equal(advanceInterval(noon, intervalMs, noon + 37000), noon + 40000);
   assert.equal(intervalDeadline(state, noon + 37000), noon + 47000);
   assert.equal(intervalDeadline({ ...state, intervalMs: undefined }, 0), undefined);
+});
+
+test("a goal rechecks CLI cards, profile and capacity before recording a wait or resuming", async t => {
+  const root = mkdtempSync(join(tmpdir(), "goal-decision-"));
+  t.after(() => {
+    rmSync(root, { recursive: true, force: true });
+    assert.equal(existsSync(root), false);
+  });
+  const profile = join(root, "profile");
+  const project = join(root, "first board");
+  const other = join(root, "second board");
+  const cli = (path: string, args: string[], input = {}) => {
+    const result = execFileSync(process.execPath, ["src/cli/main.ts", "--project", path, "--json", ...args, "--stdin"],
+      { input: JSON.stringify(input), encoding: "utf8", windowsHide: true });
+    return JSON.parse(result).data;
+  };
+  mkdirSync(profile);
+  for (const path of [project, other]) {
+    mkdirSync(path);
+    cli(path, ["init"]);
+    cli(path, ["settings"], { autoMode: true, reviewMode: "human" });
+  }
+  const untouched = cli(other, ["list", "--compact"]);
+  const draft = cli(project, ["create"], plannedDraft({ title: "Check the goal" }));
+  confirmFixtureDraft(project, draft.id);
+  cli(project, ["approve", draft.id], { revision: draft.revision });
+  const state = { goalId: "active", enabled: true, intervalMs: 60000, questions: [], step: "Waiting for: old profile T-0001" };
+  saveIterativeGoal(project, state);
+  const slots = [{ id: "slot", owner: process.pid, kind: "slot", role: "executor", task: draft.id }] as const;
+  const read = (busy: boolean) => goalDecision(cli(project, ["list", "--compact"]),
+    readIterativeGoal(project, state.goalId), "thread", profile, busy ? [...slots] : [], 1);
+  const verify = (decision: ReturnType<typeof read>, busy: boolean, path = project) =>
+    onBoard(locateBoard(path), store => verifyGoalDecision(store, decision, state, "active", "thread", busy ? [...slots] : [], 1));
+  const conflict = { code: "REVISION_CONFLICT" };
+  const ready = read(false);
+  verify(ready, false);
+  assert.deepEqual(ready.facts.ready, [draft.id]);
+  assert.ok(sameGoalDecision(ready, read(false)));
+  assert.equal(sameGoalDecision(ready, read(true)), false);
+  assert.throws(() => verify(ready, true), conflict);
+  assert.throws(() => verify(ready, false, other), conflict);
+  const configure = async (version: number) => {
+    const rule = { name: "Rust", program: "cargo", args: ["test"], cwd: ".", mode: version ? "off" : "required",
+      stages: ["review"], seconds: 120, patterns: ["**/*.rs"] };
+    await projectChecks(profile, () => project, project, { version, index: 0, rule }, async () => true);
+  };
+  await configure(0);
+  assert.throws(() => verify(ready, false), conflict);
+  const old = read(false);
+  assert.equal(sameGoalDecision(ready, old), false);
+  const blocked = cli(project, ["block", draft.id], { allowUnstarted: true, reason: "Owner approval", condition: "Confirm the rule" });
+  assert.throws(() => verify(old, false), conflict);
+  const waiting = read(true);
+  verify(waiting, true);
+  const checks = cli(project, ["project-checks", "show", "--profile", profile]);
+  assert.equal(waiting.facts.checks.version, 1);
+  assert.equal(waiting.facts.checks.fingerprint, checks.fingerprint);
+  assert.equal(waiting.facts.checks.status, checks.status);
+  assert.equal(waiting.facts.cards[0].revision, blocked.revision);
+  assert.equal(waiting.facts.cards[0].reason, blocked.blocked.reason);
+  assert.equal(waiting.facts.cards[0].nextStep, blocked.blocked.condition);
+  assert.equal(waiting.facts.freeExecutorSlots, 0);
+  assert.deepEqual(waiting.facts.ready, []);
+  await configure(1);
+  const resumed = cli(project, ["unblock", draft.id], { revision: blocked.revision, reason: "Confirmed" });
+  const current = read(false);
+  verify(current, false);
+  assert.equal(sameGoalDecision(waiting, current), false);
+  assert.equal(current.facts.cards[0].revision, resumed.revision);
+  assert.equal(current.facts.cards[0].reason, undefined);
+  assert.equal(current.facts.cards[0].nextStep, resumed.nextStep);
+  assert.equal(current.facts.checks.version, 2);
+  assert.equal(current.facts.freeExecutorSlots, 1);
+  assert.deepEqual(current.facts.ready, [draft.id]);
+  assert.doesNotMatch(JSON.stringify(current.facts), /old profile|Owner approval|Confirm the rule/);
+  const paused = { ...state, enabled: false };
+  saveIterativeGoal(project, paused);
+  assert.throws(() => verify(current, false), conflict);
+  assert.deepEqual(readIterativeGoal(project, state.goalId), paused);
+  assert.deepEqual(cli(other, ["list", "--compact"]), untouched);
 });

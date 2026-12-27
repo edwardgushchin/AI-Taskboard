@@ -894,6 +894,14 @@ export async function withMilestoneLinksLock<T>(location: BoardLocation, callbac
   }
 }
 
+export function cardFileStamp(files: Iterable<readonly [string, Pick<import("node:fs").Stats, "mtimeMs" | "ctimeMs" | "ino" | "size">, ...unknown[]]>) {
+  const hash = createHash("sha256");
+  for (const [id, file] of files) {
+    hash.update(JSON.stringify([id, file.mtimeMs, file.ctimeMs, file.ino, file.size]));
+  }
+  return hash.digest("hex");
+}
+
 export function sha256(data: Uint8Array): string {
   return createHash("sha256").update(data).digest("hex");
 }
