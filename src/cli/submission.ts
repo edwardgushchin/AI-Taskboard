@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { checkProfile, planProjectChecks, readProjectChecks, submissionSettings } from "../desktop/project-check-settings.ts";
+import { checkProfile, executionSettings, planProjectChecks, readProjectChecks, submissionSettings } from "../desktop/project-check-settings.ts";
 import { checkEnvironment, usesRust, runsEslint, latestCheck, passedCheck } from "../desktop/project-check-runner.ts";
 import { redactSecrets } from "./redact.ts";
 import { createHash } from "node:crypto";
@@ -192,7 +192,8 @@ function withArtifactEvidence(store: BoardStore, task: Task, path: string, input
   }
   const additional = strings(input.artifacts ?? [], "artifacts").map(artifactSource);
   const files = [...new Set([...pinned.keys(), ...previous, ...additional])].filter(source => !reuse.has(source) && !missing.has(source));
-  const pending = result.boardChecks?.filter(check => check.mode === "required" && check.outcome === "missing").length ?? 0;
+  const pending = result.boardChecks?.filter(check =>
+    check.outcome === "missing" && (check.mode === "required" || (preview && input.force === true))).length ?? 0;
   const saved = saveArtifacts(store, task.id, path, files, false, {
     pinned, reports, reserved: reuse.size + missing.size + pending, preview,
   });
@@ -241,12 +242,13 @@ export function previewSubmission(store: BoardStore, task: Task, compact: boolea
   if (!page) {
     const targetHead = checkSubmissionMerge(path, context, snapshot);
     const preview = { ...snapshot, artifactBudget, target: context.target, targetHead, ...comparisonBase(path, snapshot.head, targetHead) };
-    const checkArtifacts = () => {
+    const checkArtifacts = (force = false) => {
       const result = {
         summary: "", checks: [], limitations: [],
         lintExceptions: input.lintExceptions === undefined ? undefined : parseExceptions(input.lintExceptions),
       };
-      const reports = verifyChecks(store, task, snapshot, targetHead, result, undefined, true);
+      const reports = verifyChecks(store, task, snapshot, targetHead, result, undefined,
+        force ? "rerun" : "preview");
       withArtifactEvidence(store, task, path, input, result, snapshot.artifactEvidence, reports, artifactBudget);
     };
     return { preview, checkArtifacts };
@@ -447,10 +449,12 @@ export function hasUnresolvedCheckFailure(task: Task) {
 }
 
 function verifyChecks(store: BoardStore, task: Task, snapshot: Snapshot, targetHead: string,
-  result: SubmitIntent["result"], environments?: Environments, previewOnly = false) {
+  result: SubmitIntent["result"], environments?: Environments, previewOnly?: "preview" | "rerun") {
   const profile = checkProfile();
   const project = store.location.root;
-  const { version, rules } = previewOnly ? readProjectChecks(profile, project) : submissionSettings(project);
+  const { version, rules } = previewOnly
+    ? executionSettings(readProjectChecks(profile, project))
+    : submissionSettings(project);
   const requests = new Map(result.lintExceptions?.map(item => [item.id, item]));
   if (result.lintExceptions) {
     if (!usesIndependentReviewer(taskReviewMode(task, store.index.settings))) {
@@ -474,7 +478,8 @@ function verifyChecks(store: BoardStore, task: Task, snapshot: Snapshot, targetH
       checks.push({ name, mode, outcome: skip });
       continue;
     }
-    const run = latestCheck(profile, project, preview, rule, version);
+    // A forced run replaces every applicable review report on this snapshot.
+    const run = previewOnly === "rerun" ? undefined : latestCheck(profile, project, preview, rule, version);
     const environment = environments?.get(environmentKey(rule));
     if (environment instanceof TaskboardError && mode === "required") {
       throw environment;

@@ -483,6 +483,27 @@ async function scenario(mode: string) {
       const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
       writeFileSync(join(worktree, image), Buffer.from(png, "base64"));
       const artifacts = [protocol, image, ...files.slice(1, 60)];
+      const oldRun = await fixture("Lint", randomBytes(45_000).toString("base64"));
+      const retry = { runChecks: true, force: true, artifacts };
+      const oversized = cli(["preview", id], { artifacts }, "ARTIFACT_LIMIT");
+      assert.equal(oversized.limit, "bytes");
+      assert.ok(oversized.packed.includes("check-" + oldRun + ".json"));
+      const extra = cli(["preview", id], { ...retry, artifacts: [...artifacts, files[60]] }, "ARTIFACT_LIMIT");
+      assert.equal(extra.limit, "entries");
+      assert.equal(extra.entries, 65);
+      const replaced = cli(["preview", id], retry);
+      assert.equal(replaced.token, current.token);
+      assert.equal(replaced.checks.length, 3);
+      const lint = replaced.checks.find((check: { data: { name: string } }) => check.data.name === "Lint");
+      assert.ok(lint.data.runId && lint.data.runId !== oldRun);
+      assert.ok(replaced.artifactBudget.packed.includes("check-" + lint.data.runId + ".json"));
+      assert.deepEqual(cli(["preview", id], { artifacts }).artifactBudget, replaced.artifactBudget);
+      assert.deepEqual(manifest(), retained);
+
+      // Use the same signed passing fixtures as the earlier submissions.
+      await fixture("Lint");
+      await fixture("Tests");
+      await fixture("Audit");
       const plan = cli(["preview", id], { artifacts }).artifactBudget;
       assert.equal(plan.remainingBytes, 36_093);
       assert.ok(plan.packed.includes(protocol));

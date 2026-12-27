@@ -2682,7 +2682,7 @@ async function main() {
           if (input.force !== undefined && (typeof input.force !== "boolean" || input.runChecks !== true)) {
             throw new TaskboardError("INVALID_INPUT", "Supply boolean force with runChecks: true.");
           }
-          checkArtifacts?.();
+          checkArtifacts?.(input.force === true);
           if (input.runChecks === true && "tree" in preview && preview.tree && preview.targetHead) {
             const { head, tree, targetHead, token, paths } = preview;
             const checks = await runPreviewChecks(checkProfile(), location.root,
