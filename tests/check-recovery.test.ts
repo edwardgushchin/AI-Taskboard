@@ -7,6 +7,7 @@ import { createInterface } from "node:readline";
 import { after, test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { fixture } from "./fixtures/integration.ts";
+import { planQueue } from "../src/cli/queue-plan.ts";
 import { beginCheckReview } from "../src/cli/check-review.ts";
 import { locateBoard, onBoard } from "../src/cli/storage.ts";
 import { hasUnresolvedCheckFailure } from "../src/cli/submission.ts";
@@ -22,6 +23,28 @@ if (process.platform === "win32") {
   const { restore } = await import(mock.href);
   after(restore);
 }
+
+test("only a mandatory deslop tool can resume its blocked executor", async t => {
+  const { cli, setup, rule } = fixture(t);
+  const { id, worktree } = await setup();
+  const edit = readFileSync(join(worktree, "app.ts"), "utf8");
+  const request = {
+    reason: "Linter unavailable",
+    condition: "Restore the mandatory linter",
+    recovery: "deslop-please",
+  };
+  await cli(["block", id], request, "CHECKS_REQUIRED");
+  await rule(30, ["review"]);
+  const stopped = await cli(["block", id], request);
+  const held = await cli(["retry-checks", id], { revision: stopped.revision });
+  assert.equal(held.status, "blocked");
+  assert.match(held.blocked.condition, /Automatic mode is off/);
+  await cli(["settings"], { autoMode: true });
+  const ready = await cli(["retry-checks", id], { revision: held.revision });
+  assert.equal(ready.status, "ready");
+  await cli(["retry-checks", id], { revision: held.revision }, "REVISION_CONFLICT");
+  assert.equal(readFileSync(join(worktree, "app.ts"), "utf8"), edit);
+});
 
 test("only explicit executor environment blocks can be armed", async t => {
   const { cli, setup } = fixture(t);
@@ -65,6 +88,97 @@ if (process.platform === "win32") {
       await closed;
     }
   }
+
+  test("mandatory deslop restores four edits and a saved repair across a partial restart", async t => {
+    const { project, env, cli, git, setup, rule } = fixture(t);
+    const { id, worktree, submit } = await setup(false);
+    await cli(["settings"], { autoMode: true, reviewMode: "reviewer" });
+    writeFileSync(join(worktree, "main.rs"), "fn task() {}");
+    await submit();
+    const submitted = git("-C", worktree, "rev-parse", "HEAD");
+    writeFileSync(join(project, "main.rs"), "fn target() {}");
+    git("add", "main.rs");
+    git("commit", "-m", "fix: target");
+    const targetHead = git("rev-parse", "HEAD");
+    const { revision } = await cli(["show", id]);
+    await cli(["review-approve", id], { revision, targetHead, summary: "Verified", evidence: ["Reviewed"] });
+    const queued = await cli(["accept", id], { revision, targetHead, actor: "manager", reviewMode: "reviewer" });
+    await cli(["start", id], { resolveConflicts: true, revision: queued.revision });
+    assert.throws(() => git("-C", worktree, "merge", "--no-edit", targetHead));
+    writeFileSync(join(worktree, "main.rs"), "fn task() {}\nfn target() {}");
+    git("-C", worktree, "commit", "-am", "fix: repair\n\nTask: " + id);
+    const repaired = git("-C", worktree, "rev-parse", "HEAD");
+    const reason = { reason: "Missing linter", condition: "Restore deslop-please" };
+    const request = { ...reason, recovery: "deslop-please" };
+    await cli(["block", id], reason);
+    const stopped = await cli(["show", id]);
+    await cli(["manager-message", id], { kind: "decision", text: "Wait for linter", replyTo: stopped.history.length });
+    await rule(30, ["review"]);
+    await cli(["auto-queue"], { revision: 0, paused: true });
+    const failed = await cli(["retry-checks", id], { ...request, revision: stopped.revision });
+    assert.match(failed.acceptanceRepair.recovery.issue, /paused/);
+
+    const location = locateBoard(project);
+    async function executor(title: string, input = request) {
+      const { id } = await cli(["create"], plannedDraft({ title }));
+      confirmFixtureDraft(project, id);
+      await cli(["approve", id]);
+      const { worktree } = await cli(["start", id], { actor: "user" });
+      writeFileSync(join(worktree, "edit.txt"), id);
+      await cli(["block", id], input);
+      return String(id);
+    }
+    const order: string[] = [];
+    for (const name of ["First", "Second", "Third", "Fourth"]) {
+      order.unshift(await executor(name));
+    }
+    const other = await executor("Different environment", { ...reason, recovery });
+    const held = await executor("Manual hold");
+    const owner = await executor("Owner decision");
+    const extra = await executor("Required failure");
+    onBoard(location, store => {
+      store.save({ ...store.card(owner), awaitingOwnerAnswer: true });
+      store.save({ ...store.card(extra), lastCheckAttempt: { revision: 1, priorFailure: true, checks: [] } });
+    });
+    await cli(["auto-queue"], { revision: 1, paused: false, order, hold: [held] });
+    const original = onBoard(location, store => store.card(order[0]));
+    const wrong = { ...original.blocked!, recovery: { ...original.blocked!.recovery!, project: "another" } };
+    onBoard(location, store => store.save({ ...original, blocked: wrong }));
+    await watchUntil(project, env, async card =>
+      card(id)?.acceptanceRepair?.phase === "queued" &&
+      order.slice(1).every(key => card(key)?.status === "ready") &&
+      !!card(order[0])?.blocked?.condition.includes("original project"));
+    onBoard(location, store => store.save({ ...store.card(order[0]), blocked: original.blocked }));
+    const restart = () => watchUntil(project, env, async card => order.every(key => card(key)?.status === "ready"));
+    await restart();
+    await restart();
+
+    const limits = { manager: 0, executor: 1, reviewer: 1 };
+    onBoard(location, store => {
+      const tasks = store.snapshot().tasks;
+      const free = planQueue(store, tasks, [], limits);
+      assert.deepEqual([free.next, ...free.alternatives].map(step => step?.id), order);
+      const busy = planQueue(store, tasks, [{ id: "occupied", kind: "slot", owner: 1, role: "executor" }], limits);
+      assert.equal(busy.next, null);
+      for (const key of [held, owner, other, extra]) {
+        assert.equal(store.card(key).status, "blocked");
+      }
+      for (const key of order) {
+        const task = store.card(key);
+        assert.equal(task.history.filter(event => event.action === "unblock").length, 1);
+        assert.equal(readFileSync(join(task.git!.worktree!, "edit.txt"), "utf8"), key);
+      }
+    });
+    const ready = await cli(["show", id]);
+    assert.equal(ready.git.submission.sha, submitted);
+    assert.equal(ready.acceptanceRepair.phase, "queued");
+    const start = { resolveConflicts: true, revision: ready.revision, launchDetails: true };
+    const running = await cli(["start", id, "--compact"], start);
+    assert.match(running.task.feedback, /deslop-please/);
+    assert.doesNotMatch(running.task.feedback, /WSL/);
+    assert.equal(git("-C", worktree, "rev-parse", "HEAD"), repaired);
+    await cli(["start", id], start, "REVISION_CONFLICT");
+  });
 
   test("two failed repairs resume once from their commits and require new checks and review", async t => {
     const { project, env, cli, git, setup } = fixture(t);

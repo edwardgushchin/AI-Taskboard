@@ -321,9 +321,6 @@ function boardError(error) {
   if (error.code === "BOARD_BUSY") {
     return t("ui.the_board_is_busy_with_another_operation_try_aga_e9c8de78");
   }
-  if (error.code === "ARTIFACT_LIMIT") {
-    return t("ui.this_task_can_keep_up_to_64_mib_and_64_artifact__5d7c7c7a");
-  }
   if (error.code === "ARTIFACT_DIRECTORY") {
     return [t("ui.select_individual_files_needed_for_review_71f19acd"),
       error.details?.path].filter(Boolean).join("\n");

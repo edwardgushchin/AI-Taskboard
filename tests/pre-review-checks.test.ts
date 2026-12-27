@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
@@ -22,6 +22,11 @@ const entry = fileURLToPath(new URL("../src/cli/main.ts", import.meta.url));
 const options = { encoding: "utf8", windowsHide: true } as const;
 
 if (isMainThread) {
+  test("artifact budgets on repeated submissions with check reports", async () => {
+    const worker = new Worker(new URL(import.meta.url), { workerData: "artifacts" });
+    const [code] = await once(worker, "exit");
+    assert.equal(code, 0);
+  });
   suite("pre-review checks", { concurrency: true }, () => {
     for (const mode of ["human", "reviewer", "reviewer-human", "manager", "stellar", "moving"]) {
       test("workflow / " + mode, async () => {
@@ -37,7 +42,7 @@ if (isMainThread) {
     await once(parentPort!, "message");
   });
 } else {
-  await scenario(workerData);
+  await scenario(workerData === "artifacts" ? "human" : workerData);
 }
 
 async function scenario(mode: string) {
@@ -331,6 +336,81 @@ async function scenario(mode: string) {
       saveFixture(run, { outcome: "passed", exitCode: 0, output,
         sha256: createHash("sha256").update(output).digest("hex"), ...fields });
       return run.id;
+    }
+    if (workerData === "artifacts") {
+      const folder = join(project, ".tasks", "artifacts", id);
+      const manifest = () => JSON.parse(readFileSync(join(folder, "manifest.json"), "utf8"));
+      const files = Array.from({ length: 62 }, (_, i) => ".tasks/qa/" + i + ".txt");
+      const prepare = async (round: number) => {
+        writeFileSync(a, "round " + round);
+        mkdirSync(join(worktree, ".tasks/qa"), { recursive: true });
+        for (const name of files) {
+          writeFileSync(join(worktree, name), "revision " + round);
+        }
+        current = preview();
+        await fixture("Lint");
+        await fixture("Tests");
+        await fixture("Audit");
+      };
+      const send = (count: number) => {
+        const artifacts = files.slice(0, count);
+        const plan = cli(["preview", id, "--compact"], { artifacts });
+        assert.equal(plan.token, current.token);
+        const task = cli(["submit", id], { ...submit(), artifacts });
+        assert.equal(task.result.reviewArtifacts.length, count + 3);
+        return task.revision;
+      };
+      const revise = (revision: number) => {
+        cli(["request-changes", id], { revision, reason: "Refresh evidence" });
+      };
+      await prepare(1);
+      revise(send(56));
+      const old = manifest();
+      assert.equal(old.length, 59);
+      await prepare(2);
+      const max = 64 * 1024 * 1024;
+      const padding = join(worktree, files[2]);
+      truncateSync(padding, max);
+      const probe = cli(["preview", id], { artifacts: files.slice(0, 3) }, "ARTIFACT_LIMIT");
+      truncateSync(padding, 21_817_982 - (probe.bytes - max));
+      const revision = send(3);
+      const history = manifest();
+      assert.equal(history.length, 65);
+      assert.deepEqual(history.slice(0, 59), old);
+      let total = 0;
+      for (const { source, sha256 } of history) {
+        const copy = readFileSync(join(folder, sha256, source.split("/").at(-1)));
+        total += copy.length;
+        assert.equal(createHash("sha256").update(copy).digest("hex"), sha256);
+      }
+      assert.equal(total, 21_817_982);
+      const read = (sha256: string, failure?: string) =>
+        cli(["review-artifact", id], { revision, source: files[0], sha256 }, failure);
+      const versions = history.filter((entry: { source: string }) => entry.source === files[0]);
+      assert.equal(read(versions[1].sha256).text, "revision 2");
+      read(versions[0].sha256, "ARTIFACT_NOT_FOUND");
+      revise(revision);
+      await prepare(3);
+      const rejected = (artifacts: string[], limit: string) => {
+        const error = "ARTIFACT_LIMIT";
+        const plan = cli(["preview", id], { artifacts }, error);
+        assert.equal(plan.limit, limit);
+        const refused = cli(["submit", id], { ...submit(), artifacts }, error);
+        assert.deepEqual(refused, plan);
+        assert.deepEqual(manifest(), history);
+        return refused;
+      };
+      assert.equal(rejected(files, "entries").entries, 65);
+      const large = join(worktree, files[0]);
+      truncateSync(large, max);
+      const selected = files.slice(0, 61);
+      const excess = rejected(selected, "bytes").bytes - max;
+      truncateSync(large, max - excess + 1);
+      assert.equal(rejected(selected, "bytes").bytes, max + 1);
+      truncateSync(large, max - excess);
+      send(61);
+      assert.equal(manifest().length, history.length + 64);
+      return;
     }
     const reject = (reason: string, error = "CHECKS_REQUIRED") => {
       const details = cli(["submit", id], submit(), error);

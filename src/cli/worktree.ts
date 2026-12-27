@@ -770,7 +770,7 @@ function removeTaskWorktree(store: BoardStore, task: Task, repo: Repository, ite
     directory(legacyAttachments);
     rmSync(legacyAttachments, { recursive: true });
   }
-  if (artifacts !== undefined) saveArtifacts(store, task.id, path, artifacts, true, undefined, "saved-artifacts");
+  if (artifacts !== undefined) saveArtifacts(store, task.id, path, artifacts, true, { area: "saved-artifacts" });
   const submitted = submittedQaSources(task);
   const saved = [
     ...artifactFiles(store, task.id).filter(({ source, sha256 }) => !isQaArtifact(source) || submitted.get(source) === sha256),

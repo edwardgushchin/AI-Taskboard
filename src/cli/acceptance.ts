@@ -423,7 +423,7 @@ export function reopenConflictingReview(store: BoardStore, task: Task, input: Re
     const acceptanceRepair = { ...repair, phase: "running" as const, attempts: repair.attempts + 1,
       reason: undefined, recovery: undefined };
     const updated = store.save(record({ ...task, acceptanceRepair }, "resolve-conflicts", "agent"));
-    return { task: updated, worktree: currentPath, target, targetHead: head, resumedRepair: true };
+    return { task: updated, worktree: currentPath, target, targetHead: head, resumedRepair: task.acceptanceRepair.recovery.kind };
   }
   try {
     mergeTree(repo.root, head, context.submission.sha);
