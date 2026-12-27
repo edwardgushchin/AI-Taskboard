@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { withTargetTurn } from "../src/desktop/cli.ts";
 import { test } from "node:test";
 import { needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
 import type { QueueTask } from "../src/desktop/auto-queue.ts";
@@ -193,4 +194,25 @@ test("an early schedule becoming due leaves both reserve rules and ordinary disp
       assert.equal(releaseWait(later, earliestOpenRelease(cards)), undefined);
     }
   }
+});
+
+test("target turns release on failure, preserve FIFO and isolate projects and branches", async () => {
+  const gate = Promise.withResolvers<void>();
+  const order: string[] = [];
+  const enqueue = (name: string, project = "board", target = "main") => withTargetTurn(project, target, async () => {
+    order.push(name);
+  });
+  const first = withTargetTurn("board", "main", async () => {
+    await gate.promise;
+    throw new Error("cancelled");
+  });
+  const accept = enqueue("accept");
+  const retry = enqueue("retry");
+  await enqueue("branch", "board", "other");
+  await enqueue("project", "other");
+  assert.deepEqual(order, ["branch", "project"]);
+  gate.resolve();
+  await assert.rejects(first, /cancelled/);
+  await Promise.all([accept, retry]);
+  assert.deepEqual(order, ["branch", "project", "accept", "retry"]);
 });

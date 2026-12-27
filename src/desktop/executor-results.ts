@@ -2,7 +2,7 @@ import { member, object } from "../cli/model.ts";
 import type { boardWorklog } from "./board-worklog.ts";
 import { readProjectChecks } from "./project-check-settings.ts";
 import { runPreviewChecks } from "./project-check-runner.ts";
-import { callCli, cliFailure, type CliReply } from "./cli.ts";
+import { callCli, cliFailure, withTargetTurn, type CliReply } from "./cli.ts";
 
 const actions = ["progress", "checklist", "pause", "block", "message", "submit"] as const;
 
@@ -17,30 +17,67 @@ export const executorResultTool = {
   }, required: ["action", "input"], additionalProperties: false },
 };
 
-type Preview = { base?: string; token: string; paths: string[]; head: string; tree?: string; targetHead: string | null };
+type Preview = {
+  base?: string;
+  token: string;
+  paths: string[];
+  head: string;
+  tree?: string;
+  target?: string;
+  targetHead: string | null;
+  targetChanged?: boolean;
+};
+type Result = { status: string; revision: number };
 
-async function checkSubmission(project: string, id: string, input: Record<string, unknown>, profile: string,
-  signal: AbortSignal): Promise<Extract<CliReply, { ok: false }> | undefined> {
-  const { rules } = readProjectChecks(profile, project);
-  if (!rules.some(rule => rule.mode !== "off" && rule.stages.includes("review"))) {
-    return;
-  }
-  const preview = await callCli<Preview>(project, ["preview", id, "--compact"], { reuseArtifacts: input.reuseArtifacts });
+async function submitChecked(project: string, id: string, input: Record<string, unknown>, profile: string,
+  signal: AbortSignal, retry = false): Promise<CliReply<Result>> {
+  signal.throwIfAborted();
+  const preview = await callCli<Preview>(project, ["preview", id, "--compact"], {
+    reuseArtifacts: input.reuseArtifacts, previousToken: input.token,
+  });
+  signal.throwIfAborted();
   if (!preview.ok) {
-    if (preview.error.code === "PENDING_OPERATION") {
-      return;
+    if (preview.error.code === "PENDING_OPERATION" && !retry) {
+      return callCli(project, ["submit", id, "--compact"], input);
     }
     return preview;
   }
-  const { head, token, paths, tree, targetHead } = preview.data;
-  if (token !== input.token) {
+  const { head, token, paths, tree, target, targetHead, targetChanged } = preview.data;
+  if (token !== input.token && !targetChanged) {
     return cliFailure("STALE_SNAPSHOT", "The worktree changed. Prepare a new submission.");
+  }
+  if (targetChanged && !retry) {
+    return { ok: false, error: {
+      code: "STALE_SNAPSHOT", message: "Target changed.", details: { targetChanged: true, target },
+    } };
   }
   if (tree && targetHead) {
     await runPreviewChecks(profile, project, { taskId: id, head, token, paths, tree, targetHead, stage: "review",
       ...(preview.data.base && { base: preview.data.base }) }, signal);
     signal.throwIfAborted();
   }
+  return callCli(project, ["submit", id, "--compact"], { ...input, token });
+}
+
+async function submitResult(project: string, id: string, input: Record<string, unknown>, profile: string,
+  signal: AbortSignal) {
+  signal.throwIfAborted();
+  const { rules } = readProjectChecks(profile, project);
+  let reply = rules.some(rule => rule.mode !== "off" && rule.stages.includes("review"))
+    ? await submitChecked(project, id, input, profile, signal)
+    : await callCli<Result>(project, ["submit", id, "--compact"], input);
+
+  // Let merges proceed during the first check. Each retry takes a fresh turn,
+  // so an external writer cannot starve queued acceptances.
+  for (let retry = 0; retry < 2 && !reply.ok && reply.error.code === "STALE_SNAPSHOT"; retry++) {
+    const details = reply.error.details as { targetChanged?: boolean; target?: string } | undefined;
+    if (!details?.targetChanged || !details.target) {
+      break;
+    }
+    signal.throwIfAborted();
+    reply = await withTargetTurn(project, details.target, () => submitChecked(project, id, input, profile, signal, true));
+  }
+  return reply;
 }
 
 export async function recordExecutorResult(project: string, id: string, args: unknown,
@@ -50,8 +87,9 @@ export async function recordExecutorResult(project: string, id: string, args: un
     const value = object(args);
     const action = member(value.action, actions, "action");
     const input = object(value.input);
-    const refusal = action === "submit" && profile ? await checkSubmission(project, id, input, profile, signal) : undefined;
-    const reply = refusal ?? await callCli<{ status: string; revision: number }>(project, [action, id, "--compact"], input);
+    const reply = action === "submit" && profile
+      ? await submitResult(project, id, input, profile, signal)
+      : await callCli<Result>(project, [action, id, "--compact"], input);
     if (action === "submit" && reply.ok && reply.data.status === "review") {
       onSubmitted?.(reply.data.revision);
     }

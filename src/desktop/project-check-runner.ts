@@ -704,7 +704,8 @@ async function sharedCheck(dir: string, project: string, report: Result, rustIma
     try {
       return await withLock(cache.folder, async () => {
         const prior = cache.find();
-        if (prior && !signal?.aborted && isDeepStrictEqual(prior.environment, await checkEnvironment(rule, rustImage))) {
+        if (prior && !signal?.aborted && (snapshot.stage === "merge" || prior.snapshot.targetHead === snapshot.targetHead) &&
+            isDeepStrictEqual(prior.environment, await checkEnvironment(rule, rustImage))) {
           if (snapshot.stage === "merge") {
             return prior;
           }
