@@ -874,7 +874,8 @@ test("board chat keeps a goal streaming across turns and times out only after in
   assert.deepEqual(requests[6].params.config, { model_reasoning_effort: "high" });
   assert.equal(requests.at(-2).params.effort, "high");
   assert.deepEqual(requests.at(-2).params.additionalContext.ai_taskboard_worklog, { value: worklogReminder, kind: "application" });
-  assert.equal(requests.at(-2).params.sandboxPolicy, undefined);
+  const managerPolicy = { type: "readOnly", networkAccess: true };
+  assert.deepEqual(requests.at(-2).params.sandboxPolicy, managerPolicy);
   assert.deepEqual(requests.at(-3).params, { threadId, objective: "Read this", status: "active", origin: "user" });
   assert.deepEqual(requests.at(-2).params.input, [
     { type: "text", text: "Read this", text_elements: [] }, { type: "image", url: image },
@@ -1093,6 +1094,7 @@ test("board chat keeps a goal streaming across turns and times out only after in
   const newRequests: { method: string; params: Record<string, unknown> }[] = JSON.parse(readFileSync(captured, "utf8"));
   const start = newRequests.find(({ method }) => method === "thread/start");
   const newTurn = newRequests.find(({ method }) => method === "turn/start");
+  assert.deepEqual(newTurn?.params.sandboxPolicy, managerPolicy);
   const newContext = newTurn?.params.additionalContext as { ai_taskboard_project_rules: { value: string } };
   assert.match(newContext.ai_taskboard_project_rules.value, /Manager NEW SESSION rule/);
   assert.doesNotMatch(newContext.ai_taskboard_project_rules.value, /Manager CURRENT rule/);
@@ -1114,6 +1116,7 @@ test("board chat keeps a goal streaming across turns and times out only after in
   });
   assert.equal(nativeResume.text, "First turn\n\nDone");
   const nativeRequests: typeof newRequests = JSON.parse(readFileSync(captured, "utf8"));
+  assert.deepEqual(nativeRequests.find(({ method }) => method === "turn/start")?.params.sandboxPolicy, managerPolicy);
   const languageRules = nativeRequests.find(({method}) => method === "thread/resume")?.params.developerInstructions as string;
   assert.match(languageRules, /Default response language: Polski \(pl\)/);
   assert.match(languageRules, /explicit language requested by the user/);
@@ -1129,6 +1132,7 @@ test("board chat keeps a goal streaming across turns and times out only after in
     confirmApproval: async (details: string) => { prompts.push(details); return prompts.length === 1; },
   });
   const manualRequests: typeof newRequests = JSON.parse(readFileSync(captured, "utf8"));
+  assert.deepEqual(manualRequests.find(({ method }) => method === "turn/start")?.params.sandboxPolicy, managerPolicy);
   const manual = manualRequests.find(({ method }) => method === "thread/resume")?.params;
   assert.equal(manual?.approvalPolicy, "on-request");
   assert.equal(manual?.approvalsReviewer, "user");
@@ -1146,6 +1150,7 @@ test("board chat keeps a goal streaming across turns and times out only after in
     assert.ok(flags().includes('default_permissions=":danger-full-access"'));
     assert.ok(!flags().some(flag => flag.startsWith("windows.sandbox=")));
     assert.equal(full.params.permissions, ":danger-full-access");
+    assert.equal(fullRequests.find(({ method }) => method === "turn/start")!.params.sandboxPolicy, undefined);
     assert.equal(full.params.approvalPolicy, "never");
     assert.match(full.params.developerInstructions as string, /Keep SSH host key checking enabled/);
     assert.ok(fullRequests.filter(({ method }) => method === "command/exec")
