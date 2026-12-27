@@ -250,6 +250,14 @@ function validateReviewArtifact({ fd, source, sha256, format, gzip }: ReturnType
   return { format, content: artifactText(bytes) } as const;
 }
 
+export function readSavedText(artifact: ReturnType<typeof reviewArtifactFiles>[number]) {
+  const result = validateReviewArtifact(openSavedArtifact(artifact, "text", 0));
+  if (result.format !== "text") {
+    throw new Error("Expected a text report");
+  }
+  return result.content;
+}
+
 export function canReadReviewArtifact(artifact: ReturnType<typeof reviewArtifactFiles>[number], format: ArtifactKind) {
   try {
     validateReviewArtifact(openSavedArtifact(artifact, format, 0));
