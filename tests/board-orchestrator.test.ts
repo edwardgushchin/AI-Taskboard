@@ -251,6 +251,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
   type Reply = (action: RunAction, prompt: string, images: string[], id?: string, context?: any,
     waiting?: (waiting: boolean) => void, signal?: AbortSignal, goal?: GoalRequest) => Promise<{ text: string } | { interrupted: true }>;
   let respond: Reply;
+  let beforeIterationStart: (() => void) | undefined;
   const handlers = new Map<string, (...args: unknown[]) => Promise<any>>();
   const threadId = "00000000-0000-0000-0000-000000000001";
   const dialogueId = "00000000-0000-0000-0000-000000000002";
@@ -603,6 +604,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
         else session.save(newThread);
       }
       if (session.iterativeGoal) {
+        beforeIterationStart?.();
         session.onTurnStarting!();
       }
       return respond(action, prompt, images, session.id, session.attachmentContext && JSON.parse(session.attachmentContext),
@@ -668,8 +670,9 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
     },
     failGoalClear: (message?: string) => { clearGoalError = message; },
     automationError: (error: string) => runtime.boardWorkRequests.get(project)?.automationEvent?.({ error }),
-    iterate: (board: unknown, step: object, reply: Reply) => {
+    iterate: (board: unknown, step: object, reply: Reply, beforeStart?: () => void) => {
       respond = reply;
+      beforeIterationStart = beforeStart;
       return runtime.runBoardRequest(sender, board, "Advance the goal", [], "iterate", false, undefined,
         undefined, undefined, false, undefined, undefined, step);
     },
@@ -782,7 +785,10 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
           window: { isDestroyed: () => false, webContents: { isDestroyed: () => false, send() {} } },
         }),
         acceptanceTick: () => runtime.scheduleRecurringTasks(),
-        resumeDeferredGoal: () => runtime.resumeWaitingBoardGoal(watch, false),
+        resumeDeferredGoal: (beforeStart?: () => void) => {
+          beforeIterationStart = beforeStart;
+          runtime.resumeWaitingBoardGoal(watch, false);
+        },
         runChanged: () => { for (const listener of boardListeners) listener(watch.board); },
         reloadReviewReports: () => { watch.reviewReports = readReviewReports(folder, project); return watch.reviewReports; },
         reviewing,
@@ -2655,6 +2661,59 @@ async function goalIterationFixture(t: TestContext) {
   return { f, id, draft, board, step };
 }
 
+test("a goal iteration resumes once after a stale daily quota recovery", { timeout: 45_000 }, async t => {
+  const { f, id, board, step } = await goalIterationFixture(t);
+  const interruptedTurnId = randomUUID();
+  const binding = () => readJson(f.binding) as { dailySharePaused?: boolean; interruptedTurnId?: string };
+  writeJson(f.binding, { ...binding(), dailySharePaused: true, interruptedTurnId });
+  const updated = { ...step.snapshot, step: "New observation" };
+  let starts = 0;
+  const watch = f.schedule(board, async () => {
+    starts++;
+    return { text: "Recovered", goalStatus: "active" };
+  });
+  const settle = async () => {
+    while (f.activeOperations()) {
+      await wait(10);
+    }
+    await wait(0);
+  };
+  watch.resumeDeferredGoal(() => saveIterativeGoal(f.project, updated));
+  await settle();
+  assert.deepEqual(readIterativeGoal(f.project, id), updated);
+  assert.equal(binding().interruptedTurnId, interruptedTurnId);
+  assert.equal(binding().dailySharePaused, true);
+  assert.equal(starts, 0);
+  assert.deepEqual(f.reviewNotices, []);
+
+  watch.resumeDeferredGoal();
+  watch.resumeDeferredGoal();
+  await settle();
+  assert.equal(binding().interruptedTurnId, undefined);
+  assert.equal(binding().dailySharePaused, undefined);
+  assert.equal(readIterativeGoal(f.project, id).step, "Recovered");
+  watch.resumeDeferredGoal();
+  await settle();
+  assert.equal(starts, 1);
+  assert.deepEqual(f.reviewNotices, []);
+});
+
+test("a goal iteration preserves a concurrent pause before the turn receipt", async t => {
+  const { f, id, board, step } = await goalIterationFixture(t);
+  const paused = { ...step.snapshot, enabled: false };
+  let starts = 0;
+  const reply = async () => {
+    starts++;
+    return { text: "Unexpected turn" };
+  };
+  const result = await f.iterate(board, step, reply, () => saveIterativeGoal(f.project, paused));
+  assert.equal(result.error?.code, "REVISION_CONFLICT", JSON.stringify(result));
+  const next = await f.iterate(board, step, reply);
+  assert.equal(next.error?.code, "AUTO_MODE_DISABLED");
+  assert.deepEqual(readIterativeGoal(f.project, id), paused);
+  assert.equal(starts, 0);
+});
+
 test("a goal iteration cannot save a rejected wait in its final answer without goal_read", async t => {
   const { f, id, draft, board, step } = await goalIterationFixture(t);
   const text = "Waiting for: executor on T-0001";
@@ -2775,7 +2834,10 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
   }));
   const board = {
     project,
-    settings: { autoMode: true, autoModeEnabledAt: 0, reviewMode: "human", iterativeGoal: goalId, taskLimits: { executor: 1 } },
+    settings: {
+      autoMode: true, autoModeEnabledAt: 0, reviewMode: "human", iterativeGoal: goalId, taskLimits: { executor: 1 },
+      autoQueue: { paused: false, held: [], order: [] },
+    },
     tasks: [early, ...later] as (typeof later[number] & {
       activity?: { blocked?: { at: string; sequence: number } };
     })[],
@@ -2795,39 +2857,73 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
   let state: ReturnType<typeof readIterativeGoal> = { goalId, questions: [] };
   let active = true;
   let automationPaused = false;
+  let invalidateObservation = false;
+  let observations = 0;
+  let staleDispatch = false;
+  const other = {
+    ...watch,
+    board: {
+      project: "review-board",
+      settings: { autoMode: true, reviewMode: "reviewer" },
+      tasks: [{ id: early.id, status: "review", revision: 3, reviewApproved: true }],
+    },
+    reviewerRuns: new Map(),
+  };
+  const reviewErrors: string[] = [];
   const goalWork = new Map();
   const runtime = runInNewContext(dispatcherSource + "\n({ scheduleAutoBoard, autoBoards })", {
     ...dispatcherRecovery,
     applicationUpdates: { installing: false }, quotaWait: undefined, quotaPlanPaused: () => false, boardBudgetFailure: () => undefined, closingProjects: new Set(),
-    subscriptions: new Map([[project, watch]]), isManual, taskReviewMode, usesIndependentReviewer, reviewSkillActionIssue,
+    subscriptions: new Map<string, unknown>([[project, watch], [other.board.project, other]]),
+    isManual, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer, reviewSkillActionIssue,
     launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals, matchesQueuedExecutor,
     projectIdentity: (key: string) => key,
     runtimeLocation: () => project,
     runtimeEntries: () => watch.runtime ?? [],
     app: { getPath: () => project },
     goalDecision: () => ({ facts: {} }),
-    verifyGoalDecision() {},
+    verifyGoalDecision() {
+      observations++;
+      if (invalidateObservation) {
+        active = false;
+        throw new TaskboardError("REVISION_CONFLICT", "Goal cancelled before saving");
+      }
+    },
     onBoard: (_project: string, callback: (store: unknown) => void) => callback({ index: board }),
     agentSlots: {
       entries: () => watch.runtime ?? [],
       available: () => !automationPaused,
       claim: () => () => {},
     },
-    currentActiveGoal: () => active ? goalId : undefined, readBoardThread: () => ({ id: goalId }), boardThreadPath: () => project,
+    currentActiveGoal: (root: string) => root === project && active ? goalId : undefined,
+    readBoardThread: () => ({ id: goalId }), boardThreadPath: () => project,
     goalMessages: () => [], goalQueueCondition, goalEventConditions, goalReserveTarget, iterativeEnabled, intervalDeadline,
     readIterativeGoal: () => state, saveIterativeGoal: (_project: string, next: typeof state) => { state = next; },
     boardWorkRequests: goalWork, boardRequests: new Map(), backgroundManagerRequests: new Map(),
     boardGoalResumes: new Map(), boardGoalClears: new Map(), chatRuns: new Set(), executorBusy: () => false,
-    broadcastBoardChat: (_project: string, _event: string, { error }: { error: string }) => {
-      errors.push(error);
+    broadcastBoardChat: (root: string, event: string, { error }: { error: string }) => {
+      if (root === other.board.project) {
+        reviewErrors.push(event + ": " + error);
+      } else {
+        errors.push(error);
+      }
     },
-    callCli: (_project: string, [command]: string[]) => {
+    callCli: (root: string, [command]: string[]) => {
+      if (root === other.board.project) {
+        if (command === "review") {
+          return cliFailure("REVISION_CONFLICT", "Review rejected");
+        }
+        return { ok: true, data: other.board };
+      }
       if (command === "list") return { ok: true, data: board };
       assert.equal(command, "milestones");
       return { ok: true, data: { milestones: [] } };
     },
     runBoardRequest: async (...args: unknown[]) => {
       assert.equal(args[4], "iterate");
+      if (staleDispatch) {
+        return cliFailure("REVISION_CONFLICT", "Executor availability changed");
+      }
       const prompt = String(args[2]);
       const { ready, target, freeExecutorSlots, reasons } = JSON.parse(prompt.slice(prompt.indexOf("{")));
       turns.push({ ready, target, freeExecutorSlots });
@@ -2862,6 +2958,15 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
   assert.deepEqual(state, previousIteration, "Keep the previous iteration until the worker reports slots.");
   assert.deepEqual(turns, [], "Wait for the first runtime snapshot before reporting free slots.");
   slots = [];
+  staleDispatch = true;
+  await tick();
+  assert.deepEqual(state, previousIteration);
+  assert.equal(turns.length, 0);
+  staleDispatch = false;
+  board.settings.autoQueue.paused = true;
+  await tick();
+  assert.equal(turns.length, 0);
+  board.settings.autoQueue.paused = false;
   await tick();
   await tick();
   assert.deepEqual(launches, []);
@@ -2886,6 +2991,22 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
   assert.equal(turns.length, 3);
   assert.deepEqual(turns.at(-1), { ready: 0, target: 2, freeExecutorSlots: 1 });
 
+  slots = [{ kind: "slot", role: "executor", task: later[0].id, turnRequest: { turnId: "cancelled" } }];
+  const beforeCancellation = structuredClone(state);
+  const previousObservations = observations;
+  invalidateObservation = true;
+  runtime.scheduleAutoBoard(other);
+  await tick();
+  while (runtime.autoBoards.get(other)?.running) {
+    await wait(1);
+  }
+  assert.deepEqual(reviewErrors, ["orchestrator-review-error: review T-0001: Review rejected"]);
+  await tick();
+  assert.equal(observations, previousObservations + 1);
+  assert.deepEqual(state, beforeCancellation);
+  assert.equal(turns.length, 3);
+  invalidateObservation = false;
+  active = true;
   slots = [{ kind: "slot", role: "executor", task: later[0].id }];
   await tick();
   slots = [];
