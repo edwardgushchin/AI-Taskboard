@@ -241,6 +241,7 @@ export interface TaskEvent {
   action: string;
   text?: string;
   mergedInto?: { id: string; title: string; transferred: string };
+  consolidationSource?: string;
   reviewPolicySubmission?: number;
   messageKind?: "question" | "update" | "decision";
   reviewApproval?: {

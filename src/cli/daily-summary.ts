@@ -230,7 +230,8 @@ export function dailySummary(location: BoardLocation, input: Record<string, unkn
         // Conflict retries and completion retain the original owner's identity.
         const continuation = ownerAcceptancePending &&
           (item.action === "acceptance-requested" || item.action === "accept");
-        if (at >= from && item.actor === "user" && !continuation && !["run-log", "error"].includes(item.action)) {
+        if (at >= from && item.actor === "user" && !continuation &&
+            !item.consolidationSource && !["run-log", "error"].includes(item.action)) {
           count(id, "interventions");
         }
         if (item.action === "acceptance-requested") {

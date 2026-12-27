@@ -1082,7 +1082,7 @@ function consolidate(store: BoardStore, source: Task, target: Task, input: Recor
   const update = (card: Task, changes: Record<string, unknown>) => {
     run(store, "update", card.id, undefined, {
       actor: input.actor, revision: card.revision, preserveStatus: true, note, ...changes,
-    }, {}, 0);
+    }, {}, 0, undefined, source.id);
   };
   update(target, {
     description, dependencies,
@@ -1105,6 +1105,7 @@ function run(
   filters: { stdin?: boolean; "input-file"?: string; archived?: boolean; tag?: string; compact?: boolean },
   lockWaitMs: number,
   environments?: Awaited<ReturnType<typeof lintEnvironments>>,
+  consolidationSource?: string,
 ) {
   if (command === "retry-review") {
     if (!id || !taskIdPattern.test(id)) throw new TaskboardError("INVALID_INPUT", "Supply a task ID.");
@@ -1983,6 +1984,9 @@ function run(
     return filters.compact ? { ...taskLaunchState(saved), queued: true } : saved;
   }
   let updated = changeTask(task, command, discussionReturn ? { ...input, actor: "agent" } : input);
+  if (consolidationSource) {
+    updated.history.at(-1)!.consolidationSource = consolidationSource;
+  }
   if (command === "block" && input.providerDiscovery !== undefined) {
     const { method, stage, code, reason, attempt } = object(input.providerDiscovery);
     if (stage !== undefined && stage !== "request" && stage !== "pagination" && stage !== "verification") {

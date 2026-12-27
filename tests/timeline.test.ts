@@ -372,6 +372,40 @@ test("daily summary clips concurrent attempts, counts observed capacity and pres
   assert.equal(read().idle, null);
 });
 
+test("daily summary counts consolidation once and preserves manual updates", t => {
+  const { project, run } = fixture(t);
+  const create = (title: string, dependencies: string[] = []) =>
+    run(["create"], plannedDraft({ title, dependencies, workingDirectory: project }));
+  const source = create("Source");
+  const target = create("Target");
+  const dependent = create("Dependent", [source.id]);
+  const date = source.createdAt.slice(0, 10);
+  const filter = { date, timeZone: new Date(source.createdAt).getUTCHours() < 12 ? "Asia/Tokyo" : "America/New_York" };
+  const read = () => dailySummary(locateBoard(project), filter);
+  const before = read();
+  run(["cancel", source.id], {
+    actor: "user",
+    revision: source.revision,
+    mergedInto: target.id,
+    targetRevision: target.revision,
+    dependentRevisions: { [dependent.id]: dependent.revision },
+    reason: "Duplicate",
+    transferred: "Source description",
+  });
+  const merged = read();
+  assert.equal(merged.totals.interventions, before.totals.interventions + 1);
+  assert.equal(merged.tasks[source.id].interventions, (before.tasks[source.id]?.interventions ?? 0) + 1);
+  const redirected = run(["show", dependent.id]);
+  assert.deepEqual(redirected.dependencies, [target.id]);
+  run(["update", dependent.id], {
+    actor: "user",
+    revision: redirected.revision,
+    title: "Edited",
+    note: redirected.history.at(-1).text,
+  });
+  assert.equal(read().totals.interventions, merged.totals.interventions + 1);
+});
+
 test("daily summary counts the owner's acceptance request once even across midnight", t => {
   const { project, board, run } = fixture(t);
   run(["create"], plannedDraft({ title: secret }));
