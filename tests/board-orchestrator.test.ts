@@ -512,6 +512,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
     replyToBoard: provider ?? (async (_profile: string, cwd: string, prompt: string, images: string[], action: RunAction,
       _tools: unknown, instructions: string, _signal: AbortSignal,
       session: { id?: string; title: string; save: (id: string) => void; maintenance?: boolean; attachmentContext?: string; mcpTools: { name: string; description: string }[];
+        background?: boolean;
         role?: "manager" | "reviewer"; separateTurn?: boolean; readOnly?: boolean; recovery?: boolean;
         access?: ManagerAccess; confirmApproval?: (details: string) => Promise<boolean>;
         onTurnAccepted?: (thread: string, turn: string) => void; onProviderRetry?: (reason: string) => void;
@@ -540,6 +541,8 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
       }
       if (!reviewTurn && !manualTurn && !cleanupTurn) {
         if (prompt.startsWith("AI Taskboard queue: test notice")) {
+          assert.equal(session.background, true);
+          assert.equal(session.id, undefined);
           assert.match(instructions, /incoming draft questions/);
           assert.match(instructions, /pendingDraftQuestions.*owner decisions to the owner/);
         }
@@ -4169,6 +4172,36 @@ async function boardWithTwoReviews(f: ReturnType<typeof fixture>) {
   const { data: board } = await f.cli(["list", "--compact"]);
   return board;
 }
+
+test("queue notices preserve dialogue, interrupted goal and work history across restart", async t => {
+  const f = fixture(t);
+  assert.ok((await f.cli(["init"], { git: false })).ok);
+  assert.ok((await f.cli(["settings"], { autoMode: true })).ok);
+  const board = (await f.cli(["list", "--compact"])).data;
+  const dialogue = { provider: "codex", id: f.dialogueId };
+  const goal = {
+    provider: "codex", id: f.threadId, goalId: randomUUID(),
+    goal: { status: "active", objective: "Continue work" },
+    dailySharePaused: true, interruptedTurnId: "paused-turn",
+  };
+  writeJson(f.chatBinding, dialogue);
+  writeJson(f.binding, goal);
+  let turns = 0;
+  f.schedule(board, async () => ({ text: `Handled ${++turns}` }));
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    if (attempt === 3) {
+      f.restartReviewRuntime();
+    }
+    const result = await f.automaticNotice(board);
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(turns, attempt);
+    assert.deepEqual(readJson(f.chatBinding), dialogue);
+    assert.deepEqual(readJson(f.binding), goal);
+    assert.equal(readManagerHistory(f.project, null, "background")?.turns.length, attempt);
+    assert.equal(runtimeEntries(f.project).some(entry => entry.task === "manager:background"), false);
+    assert.equal(f.activeOperations(), 0);
+  }
+});
 
 test("a busy first reservation leaves the reviewer slot available for the next submission", { timeout: 300_000 }, async t => {
   const f = fixture(t);

@@ -1103,6 +1103,7 @@ test("board chat keeps a goal streaming across turns and times out only after in
   assert.ok((start?.params.developerInstructions as string).includes(writingRules));
   assert.match(start?.params.developerInstructions as string, /git --no-pager --literal-pathspecs/);
   assert.equal(start?.params.permissions, "ai-taskboard-manager");
+  assert.equal(start?.params.ephemeral, false);
   assert.equal(start?.params.approvalPolicy, "on-request");
   assert.equal(start?.params.approvalsReviewer, "auto_review");
   assert.match(start?.params.developerInstructions as string, /Board settings, Project manager, Access mode/);
@@ -1183,6 +1184,26 @@ test("board chat keeps a goal streaming across turns and times out only after in
   assert.equal(reviewThread?.params.sandbox, "read-only");
   assert.deepEqual(reviewRequests.find(({ method }) => method === "turn/start")?.params.sandboxPolicy,
     { type: "readOnly", networkAccess: false });
+
+  for (const mode of ["", "reject-start", ""]) {
+    providerMode = mode;
+    const run = runtime("profile", directory, "AI Taskboard queue: notice", [], () => ({ ok: true }), [], "", controller.signal, {
+      ...session, goal: undefined, background: true, save: (id: string) => assert.equal(id, threadId),
+    });
+    if (mode === "reject-start") {
+      await assert.rejects(run, /Provider rejected the turn/);
+    } else {
+      await run;
+    }
+    const queueRequests: typeof newRequests = JSON.parse(readFileSync(captured, "utf8"));
+    const starts = queueRequests.filter(({ method }) => method === "thread/start");
+    assert.equal(starts.length, 1);
+    assert.equal(starts[0].params.ephemeral, true);
+    assert.equal(starts[0].params.historyMode, undefined);
+    assert.equal(starts[0].params.permissions, "ai-taskboard-manager");
+    assert.equal(queueRequests.some(({ method }) => method === "thread/resume" ||
+      method === "thread/name/set" || method.startsWith("thread/goal/")), false);
+  }
 
   const boundary = "я".repeat(4000);
   const text = "Проверь [справку](https://example.com).\n" + "я".repeat(4000) + "\nЗапиши проверочный результат";

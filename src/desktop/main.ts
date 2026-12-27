@@ -7895,6 +7895,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         universalHistory: threadId && threadAgentProvider(threadId) !== selectedProvider
           ? universalConversationHistory(readManagerHistory(project, null, lane)?.turns ?? []) : undefined,
         separateTurn: reviewIds || draftNotice || recovery || route ? true : undefined,
+        background,
         maintenance: Boolean(cleanupJob),
         keepThread: Boolean(reviewThreadPath || recovery),
         role: cleanupJob || repairTask ? "reviewer" : "manager",

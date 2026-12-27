@@ -1062,6 +1062,7 @@ export interface BoardSession {
   universalHistory?: string;
   maintenance?: boolean;
   keepThread?: boolean;
+  background?: boolean;
   access?: ManagerAccess;
   role?: "manager" | "reviewer";
   confirmApproval?: (details: string) => Promise<boolean>;
@@ -1585,7 +1586,9 @@ function reply(profile: string, project: string, prompt: string, images: string[
     if (images.length && model?.inputModalities && !model.inputModalities.includes("image")) {
       throw new Error("Choose a model that supports images.");
     }
-    const savedThread = session?.separateTurn && !session.keepThread ? undefined :
+    // Queue work needs manager permissions even when it has no persistent conversation.
+    const isolated = session?.background || session?.separateTurn;
+    const savedThread = isolated && !session?.keepThread ? undefined :
       session?.id ?? options.reviewThread?.id ?? options.discussionThread?.id ?? options.draftThread?.id;
     let existing = threadAgentProvider(savedThread) === "kimi" ? undefined : savedThread;
     const method = existing ? "thread/resume" : "thread/start";
@@ -1594,9 +1597,9 @@ function reply(profile: string, project: string, prompt: string, images: string[
       ...(existing ? { threadId: existing, excludeTurns: true } : {
         // Native subagents fork from the provider's saved parent rollout.
         ephemeral: !options.draftTurn && !options.reviewThread && !options.discussionThread && !session?.keepThread &&
-          !options.specialistDelegation && (!session || session.separateTurn === true),
+          !options.specialistDelegation && (!session || isolated === true),
         dynamicTools: options.tools,
-        ...(session && !session.separateTurn ? { historyMode: "paginated" } : {}),
+        ...(session && !isolated ? { historyMode: "paginated" } : {}),
       }),
       cwd: project, model: modelId, approvalPolicy,
       ...(research ? { approvalsReviewer } : {}),
@@ -1678,7 +1681,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
         throw new Error("Codex returned an unexpected orchestrator thread ID.");
       }
       if (!existing) session.save(thread.id);
-      if (!session.separateTurn && (!existing || !thread.name || ["Orchestrator", "Оркестратор"].includes(thread.name))) {
+      if (!isolated && (!existing || !thread.name || ["Orchestrator", "Оркестратор"].includes(thread.name))) {
         await request("thread/name/set", { threadId: thread.id, name: session.title }).catch(() => {});
       }
     }
@@ -1728,7 +1731,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
         currentGoal = null;
         return;
       }
-      if (goal?.status === "active" && !session?.separateTurn) followingGoal = true;
+      if (goal?.status === "active" && !isolated) followingGoal = true;
       refreshTimeout(goal?.status === "active" ? goalIdleTimeoutMs : idleTimeoutMs);
       session?.onGoal?.(goal && displayGoal(project, thread.id, goal));
     };
