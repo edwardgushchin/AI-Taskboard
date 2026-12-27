@@ -31,6 +31,7 @@
   "checks.advisory": "Рекомендательная",
   "checks.required": "Обязательная",
   "checks.review": "Перед ревью",
+  "checks.reuseReview": "Учитывать при слиянии результат проверки перед ревью",
   "checks.merge": "Перед слиянием",
   "checks.program": "Программа",
   "checks.args": "Аргументы (массив строк JSON)",

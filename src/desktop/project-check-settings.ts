@@ -16,6 +16,7 @@ type Rule = {
   name: string;
   mode: "off" | "advisory" | "required";
   stages: Stage[];
+  reuseReview?: true;
   cwd: string;
   program: string;
   args: string[];
@@ -88,12 +89,20 @@ function validateFolder(project: string, cwd: string) {
 }
 
 function parseRule(input: unknown): Rule {
-  fields(input, "args cwd mode name patterns program seconds stages");
+  const hasReuse = input !== null && typeof input === "object" && Object.hasOwn(input, "reuseReview");
+  const keys = "args cwd mode name patterns program seconds stages";
+  fields(input, hasReuse ? keys + " reuseReview" : keys);
   const { name, mode, stages, cwd, program, args, seconds, patterns } = input;
   if (!line(name) || !name.trim() || (mode !== "off" && mode !== "advisory" && mode !== "required")) {
     invalid();
   }
   if (!Array.isArray(stages) || !stages.length || !Array.from(stages).every(s => s === "review" || s === "merge")) {
+    invalid("checks.stageError");
+  }
+  if (hasReuse && typeof input.reuseReview !== "boolean") {
+    invalid();
+  }
+  if (hasReuse && input.reuseReview && (mode !== "required" || !stages.includes("review") || !stages.includes("merge"))) {
     invalid("checks.stageError");
   }
   if (!line(program) || !program.trim()) {
@@ -112,6 +121,7 @@ function parseRule(input: unknown): Rule {
     invalid();
   }
   return {
+    ...(hasReuse && input.reuseReview ? { reuseReview: true as const } : {}),
     name: name.trim(), mode, stages: [...new Set<Stage>(stages)],
     cwd: cwd.replaceAll("\\", "/"), program: program.trim(), args: [...args], seconds, patterns: [...patterns],
   };

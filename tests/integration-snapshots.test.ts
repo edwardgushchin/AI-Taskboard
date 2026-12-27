@@ -4,7 +4,8 @@ import { dirname, join } from "node:path";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import { suite, test } from "node:test";
 import { addition, fixture, middle, skip } from "./fixtures/integration.ts";
-import { compareReview, readProjectCheck, reports, reviewCheck, previewChecks, runProjectCheck } from "../src/desktop/project-check-runner.ts";
+import { compareReview, integrationCheck, readProjectCheck, reports, reviewCheck, previewChecks, runProjectCheck } from "../src/desktop/project-check-runner.ts";
+import { projectChecks } from "../src/desktop/project-check-settings.ts";
 import { recordExecutorResult } from "../src/desktop/executor-results.ts";
 
 suite("integration snapshots", { concurrency: 2 }, () => {
@@ -83,8 +84,74 @@ suite("integration snapshots", { concurrency: 2 }, () => {
     const { events } = await cli(["timeline", id]);
     const journal = events.filter((row: { event: string }) => row.event === "review-merge");
     assert.deepEqual(journal.map((row: { result: string }) => row.result), ["match"]);
-    assert.match(journal[0].reason, /^[a-f0-9]{64}$/);
+    assert.match(journal[0].reason, /^[a-f0-9]{64}:merge:[a-f0-9-]+:\d+$/);
     assert.ok(!JSON.stringify(journal).includes(preview.token));
+  });
+
+  test("concurrent accepts credit only the selected rule and keep the original run time", { skip }, async t => {
+    const { setup, project, env, cli, invoke, git, disposed, saved } = fixture(t);
+    const { id, submit } = await setup();
+    const profile = env.AI_TASKBOARD_CHECK_PROFILE;
+    for (const [index, name] of ["Selected", "Separate"].entries()) {
+      await projectChecks(profile, () => project, project, {
+        version: index, index, rule: {
+          name, program: "deslop-please", args: [], cwd: ".", patterns: [], seconds: 30,
+          stages: ["review", "merge"], mode: "required", reuseReview: index === 0,
+        },
+      }, async () => true);
+    }
+    const preview = await cli(["preview", id, "--compact"], { runChecks: true });
+    const original = preview.checks[0].data;
+    const task = await submit();
+    disposed(2);
+    const targetHead = readProjectCheck(profile, project, original.runId).snapshot.targetHead;
+    const accept = () => invoke(["accept", id], { revision: task.revision, targetHead });
+    const pair = await Promise.all([accept(), accept()]);
+    assert.ok(pair.some(reply => reply.data?.status === "done"));
+    const accepted = git("rev-parse", "HEAD");
+    for (const reply of pair) {
+      // A competing transaction can outlast the CLI lock timeout on a busy host.
+      const result = reply.error?.code === "BOARD_BUSY" ? await accept() : reply;
+      assert.equal(result.data?.status, "done", JSON.stringify(result.error));
+    }
+    assert.equal(git("rev-parse", "HEAD"), accepted);
+    disposed(3);
+    const merges = saved().filter(row => row.item.report.snapshot.stage === "merge");
+    assert.deepEqual(merges.map(row => row.item.report.rule.name), ["Separate"]);
+    const { events } = await cli(["timeline", id]);
+    assert.ok(events.some((row: { result: string; reason: string }) =>
+      row.result === "credited" && row.reason.endsWith(":review:" + original.runId + ":" + original.started)));
+  });
+
+  test("invalid or independent review evidence bypasses even a warm merge cache", { skip }, async t => {
+    const { setup, project, env, cli, rule, disposed } = fixture(t);
+    const { id, submit } = await setup();
+    const profile = env.AI_TASKBOARD_CHECK_PROFILE;
+    await rule(30, ["review", "merge"], [], true);
+    const preview = await cli(["preview", id, "--compact"], { runChecks: true });
+    const task = await submit();
+    const { source, sha256 } = task.result.boardChecks[0];
+    const file = join(project, ".tasks", "artifacts", id, sha256, source);
+    const run = readProjectCheck(profile, project, preview.checks[0].data.runId);
+    const { targetHead, tree, paths } = run.snapshot;
+    const merge = { stage: "merge" as const, taskId: id, head: task.git.submission.sha, targetHead, tree, paths };
+    const check = (proof: Parameters<typeof integrationCheck>[5]) =>
+      integrationCheck(profile, project, merge, run.rule, run.version, proof);
+    const evidence = { source, sha256, file };
+    assert.equal((await check(evidence)).id, run.id);
+    const ids = new Set([run.id]);
+    for (const proof of ["independent", { ...evidence, sha256: "0".repeat(64) }, undefined] as const) {
+      const result = await check(proof);
+      assert.equal(result.outcome, "passed");
+      assert.equal(result.snapshot.stage, "merge");
+      assert.ok(!ids.has(result.id));
+      ids.add(result.id);
+    }
+    await rule(30, ["review", "merge"]);
+    await assert.rejects(check(evidence), { code: "CHECKS_CHANGED" });
+    assert.equal((await cli(["accept", id], { revision: task.revision, targetHead })).status, "done");
+    // The fixture counts only CLI runs. Disabling the option requires a new merge check.
+    disposed(2);
   });
 
   test("CLI checks debt before submission and compares the merge with the updated target", { skip }, async t => {

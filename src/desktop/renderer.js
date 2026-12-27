@@ -8184,6 +8184,7 @@ async function openProjectChecks(project, trigger, template) {
         ...["review", "merge"].map(stage => ({
           name: stage, label: () => t("checks." + stage), type: "checkbox", value: stages.includes(stage),
         })),
+        { name: "reuseReview", label: () => t("checks.reuseReview"), type: "checkbox", value: rule?.reuseReview },
         { name: "cwd", label: () => t("ui.working_directory_b37ab351"), value: rule?.cwd ?? "." },
         { name: "program", label: () => t("checks.program"), value: rule?.program },
         { name: "args", label: () => t("checks.args"), value: JSON.stringify(rule?.args ?? []) },
@@ -8202,6 +8203,7 @@ async function openProjectChecks(project, trigger, template) {
         await save({
           name: values.name,
           mode: values.mode,
+          reuseReview: values.reuseReview,
           stages: ["review", "merge"].filter(stage => values[stage]),
           cwd: values.cwd,
           program: values.program,
@@ -8210,6 +8212,15 @@ async function openProjectChecks(project, trigger, template) {
           patterns: values.patterns.split("\n").map(p => p.trim()).filter(Boolean),
         });
       });
+      function updateReuse() {
+        const { mode, review, merge, reuseReview } = editor.elements;
+        reuseReview.disabled = mode.value !== "required" || !review.checked || !merge.checked;
+        if (reuseReview.disabled) {
+          reuseReview.checked = false;
+        }
+      }
+      editor.addEventListener("change", updateReuse);
+      updateReuse();
       const actions = element("div", undefined, "sheet-actions");
       actions.append(editor.lastElementChild, button(() => t("ui.cancel_4c6dcc32"), () => list({ version, rules })));
       if (rule) {

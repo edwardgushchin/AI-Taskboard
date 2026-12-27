@@ -31,6 +31,7 @@
   "checks.advisory": "Recomendada",
   "checks.required": "Obligatoria",
   "checks.review": "Antes de la revisión",
+  "checks.reuseReview": "Usar al fusionar el resultado de la comprobación previa a la revisión",
   "checks.merge": "Antes de la fusión",
   "checks.program": "Programa",
   "checks.args": "Argumentos (matriz JSON de cadenas)",
