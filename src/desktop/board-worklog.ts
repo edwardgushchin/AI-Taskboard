@@ -198,6 +198,7 @@ function entryId({ threadId, turnId }: Binding, index = 0) {
 
 const marker = (id: string) => "<!-- codex-worklog-entry:" + id + " -->";
 export class InvalidWorklogSubmission extends Error {}
+class StagedWorklogConflict extends InvalidWorklogSubmission {}
 
 function renderBlock(staged: Staged, entry: Entry, id: string) {
   const { stamp, threadId, turnId, role, taskId, submission } = staged;
@@ -299,7 +300,11 @@ export function worklogStorage(project: string, scheduleArchive = true) {
       if (exists(path)) {
         const pending = recover(path);
         if (JSON.stringify(pending.submission) !== JSON.stringify(submissionOf(staged.submission, project))) {
-          throw new Error("This turn already has a different staged Worklog submission.");
+          const name = `worklog-conflict-${entryId(staged)}-${randomUUID()}.json`;
+          writeJson(join(pendingRoot, name), staged);
+          throw new StagedWorklogConflict(
+            `WORKLOG_STAGED_CONFLICT: The original is pending automatic retry. Review .tasks/pending/${name} separately. Retry only the original document.`,
+          );
         }
         return pending;
       }
@@ -368,9 +373,20 @@ export function boardWorklog(project: string, role: Role, taskId?: string,
     return write;
   };
   const queue = (staged?: Staged) => {
-    if (background) void writeLater(staged);
-    else if (staged) storage.persist(staged);
-    else storage.retry();
+    if (background) {
+      void writeLater(staged);
+    } else if (staged) {
+      try {
+        storage.persist(staged);
+      } catch (error) {
+        if (!(error instanceof StagedWorklogConflict)) {
+          throw error;
+        }
+        console.warn(error.message);
+      }
+    } else {
+      storage.retry();
+    }
   };
   function finish(outcome = "interrupted or disconnected; final outcome unknown") {
     if (!turn && finishedTurnId !== undefined) return;
@@ -401,6 +417,7 @@ export function boardWorklog(project: string, role: Role, taskId?: string,
   async function submit(args: unknown): Promise<CliReply> {
     if (!turn) return { ok: false, error: { code: "WORKLOG_NO_TURN", message: "There is no active AI Taskboard turn." } };
     let submission: ReturnType<typeof submissionOf>;
+    let delivery: Staged;
     try {
       submission = submissionOf(args, project);
       if ("skip" in submission) {
@@ -410,22 +427,30 @@ export function boardWorklog(project: string, role: Role, taskId?: string,
         turn.skipped = true;
         return { ok: true, data: { recorded: false, staged: false, skipped: submission.skip } };
       }
-      if (turn.skipped || (turn.submission && JSON.stringify(turn.submission.submission) !== JSON.stringify(submission))) {
+      const previous = turn.submission;
+      const changed = previous && JSON.stringify(previous.submission) !== JSON.stringify(submission);
+      if (turn.skipped || (changed && (turn.saved || !exists(storage.pendingPath(turn))))) {
         throw new Error("This turn already has a different Worklog submission.");
       }
+      delivery = previous && !changed ? previous : {
+        threadId: turn.threadId, turnId: turn.turnId, role, taskId, stamp: timestamp(), submission,
+      };
     } catch (error) {
       return { ok: false, error: { code: "INVALID_WORKLOG", message: (error as Error).message } };
     }
     const current = turn;
-    current.submission ??= { threadId: current.threadId, turnId: current.turnId, role, taskId, stamp: timestamp(), submission };
+    current.submission ??= delivery;
     try {
-      const saved = background ? await writeLater(current.submission) : storage.persist(current.submission);
+      const saved = background ? await writeLater(delivery) : storage.persist(delivery);
       if (!saved) throw new Error("Worklog writer returned no receipt.");
+      current.submission = delivery;
       current.saved = true;
       return { ok: true, data: saved };
     } catch (error) {
       if (error instanceof InvalidWorklogSubmission) {
-        current.submission = undefined;
+        if (current.submission === delivery) {
+          current.submission = undefined;
+        }
         return { ok: false, error: { code: "INVALID_WORKLOG", message: error.message } };
       }
       const reason = (error as NodeJS.ErrnoException).code;
