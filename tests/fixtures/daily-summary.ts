@@ -10,9 +10,10 @@ export function seedDay(project: string, task: string, secret: string) {
   const card = JSON.parse(readFileSync(path, "utf8"));
   const stamp = (minutes: number) => new Date(Date.parse("2026-02-28T21:00Z") + minutes * 60000).toISOString();
   card.history = [
-    { action: "block", actor: "agent", at: stamp(-60), text: secret },
+    { action: "block", actor: "agent", at: stamp(-60), to: "blocked", text: secret },
     { action: "message", actor: "manager", at: stamp(10), text: secret },
-    { action: "resume", actor: "user", at: stamp(60) },
+    { action: "progress", actor: "agent", at: stamp(30) },
+    { action: "resume", actor: "user", at: stamp(60), from: "blocked", to: "in_progress" },
     { action: "progress", actor: "agent", at: stamp(90) },
     { action: "comment", actor: "user", at: stamp(1440) },
   ];

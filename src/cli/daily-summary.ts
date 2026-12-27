@@ -204,6 +204,7 @@ export function dailySummary(location: BoardLocation, input: Record<string, unkn
     try {
       let blocked = false;
       let repair = false;
+      let ownerAcceptancePending = false;
       let last = -Infinity;
       const advance = (at: number) => {
         const [a, b] = clip(last, at);
@@ -226,14 +227,24 @@ export function dailySummary(location: BoardLocation, input: Record<string, unkn
         if (at >= end) {
           break;
         }
-        if (at >= from && item.actor === "user" && !["run-log", "error"].includes(item.action)) {
+        // Conflict retries and completion retain the original owner's identity.
+        const continuation = ownerAcceptancePending &&
+          (item.action === "acceptance-requested" || item.action === "accept");
+        if (at >= from && item.actor === "user" && !continuation && !["run-log", "error"].includes(item.action)) {
           count(id, "interventions");
         }
-        if (item.action === "block") {
+        if (item.action === "acceptance-requested") {
+          ownerAcceptancePending = item.actor === "user";
+        } else if (ownerAcceptancePending &&
+            ["acceptance-cancelled", "request-changes", "cancel", "accept"].includes(item.action)) {
+          ownerAcceptancePending = false;
+        }
+        if (item.to === "blocked" || item.action === "block") {
           advance(at);
           blocked = true;
           repair = false;
-        } else if (["resume", "unblock", "submit", "cancel", "pause", "return-to-draft", "progress"].includes(item.action)) {
+        } else if (item.to || (repair && item.action === "progress") ||
+            ["resume", "unblock", "submit", "cancel", "pause", "return-to-draft"].includes(item.action)) {
           advance(at);
           repair = blocked && item.action === "resume" && (!item.to || item.to === "in_progress");
           blocked = false;

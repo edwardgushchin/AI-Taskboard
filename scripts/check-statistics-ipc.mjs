@@ -350,7 +350,7 @@ async function check() {
         panel.open = true;
       })()`);
       await waitFor(panel + ".querySelector('dl')");
-      console.log("Daily summary, 20005 events, ms", Math.round(performance.now() - start), await measure());
+      console.log(`Daily summary, ${fixture.history.length} events, ms`, Math.round(performance.now() - start), await measure());
       const values = await evaluate(panel + ".querySelector('dl') && Array.from(" +
         panel + ".querySelector('dl').querySelectorAll('dd'), node => node.textContent)");
       const { workCalendar, activeCalendar, idle, empty, paused, unknown, totals } = expected;

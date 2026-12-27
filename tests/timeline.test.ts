@@ -341,6 +341,20 @@ test("daily summary clips concurrent attempts, counts observed capacity and pres
   assert.equal(data.empty, 2);
   assert.equal(data.paused, 2 / 60);
   assert.equal(data.unknown, 22.9);
+  const path = join(board, "tasks", task + ".json");
+  const original = readFileSync(path, "utf8");
+  const card = JSON.parse(original);
+  card.history = card.history.slice(0, 3);
+  writeFileSync(path, JSON.stringify(card));
+  const blocked = dailySummary(locateBoard(project), filter);
+  assert.equal(blocked.totals.waiting, 24);
+  assert.equal(blocked.totals.repair, 0);
+  card.history.push({ action: "unblock", actor: "manager", at: stamp(60), to: "ready" });
+  writeFileSync(path, JSON.stringify(card));
+  const ready = dailySummary(locateBoard(project), filter);
+  assert.equal(ready.totals.waiting, 1);
+  assert.equal(ready.totals.repair, 0);
+  writeFileSync(path, original);
   const journal = new DatabaseSync(db);
   try {
     journal.exec("UPDATE events SET result='unknown' WHERE event='capacity' AND result IN ('empty','ready')");
@@ -356,6 +370,39 @@ test("daily summary clips concurrent attempts, counts observed capacity and pres
   }
   writeFileSync(join(board, "timeline.gap"), stamp(10));
   assert.equal(read().idle, null);
+});
+
+test("daily summary counts the owner's acceptance request once even across midnight", t => {
+  const { project, board, run } = fixture(t);
+  run(["create"], plannedDraft({ title: secret }));
+  const stamp = seedDay(project, task, secret);
+  const path = join(board, "tasks", task + ".json");
+  const card = JSON.parse(readFileSync(path, "utf8"));
+  const interventions = (date: string) =>
+    dailySummary(locateBoard(project), { date, timeZone: "Europe/Moscow" }).totals.interventions;
+  const request = { action: "acceptance-requested", actor: "user", at: stamp(1430) };
+  const submit = { action: "submit", actor: "agent", at: stamp(1435) };
+  const accept = { action: "accept", actor: "user", at: stamp(1440) };
+  const save = (...history: typeof request[]) => {
+    writeFileSync(path, JSON.stringify({ ...card, history }));
+  };
+
+  save(request, submit, accept);
+  assert.equal(interventions("2026-03-01"), 1);
+  assert.equal(interventions("2026-03-02"), 0);
+  save(request, submit, { ...accept, at: stamp(1439) });
+  assert.equal(interventions("2026-03-01"), 1);
+  save(request, submit, { ...request, at: stamp(1438) }, accept);
+  assert.equal(interventions("2026-03-01"), 1);
+  assert.equal(interventions("2026-03-02"), 0);
+  save(request, { action: "acceptance-cancelled", actor: "user", at: stamp(1439) }, accept);
+  assert.equal(interventions("2026-03-01"), 2);
+  assert.equal(interventions("2026-03-02"), 1);
+  save(accept);
+  assert.equal(interventions("2026-03-02"), 1);
+  save({ ...request, actor: "manager" }, submit, { ...accept, actor: "manager" });
+  assert.equal(interventions("2026-03-01"), 0);
+  assert.equal(interventions("2026-03-02"), 0);
 });
 
 test("daily summary rejects malformed filters and respects short and long local days", t => {
