@@ -251,13 +251,14 @@ export function saveIterativeGoal(project: string, state: IterativeGoalState) {
 }
 
 type ReserveTask = QueueTask & {
+  revision?: number;
   managerCanApproveDraft?: true;
   draftBriefRevision?: number;
   managerGoalId?: string;
   goalThreadId?: string;
 };
 
-type ReserveDraftReceipt = { id: string; briefRevision: number };
+type ReserveDraftReceipt = { id: string; briefRevision: number; busyRevision?: number };
 
 function namedGoalCards(project: string, state: IterativeGoalState) {
   const projectName = basename(project).toLowerCase();
@@ -272,22 +273,22 @@ function namedGoalCards(project: string, state: IterativeGoalState) {
 
 export function goalQueueCondition(tasks: ReserveTask[], planned: ReserveTask[], occupied: ReadonlySet<string>,
   limit: number, now: number, controls?: BoardSettings["autoQueue"], target = 2 * (limit || 1),
-  goal?: { state: IterativeGoalState; threadId?: string; project: string }) {
+  goal?: { state: IterativeGoalState; threadId?: string; project: string; busy?: (id: string) => boolean }) {
   const ready = launchableTasks(planned.filter(task => !task.schedule), now, controls, tasks)
     .filter(task => !occupied.has(task.id));
   if (controls?.paused || ready.length >= target) return { ready: ready.length, target };
-  const priorDrafts = new Map<string, number>();
+  const priorDrafts = new Map<string, ReserveDraftReceipt>();
   for (const receipt of goal?.state.reserveDrafts ?? []) {
     if (typeof receipt === "string") {
       // Older receipts represent the original brief, before any version was recorded.
-      priorDrafts.set(receipt, 0);
+      priorDrafts.set(receipt, { id: receipt, briefRevision: 0 });
     } else {
-      priorDrafts.set(receipt.id, receipt.briefRevision);
+      priorDrafts.set(receipt.id, { ...receipt });
     }
   }
-  const acknowledged = (task: ReserveTask) => priorDrafts.get(task.id) === (task.draftBriefRevision ?? 0);
+  const acknowledged = (task: ReserveTask) => priorDrafts.get(task.id)?.briefRevision === (task.draftBriefRevision ?? 0);
   const reserveDrafts = tasks.filter(task => (task.status === "draft" || task.status === "ready") && acknowledged(task))
-    .map(task => ({ id: task.id, briefRevision: task.draftBriefRevision ?? 0 }));
+    .map(task => priorDrafts.get(task.id)!);
   const confirmedDrafts: string[] = [];
   if (goal) {
     const { state, threadId } = goal;
@@ -296,9 +297,15 @@ export function goalQueueCondition(tasks: ReserveTask[], planned: ReserveTask[],
       (state.requiredDraftId ? task.id === state.requiredDraftId :
         named.has(task.id) || (task.managerGoalId ? task.managerGoalId === state.goalId : Boolean(threadId && task.goalThreadId === threadId))));
     for (const task of launchableTasks(candidates.map(task => ({ ...task, status: "ready" as const })), now, controls, tasks)) {
+      if (goal.busy?.(task.id)) continue;
+      const receipt = priorDrafts.get(task.id);
       if (!acknowledged(task)) {
         confirmedDrafts.push(task.id);
         reserveDrafts.push({ id: task.id, briefRevision: task.draftBriefRevision ?? 0 });
+      } else if (receipt?.busyRevision !== undefined && receipt.busyRevision === task.revision) {
+        // Consume the retry only in the next dispatched snapshot.
+        delete receipt.busyRevision;
+        confirmedDrafts.push(task.id);
       }
     }
     confirmedDrafts.sort();

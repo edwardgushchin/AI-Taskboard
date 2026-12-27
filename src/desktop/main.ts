@@ -3813,7 +3813,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           const { ready, target, waitFor, confirmedDrafts, reserveDrafts } = (reserve || (!state.intervalMs && !state.rules?.length)) ?
             goalQueueCondition(board.tasks, eligibleTasks.filter(task => !task.mergeRepair),
               occupied, limit, now, controls, reserve ? goalReserveTarget(reserve, limit) : undefined,
-              { state, threadId: goalThread?.id, project }) :
+              { state, threadId: goalThread?.id, project, busy: id => executorBusy(project, id, entries) }) :
             { ready: undefined, target: undefined, waitFor: undefined, confirmedDrafts: undefined, reserveDrafts: undefined };
           const questions = (board.managerInbox ?? []).filter(message => goalQuestions.has(message.id + ":" + message.sequence));
           const pending = questions.filter(message => !state.questions.includes(message.id + ":" + message.sequence));
@@ -7209,7 +7209,8 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         launchTask(board.project, id, { input: { revision, reason, targetHead, reviewMode, reviewModeVersion, actor: "manager" } }) :
         launchManagerTask(board.project, id, revision, newThread, resolveConflicts),
       () => activeGoal && threadId ? { threadId, id: goalId, objective: activeGoal.objective, signal: goalWork.signal } : undefined,
-      id => executorBusy(board.project, id), listener => observeBoardTasks(board, listener), async (id, sequence) => {
+      (id, fresh) => executorBusy(project, id, fresh ? runtimeEntries(project) : undefined),
+      listener => observeBoardTasks(board, listener), async (id, sequence) => {
         const agent = activeAgents.get(board.project + "\0" + id);
         if (!agent) return false;
         await agent.control.steer(`AI Taskboard: the project manager sent message ${sequence} for ${id}. ` +
@@ -7295,6 +7296,18 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         }
         if (name === "task_set_executor_access") return await setTaskExecutorAccess(app.getPath("userData"), board.project, args);
         const result = await runAction(name, args, toolSignal, managerRequestId);
+        if (iteration && name === "task_approve" && !result.ok && result.error.code === "CHAT_BUSY") {
+          const { id, revision } = args as { id: string; revision: number };
+          onBoard(runtimeLocation(project), () => {
+            if (currentActiveGoal(project) !== iteration.id) return;
+            const state = readIterativeGoal(project, iteration.id);
+            const receipt = state.reserveDrafts?.find(item => typeof item !== "string" && item.id === id);
+            if (receipt && typeof receipt !== "string" && receipt.busyRevision !== revision) {
+              receipt.busyRevision = revision;
+              saveIterativeGoal(project, state);
+            }
+          });
+        }
         if (name === "task_show" && result.ok && !reviewIds) {
           const task = result.data as Task;
           return { ok: true, data: { ...task, executorFullAccess: executorFullAccess(app.getPath("userData"), board.project, task) } };
@@ -10456,9 +10469,10 @@ function publishDiscussionActivity(project: string, id: string, items?: RunActiv
   }
 }
 
-function executorBusy(project: string, id: string) {
+function executorBusy(project: string, id: string, entries?: RuntimeEntry[]) {
   const key = project + "\0" + id;
-  return launchingTasks.has(key) || runningTasks.has(key) || chatRuns.has(key) || agentSlots.busy(project, id);
+  return launchingTasks.has(key) || runningTasks.has(key) || chatRuns.has(key) ||
+    (entries ? entries.some(entry => entry.kind !== "queue" && entry.task === id) : agentSlots.busy(project, id));
 }
 
 function publishRunActivity(project: string, id: string, items: RunActivity[],

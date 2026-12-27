@@ -549,7 +549,7 @@ export function boardActions(project: string, attachments: { path: string; name:
     reason?: string; targetHead?: string | null; reviewMode?: ReviewMode; reviewModeVersion?: number; newThread?: boolean; resolveConflicts?: boolean;
   }) => Promise<CliReply<TaskLink & { queued?: true }>>,
   activeGoal: () => { threadId: string; id?: string; objective: string; signal: AbortSignal } | undefined,
-  isTaskRunning: (id: string) => boolean, observe: ObserveTasks, notifyExecutor: (id: string, sequence: number) => Promise<boolean>,
+  isTaskRunning: (id: string, fresh?: boolean) => boolean, observe: ObserveTasks, notifyExecutor: (id: string, sequence: number) => Promise<boolean>,
   deliveredMessages: Set<string> | undefined, waitInterrupt: () => AbortSignal,
   reviewRunner?: ReviewRunner | { run: ReviewRunner; resumeStagePause: boolean; profile?: string },
   reviewReports = new Map<string, ReviewedSubmission>(),
@@ -1060,7 +1060,7 @@ export function boardActions(project: string, attachments: { path: string; name:
       }
       if (reviewActions.has(action)) {
         const waitSignal = goal ? AbortSignal.any([signal, goal.signal]) : signal;
-        if (isTaskRunning(id)) return cliFailure("CHAT_BUSY", action !== "task_approve" ?
+        if (isTaskRunning(id, action === "task_approve")) return cliFailure("CHAT_BUSY", action !== "task_approve" ?
           "The executor is still running after submission. If it is waiting for your review decision, use task_message to ask it to finish the run before accepting or requesting changes." :
           "Continue other work and include this executor in the next group wait.");
         waitSignal.throwIfAborted();
