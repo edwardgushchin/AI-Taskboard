@@ -91,6 +91,10 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
       boardHistory: async (_project, _cursor, view) => ({ ok: true, data: view === 'live'
         ? { work: [], chat: [] } : { turns: [], model: "gpt-board-test" } }),
       taskLimits: async () => ({ ok: true, data: { executor: 3, manager: 1, reviewer: 1 } }),
+      fileReference: async () => undefined,
+      quotaResetTime: async () => "00:00",
+      codexBudget: async () => ({ ok: true, data: null }),
+      defaultBoardBudget: async () => ({ ok: true, data: null }),
       boardQueue: async (project, action, id, draft, goal, files) => {
         const jobs = savedQueue.get(project) ?? new Map();
         savedQueue.set(project, jobs);
@@ -98,8 +102,13 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
         if (action === 'add' || action === 'add-direct') {
           id = 'message-' + (jobs.size + 1) + '-' + Math.random();
           jobs.set(id, { id, draft, goal, files });
-        } else if (action === 'edit') jobs.get(id).draft = draft;
-        else if (action === 'remove') jobs.delete(id);
+        } else if (action === 'edit') {
+          jobs.get(id).draft = draft;
+        } else if (action === 'retry') {
+          jobs.get(id).failed = false;
+        } else if (action === 'remove') {
+          jobs.delete(id);
+        }
         return { ok: true, data: id };
       },
       bootstrap: () => new Promise((_resolve, reject) => { window.rejectBootstrap = reject; }),
@@ -511,6 +520,26 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
       await click(".review-primary");
       await evaluate("waitFor(() => taskInSheet?.id === sourceTask.id)");
       await verify("body.textContent.includes(reason)", theme + " — полный запрос внутри T-0839");
+      await evaluate(`
+        window.requestHeading = () => body.querySelector('.review-request')?.previousElementSibling.textContent;
+        fixture.board.tasks.pop();
+        push();
+        settle();
+      `);
+      await verify(`sheet.open && taskInSheet.id === sourceTask.id && body.textContent.includes(reason) &&
+        requestHeading() === 'Менеджер организует независимую проверку' &&
+        statusText(sourceTask.id) === requestHeading() && !document.querySelector('.review-check')`,
+        theme + " — поручение исчезло при открытой карточке");
+      await evaluate(`
+        fixture.board.tasks.push(independent);
+        push();
+        settle();
+      `);
+      await verify(`sheet.open && taskInSheet.id === sourceTask.id && body.textContent.includes(reason) &&
+        requestHeading() === 'Ждёт независимой проверки' &&
+        statusText(sourceTask.id) === requestHeading() &&
+        findCard(sourceTask.id).querySelector('.review-check').textContent === independent.id`,
+        theme + " — поручение появилось при открытой карточке");
       await evaluate(`
         delete sourceTask.reviewStop;
         push();
@@ -3163,10 +3192,21 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
   await check(`mutations.length === 0`, "identical snapshots do not mutate column contents");
   await evaluate(`fixture.runActivity = { 'T-0002': [{ id: 'log', text: 'New output' }] }; push(); void 0`);
   await check(`mutations.length === 0`, "agent log updates do not rebuild board contents");
-  await evaluate(`fixture.runningTasks = ['T-0002']; push(); void 0`);
+  await evaluate(`
+    fixture.board.tasks[1].status = 'in_progress';
+    fixture.runningTasks = ['T-0002'];
+    push();
+    void 0;
+  `);
   await check(`findCard('T-0002').querySelector('.agent-spinner') !== null && findCard('T-0001') === originalCard`, "activity changes update the affected card only");
   await evaluate(`const spinner = findCard('T-0002').querySelector('.agent-spinner'); push(); void 0`);
   await check(`findCard('T-0002').querySelector('.agent-spinner') === spinner`, "repeated activity snapshots retain the running animation");
+  await evaluate(`
+    fixture.board.tasks[1].status = 'ready';
+    fixture.runningTasks = [];
+    push();
+    void 0;
+  `);
   await evaluate(`fixture.board.tasks[0].title = 'Новое название'; fixture.board.tasks[0].revision++; push(); void 0`);
   await check(`findCard('T-0001') === originalCard && originalCard.querySelector('strong').textContent === 'Новое название'`, "changed data reaches the existing card");
   await check(`originalCard.querySelector('img') === originalCover && !originalCover.hidden && originalCover.naturalWidth > 0`, "editing a covered card retains its decoded image");
@@ -3300,13 +3340,13 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
   await check(`previewSetting().checked && previewSetting().labels[0].textContent === 'Показывать превью на карточках'`, "boards without a saved preview preference default to showing covers");
   await evaluate(`
     settings();
-    const providerPanels = () => [...body.querySelectorAll('.provider-panel')];
+    const providerPanels = () => [...body.querySelectorAll('.provider-panel:has(select)')];
     settle();
   `);
   await check(`providerPanels().length === 2 && providerPanels().every(panel => panel.querySelectorAll('button').length === 0) &&
     providerPanels()[0].querySelector('h3').textContent === 'Провайдер моделей Codex' &&
     providerPanels()[1].querySelector('h3').textContent === 'Провайдер модели Kimi' &&
-    !body.querySelector('.provider-panel').textContent.includes('Исполняемый файл')`,
+    providerPanels().every(panel => !panel.textContent.includes('Исполняемый файл'))`,
     "provider settings keep only the functional sandbox and sign-in controls");
   await evaluate(`
     boardSettings();
@@ -3326,11 +3366,11 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
   await check(`!previewSetting().checked`, "reopening board settings shows the saved preference");
   await evaluate(`
     const reviewModeSetting = () => body.querySelectorAll('.form select')[1];
-    const roleFields = () => [...body.querySelectorAll('.board-agent-settings')];
+    const roleFields = () => [...body.querySelectorAll('.board-agent-settings:has(select)')];
     waitFor(() => roleFields().every(field => field.querySelectorAll('select')[1].options.length === 4))
   `);
   await check(`reviewModeSetting().value === 'human' &&
-    [...reviewModeSetting().options].map(option => option.value).join('|') === 'human|manager|reviewer' &&
+    [...reviewModeSetting().options].map(option => option.value).join('|') === 'human|manager|reviewer|reviewer-human' &&
     roleFields().map(group => group.querySelector('legend').textContent).join('|') ===
     'Менеджер проекта|Исполнитель|Ревьюер'`, "legacy boards without a setting use manual acceptance and show separate agent settings");
   await evaluate(`
@@ -3369,8 +3409,10 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
     while (more) {
       const before = ready.querySelectorAll('.task-card').length;
       more.click();
-      await Promise.resolve();
-      if (ready.querySelectorAll('.task-card').length <= before) throw new Error('Show more did not reveal tasks');
+      await settle();
+      if (ready.querySelectorAll('.task-card').length <= before) {
+        throw new Error('Show more did not reveal tasks');
+      }
       more = ready.querySelector('.lane-more');
     }
   })()`);
@@ -3405,13 +3447,15 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
     push();
     settle();
   `);
-  await check(`laneIds('blocked') === 'T-0106,T-0107' && laneIds('ready') === 'T-0000,T-0102,T-0103'`, "dependency waiting retains the ready column and its last-change order");
+  await check(`laneIds('blocked') === 'T-0110,T-0111' && laneIds('ready') === 'T-0000,T-0102,T-0103' &&
+    findCard('T-0103').querySelector('.task-dependency-message').textContent.includes('T-0100')`,
+    "dependency waiting retains the ready column and its last-change order");
   await evaluate(`fixture.board.tasks.push(task('T-9999', 'Совпадающая дата', { createdAt: '2026-11-05T12:00:00.000Z', updatedAt: 'invalid' })); push(); settle()`);
   await evaluate(`const tiedOrder = laneIds('ready'); fixture.board.tasks.reverse(); push(); settle()`);
   await check(`laneIds('ready') === tiedOrder && tiedOrder.startsWith('T-9999,T-0000,')`, "invalid updatedAt falls back to creation and equal dates use a stable task-number tie-breaker");
   await evaluate(`fixture.board.tasks.push(task('T-9998', 'Без даты', { createdAt: '' }), task('T-9997', 'Повреждённая дата', { createdAt: 'invalid' })); push(); void 0`);
   await evaluate(`lane('ready').querySelector('.lane-more')?.click(); settle()`);
-  await check(`laneIds('ready') === 'T-9999,T-0000,T-0102,T-9998,T-9997'`, "missing or invalid creation dates sort after dated tasks without breaking rendering");
+  await check(`laneIds('ready') === 'T-9999,T-0000,T-0102,T-0103,T-9998,T-9997'`, "missing or invalid creation dates sort after dated tasks without breaking rendering");
   await evaluate(`
     const acceptedTask = task('T-0047', 'Завершить состояния действий Input', { status: 'review' });
     fixture.board.tasks.push(acceptedTask); push();
@@ -3420,7 +3464,7 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
     acceptedTask.updatedAt = '2026-11-07T12:00:00.000Z';
     push(); settle();
   `);
-  await check(`laneIds('done') === 'T-0047,T-0110,T-0111' && lane('done').querySelector('.task-card') === acceptedCard`,
+  await check(`laneIds('done') === 'T-0047,T-0108,T-0109' && lane('done').querySelector('.task-card') === acceptedCard`,
     "an accepted older card moves to the top of Done without replacing its node");
   await evaluate(`
     fixture.board.archived = [
@@ -3517,7 +3561,9 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
   await evaluate(`fixture.runningTasks = ['T-0001', 'T-0002']; push(); void 0`);
   await check(`byId('task-agent-run').textContent === 'Запуск с доски не активен'`, "occupied slots do not mark an interrupted task as queued");
   await evaluate(`fixture.waitingTasks = [interrupted.id]; push(); void 0`);
-  await check(`findCard(interrupted.id).querySelector('.task-queue-indicator').title === 'В очереди' && byId('task-agent-run').textContent === 'В очереди' && !!byId('task-stop-waiting')`, "confirmed queue and its stop button are visible in Russian");
+  await check(`findCard(interrupted.id).querySelector('.task-queue-indicator').title === 'Ожидает свободного исполнителя' &&
+    byId('task-agent-run').textContent === 'Ожидает свободного исполнителя' && !!byId('task-stop-waiting')`,
+    "confirmed queue and its stop button are visible in Russian");
   await capture("executor-waiting-ru.png");
   await evaluate(`fixture.russian = false; push(); void 0`);
   await check(`findCard(interrupted.id).querySelector('.task-queue-indicator').title === 'Waiting for an available executor' && byId('task-agent-run').textContent === 'Waiting for an available executor'`, "confirmed queue is visible in English in both views");
@@ -3624,7 +3670,10 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
     sheet.close();
     fixture.project = 'design-board'; fixture.theme = 'dark'; fixture.runningTasks = [];
     fixture.tabs = [{ path: 'design-board', name: 'AI Taskboard' }, { path: 'design-other', name: 'Electron2D' }];
-    fixture.board = { settings: { autoMode: false }, gitInfo: { branch: 'main', head: '0123456789abcdef', user: 'Developer' }, tags: [{ name: 'интерфейс', color: '#91B6F9' }, { name: 'карточки', color: '#C0A5F4' }],
+    fixture.board = {
+      settings: { autoMode: false },
+      gitInfo: { branch: 'main', head: '0123456789abcdef', user: 'Developer', remotes: [] },
+      tags: [{ name: 'интерфейс', color: '#91B6F9' }, { name: 'карточки', color: '#C0A5F4' }],
       archived: [task('T-0580', 'Похожий номер', { status: 'done' }), task('T-0058', 'Настроить порядок вкладок', { status: 'done' })], tasks: [
       task('T-0056', 'Убрать надпись «Загрузка проектов»', { tags: ['интерфейс'], createdAt: '2026-11-05' }),
       task('T-0055', 'Исправить обрезку превью по скруглению карточки', { tags: ['интерфейс', 'карточки'], priority: 'high', attachments: [{ file: 'cover.png', name: 'cover.png' }] }),
@@ -3689,7 +3738,13 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
   await check(`!byId('search') && !byId('filters') && !byId('create') && !byId('board-actions')`, "top search, global filters and creation button are removed");
   await check(`byId('lanes').children.length === 7 && getComputedStyle(lane('ready')).backgroundColor === 'rgba(0, 0, 0, 0)'`, "reference composition uses seven open columns");
   await check(`!byId('status-branch').hidden && byId('status-branch').textContent === 'main' && !byId('status-user') && !document.querySelector('.status-bar .codicon-account') && !byId('status-notifications').hidden && document.querySelector('.status-bar').getBoundingClientRect().bottom === innerHeight`, "status bar retains Git branch and notifications without a user block at the bottom of the window");
-  await check(`document.fonts.check('16px codicon') && ['.codicon-git-branch', '.codicon-cloud-upload'].every(selector => { const node = document.querySelector(selector); return getComputedStyle(node).fontFamily === 'codicon' && getComputedStyle(node, '::before').content.length > 2 && node.getBoundingClientRect().width === 16; })`, "status Git branch and publication icons load the actual Codicons font and glyphs");
+  await check(`document.fonts.check('16px codicon') &&
+    ['#status-branch .codicon-git-branch', '#status-publish .codicon-cloud-upload'].every(selector => {
+      const node = document.querySelector(selector);
+      return getComputedStyle(node).fontFamily === 'codicon' &&
+        getComputedStyle(node, '::before').content.length > 2 &&
+        node.getBoundingClientRect().width === 16;
+    })`, "status Git branch and publication icons load the actual Codicons font and glyphs");
   await check(`byId('project-tabs').getAttribute('aria-orientation') === 'vertical' && byId('project-tabs').getBoundingClientRect().right <= byId('app-content').getBoundingClientRect().left`, "project tabs form a vertical rail to the left of the board");
   await check(`getComputedStyle(byId('project-tabs').querySelector('[role=tab]')).writingMode === 'vertical-rl'`, "project names are rotated vertically");
   await check(`(() => { const tab = byId('project-tabs').firstElementChild, close = tab.querySelector('.codicon-close'), label = tab.querySelector('.project-tab-name'); const gap = label.getBoundingClientRect().top - close.getBoundingClientRect().bottom; return getComputedStyle(close).fontFamily === 'codicon' && getComputedStyle(close, '::before').content.length > 2 && gap >= 6 && gap <= 8 && tab.getBoundingClientRect().height < 124; })()`, "compact tabs use the shared close icon with a six-to-eight pixel gap to the name");
@@ -3717,7 +3772,9 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
     const moreDone = () => lane('done').querySelector('.lane-more');
     waitFor(() => shownDone() > 4)
   `);
-  window.setContentSize(1920, 960);
+  // Done is the fifth of seven lanes. At this width it clears the centered composer.
+  const edgeWidth = 5400;
+  window.setContentSize(edgeWidth, 960);
   await evaluate(`settle()`);
   const edgeCount = await evaluate(`shownDone()`);
   const edgeHeight = await evaluate(`(() => {
@@ -3726,7 +3783,7 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
     const layoutOutsideCards = innerHeight - (board.getBoundingClientRect().top + board.clientHeight - 8 - board.scrollTop - content.top);
     return Math.ceil(layoutOutsideCards + content.height / 1.5) + 4;
   })()`);
-  window.setContentSize(1920, edgeHeight);
+  window.setContentSize(edgeWidth, edgeHeight);
   await evaluate(`settle()`);
   await check(`shownDone() === ${edgeCount} && lane('done').getBoundingClientRect().left >= byId('board-composer').getBoundingClientRect().right`,
     "the completed column uses the available height beside the composer");
@@ -3737,7 +3794,11 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
   await check(`(() => {
     const board = byId('lanes');
     const content = moreDone().parentElement.getBoundingClientRect();
-    const visibleHeight = board.getBoundingClientRect().top + board.clientHeight - 8 - board.scrollTop - content.top;
+    const composer = byId('board-composer').getBoundingClientRect();
+    if (content.left >= composer.right || content.right <= composer.left) {
+      return false;
+    }
+    const visibleHeight = composer.top - 8 - board.scrollTop - content.top;
     return content.height > visibleHeight && content.height <= visibleHeight * 1.5;
   })()`, "the initial cards extend below the viewport and show More within one and a half column heights");
   await evaluate(`settle()`);
@@ -3782,7 +3843,7 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
   await evaluate(`byId('lanes').scrollTop = byId('lanes').scrollHeight; settle()`);
   await check(`(() => { const cards = lane('done').querySelectorAll('.task-card'); return cards[cards.length - 1].getBoundingClientRect().bottom <= draftForm().getBoundingClientRect().top; })()`, "the final card can scroll completely above the floating field");
   await evaluate(`byId('lanes').scrollTop = 0; void 0`);
-  await check(`draftForm().querySelector('.board-chat').getBoundingClientRect().height === 0 &&
+  await check(`draftForm().querySelector('.board-chat').clientHeight === 0 &&
     draftForm().querySelector('.draft-placeholder').textContent === 'Напишите менеджеру проекта…' &&
     draftText().getAttribute('aria-label') === 'Сообщение менеджеру проекта'`, "collapsed composer addresses the project manager with a static localized hint");
   for (const russian of [false, true]) {
@@ -3813,7 +3874,8 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
   await check(`document.activeElement === draftText() && getComputedStyle(draftForm().querySelector('.board-chat')).visibility === 'hidden'`, "focusing the manager field leaves the chat closed");
   await clickManagerField();
   await evaluate(`waitFor(() => draftForm().querySelector('.board-chat').getBoundingClientRect().height > 200)`);
-  await check(`getComputedStyle(draftForm().querySelector('.board-chat')).transitionProperty.includes('height') &&
+  await check(`getComputedStyle(draftForm().querySelector('.board-chat')).transitionProperty.includes(
+    draftForm().hasAttribute('data-chat-remount') ? 'opacity' : 'height') &&
     !draftForm().textContent.includes('Открыть в Codex') && !draftForm().querySelector('.board-chat h2, .board-chat-model')`,
     "clicking the manager field expands the chat without a title or model label");
   await check(`(() => {
@@ -3824,9 +3886,10 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
     return draftBounds() === collapsedDraftBounds && field.left < panel.left && panel.right < field.right &&
       getComputedStyle(draftForm().querySelector('.draft-placeholder')).visibility === 'hidden' &&
       panel.top < field.top && panel.bottom > field.top && panel.bottom < field.bottom &&
-      style.borderBottomLeftRadius === '0px' && style.borderBottomRightRadius === '0px' &&
+      style.borderBottomLeftRadius === style.getPropertyValue('--surface-radius').trim() &&
+      style.borderBottomRightRadius === style.borderBottomLeftRadius &&
       document.elementFromPoint(field.left + field.width / 2, field.top + 2)?.closest('.board-draft-field') !== null;
-  })()`, "the narrower chat slides up behind the stationary multiline composer with square lower corners");
+  })()`, "the narrower chat slides up behind the stationary multiline composer with the shared surface radius");
   await hover(".board-chat-log");
   await check(`getComputedStyle(draftForm().querySelector('.board-chat')).visibility === 'visible'`, "moving the pointer into chat keeps it open");
   await evaluate(`draftText().focus(); void 0`);
@@ -3908,8 +3971,22 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
     draftForm().querySelector('.draft-placeholder').textContent === 'Опишите цель…'`, "files open the picker and goal mode prompts for a nonempty objective");
   await evaluate(`
     let recordedGoal;
-    const normalRequest = window.taskboard.boardRequest;
-    window.taskboard.boardRequest = async (text, files, project, goal) => {
+    let respond;
+    window.taskboard.boardRequest = async (text, files, project, goal, immediate, id) => {
+      const jobs = savedQueue.get(project);
+      const job = jobs.get(id);
+      if (!goal && !immediate) {
+        window.pushChat({ project, type: 'orchestrator-dialogue-accepted', id });
+      }
+      const result = await respond(text, job.files, project, goal, immediate, id);
+      if (result.ok) {
+        jobs.delete(id);
+      } else if (!immediate) {
+        job.failed = true;
+      }
+      return result;
+    };
+    respond = async (text, files, project, goal) => {
       recordedGoal = { text, goal };
       window.pushChat({ project, type: 'orchestrator-goal', goal: {
         objective: goal === 'resume' ? 'Проверить карточки' : text, status: 'active',
@@ -3924,21 +4001,34 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
   await check(`!draftForm().querySelector('.board-goal').hidden && draftForm().querySelector('.board-goal-status').textContent === 'Активная цель'`, "the goal row shows the status confirmed by the provider");
   await evaluate(`
     const goalPanel = draftForm().querySelector('.board-goal');
-    const [saveGoal, pauseGoal, resumeGoal, clearGoal] = goalPanel.querySelectorAll('button');
+    const [saveGoal, pauseGoal, resumeGoal, clearGoal] = goalPanel.querySelectorAll('.board-goal-actions button');
     const goalEditor = goalPanel.querySelector('textarea');
+    let resumedObjective;
     let savedGoal = { objective: 'Обновить карточки', status: 'active' };
     window.taskboard.boardGoal = async (kind, objective) => {
       if (kind === 'edit' && objective === 'Ошибка') return { ok: false, error: { code: 'BOARD_GOAL_FAILED', message: 'Ошибка сохранения' } };
       if (kind === 'edit') savedGoal = { ...savedGoal, objective };
       if (kind === 'pause') savedGoal = { ...savedGoal, status: 'paused' };
-      if (kind === 'clear') savedGoal = null;
+      if (kind === 'resume') {
+        resumedObjective = objective;
+        savedGoal = { ...savedGoal, status: 'active' };
+        window.pushChat({
+          project: fixture.project,
+          type: 'orchestrator-goal',
+          goal: savedGoal,
+          goalRunning: true,
+        });
+      }
+      if (kind === 'clear') {
+        savedGoal = null;
+      }
       return { ok: true, data: savedGoal };
     };
     goalPanel.querySelector('summary').click();
     goalEditor.value = 'Ошибка';
     goalEditor.dispatchEvent(new Event('input'));
     saveGoal.click();
-    waitFor(() => goalPanel.querySelector('[role=alert]').textContent.includes('Ошибка сохранения'));
+    waitFor(() => goalPanel.querySelector('[role=alert]:not([hidden])')?.textContent.includes('Ошибка сохранения'));
   `);
   await check(`goalPanel.open && goalEditor.value === 'Ошибка' && goalPanel.querySelector('.board-goal-title').textContent === 'Обновить карточки'`, "a failed edit preserves both the stored goal and the proposed text");
   await evaluate(`
@@ -3949,11 +4039,13 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
   `);
   await evaluate(`pauseGoal.click(); waitFor(() => goalPanel.dataset.status === 'paused')`);
   await check(`pauseGoal.hidden && !resumeGoal.hidden && !resumeGoal.disabled`, "the paused goal can be resumed");
-  await evaluate(`resumeGoal.click(); waitFor(() => recordedGoal.goal === 'resume' && draftForm().getAttribute('aria-busy') === 'false')`);
-  await check(`recordedGoal.text === '' && goalPanel.dataset.status === 'active'`, "resuming restarts the saved goal without sending its text again");
+  await evaluate(`
+    resumeGoal.click();
+    waitFor(() => resumedObjective === 'Проверить карточки' && draftForm().getAttribute('aria-busy') === 'false');
+  `);
+  await check(`recordedGoal.text === 'Обновить карточки' && goalPanel.dataset.status === 'active'`, "resuming restarts the saved goal without sending its text again");
   await evaluate(`clearGoal.click(); waitFor(() => goalPanel.hidden)`);
   await evaluate(`
-    window.taskboard.boardRequest = normalRequest;
     const mediaDevices = {
       getUserMedia: async () => {
         voiceAudio = new AudioContext();
@@ -4051,7 +4143,7 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
   await check(`parseFloat(getComputedStyle(draftForm().querySelector('.board-chat-log')).borderTopWidth) === 0`, "mouse drag increases chat height and leaves the transcript unframed");
   await evaluate(`draftForm().querySelector('.board-chat-pin').click(); void 0`);
   await clickBoard();
-  await evaluate(`waitFor(() => draftForm().querySelector('.board-chat').getBoundingClientRect().height === 0)`)
+  await evaluate(`waitFor(() => draftForm().querySelector('.board-chat').clientHeight === 0)`)
     .catch(error => { throw new Error("Unpinned chat did not collapse", { cause: error }); });
   window.setContentSize(760, 760);
   await evaluate(`settle()`);
@@ -4061,7 +4153,7 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
   await check(`!draftText().readOnly`, "empty requests do not start preparation");
   await evaluate(`
     let finishWaiting;
-    window.taskboard.boardRequest = (request, files) => {
+    respond = (request, files) => {
       draftCalls.push({ request, files });
       return new Promise(resolve => { finishWaiting = resolve; });
     };
@@ -4092,20 +4184,38 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
   await evaluate(`draftForm().querySelector('.board-chat-queue [aria-label="Удалить"]').click(); waitFor(() => !draftForm().querySelector('.board-chat-queue').childElementCount)`);
   await evaluate(`draftText().value = 'Сохранить мой запрос'; draftPaste([new File([png], 'image.png', { type: 'image/png' })]); void 0`);
   await evaluate(`byId('project-tabs').querySelector('[aria-selected=true]').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })); settle()`);
-  await check(`fixture.project === 'design-other' && !draftText().value && !draftForm().querySelectorAll('li').length && !draftForm().querySelectorAll('.chat-entry').length && findCard('T-0001').querySelector('.task-description').textContent === 'Описание другой задачи'`, "Down switches projects with isolated input, attachments, chat and description preview");
+  await check(`fixture.project === 'design-other' && !draftText().value && !draftForm().querySelectorAll('li').length && !draftForm().querySelector('.chat-entry:not([hidden])') && findCard('T-0001').querySelector('.task-description').textContent === 'Описание другой задачи'`, "Down switches projects with isolated input, attachments, chat and description preview");
   await evaluate(`draftText().value = 'Другой запрос'; byId('project-tabs').querySelector('[aria-selected=true]').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true })); settle()`);
   await check(`fixture.project === 'design-board' && draftText().value === 'Сохранить мой запрос' && draftForm().querySelectorAll('li').length === 1 &&
     getComputedStyle(findCard('T-0055')).borderTopColor === themeColor('--border')`, "Up restores the source project's draft and attachment without an accent border on the last opened card");
-  await evaluate(`draftForm().querySelector('.board-attachment-remove').click(); settle()`);
+  await evaluate(`
+    draftForm().querySelector('.board-attachment-remove').click();
+    settle();
+  `);
   await check(`draftForm().querySelector('.draft-attachments').hidden`, "attached files can be removed before sending");
-  await evaluate(`draftPaste([new File([new Uint8Array(64 * 1024 * 1024 + 1)], 'large.bin')]); void 0`);
-  await check(`draftForm().querySelectorAll('li').length === 0 && draftForm().textContent.includes('64 МиБ')`, "oversized attachments are rejected without changing the draft");
+  await evaluate(`
+    draftPaste([new File([new Uint8Array(64 * 1024 * 1024 + 1)], 'large.bin')]);
+    draftForm().requestSubmit();
+    waitFor(() => draftForm().textContent.includes('64 МиБ'));
+  `);
+  await check(`draftCalls.length === 1 && draftText().value === 'Сохранить мой запрос' &&
+    draftForm().querySelector('.draft-attachments').textContent.includes('large.bin')`,
+    "sending an oversized pasted file fails and preserves the editable draft");
+  await evaluate(`
+    draftForm().querySelector('.board-attachment-remove').click();
+    settle();
+  `);
   await evaluate(`
     const pickerTransfer = new DataTransfer(); pickerTransfer.items.add(new File(['notes'], 'notes.txt'));
     const designPicker = draftForm().querySelector('[type=file]'); designPicker.files = pickerTransfer.files; designPicker.dispatchEvent(new Event('change'));
     draftText().value = '';
     let resolveDesignDraft;
-    window.taskboard.boardRequest = (request, files) => { draftCalls.push({ request, files }); return new Promise(resolve => { resolveDesignDraft = resolve; }); };
+    respond = (request, files) => {
+      draftCalls.push({ request, files });
+      return new Promise(resolve => {
+        resolveDesignDraft = resolve;
+      });
+    };
     draftForm().requestSubmit(); void 0;
   `);
   await evaluate(`waitFor(() => !!resolveDesignDraft)`);
@@ -4119,12 +4229,15 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
   await evaluate(`
     const managerTaskCall = (id, action) => ({ id: action + id, type: 'dynamicToolCall', title: 'task_' + action,
       text: '{}', status: 'completed', taskChanges: [{ id, action }] });
-    window.taskboard.boardRequest = async (request, files) => { draftCalls.push({ request, files }); return { ok: true, data: { answer: 'Готово', items: [managerTaskCall('T-0056', 'create')] } }; };
+    respond = async (request, files) => {
+      draftCalls.push({ request, files });
+      return { ok: true, data: { answer: 'Готово', items: [managerTaskCall('T-0056', 'create')] } };
+    };
     draftText().value = 'Создать задачу'; draftText().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })); void 0;
   `);
   await evaluate(`waitFor(() => draftForm().getAttribute('aria-busy') === 'false' && !!draftForm().querySelector('[data-task="T-0056"]'))`);
   await check(`!sheet.open && !draftText().value && draftCalls.at(-1).request === 'Создать задачу' && draftForm().querySelector('.board-chat-log').textContent.includes('Черновик создан')`, "Enter creates a draft and shows the result in the orchestrator chat");
-  await check(`getComputedStyle(draftForm().querySelector('.board-chat')).visibility === 'hidden'`, "sending from the closed field keeps the chat closed");
+  await check(`draftForm().hasAttribute('data-open')`, "sending from the closed field opens the conversation");
   await clickManagerField();
   await evaluate(`waitFor(() => !draftForm().querySelector('.board-chat').getAnimations().length && draftForm().querySelector('.board-chat').getBoundingClientRect().height > 0); `);
   await evaluate(`settle()`);
@@ -4137,13 +4250,13 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
   await evaluate(`const previousTaskLinks = draftForm().querySelectorAll('.board-chat-task').length; void 0`);
   await evaluate(`
     sheet.close();
-    window.taskboard.boardRequest = async () => ({ ok: true, data: { answer: 'На доске три готовых задачи.', changes: [] } });
+    respond = async () => ({ ok: true, data: { answer: 'На доске три готовых задачи.', changes: [] } });
     draftText().value = 'Что на доске?'; draftForm().requestSubmit(); void 0;
   `);
   await evaluate(`waitFor(() => draftForm().getAttribute('aria-busy') === 'false' && draftForm().textContent.includes('На доске три готовых задачи.'))`);
   await check(`!draftText().value && draftForm().querySelectorAll('.board-chat-task').length === previousTaskLinks`, "a discussion reply does not add a task result");
   await evaluate(`
-    window.taskboard.boardRequest = async () => ({ ok: true, data: { answer: '', items: [managerTaskCall('T-0055', 'cancel')] } });
+    respond = async () => ({ ok: true, data: { answer: '', items: [managerTaskCall('T-0055', 'cancel')] } });
     draftText().value = 'Задача 55 не актуальна, отменяй'; draftForm().requestSubmit(); void 0;
   `);
   await evaluate(`waitFor(() => draftForm().getAttribute('aria-busy') === 'false' && !!draftForm().querySelector('[data-task="T-0055"]'))`);
@@ -4212,11 +4325,28 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
   await evaluate(`
     const managerRequests = [];
     let stoppedOrchestrator = 0;
-    window.taskboard.boardRequest = (text, files, project, goal, immediate, id) => new Promise(resolve => {
+    respond = (text, files, project, goal, immediate, id) => new Promise(resolve => {
       managerRequests.push({ text, files, project, immediate, id, resolve });
     });
     window.taskboard.stopOrchestrator = async () => {
       stoppedOrchestrator++;
+      const turns = [
+        { messages: [{ text: managerRequests[0].text, files: [] }], items: steeredItems.slice(0, 2) },
+        {
+          messages: [{ ...steerMessage, clientId: steered.id }],
+          items: [
+            steeredItems.at(-1),
+            { id: 'stop', type: 'agentMessage', text: 'Ответ остановлен.', status: 'completed', phase: 'final_answer' }
+          ]
+        }
+      ];
+      window.taskboard.boardHistory = async () => ({ ok: true, data: { id: 'thread', turns } });
+      window.finishReply = (index, answer) => {
+        const { text, files, id, resolve } = managerRequests[index];
+        const items = [{ id: 'reply-' + id, type: 'agentMessage', text: answer, status: 'completed', phase: 'final_answer' }];
+        turns.push({ messages: [{ text, files, clientId: id }], items });
+        resolve({ ok: true, data: { answer, items, changes: [] } });
+      };
       managerRequests[0].resolve({ ok: true, data: { id: 'thread', answer: '', changes: [], items: steeredItems, error: 'Ответ остановлен.' } });
       return { ok: true };
     };
@@ -4276,7 +4406,7 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
   await evaluate(`const activityHint = draftForm().querySelector('.draft-placeholder');
     const ordinaryHint = activityHint.textContent; void 0`);
   await clickBoard();
-  await evaluate(`waitFor(() => draftForm().querySelector('.board-chat').getBoundingClientRect().height === 0)`);
+  await evaluate(`waitFor(() => draftForm().querySelector('.board-chat').clientHeight === 0)`);
   await check(`!draftText().readOnly && draftForm().getAttribute('aria-busy') === 'true'`, "an outside click collapses the chat and the field remains editable while the reply continues");
   await check(`activityHint.textContent === 'Думаю…' && draftText().value === '' &&
     activityHint.parentElement === draftText().parentElement && getComputedStyle(activityHint).visibility === 'visible'`,
@@ -4366,22 +4496,37 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
   await check(`stoppedOrchestrator === 1 && draftForm().textContent.includes('Ответ остановлен.') &&
     managerRequests[1].text === 'Уточнение к запросу' && managerRequests[1].files[0].name === 'follow-up.txt' &&
     managerRequests[1].project === managerRequests[0].project && draftText().value === 'Новый черновик'`, "stopping a reply sends the first queued message with its own attachment and preserves the new draft");
-  await evaluate(`managerRequests[1].resolve({ ok: false, error: { message: 'Не удалось отправить' } }); waitFor(() => draftForm().querySelector('.board-chat-queue button'))`);
-  await check(`managerRequests.length === 2 && draftText().value === 'Новый черновик' &&
-    draftForm().querySelector('.board-chat-queue').textContent.includes('Не отправлено')`, "a failed send keeps the draft and later messages and pauses the queue");
-  await evaluate(`draftForm().querySelector('.board-chat-queue button').click(); waitFor(() => managerRequests.length === 3)`);
-  await check(`managerRequests[2].text === 'Уточнение к запросу' && managerRequests[2].files[0].name === 'follow-up.txt'`, "retry sends the original message with its attachment");
-  await evaluate(`managerRequests[2].resolve({ ok: true, data: { answer: 'Получил уточнение', changes: [] } }); waitFor(() => managerRequests.length === 4)`);
-  await check(`managerRequests[3].text === 'Следующее сообщение' && !managerRequests[3].files.length &&
-    draftForm().querySelector('.board-chat-queue').childElementCount === 0`, "successful retry sends the next message without mixing attachments");
-  await evaluate(`draftForm().closeChat(); void 0`);
-  await evaluate(`managerRequests[3].resolve({ ok: true, data: { answer: 'Получил второе сообщение', changes: [] } }); waitFor(() => !draftForm().querySelector('.chat-thinking'))`);
+  await evaluate(`
+    managerRequests[1].resolve({ ok: false, error: { message: 'Не удалось отправить' } });
+    waitFor(() => managerRequests.length === 3 && draftForm().querySelector('.board-queued-failed'));
+  `);
+  await check(`draftText().value === 'Новый черновик' &&
+    draftForm().querySelector('.board-queued-failed').textContent === 'Не отправлено' &&
+    managerRequests[2].text === 'Следующее сообщение' && !managerRequests[2].files.length`,
+    "a failed send keeps the draft and lets the next message through without mixing attachments");
+  await evaluate(`
+    finishReply(2, 'Получил второе сообщение');
+    waitFor(() => draftForm().textContent.includes('Получил второе сообщение'));
+  `);
+  await evaluate(`
+    draftForm().querySelector('.board-queued-failed + button').click();
+    waitFor(() => managerRequests.length === 4);
+  `);
+  await check(`managerRequests[3].text === 'Уточнение к запросу' &&
+    managerRequests[3].files[0].name === 'follow-up.txt' &&
+    draftForm().querySelector('.board-chat-queue').childElementCount === 0`,
+    "retry sends the original message with its attachment and clears the queue");
+  await evaluate(`
+    draftForm().closeChat();
+    finishReply(3, 'Получил уточнение');
+    waitFor(() => !draftForm().querySelector('.chat-thinking'));
+  `);
   await check(`draftForm().getAttribute('aria-busy') === 'false' &&
     getComputedStyle(activityHint).visibility === 'hidden' && draftText().value === 'Новый черновик'`,
     "finishing while collapsed leaves the draft visible and clears the running state");
   await clickManagerField();
   await check(`activityHint.textContent === ordinaryHint`, "focusing the composer after completion restores its ordinary prompt");
-  await check(`draftText().value === 'Новый черновик' && draftForm().textContent.includes('Получил второе сообщение')`, "the composer keeps text entered while queued requests complete");
+  await check(`draftText().value === 'Новый черновик' && draftForm().textContent.includes('Получил уточнение')`, "the composer keeps text entered while queued requests complete");
   await check(`immediateBubbles().length === 1 && !immediateBubbles()[0].closest('details') &&
     appearsBefore(immediateBubbles()[0], draftForm().querySelector('[data-item="final:after-steer"]'))`,
     "folding the completed reply leaves the immediate message visible in chronological order");

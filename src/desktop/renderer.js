@@ -6109,14 +6109,24 @@ function stateLabel(done, text, taskId = taskInSheet?.id) {
   return label;
 }
 
+function syncReviewHeading(heading, task) {
+  const kind = reviewCheckId(task) ? "linked" : task.reviewStop.kind;
+  if (heading.dataset.kind !== kind) {
+    heading.dataset.kind = kind;
+    bindLocalized(heading, "textContent", () => t("review_stop." + kind));
+  }
+}
+
 function taskBriefSections(task) {
   const current = frame.board?.tasks.find(card => card.id === task.id);
   const stop = current?.reviewStop;
   if (stop) {
-    const kind = reviewCheckId(current) ? "linked" : stop.kind;
+    const heading = element("h3");
+    heading.id = "review-request-heading";
+    syncReviewHeading(heading, current);
     const request = element("section", undefined, "sheet-section");
     request.append(
-      element("h3", () => t("review_stop." + kind)),
+      heading,
       element("p", stop.reason, "review-request"),
     );
     body.append(request);
@@ -9226,6 +9236,10 @@ function update(next) {
     }
     if (tagsChanged) byId("task-sheet-tags")?.replaceChildren(...tagBadges(taskInSheet.tags));
     const task = frame.board?.tasks.find(entry => entry.id === taskInSheet.id);
+    const heading = byId("review-request-heading");
+    if (heading && task?.reviewStop) {
+      syncReviewHeading(heading, task);
+    }
     const archived = frame.board?.archived.find(entry => entry.id === taskInSheet.id);
     const cleaned = taskInSheet.cleanupAvailable && frame.board?.cleanedTasks?.includes(taskInSheet.id);
     if (byId("task-details-loading") || byId("task-details-load-error") || byId("task-approve")?.disabled) return;
