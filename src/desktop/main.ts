@@ -11022,7 +11022,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     }
     if (writeProbeRetry) {
       // Persist the claim before starting Codex so a desktop exit cannot grant another automatic attempt.
-      if (!returnTask && !recoveringWriteProbeTurn && (!slotId ||
+      if (!recoveringWriteProbeTurn && (!slotId ||
           !recordWriteProbeRetryFailure(project, slotId, linked, t("ui.write_probe_retry_interrupted")))) {
         return cliFailure("CHAT_BUSY", "The queued write probe retry is no longer pending.");
       }

@@ -3754,6 +3754,79 @@ test("the manager can replace a busy chat after its last turn ends", async () =>
   assert.equal(f.runtime.projectOperations.size, 0);
 });
 
+test("a review return cannot start a third time after two timeouts across restarts", async () => {
+  const project = "project";
+  for (const firstSent of [true, false]) {
+    const first = fixture("started", undefined, true);
+    const { task } = first;
+    task.status = "in_progress";
+    task.reviewReturn = task.revision;
+    first.slots.defer(project, task.id, { revision: task.revision, reviewReturn: true });
+    const pending = () => first.slots.entries(project).find(entry => matchesQueuedExecutor(entry, task));
+    const makeDue = () => runtimeTransaction(first.location(project), entries => {
+      const entry = entries.find(row => matchesQueuedExecutor(row, task));
+      assert.ok(entry?.writeProbeRetry);
+      entry.writeProbeRetry.notBefore = 0;
+      if (entry.turnRecovery) {
+        entry.turnRecovery.notBefore = 0;
+      }
+    });
+    const timeout = (sent: boolean) => Object.assign(new Error("Codex start timed out"), {
+      code: sent ? "CODEX_START_UNCONFIRMED" : "CODEX_START_TIMEOUT",
+      afterLink: true,
+      startTimeout: sent,
+    });
+    first.startupFailures.push(timeout(firstSent));
+    first.openBoard();
+    first.runtime.scheduleAgentWork();
+    await waitFor(() => Boolean(pending()?.writeProbeRetry) && !first.runtime.projectOperations.size, "first timeout");
+    first.subscriptions.clear();
+    const original = pending()?.turnRequest;
+    assert.ok(original);
+    assert.equal(pending()?.turnDispatched, firstSent);
+
+    const retry = fixture("started", undefined, true, first);
+    retry.recovery.verdict = "without-execution";
+    retry.startupFailures.push(timeout(true));
+    makeDue();
+    retry.openBoard();
+    retry.runtime.scheduleAgentWork();
+    await waitFor(() => retry.sentTurns.length === 1 && !retry.runtime.projectOperations.size, "retry timed out");
+    retry.subscriptions.clear();
+    assert.equal(retry.recovery.reads, firstSent ? 1 : 0);
+    assert.equal(retry.launched.length, 1);
+    const second = pending()?.turnRequest;
+    assert.ok(second);
+    if (firstSent) {
+      assert.notEqual(second.clientId, original.clientId);
+    } else {
+      assert.equal(second.clientId, original.clientId);
+    }
+    assert.equal(pending()?.turnDispatched, true);
+
+    const reopened = fixture("started", undefined, true, first);
+    reopened.recovery.reason = "History unavailable";
+    makeDue();
+    reopened.openBoard();
+    reopened.runtime.scheduleAgentWork();
+    await waitFor(() => reopened.recovery.reads === 1 && !reopened.runtime.projectOperations.size, "history unavailable");
+    assert.deepEqual(pending()?.turnRequest, second);
+    assert.equal(reopened.launched.length, 0);
+    assert.equal(task.status, "in_progress");
+    reopened.recovery.reason = "";
+    reopened.recovery.verdict = "without-execution";
+    makeDue();
+    reopened.runtime.scheduleAgentWork();
+    await waitFor(() => task.status === "blocked" || reopened.launched.length > 0, "settled second timeout");
+    assert.equal(reopened.recovery.reads, 2);
+    assert.equal(reopened.launched.length, 0);
+    assert.equal(task.status, "blocked");
+    assert.equal(task.blocked?.retryExecutor, true);
+    assert.match(task.blocked?.reason ?? "", /Codex start timed out/);
+    assert.ok(reopened.slots.entries(project).every(entry => entry.kind !== "queue" && entry.kind !== "slot"));
+  }
+});
+
 test("missing rollout and start timeout preserve the non-Git queue across restart", async () => {
   const project = "project";
   for (const outcome of ["retry", "exhaust", "stop", "unknown", "active", "unused"] as const) {
@@ -3769,13 +3842,14 @@ test("missing rollout and start timeout preserve the non-Git queue across restar
     });
     first.startupFailures.push(timeout());
     first.openBoard();
+    const startedAt = Date.now();
     first.runtime.scheduleAgentWork();
     const pending = () => first.slots.entries(project).find(entry => entry.kind === "queue");
     await waitFor(() => first.launched.length === 1 && !first.runtime.projectOperations.size, "timeout releases slot");
     assert.equal(task.codexThreadId, nextThread);
     assert.equal(pending()?.writeProbeRetry?.cwd, cwd);
     assert.equal(pending()?.turnDispatched, sent);
-    assert.ok(pending()!.writeProbeRetry!.notBefore > Date.now());
+    assert.ok(pending()!.writeProbeRetry!.notBefore >= startedAt + 5_000, outcome);
     const reference = pending()!.turnRequest!;
     assert.equal(reference.threadId, nextThread);
     assert.deepEqual(first.sentTurns, sent ? [nextThread] : []);

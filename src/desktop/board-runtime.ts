@@ -436,6 +436,10 @@ export function queueWriteProbeRetry(project: string, slotId: string, task: Queu
     let queued = entries.find(entry => entry.kind === "queue" && entry.task === task.id);
     if (queued) {
       if (!matchesQueuedExecutor(queued, task) || (queued.writeProbeRetry && !slot.turnRequest)) return false;
+      if (queued.writeProbeRetry && retry.firstTimeout) {
+        // A new request gets its own history checks, but the launch retry is already spent.
+        queued.writeProbeRetry.failure = retry.firstTimeout;
+      }
       queued.writeProbeRetry ??= retry;
     } else {
       queued = { id: "queue:" + task.id, kind: "queue", owner: 0, task: task.id, revision: task.revision,
@@ -759,7 +763,6 @@ export function settleCrashedExecutorTurn(project: string, slotId: string | unde
       delete entry.restart;
     } else if (verdict === "without-execution") {
       if (!(entry.reviewReturn || entry.turnRecovery?.startTimeout) || !reference || reference.threadId !== task.codexThreadId) return false;
-      if (entry.reviewReturn && entry.writeProbeRetry) delete entry.writeProbeRetry.failure;
     } else if (!entry.restart || (reference
       ? entry.restart.threadId !== reference.threadId
       : !entry.automaticContinuation)) return false;
