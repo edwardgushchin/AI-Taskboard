@@ -3915,8 +3915,7 @@ test("BOARD_BUSY clears a stale automatic review warning and preserves real erro
   assert.equal(progress.hidden, true);
 });
 
-test("BOARD_BUSY during manager preparation releases the writer alongside two reviews", { timeout: 300_000 }, async t => {
-  const f = fixture(t);
+async function boardWithTwoReviews(f: ReturnType<typeof fixture>) {
   await f.cli(["init"], { git: false });
   await f.cli(["settings"], { reviewMode: "reviewer-human", autoMode: true, taskLimits: { reviewer: 1 } });
   for (const title of ["First", "Second"]) {
@@ -3930,6 +3929,37 @@ test("BOARD_BUSY during manager preparation releases the writer alongside two re
     assert.equal(result.ok, true, JSON.stringify(result));
   }
   const { data: board } = await f.cli(["list", "--compact"]);
+  return board;
+}
+
+test("a busy first reservation leaves the reviewer slot available for the next submission", { timeout: 300_000 }, async t => {
+  const f = fixture(t);
+  const board = await boardWithTwoReviews(f);
+  const [first, second] = board.tasks;
+  const turns: string[] = [];
+  f.setReviewer(async ({ id }) => {
+    turns.push(id);
+    return { summary: "Verified", needsHuman: false, findings: [], evidence: ["Read the submission"] };
+  });
+  const watch = f.schedule(board, async () => assert.fail("Unexpected manager run"));
+  t.mock.method(f.agentSlots, "acquire", () => {
+    throw new TaskboardError("BOARD_BUSY", "Temporary contention");
+  }, { times: 1 });
+  watch.tick();
+  assert.ok(watch.reviewDone(second.id));
+  assert.equal(watch.reviewDone(first.id), undefined);
+  watch.tick();
+  await watch.done();
+  assert.equal(turns[0], second.id);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await watch.done();
+  assert.deepEqual(turns, [second.id, first.id]);
+  assert.equal(f.agentSlots.entries(f.project).some(entry => entry.kind === "slot"), false);
+});
+
+test("BOARD_BUSY during manager preparation releases the writer alongside two reviews", { timeout: 300_000 }, async t => {
+  const f = fixture(t);
+  const board = await boardWithTwoReviews(f);
   const started = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const reviews: string[] = [];
@@ -6163,12 +6193,13 @@ test("reviewers agree to submissions or return defects, and the manager controls
     assert.deepEqual([...reviewed].sort(), tasks.slice(0, 4).map(task => task.id));
     assert.deepEqual(Object.entries(watch.reviewing()), tasks.slice(0, 4).map(task => [task.id, "reviewer"]));
     releaseFailure.resolve();
-    await new Promise<void>(resolve => setImmediate(resolve));
-    assert.equal(f.boardListeners.size, 1);
+    await watch.reviewDone(tasks[1].id);
+    await Promise.race([queued.promise, timedOut]);
+    assert.equal(f.boardListeners.size, 0);
+    assert.equal(watch.reviewDone(tasks[1].id), undefined);
     assert.ok(!f.cliCalls.some(([action, id]) => action === "request-changes" && id === tasks[1].id));
     f.setRunning(tasks[1].id, false);
-    watch.runChanged();
-    await Promise.race([queued.promise, timedOut]);
+    watch.tick();
     const returned = await waitForDecision(tasks[1].id, "request-changes");
     assert.equal(returned.status, "in_progress");
     assert.equal(returned.history.findLast((event: any) => event.action === "request-changes").actor, "reviewer");

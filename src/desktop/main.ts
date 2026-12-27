@@ -8793,7 +8793,7 @@ function readyReviews(watch: BoardWatch, display?: (task: Board["tasks"][number]
         (!task.reviewApproved && !task.reviewNoted && !task.reviewSkillActionIssue)) &&
       (!task.reviewStagePause || task.reviewStagePause.continueStages || retry?.pauseRevision === task.revision ||
         (pending?.resumeStagePause && pending.revision === task.revision)) &&
-      ((independent && task.reviewHasCommit) || !executorBusy(project, task.id)) &&
+      ((independent && task.reviewHasCommit && !pending) || !executorBusy(project, task.id)) &&
       (!display || display(task, ready, retrying));
   });
 }
@@ -8828,12 +8828,15 @@ function scheduleAutoReview(watch: BoardWatch) {
   if (!tab) return;
   const capacity = availableReviewSlots(watch);
   const ready = readyReviews(watch).filter(task => !reviewTaskPaused(project, task, settings));
-  const independent = ready.filter(task => usesIndependentReviewer(modeOf(task))).slice(0, capacity);
-  for (const task of independent) {
+  let started = 0;
+  for (const task of ready) {
+    if (started >= capacity) break;
+    if (!usesIndependentReviewer(modeOf(task))) continue;
     const { id } = task;
     const mode = modeOf(task);
     const release = reserveAgent(project, "reviewer", "review:" + id, undefined, { id, mode });
     if (!release) continue;
+    started++;
     watch.reviewAttempts.set(id, { key: reviewAttempt(task, settings), targetHead: task.reviewTargetHead });
     watch.reviewerRuns.set(id, release.run(() => reviewSubmission(watch, id, 4, mode)).finally(() => {
       watch.reviewerRuns.delete(id);
@@ -8841,9 +8844,9 @@ function scheduleAutoReview(watch: BoardWatch) {
       publishReviewActivity(project);
     }));
   }
-  if (independent.length) publishReviewActivity(project);
+  if (started) publishReviewActivity(project);
   if (settings.autoMode) scheduleAutoBoard(watch);
-  if (!managerAvailable || capacity <= independent.length) return;
+  if (!managerAvailable || capacity <= started) return;
   const task = ready.find(task => modeOf(task) === "manager");
   if (!task) return;
   watch.managerAutoReviewRunning = true;
@@ -8917,27 +8920,6 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
   const operation = beginOperation(project, t("ui.reviewer_50c42665") + " · " + id, true);
   const { signal } = operation.controller;
   reviewOperations.set(key, operation);
-  const waitForExecutor = async (revision: number) => {
-    signal.throwIfAborted();
-    if (!executorBusy(project, id)) return true;
-    const ready = Promise.withResolvers<boolean>();
-    const updated = (board: Board) => {
-      const task = board.tasks.find(task => task.id === id);
-      if (!task || task.revision > revision || (task.revision === revision && task.status !== "review") ||
-          !usesIndependentReviewer(taskReviewMode(task, board.settings))) ready.resolve(false);
-      else if (!executorBusy(project, id)) ready.resolve(true);
-    };
-    const unsubscribe = observeBoardTasks(watch.board, updated);
-    const abort = () => ready.reject(signal.reason);
-    signal.addEventListener("abort", abort, { once: true });
-    try {
-      updated(watch.board);
-      return await ready.promise;
-    } finally {
-      signal.removeEventListener("abort", abort);
-      unsubscribe();
-    }
-  };
   let usage: TokenUsageReport | undefined;
   let skillAttempt: ReviewSkillAttempt | undefined;
   let checkpointToRemove: string | undefined;
@@ -9479,7 +9461,6 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
         reviewed.reviewAttempt = skillAttempt;
         saveReviewReports(project, reports);
       }
-      if (!(await waitForExecutor(revision)) || executorBusy(project, id)) return;
       signal.throwIfAborted();
       const decision = {
         revision, targetHead, reviewMode, reviewModeVersion, reviewDecision: reviewDecision ?? 0,
@@ -9489,11 +9470,16 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
       const pendingDecision: PendingReviewDecision = resumeStagePause
         ? { ...decision, resumeStagePause: "fresh-report" }
         : decision;
-      if (retry) {
+      const waiting = executorBusy(project, id);
+      if (retry || waiting) {
         reviewed.pendingDecision = pendingDecision;
         saveReviewReports(project, reports);
-        setRetry();
+        if (retry) setRetry();
         if (checkpointToRemove) rmSync(checkpointToRemove, { force: true });
+      }
+      if (waiting) {
+        usage = undefined;
+        return;
       }
       const decided = await recordDecision(reviewer, pendingDecision, {
         reviewArtifacts: resumeStagePause ? reviewed.artifacts : undefined,
