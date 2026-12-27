@@ -2657,7 +2657,7 @@ async function main() {
         } else if (command === "preview") {
           if (!id) throw new TaskboardError("INVALID_INPUT", "Supply a task ID.");
           const { store, task } = onBoard(location, store => ({ store, task: previewTask(store, id) }));
-          const preview = previewSubmission(store, task, values.compact === true, input);
+          const { preview, checkArtifacts } = previewSubmission(store, task, values.compact === true, input);
           data = preview;
           if (input.force !== undefined && (typeof input.force !== "boolean" || input.runChecks !== true)) {
             throw new TaskboardError("INVALID_INPUT", "Supply boolean force with runChecks: true.");
@@ -2669,6 +2669,7 @@ async function main() {
                 ...(preview.base && { base: preview.base }) }, undefined, input.force === true);
             data = { ...preview, checks };
           }
+          checkArtifacts?.();
           onBoard(location, store => previewTask(store, id, task.revision));
         } else if (command === "review-artifact") {
           if (!id) throw new TaskboardError("INVALID_INPUT", "Supply a task ID.");
