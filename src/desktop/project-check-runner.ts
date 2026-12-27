@@ -16,6 +16,7 @@ import { isDeepStrictEqual, promisify, stripVTControlCharacters } from "node:uti
 import { setTimeout as wait } from "node:timers/promises";
 import { TaskboardError } from "../cli/model.ts";
 import { recordCheck } from "../cli/timeline.ts";
+import { readSavedText } from "../cli/artifacts.ts";
 import { redactSecrets } from "../cli/redact.ts";
 import { directory, readJson, removeFile, withLock, writeJson } from "../cli/storage.ts";
 import { executionSettings, checkSettingsKey, planProjectChecks, readProjectChecks } from "./project-check-settings.ts";
@@ -34,6 +35,7 @@ type Rule = ReturnType<typeof planProjectChecks>["applicable"][number];
 type Outcome = "passed" | "failed" | "start-error" | "cancelled" | "timeout" | "interrupted";
 type Result = {
   id: string;
+  forced?: boolean;
   snapshot: Snapshot;
   version: number;
   rule: Rule;
@@ -737,14 +739,14 @@ function pruneReports(dir: string, current: string) {
   }
 }
 
-function trackCheck(project: string, request: Result, result: Result, force = false) {
+function trackCheck(project: string, request: Result, result: Result, force = false, comparison?: string) {
   const { snapshot, rule, version } = request;
   const { taskId, tree, stage, paths, head, targetHead, base } = snapshot;
   const inputs = { version, rule, paths, head, targetHead, base, token: stage === "review" ? snapshot.token : undefined };
   const environment = { ...result.environment, node: process.version, arch: process.arch };
   const reused = request.id !== result.id || result.reuse !== undefined;
   const kind = reused ? "reused" : force || stage === "merge" ? "independent" : "ran";
-  recordCheck(project, taskId, kind, tree, rule.name, inputs, environment, reused ? 0 : result.durationMs);
+  recordCheck(project, taskId, kind, tree, rule.name, inputs, environment, reused ? 0 : result.durationMs, comparison);
   return result;
 }
 
@@ -814,7 +816,104 @@ function newReport(snapshot: Snapshot, rule: Rule, version: number): Result {
   };
 }
 
-export async function integrationCheck(profile: string, project: string, snapshot: Snapshot, rule: Rule, version: number) {
+type ReviewEvidence = Parameters<typeof readSavedText>[0] | "independent" | undefined;
+
+export function compareCheckSnapshots(source: Snapshot, merge: Snapshot) {
+  if (source.stage !== "review" || merge.stage !== "merge" || source.taskId !== merge.taskId) {
+    return "different-submission";
+  }
+  if (!oid.test(source.tree) || !oid.test(merge.tree)) {
+    return "incomplete-inputs";
+  }
+  if (source.tree !== merge.tree) {
+    return "different-tree";
+  }
+  for (const snapshot of [source, merge]) {
+    if (!oid.test(snapshot.head) || !oid.test(snapshot.targetHead) || !oid.test(lintBase(snapshot)) ||
+        !Array.isArray(snapshot.paths) || !snapshot.paths.every(path => typeof path === "string" && path.length)) {
+      return "incomplete-inputs";
+    }
+  }
+  if (!isDeepStrictEqual(source.paths, merge.paths)) {
+    return "different-paths";
+  }
+  return lintBase(source) === lintBase(merge) ? "match" : "different-base";
+}
+
+// Diagnostic only. Compare the submitted preview with its signed original, then
+// compare execution inputs with the merge request (which has no preview token).
+export function compareReview(profile: string, project: string, evidence: ReviewEvidence,
+  merge: Snapshot, rule: Rule, version: number, environment: Result["environment"]) {
+  if (evidence === "independent") {
+    return "independent";
+  }
+  if (!evidence) {
+    return "missing-submission";
+  }
+  try {
+    const saved = JSON.parse(readSavedText(evidence));
+    const preview: Snapshot = saved.preview;
+    if (evidence.source !== "check-" + saved.runId + ".json" || saved.name !== rule.name) {
+      return "different-submission";
+    }
+    const dir = reports(profile, project, false);
+    const latest = readJson(latestFile(dir, preview, rule.name)) as { id: string; signature: string };
+    if (latest.id !== saved.runId) {
+      return "different-run";
+    }
+    const report = readProjectCheck(profile, project, latest.id);
+    const source = report.snapshot;
+    if (source.stage !== "review" || preview.stage !== "review" || !preview.token || preview.token !== source.token) {
+      return "invalid-token";
+    }
+    if (!isDeepStrictEqual(preview, source)) {
+      return "different-preview";
+    }
+    const cache = cacheBucket(dir, source, report.rule, report.version);
+    if (!latest.signature || latest.signature !== cache.sign(report)) {
+      return "invalid-signature";
+    }
+    if (report.forced === true) {
+      return "forced";
+    }
+    if (report.forced !== false) {
+      return "incomplete-inputs";
+    }
+    if (!passedCheck(report) || saved.outcome !== "passed" || saved.exitCode !== 0 || saved.output !== report.output) {
+      return "unsuccessful";
+    }
+    if (!fresh(report)) {
+      return "invalid-age";
+    }
+    if (report.version !== version || saved.version !== version) {
+      return "different-version";
+    }
+    if (report.rule.cwd !== rule.cwd || saved.cwd !== rule.cwd) {
+      return "different-directory";
+    }
+    if (report.rule.program !== rule.program || !isDeepStrictEqual(report.rule.args, rule.args) ||
+        !isDeepStrictEqual(saved.command, [rule.program, ...rule.args.map(redactSecrets)])) {
+      return "different-command";
+    }
+    if (!isDeepStrictEqual(report.rule, rule)) {
+      return "different-rule";
+    }
+    const identified = rule.localPlatform ? environment.versions?.buildEnvironment :
+      environment.image && (rule.program === "deslop-please" || environment.docker && environment.endpoint);
+    if (!environment.host || !identified) {
+      return "incomplete-inputs";
+    }
+    if (!isDeepStrictEqual(report.environment, environment)) {
+      return "different-environment";
+    }
+    return compareCheckSnapshots(source, merge);
+  } catch {
+    return "unverified-report";
+  }
+}
+
+export async function integrationCheck(profile: string, project: string, snapshot: Snapshot, rule: Rule, version: number,
+  evidence?: ReviewEvidence) {
   const dir = reports(profile, project);
   const settings = executionSettings(readProjectChecks(profile, project));
   if ((rule.localPlatform || settings.trustedRustWsl) &&
@@ -825,7 +924,8 @@ export async function integrationCheck(profile: string, project: string, snapsho
   running.add(report.id);
   try {
     const result = await sharedCheck(dir, project, report, settings.rustImage);
-    return trackCheck(project, report, result);
+    const comparison = compareReview(profile, project, evidence, snapshot, rule, version, result.environment);
+    return trackCheck(project, report, result, false, comparison);
   } finally {
     running.delete(report.id);
     removeFile(resultFile(dir, report.id));
@@ -850,6 +950,7 @@ export async function runProjectCheck(profile: string, project: string, source: 
     return current;
   }
   const report = newReport(snapshot, rule, settings.version);
+  report.forced = force;
   const { id } = report;
   const latest = latestFile(dir, snapshot, name);
   withLock(dir, () => writeJson(latest, { id }));

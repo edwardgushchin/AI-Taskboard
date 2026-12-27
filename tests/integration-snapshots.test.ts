@@ -1,13 +1,92 @@
 import assert from "node:assert/strict";
-import { cpSync, existsSync, readdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { createHmac, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomUUID } from "node:crypto";
 import { suite, test } from "node:test";
 import { addition, fixture, middle, skip } from "./fixtures/integration.ts";
-import { reports, reviewCheck, previewChecks, runProjectCheck } from "../src/desktop/project-check-runner.ts";
+import { compareReview, readProjectCheck, reports, reviewCheck, previewChecks, runProjectCheck } from "../src/desktop/project-check-runner.ts";
 import { recordExecutorResult } from "../src/desktop/executor-results.ts";
 
 suite("integration snapshots", { concurrency: 2 }, () => {
+  test("signed submission matches merge inputs without skipping either run", { skip }, async t => {
+    const { setup, project, env, git, cli, rule, disposed } = fixture(t);
+    const { id, submit } = await setup();
+    await rule(30, ["review", "merge"]);
+    const preview = await cli(["preview", id, "--compact"], { runChecks: true });
+    const task = await submit();
+    const profile = env.AI_TASKBOARD_CHECK_PROFILE;
+    const dir = reports(profile, project);
+    const { source, sha256 } = task.result.boardChecks[0];
+    const file = join(project, ".tasks", "artifacts", id, sha256, source);
+    const evidence = { source, sha256, file };
+    const run = readProjectCheck(profile, project, preview.checks[0].data.runId);
+    const { targetHead, tree, paths } = run.snapshot;
+    const merge = { stage: "merge" as const, taskId: id, head: task.git.submission.sha, targetHead, tree, paths };
+    const compare = (snapshot = merge, check = run.rule, version = run.version, environment = run.environment) =>
+      compareReview(profile, project, evidence, snapshot, check, version, environment);
+    assert.equal(compare(), "match");
+    assert.equal(compare({ ...merge, taskId: "T-9999" }), "different-submission");
+    assert.equal(compare({ ...merge, tree: "755f09ca".padEnd(40, "0") }), "different-tree");
+    assert.equal(compare({ ...merge, paths: ["other"] }), "different-paths");
+    assert.equal(compare({ ...merge, targetHead: "b".repeat(40) }), "different-base");
+    assert.equal(compare(merge, run.rule, run.version + 1), "different-version");
+    assert.equal(compare(merge, { ...run.rule, cwd: "src" }), "different-directory");
+    assert.equal(compare(merge, { ...run.rule, program: "node" }), "different-command");
+    assert.equal(compare(merge, { ...run.rule, args: ["other"] }), "different-command");
+    assert.equal(compare(merge, { ...run.rule, seconds: 45 }), "different-rule");
+    assert.equal(compare(merge, run.rule, run.version, { ...run.environment, image: "other" }), "different-environment");
+    assert.equal(compare(merge, run.rule, run.version, { ...run.environment, image: "" }), "incomplete-inputs");
+    const verify = (proof: Parameters<typeof compareReview>[2], owner = profile, root = project) =>
+      compareReview(owner, root, proof, merge, run.rule, run.version, run.environment);
+    assert.equal(verify("independent"), "independent");
+    assert.equal(verify(undefined), "missing-submission");
+    assert.equal(verify({ ...evidence, sha256: "0".repeat(64) }), "unverified-report");
+    const other = join(profile, "other");
+    mkdirSync(other);
+    cpSync(dir, reports(other, project), { recursive: true });
+    assert.notEqual(verify(evidence, other), "match");
+    cpSync(dir, reports(profile, other), { recursive: true });
+    assert.notEqual(verify(evidence, profile, other), "match");
+    const saved = JSON.parse(readFileSync(file, "utf8"));
+    saved.preview.token = "changed";
+    const changed = JSON.stringify(saved);
+    const copy = join(profile, "different.json");
+    writeFileSync(copy, changed);
+    assert.equal(verify({ source, file: copy, sha256: createHash("sha256").update(changed).digest("hex") }), "invalid-token");
+
+    const latest = join(dir, readdirSync(dir).find(name => name.endsWith(".latest"))!);
+    const pointer = JSON.parse(readFileSync(latest, "utf8"));
+    const secret = JSON.parse(readFileSync(join(dir, "merge-" + pointer.key[0], "key.json"), "utf8"));
+    const original = join(dir, run.id + ".json");
+    writeFileSync(latest, JSON.stringify({ ...pointer, signature: "bad" }));
+    assert.equal(compare(), "invalid-signature");
+    const sign = (fields: object) => {
+      const report = { ...run, ...fields };
+      const signature = createHmac("sha256", secret).update(JSON.stringify([pointer.key, report])).digest("hex");
+      writeFileSync(original, JSON.stringify(report));
+      writeFileSync(latest, JSON.stringify({ ...pointer, signature }));
+    };
+    for (const fields of [{ pending: true }, { truncated: true }, { exitCode: 1 }, { outcome: "failed" }]) {
+      sign(fields);
+      assert.equal(compare(), "unsuccessful");
+    }
+    sign({ started: Date.now() - 86400000 });
+    assert.equal(compare(), "invalid-age");
+    sign({ started: Date.now() + 60000 });
+    assert.equal(compare(), "invalid-age");
+    sign({ forced: true });
+    assert.equal(compare(), "forced");
+    sign({});
+    assert.equal(compare(), "match");
+    await cli(["accept", id], { revision: task.revision, targetHead });
+    disposed(2);
+    const { events } = await cli(["timeline", id]);
+    const journal = events.filter((row: { event: string }) => row.event === "review-merge");
+    assert.deepEqual(journal.map((row: { result: string }) => row.result), ["match"]);
+    assert.match(journal[0].reason, /^[a-f0-9]{64}$/);
+    assert.ok(!JSON.stringify(journal).includes(preview.token));
+  });
+
   test("CLI checks debt before submission and compares the merge with the updated target", { skip }, async t => {
     const { setup, project, git, cli, rule, saved } = fixture(t);
     const { id, submit } = await setup();
