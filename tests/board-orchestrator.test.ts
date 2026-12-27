@@ -3307,11 +3307,16 @@ test("BOARD_BUSY reading or writing auto-acceptance defers only the affected car
   const writes: string[] = [];
   const accepted: string[] = [];
   const errors: string[] = [];
+  const deferred: string[] = [];
   let lockHeld = true;
   let now = Date.now();
   const runtime = runInNewContext(dispatcherSource + "\n({ scheduleAutoBoard, autoBoards })", {
     ...dispatcherRecovery,
     Date: class extends Date { static now() { return now; } },
+    publishReviewActivity: () => {},
+    recordAcceptancePhase: (root: string, task: Task, result: string, reason: string) => {
+      deferred.push([root, task.id, task.revision, result, reason].join(" "));
+    },
     applicationUpdates: { installing: false }, quotaWait: undefined, quotaPlanPaused: () => false,
     boardBudgetFailure: () => undefined,
     closingProjects: new Set(), subscriptions: new Map([[project, watch]]),
@@ -3352,6 +3357,8 @@ test("BOARD_BUSY reading or writing auto-acceptance defers only the affected car
   assert.deepEqual(accepted, ["T-0002"], JSON.stringify({ reads, writes, errors }));
   assert.deepEqual(reads, ["T-0001", "T-0004", "T-0005", "T-0002", "T-0003"]);
   assert.deepEqual(writes, ["T-0004", "T-0005", "T-0002"]);
+  const busyRead = project + " T-0001 3 deferred BOARD_BUSY retry review after lock release";
+  assert.deepEqual(deferred, [busyRead]);
   tasks[0].reviewTargetHead = "new target";
   tasks[1].reviewTargetHead = "new target";
   await tick(999);
@@ -3360,9 +3367,11 @@ test("BOARD_BUSY reading or writing auto-acceptance defers only the affected car
   await tick(1);
   assert.deepEqual(reads.slice(5), ["T-0001", "T-0004"]);
   assert.deepEqual(writes.slice(3), ["T-0004"]);
+  assert.deepEqual(deferred, [busyRead, busyRead]);
   lockHeld = false;
   await tick(1_000);
   assert.deepEqual(accepted, ["T-0002", "T-0001", "T-0004"]);
+  assert.deepEqual(deferred, [busyRead, busyRead]);
   assert.deepEqual(errors, ["review T-0003: Cannot read submitted evidence"]);
 });
 

@@ -1,3 +1,4 @@
+import { fixture as integration, skip } from "./fixtures/integration.ts";
 import { isManual } from "../src/cli/manual-board.ts";
 import { autoQueuePaused } from "../src/cli/auto-queue.ts";
 import localization from "../src/desktop/localization.cjs";
@@ -25,6 +26,7 @@ import { CodexRpcRejection } from "../src/desktop/codex-rpc.ts";
 import { pendingReviewApprovals } from "../src/desktop/automation-delivery.ts";
 import { reviewsAcceptanceRepair, taskAgentSettings, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer } from "../src/cli/model.ts";
 import { reviewSkillActionIssue } from "../src/cli/expert-team.ts";
+import { recordAcceptancePhase } from "../src/cli/timeline.ts";
 import { writeJson } from "../src/cli/storage.ts";
 import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
 
@@ -195,6 +197,11 @@ function fixture(mode = "human", readVersion?: () => Promise<string | undefined>
       !board.settings.autoMode || taskReviewMode(board.tasks.find((task: any) => task.id === review.id), board.settings) !== review.mode
         ? undefined : slots.acquire("project", role, board.settings.taskLimits),
     publishReviewActivity: () => {},
+    recordAcceptancePhase: (_project: string, task: { id: string; revision: number }, result: "deferred", reason: string) => {
+      if (watch.timelineRoot) {
+        recordAcceptancePhase(watch.timelineRoot, task, result, reason);
+      }
+    },
     reviewSubmission: async (_: unknown, id: string, _retryLimit: number, _mode: string,
       onReadBusy?: (retryAfter: number) => void) => {
       reviews.push(id);
@@ -291,8 +298,9 @@ function fixture(mode = "human", readVersion?: () => Promise<string | undefined>
     ...polling,
   });
   const settle = async () => {
-    for (let i = 0; i < 100; i++) {
-      if (readVersion) await new Promise(resolve => setTimeout(resolve, 5));
+    for (let i = 0; i < (watch.integration ? 360 : 100); i++) {
+      if (watch.integration) await new Promise(resolve => setTimeout(resolve, 500));
+      else if (readVersion) await new Promise(resolve => setTimeout(resolve, 5));
       else await new Promise(resolve => setImmediate(resolve));
       if ([...subscriptions.values()].every(watch => !runtime.autoBoards.get(watch)?.running)) return;
     }
@@ -1699,12 +1707,15 @@ test("automatic acceptance keeps a persistent refusal only until revision change
     await f.tick(start + 60_000);
     assert.equal(f.calls.filter(([command]) => command === "accept").length, cycle + 1);
     assert.equal(f.integrationAttempts(), 1);
+    assert.equal(f.watch.integrationErrors.size, 1);
+    assert.equal(f.watch.integrationErrors.get(task.id).revision, task.revision);
   }
 
   task.status = "in_progress";
   f.board.settings.autoMode = false;
   f.watch.snapshotRevision = 1;
   await f.tick(now + 960_000);
+  assert.equal(f.watch.integrationErrors.size, 0);
   assert.equal(f.integrationAttempts(), 0);
 });
 
@@ -1829,6 +1840,95 @@ test("a card leaving review during the read does not delay acceptance of another
   assert.deepEqual(f.errors, []);
 });
 
+test("approval arriving during the final stale list wakes acceptance without another tick", async () => {
+  const f = fixture("reviewer");
+  f.add("T-0001", { status: "review", reviewApproved: false });
+  f.watch.runCli = () => {
+    const stale = structuredClone(f.board);
+    f.board.tasks[0].reviewApproved = true;
+    f.watch.snapshotRevision = 1;
+    f.watch.runCli = undefined;
+    return { ok: true, data: stale };
+  };
+  await f.tick();
+  assert.deepEqual(f.accepted, ["T-0001"]);
+  assert.deepEqual(f.notices, []);
+});
+
+for (const delay of [0, 2000]) {
+  test("approval timeline with merge delay " + delay, { skip }, async t => {
+    const { setup, project, env, git, cli, invoke, rule, disposed } = integration(t, true);
+    const { id, submit } = await setup();
+    await rule(120);
+    const { revision } = await submit();
+    const dependent = await cli(["create"], plannedDraft({ title: "Publish", dependencies: [id] }));
+    confirmFixtureDraft(project, dependent.id);
+    await cli(["approve", dependent.id]);
+    await cli(["auto-queue"], { revision: 1, paused: false, release: [id] });
+    const f = fixture("reviewer");
+    f.watch.integration = true;
+    const mark = (phase: string) => t.diagnostic(new Date().toISOString() + " " + phase);
+    const beforeApproval = await cli(["list", "--compact"]);
+    Object.assign(f.board, { settings: beforeApproval.settings, tasks: beforeApproval.tasks });
+    f.managers.set("project", {});
+    await f.tick();
+    assert.deepEqual(f.launches, []);
+    assert.deepEqual(f.accepted, []);
+    f.managers.delete("project");
+    mark("manager finished");
+    const targetHead = git("rev-parse", "HEAD");
+    const approval = { revision, targetHead, summary: "Verified", evidence: ["Checked task result"] };
+    await cli(["review-approve", id], approval);
+    mark("approved r" + revision);
+    await cli(["review-approve", id], approval);
+    const snapshot = await cli(["list", "--compact"]);
+    Object.assign(f.board, { settings: snapshot.settings, tasks: snapshot.tasks });
+    assert.deepEqual(snapshot.tasks.find((task: { id: string }) => task.id === dependent.id).unfinishedDependencies, [id]);
+    // Delay the actual analyzer spawn only inside the disposable CLI process.
+    const probe = `
+      import { channel } from "node:diagnostics_channel";
+      let delayed = false;
+      channel("child_process").subscribe(({ process: child }) => {
+        child.once("spawn", () => {
+          if (!delayed && child.spawnargs.includes("--lang")) {
+            delayed = true;
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${delay});
+          }
+        });
+      });
+    `;
+    f.watch.runCli = async (args: string[], input: unknown) => {
+      mark(args[0]);
+      if (args[0] === "accept") {
+        Object.assign(env, { NODE_OPTIONS: "--import=data:text/javascript;base64," + Buffer.from(probe).toString("base64") });
+      }
+      return invoke(args, input);
+    };
+    await f.tick();
+    assert.deepEqual(f.errors, []);
+    assert.deepEqual(f.notices, []);
+    assert.deepEqual(f.launches, [dependent.id]);
+    mark("dependent dispatched");
+    assert.equal(f.calls.filter(([name]) => name === "accept").length, 1);
+    const result = await cli(["show", id]);
+    assert.equal(result.status, "done");
+    assert.equal(git("rev-list", "--first-parent", "--count", targetHead + "..HEAD"), "1");
+    assert.equal(result.history.filter((item: { action: string }) => item.action === "review-approve").length, 1);
+    const timeline = await cli(["timeline", id]);
+    for (const event of timeline.events) {
+      if (["acceptance", "review-approve", "check", "accept"].includes(event.event)) {
+        t.diagnostic([event.at, event.event, event.result, event.reason].join(" "));
+      }
+    }
+    const stages = timeline.events.filter((event: { event: string }) => event.event === "acceptance");
+    assert.deepEqual(stages.map((event: { result: string }) => event.result),
+      ["queued", "started", "checking", "checks-passed", "merging", "accepted"]);
+    assert.ok(stages.every((event: { reason: string }) => event.reason.startsWith("r" + revision)));
+    assert.ok(Date.parse(stages[3].at) - Date.parse(stages[2].at) >= delay);
+    disposed(1);
+  });
+}
+
 test("automatic acceptance rechecks a restored submission without changing its revision", async () => {
   for (const staleAtReview of [true, false]) {
     const f = fixture("reviewer");
@@ -1927,12 +2027,18 @@ for (const staleAt of ["review", "accept"] as const) {
     });
     cli(["review-approve", id], { revision, targetHead, summary: "Reviewed", evidence: ["Read the change"] });
 
+    let busy = staleAt === "review";
     let injectEdit = true;
     const reviewResults: boolean[] = [];
     const acceptResults: string[] = [];
     const f = fixture("reviewer");
+    f.watch.timelineRoot = root;
     f.watch.runCli = (args: string[], input: unknown) => {
       const [command] = args;
+      if (busy && command === "review") {
+        busy = false;
+        return { ok: false, error: { code: "BOARD_BUSY", message: "Board locked" } };
+      }
       if (injectEdit && command === staleAt) {
         writeFileSync(submittedFile, "unsubmitted edit\n");
         injectEdit = false;
@@ -1950,8 +2056,22 @@ for (const staleAt of ["review", "accept"] as const) {
     const snapshot = cli(["list", "--compact"]);
     Object.assign(f.board, { settings: snapshot.settings, tasks: snapshot.tasks });
 
-    const now = Date.now();
+    const phases = () => cli(["timeline", id]).events.filter(
+      (event: { event: string }) => event.event === "acceptance");
+    if (busy) {
+      await f.tick();
+      const deferred = phases().at(-1);
+      assert.equal(deferred.result, "deferred");
+      assert.equal(deferred.reason, "r" + revision + " BOARD_BUSY retry review after lock release");
+      assert.deepEqual(acceptResults, []);
+      t.diagnostic(deferred.at + " " + deferred.result + " " + deferred.reason);
+    }
+    const now = Date.now() + 1000;
     await f.tick(now);
+    const stale = phases().at(-1);
+    assert.equal(stale.result, "deferred");
+    assert.equal(stale.reason, "r" + revision + " STALE_SUBMISSION restore submission for retry");
+    t.diagnostic(stale.at + " " + stale.result + " " + stale.reason);
     assert.deepEqual(reviewResults, [staleAt === "review"]);
     assert.deepEqual(acceptResults, staleAt === "accept" ? ["STALE_SUBMISSION"] : []);
     const waiting = cli(["show", id, "--compact"]);
@@ -1986,6 +2106,10 @@ for (const staleAt of ["review", "accept"] as const) {
     assert.equal(cli(["show", id, "--compact"]).status, "done");
     assert.equal(readFileSync(join(root, "source.txt"), "utf8"), "submitted\n");
     assert.equal(f.integrationAttempts(), 0);
+    const events = phases();
+    assert.equal(events.at(-1).result, "accepted");
+    assert.equal(events.filter((event: { result: string }) => event.result === "deferred").length,
+      staleAt === "review" ? 2 : 1);
   });
 }
 

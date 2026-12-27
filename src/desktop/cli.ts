@@ -46,6 +46,7 @@ function cliChild(project: string, args: string[], onError: (error: Error) => vo
     env: {
       ...process.env,
       ...(!packaged && { ELECTRON_RUN_AS_NODE: "1" }),
+      AI_TASKBOARD_ACCEPT_PROGRESS: args[0] === "accept" ? "1" : undefined,
       AI_TASKBOARD_LOCK_DEADLINE: deadline?.toString(),
     },
     windowsHide: true,
@@ -65,9 +66,13 @@ export const acceptanceActivity = {
   has(project: string, id: string) {
     return pendingAcceptances.has(project + "\0" + id);
   },
+  phase(project: string, id: string) {
+    return acceptancePhases.get(project + "\0" + id);
+  },
   changed: undefined as ((project: string, id: string, active: boolean) => void) | undefined,
 };
 
+const acceptancePhases = new Map<string, "checking" | "merging">();
 const pendingAcceptances = new Map<string, number>();
 
 // Only contended submissions reserve a turn. Ordinary checks can overlap merges.
@@ -117,6 +122,7 @@ export async function duringAcceptance<T>(project: string, id: string, run: () =
     if (remaining) pendingAcceptances.set(key, remaining);
     else {
       pendingAcceptances.delete(key);
+      acceptancePhases.delete(key);
       acceptanceActivity.changed?.(project, id, false);
     }
   }
@@ -203,8 +209,20 @@ async function callCliOnce<T>(project: string, args: string[], input?: unknown, 
     }
     child.stdout?.setEncoding("utf8");
     let diagnostic = "";
+    const acceptance = args[0] === "accept" && args[1];
+    let tail = "";
     child.stderr?.setEncoding("utf8");
     child.stderr?.on("data", (chunk: string) => {
+      if (acceptance) {
+        const lines = (tail + chunk).split("\n");
+        tail = lines.pop()!.slice(-32);
+        for (const line of lines) {
+          if (line === "accept:checking" || line === "accept:merging") {
+            acceptancePhases.set(project + "\0" + acceptance, line === "accept:checking" ? "checking" : "merging");
+            acceptanceActivity.changed?.(project, acceptance, true);
+          }
+        }
+      }
       if (diagnostic.length < 4096) diagnostic += chunk.slice(0, 4096 - diagnostic.length);
     });
     // Opening a board needs the compact snapshot, which the CLI writes as one

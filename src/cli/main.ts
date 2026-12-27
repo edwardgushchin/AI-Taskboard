@@ -34,7 +34,7 @@ import { inheritedLimits, recordPendingLimits, recordSettings } from "./settings
 import { planQueue, recordReadiness } from "./queue-plan.ts";
 import { checkPublications, releaseDirective } from "./queue-conditions.ts";
 import { autoQueuePaused, requireAutoQueue, requireReleaseTurn, updateAutoQueue } from "./auto-queue.ts";
-import { recordBoardChange } from "./timeline.ts";
+import { recordAcceptancePhase, recordBoardChange } from "./timeline.ts";
 import { BoardStore, type BoardLocation } from "./storage.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { discoverRepository, invokeGit, resolveCommit, scheduleGitMaintenance, useWatchGitInvoker, type GitResult } from "./git.ts";
@@ -1721,6 +1721,12 @@ function run(
           const approved = record(task, command, "reviewer", task.status, summary);
           approved.history.at(-1)!.reviewApproval = { revision: task.revision, targetHead, evidence, reviewModeVersion: version, checkReview };
           const saved = store.save(withReviewerUsage(withOwnerQuestion({ ...approved, revision: task.revision })));
+          if (store.index.settings.autoMode && taskReviewMode(saved, store.index.settings) === "reviewer") {
+            recordAcceptancePhase(store.location.root, saved, "queued", targetHead ?? undefined);
+            if (autoQueuePaused(store.index.settings, id) || saved.schedule?.paused) {
+              recordAcceptancePhase(store.location.root, saved, "deferred", "AUTO_QUEUE_PAUSED until resumed and released");
+            }
+          }
           return filters.compact ? taskReceipt(saved) : saved;
         }
         return saveNote(summary);
@@ -2742,12 +2748,36 @@ async function main() {
           } finally { release(); }
         } else if (command === "accept") {
           if (!id) throw new TaskboardError("INVALID_INPUT", "Supply a task ID.");
+          const automatic = input.autoMode === true && Number.isSafeInteger(input.revision)
+            ? { id, revision: input.revision as number } : undefined;
+          if (automatic) recordAcceptancePhase(location.root, automatic, "started");
           data = await withIntegrationChecks(() => withTaskStartLock(location, id, () => {
             const { store, task } = onBoard(location, (store, lockWaitMs) => ({
               store, task: run(store, command, id, extra, input, values, lockWaitMs) as Task,
             }));
+            if (automatic && task.status === "done") {
+              recordAcceptancePhase(location.root, automatic, "accepted", task.git?.accepted);
+            } else if (automatic && task.acceptanceWait) {
+              recordAcceptancePhase(location.root, automatic, "deferred",
+                task.acceptanceWait.error.code + " retry when local changes or target HEAD change");
+            }
             return task.status === "done" ? cleanAcceptedTask(store, task) : task;
-          }));
+          })).catch(error => {
+            if (automatic) {
+              const code = error instanceof TaskboardError ? error.code : "UNKNOWN";
+              const resume: Record<string, string> = {
+                AUTO_QUEUE_PAUSED: "until resumed and released",
+                AUTO_MODE_DISABLED: "until automatic mode enabled",
+                BOARD_BUSY: "retry after lock release",
+                TARGET_CHANGED: "await current target approval",
+                REVIEW_REQUIRED: "await current target approval",
+                STALE_SUBMISSION: "restore submission for retry",
+              };
+              if (resume[code]) recordAcceptancePhase(location.root, automatic, "deferred", code + " " + resume[code]);
+              else recordAcceptancePhase(location.root, automatic, "failed", code + " resolve error and retry");
+            }
+            throw error;
+          });
         } else if (command === "cleanup" || command === "cleanup-status") {
           if (!id) throw new TaskboardError("INVALID_INPUT", "Supply a task ID.");
           data = withTaskStartLock(location, id, () => {

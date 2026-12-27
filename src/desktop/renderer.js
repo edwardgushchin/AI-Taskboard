@@ -1528,6 +1528,21 @@ function renderAgentRunStatus(target, task, { compactQueue = false, meta } = {})
     return;
   }
   const review = frame.reviewingTasks?.[task.id];
+  const settings = frame.board?.settings;
+  if (boardTask.status === "review" && boardTask.reviewApproved && settings?.autoMode &&
+      (boardTask.reviewModeOverride?.mode ?? settings.reviewMode) === "reviewer" &&
+      !boardTask.acceptanceRepair && !boardTask.acceptanceWaitUnchanged) {
+    const queue = settings.autoQueue;
+    const paused = queue?.paused || queue?.held?.includes(task.id) || boardTask.schedule?.paused;
+    let status = "ui.approved_queued";
+    if (review === "checking") status = "ui.approved_checking";
+    else if (review === "merging") status = "ui.approved_merging";
+    else if (paused) status = "ui.approved_paused";
+    else if (review === "acceptance-error") status = "ui.approved_failed";
+    target.textContent = t(status);
+    target.hidden = false;
+    return;
+  }
   if (review === "accepting") {
     const label = () => t("ui.accepting_task_39473c27");
     if (compactQueue) showQueueHourglass(target, label);
@@ -1775,6 +1790,7 @@ function cardSignature(task, cover, checkId) {
     task.acceptanceWaitUnchanged, task.expertPlanPending, task.expertPlanMissing, task.reviewStagePause,
     task.reviewStop?.kind, checkId, Boolean(task.codexThreadId),
     task.reviewModeOverride?.mode ?? frame.board?.settings.reviewMode, task.reviewApproved,
+    task.reviewApproved && [frame.board?.settings.autoMode, frame.board?.settings.autoQueue?.revision],
     task.unfinishedDependencies, task.blocked, task.subtasks?.map(entry => entry.done),
     task.attachments?.length, task.priority, task.dueDate, task.milestone, task.schedule, task.questionAudience, task.reviewHandoff,
     !manualBoard() && draftApprovalState(task) === "ready",

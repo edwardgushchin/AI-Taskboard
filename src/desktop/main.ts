@@ -37,7 +37,7 @@ import { beginTurnRecovery, bindRecoveredExecutorTurn, exhaustExecutorRoutingRet
   recordTurnRecoveryFailure, registerRuntime, rememberExecutor, rememberExecutorTurn, runtimeEntries, runtimeLocation, runtimeTransaction,
   legacyAutomaticContinuation, legacyRecoveryPlanRefusal, settleCrashedExecutorTurn, taskWriterId, turnRecoveryDue, turnRecoveryExhausted, waitingForWriter,
   reviewOutcome, waitForRecoveryPlan } from "./board-runtime.ts";
-import { recordBoardChange, recordCapacity, recordProvider } from "../cli/timeline.ts";
+import { recordAcceptancePhase, recordBoardChange, recordCapacity, recordProvider } from "../cli/timeline.ts";
 import type { ExecutorFollowUp, ExecutorRequeueReason, RuntimeEntry } from "./board-runtime.ts";
 import { queuedRequestMissing, type RolloutEvidence, type TurnReference } from "./codex-queued-turn.ts";
 import { app, BrowserWindow, dialog, MessageChannelMain, ipcMain as electronIpc, Menu, nativeImage, nativeTheme, Notification, protocol, session, shell, Tray } from "electron";
@@ -279,6 +279,7 @@ interface BoardWatch {
   shared?: { runtime: string; context?: string; goalRunning: boolean; activity: string; queue: number; history: number;
     binding: number; iteration: number; unread: number };
   reviewReports: Map<string, ReviewedSubmission>;
+  integrationErrors?: Map<string, { revision: number; head?: string | null }>;
   reviewerRuns: Map<string, Promise<void>>;
 }
 
@@ -734,7 +735,11 @@ function frame(state: ProjectTab) {
   const reviewingTasks = Object.fromEntries(state.board?.tasks.flatMap(task => {
     if (task.status !== "review") return [];
     if (state.project && acceptanceActivity.has(state.project, task.id)) {
-      return [[task.id, "accepting"]];
+      return [[task.id, acceptanceActivity.phase(state.project, task.id) ?? "accepting"]];
+    }
+    const failure = watch?.integrationErrors?.get(task.id);
+    if (failure && failure.revision === task.revision && failure.head === task.reviewTargetHead) {
+      return [[task.id, "acceptance-error"]];
     }
     if (reviewerRuns?.has(task.id) || sharedRuns.some(entry => entry.kind === "slot" && entry.role === "reviewer" && entry.task === "review:" + task.id)) return [[task.id, "reviewer"]];
     if (request?.reviewing?.has(task.id) || work?.reviewing?.has(task.id) || sharedRuns.some(entry => entry.state?.reviewing?.includes(task.id))) return [[task.id, "manager"]];
@@ -1232,6 +1237,20 @@ function subscribe(project: string, board: Board): BoardWatch {
         const task = result.data.tasks.find(card => card.id === id);
         if (!task || task.createdAt !== prior.get(id)?.createdAt || (revision && task.revision >= revision)) {
           handoffs.delete(id);
+        }
+      }
+      const { settings } = result.data;
+      if (settings.autoMode) {
+        for (const task of result.data.tasks) {
+          const previous = prior.get(task.id);
+          if (task.status !== "review" || !previous?.reviewApproved || previous.revision !== task.revision ||
+              taskReviewMode(task, settings) !== "reviewer") continue;
+          if (previous.reviewTargetHead !== task.reviewTargetHead && !task.reviewApproved) {
+            recordAcceptancePhase(project, task, "deferred", "TARGET_CHANGED await current target approval");
+          } else if (task.reviewApproved && autoQueuePaused(settings, task.id) &&
+              !autoQueuePaused(watch.board.settings, task.id)) {
+            recordAcceptancePhase(project, task, "deferred", "AUTO_QUEUE_PAUSED until resumed and released");
+          }
         }
       }
       queueNotices(result.data);
@@ -3340,8 +3359,8 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
     boardWorkRequests.get(projectIdentity(project))?.automationEvent?.({ error });
     boardRequests.get(projectIdentity(project))?.automationEvent?.({ error });
   };
+  const snapshotRevision = watch.snapshotRevision;
   const pass = (async () => {
-    const snapshotRevision = watch.snapshotRevision;
     const version = await readAutoBoardVersion(project);
     const idle = queue.idle;
     if (version !== undefined && idle?.version === version && idle.snapshotRevision === watch.snapshotRevision &&
@@ -3400,6 +3419,14 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
         }
         for (const attempt of queue.integrations.keys()) {
           if (!currentReviews.has(attempt)) queue.integrations.delete(attempt);
+        }
+      }
+      if (watch.integrationErrors?.size) {
+        for (const [id, failure] of watch.integrationErrors) {
+          if (!board.tasks.some(task => task.id === id && task.status === "review" && task.reviewApproved && task.revision === failure.revision &&
+              task.reviewTargetHead === failure.head)) {
+            watch.integrationErrors.delete(id);
+          }
         }
       }
       queue.cleanupSnapshot = snapshotRevision;
@@ -3515,10 +3542,21 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           }
           const attempt = integrationKey(task, board.settings);
           const busyAttempt = integrationBusyKey(task, board.settings);
+          watch.integrationErrors?.delete(task.id);
+          const integrationFailed = (message: string) => {
+            watch.integrationErrors ??= new Map();
+            watch.integrationErrors.set(task.id, { revision: task.revision, head: task.reviewTargetHead });
+            publishReviewActivity(project);
+            failed(message, task.id);
+          };
           const previousRetry = queue.integrations.get(attempt);
           queue.integrations.delete(busyAttempt);
           queue.integrations.set(attempt, Infinity);
-          const postponeBusy = (retryAfter: number) => {
+          const postponeBusy = (retryAfter: number, source: "review" | "accept" = "review") => {
+            // The accept CLI records its own deferrals. A blocked review never reaches it.
+            if (source === "review") {
+              recordAcceptancePhase(project, task, "deferred", "BOARD_BUSY retry review after lock release");
+            }
             // A target update invalidates the review snapshot, but not the delay for this submission.
             if (previousRetry === undefined) {
               queue.integrations.delete(attempt);
@@ -3547,12 +3585,16 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
             const details = review.error.details as { id?: string; status?: string } | undefined;
             if (review.error.code !== "INVALID_TRANSITION" || details?.id !== task.id ||
                 !details.status || details.status === "review") {
-              failed("review " + task.id + ": " + review.error.message);
+              integrationFailed("review " + task.id + ": " + review.error.message);
             }
             continue;
           }
           if (review.data.reviewMode !== "reviewer" || review.data.revision !== task.revision) continue;
-          if (review.data.stale) { retryStaleSubmission(task.id + ": submission changed"); continue; }
+          if (review.data.stale) {
+            recordAcceptancePhase(project, task, "deferred", "STALE_SUBMISSION restore submission for retry");
+            retryStaleSubmission(task.id + ": submission changed");
+            continue;
+          }
           if (review.data.reviewerApproval?.targetHead !== review.data.targetHead) {
             if (review.data.reviewSkillActionIssue) continue;
             if (reviewTaskPaused(project, task, board.settings)) {
@@ -3608,10 +3650,10 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
               if (latest.ok && (latest.data.status !== "review" || latest.data.revision !== review.data.revision)) continue;
             }
             if (accepted.error.code === "BOARD_BUSY") {
-              postponeBusy(Math.max(now, Date.now()) + boardBusyReviewDelay);
+              postponeBusy(Math.max(now, Date.now()) + boardBusyReviewDelay, "accept");
               continue;
             }
-            failed("accept " + task.id + ": " + accepted.error.message, task.id);
+            integrationFailed("accept " + task.id + ": " + accepted.error.message);
           }
           continue;
         }
@@ -3908,6 +3950,12 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
       queue.executorPass = undefined;
     } else {
       queue.running = false;
+      // An approval can arrive after the last list snapshot while this pass still owns the queue.
+      const { settings, tasks } = watch.board;
+      if (watch.snapshotRevision !== snapshotRevision && settings.autoMode &&
+          tasks.some(task => canIntegrate(task, settings, pausedAtStart))) {
+        scheduleAutoBoard(watch);
+      }
     }
   });
   if (executorOnly) {

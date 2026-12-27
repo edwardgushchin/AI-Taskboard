@@ -22,6 +22,7 @@ import { checkProtectedPaths, cleanTaskWorktree, collidingPaths, findWorktree, g
 import { withDetachedRefStore } from "./ref-transaction.ts";
 import { submissionSettings } from "../desktop/project-check-settings.ts";
 import { deferExecutor } from "../desktop/board-runtime.ts";
+import { recordAcceptancePhase } from "./timeline.ts";
 import { requireIntegrationChecks, withIntegrationChecks } from "./integration-checks.ts";
 import { changeTask, withoutVerification } from "./tasks.ts";
 import { requireCurrentExpertPlan, requireExpertPlan, requireExpertResults, submissionReviewSkillActionIssue } from "./expert-team.ts";
@@ -902,6 +903,10 @@ function integrateTask(store: BoardStore, task: Task, input: Record<string, unkn
       throw new TaskboardError("CHAT_BUSY", "The executor cannot resume this task yet.");
     }
     return store.save(updated);
+  }
+  if (intent.autoMode || input.autoMode === true) {
+    recordAcceptancePhase(store.location.root, task, "merging", intent.tree);
+    if (process.env.AI_TASKBOARD_ACCEPT_PROGRESS) process.stderr.write("accept:merging\n");
   }
   const changed = prepared ? [] : targetPaths(path, head, intent.tree);
   if (!prepared) checkProtectedPaths(path, changed);

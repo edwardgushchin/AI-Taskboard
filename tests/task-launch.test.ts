@@ -129,6 +129,30 @@ function visibleRunStatus(frame: object, task: Task, compactQueue: boolean, tran
   assert.equal(target.hidden, false);
   return target.textContent;
 }
+test("automatic review cards and sheets distinguish queue, pause, checks, merge and failure", () => {
+  const task = { ...createTask("T-0001", { actor: "user", title: "Merge" }), status: "review" as const, reviewApproved: true };
+  for (const compact of [true, false]) {
+    const settings = { autoMode: true, reviewMode: "reviewer", autoQueue: { paused: false, held: [] as string[] } };
+    const show = (phase?: string) => visibleRunStatus({
+      board: { settings, tasks: [task] },
+      reviewingTasks: { [task.id]: phase },
+    }, task, compact);
+    assert.equal(show(), russian("ui.approved_queued"));
+    settings.autoQueue.paused = true;
+    assert.equal(show(), russian("ui.approved_paused"));
+    settings.autoQueue.paused = false;
+    settings.autoQueue.held.push(task.id);
+    assert.equal(show(), russian("ui.approved_paused"));
+    settings.autoQueue.held.pop();
+    assert.equal(show("checking"), russian("ui.approved_checking"));
+    assert.equal(show("merging"), russian("ui.approved_merging"));
+    assert.equal(show("acceptance-error"), russian("ui.approved_failed"));
+    assert.equal(show(), russian("ui.approved_queued"));
+    settings.reviewMode = "reviewer-human";
+    assert.equal(show(), russian("ui.awaiting_human_acceptance"));
+  }
+});
+
 test("acceptance hourglass follows the last overlapping operation and clears on failure", async () => {
   const { acceptanceActivity, duringAcceptance } = await import("../src/desktop/cli.ts");
   const task = { ...createTask("T-0001", { actor: "user", title: "Merge" }), status: "review" as const };

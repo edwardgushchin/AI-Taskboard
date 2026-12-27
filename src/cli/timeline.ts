@@ -81,6 +81,13 @@ function append(project: string, changes: Change[]) {
   }
 }
 
+export function recordAcceptancePhase(project: string, task: { id: string; revision: number },
+  result: "queued" | "deferred" | "started" | "checking" | "checks-passed" | "checks-failed" | "merging" | "accepted" | "failed",
+  reason?: string) {
+  append(project, [{ task: task.id, event: "acceptance", result,
+    reason: "r" + task.revision + (reason ? " " + reason : "") }]);
+}
+
 export function recordProvider(project: string, task: string, attempt: string | undefined, result: string) {
   const status = ["completed", "failed", "interrupted", "running", "rejected"].includes(result) ? result : "unknown";
   append(project, [{ task, attempt, event: "provider", result: status }]);

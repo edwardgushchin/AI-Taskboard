@@ -1,3 +1,4 @@
+import { recordAcceptancePhase } from "./timeline.ts";
 import { lintCandidates, requireOpenReferences } from "./lint-exceptions.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { isDeepStrictEqual } from "node:util";
@@ -79,13 +80,23 @@ export async function withIntegrationChecks<T>(attempt: () => T): Promise<T> {
     return attempt();
   } catch (error) {
     if (!(error instanceof ChecksNeeded)) throw error;
+    const { plan } = error;
+    const task = { id: plan.snapshot.taskId, revision: plan.revision };
+    if (plan.automatic) {
+      recordAcceptancePhase(plan.project, task, "checking", plan.snapshot.tree);
+      if (process.env.AI_TASKBOARD_ACCEPT_PROGRESS) process.stderr.write("accept:checking\n");
+    }
     let decision;
     try {
-      decision = await evaluate(error.plan);
+      decision = await evaluate(plan);
     } catch (cause) {
+      if (plan.automatic) recordAcceptancePhase(plan.project, task, "checks-failed");
       throw new TaskboardError("CHECKS_REQUIRED", "Cannot verify integration checks.", {
         ...error.plan.snapshot, reason: String(cause),
       });
+    }
+    if (plan.automatic) {
+      recordAcceptancePhase(plan.project, task, decision.failure ? "checks-failed" : "checks-passed");
     }
     return checked.run(decision, attempt);
   }
