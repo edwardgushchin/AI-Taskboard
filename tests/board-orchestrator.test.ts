@@ -2698,6 +2698,45 @@ test("a goal iteration resumes once after a stale daily quota recovery", { timeo
   assert.deepEqual(f.reviewNotices, []);
 });
 
+test("a reserve report waits on the queue at report time across restart", async t => {
+  const { f, id, board, step } = await goalIterationFixture(t);
+  const target = 4;
+  const start = goalQueueCondition(board.tasks, board.tasks, new Set(), 1, Date.now(), undefined, target);
+  const reason = { kind: "reserve", ready: start.ready, target, freeExecutorSlots: 1 };
+  const text = "Waiting for: acceptance of T-0001. Only related checks remain for this feature.";
+  const result = await f.iterate(board, { ...step, waitFor: start.waitFor, reasons: [reason] }, async act => {
+    const extra = await f.cli(["create"], plannedDraft({ title: "Independent result" }));
+    assert.ok((await f.cli(["approve", extra.data.id])).ok);
+    assert.ok((await act("goal_read", {})).ok);
+    const report = await act("goal_report", { text });
+    assert.ok(report.ok, JSON.stringify(report));
+    return { text: "Prepared two cards", goalStatus: "active" };
+  });
+  assert.ok(result.ok, JSON.stringify(result));
+  f.restartReviewRuntime();
+  const history = readManagerHistory(f.project, null, "work");
+  assert.ok(history?.turns.some(turn => turn.lane === "notice" && turn.goalId === id && turn.items[0]?.text === text));
+  const state = readIterativeGoal(f.project, id);
+  const { tasks } = (await f.cli(["list", "--compact"])).data;
+  const current = goalQueueCondition(tasks, tasks, new Set(), 1, Date.now(), undefined, target);
+  assert.equal(current.ready, 2);
+  assert.equal(state.waitFor, current.waitFor);
+  assert.equal(state.reserveTurn?.waiting, true);
+  assert.equal(state.reserveAttempt, "started");
+  assert.equal(readIterativeGoal(f.project, randomUUID()).waitFor, undefined);
+});
+
+test("a progress report without a wait keeps the empty reserve turn retry", async t => {
+  const { f, id, board, step } = await goalIterationFixture(t);
+  const reason = { kind: "reserve", ready: 1, target: 4, freeExecutorSlots: 1 };
+  const result = await f.iterate(board, { ...step, waitFor: "unchanged", reasons: [reason] }, async act => {
+    assert.ok((await act("goal_report", { text: "Waiting for: none" })).ok);
+    return { text: "", goalStatus: "active" };
+  });
+  assert.ok(result.ok, JSON.stringify(result));
+  assert.equal(readIterativeGoal(f.project, id).reserveAttempt, "retry-pending");
+});
+
 test("a goal iteration preserves a concurrent pause before the turn receipt", async t => {
   const { f, id, board, step } = await goalIterationFixture(t);
   const paused = { ...step.snapshot, enabled: false };
@@ -2850,6 +2889,7 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
     tabs: new Set([{ window: { isDestroyed: () => false, webContents: {} } }]),
     reviewerRuns: new Map(),
   };
+  const ownerMessages: { id: string; status: string }[] = [];
   const turns: { ready: number; target: number; freeExecutorSlots: number }[] = [];
   const turnReasons: { kind: string; scope?: string }[][] = [];
   const launches: string[] = [];
@@ -2897,7 +2937,7 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
     },
     currentActiveGoal: (root: string) => root === project && active ? goalId : undefined,
     readBoardThread: () => ({ id: goalId }), boardThreadPath: () => project,
-    goalMessages: () => [], goalQueueCondition, goalEventConditions, goalReserveTarget, iterativeEnabled, intervalDeadline,
+    goalMessages: () => ownerMessages, goalQueueCondition, goalEventConditions, goalReserveTarget, iterativeEnabled, intervalDeadline,
     readIterativeGoal: () => state, saveIterativeGoal: (_project: string, next: typeof state) => { state = next; },
     boardWorkRequests: goalWork, boardRequests: new Map(), backgroundManagerRequests: new Map(),
     boardGoalResumes: new Map(), boardGoalClears: new Map(), chatRuns: new Set(), executorBusy: () => false,
@@ -2926,13 +2966,20 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
       }
       const prompt = String(args[2]);
       const { ready, target, freeExecutorSlots, reasons } = JSON.parse(prompt.slice(prompt.indexOf("{")));
+      const preparesReserve = reasons.some((reason: { kind: string }) => reason.kind === "reserve");
+      if (preparesReserve) {
+        assert.match(prompt, /desired reserve/);
+        assert.match(prompt, /Do not split.*research/);
+        assert.match(prompt, /Waiting for:/);
+      }
       turns.push({ ready, target, freeExecutorSlots });
       turnReasons.push(reasons);
       const receipt = args[12] as Pick<typeof state, "waitFor" | "handled" | "freeExecutorSlots" | "reserveEpoch" |
-        "executorReleaseId"> & { due?: number };
+        "executorReleaseId" | "questions" | "reserveDrafts"> & { due?: number };
       state = {
         ...state, waitFor: receipt.waitFor, handled: receipt.handled,
-        reserveAttempt: reasons.some((reason: { kind: string }) => reason.kind === "reserve") ? "started" : state.reserveAttempt,
+        questions: [...state.questions, ...receipt.questions], reserveDrafts: receipt.reserveDrafts,
+        reserveAttempt: preparesReserve ? "started" : state.reserveAttempt,
         freeExecutorSlots: receipt.freeExecutorSlots, reserveEpoch: receipt.reserveEpoch,
         executorReleaseId: receipt.executorReleaseId,
       };
@@ -3076,6 +3123,63 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
   state = JSON.parse(JSON.stringify(state));
   await tick();
   assert.equal(turns.length, 7, "reading the saved receipt suppresses repeat delivery");
+
+  slots = [{ kind: "slot", role: "executor", task: "T-0100", turnRequest: { turnId: "busy" } }];
+  executorRelease = undefined;
+  const cards = Array.from({ length: 3 }, (_, index) => ({
+    ...later[0], id: "T-001" + index, managerGoalId: goalId,
+  }));
+  const dependent = { ...cards[0], id: "T-0020", unfinishedDependencies: ["T-0100"] };
+  for (const ready of [0, 2, 3]) {
+    board.tasks = [...cards.slice(0, ready), dependent];
+    state = {
+      goalId, questions: [], rules: [
+        { kind: "reserve", scope: "board", threshold: "fixed", value: 4 },
+        { kind: "blocked", scope: "board" },
+        { kind: "submitted", scope: "board" },
+      ],
+    };
+    const count: number = turns.length;
+    await tick();
+    assert.deepEqual(turns.at(-1), { ready, target: 4, freeExecutorSlots: 0 });
+    state.reserveTurn = { file: "turn.json", completed: true, waiting: true };
+    state.lastRun = [{ kind: "reserve", ready, target: 4, freeExecutorSlots: 0 }];
+    state = structuredClone(state);
+    await tick();
+    assert.equal(turns.length, count + 1);
+  }
+
+  const beforeEvents: number = turns.length;
+  const event = { at: new Date().toISOString(), sequence: 3 };
+  Object.assign(cards[0], { activity: { blocked: event } });
+  Object.assign(cards[1], { activity: { submitted: event } });
+  Object.assign(board, { managerInbox: [{ kind: "question", id: cards[0].id, sequence: 4 }] });
+  ownerMessages.push({ id: "owner", status: "pending" });
+  board.settings.autoQueue.paused = true;
+  await tick();
+  assert.equal(turns.length, beforeEvents);
+  board.settings.autoQueue.paused = false;
+  await tick();
+  assert.deepEqual(turnReasons.at(-1)?.map(reason => reason.kind), ["blocked", "submitted", "instructions"]);
+  assert.deepEqual(state.questions, [cards[0].id + ":4", "owner"]);
+  await tick();
+  assert.equal(turns.length, beforeEvents + 1);
+
+  board.tasks = [cards[0], cards[1], dependent];
+  await tick();
+  dependent.unfinishedDependencies = [];
+  await tick();
+  await tick();
+  assert.equal(turns.length, beforeEvents + 3);
+  assert.deepEqual(turns.at(-1), { ready: 3, target: 4, freeExecutorSlots: 0 });
+  const confirmed = { ...cards[2], status: "draft", managerCanApproveDraft: true };
+  board.tasks.push(confirmed);
+  await tick();
+  await tick();
+  assert.equal(turns.length, beforeEvents + 4);
+  assert.deepEqual(turnReasons.at(-1), [
+    { kind: "reserve", ready: 3, target: 4, freeExecutorSlots: 0, confirmedDrafts: [cards[2].id] },
+  ]);
 });
 
 async function noChangesReviewFixture(t: TestContext) {
