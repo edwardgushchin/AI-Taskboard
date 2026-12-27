@@ -600,7 +600,10 @@ function fixture(outcome: "busy" | "missing-rollout" | "failed" | "started" | "r
       if (outcome === "missing-rollout" && requireSavedThread) {
         throw new CodexRpcRejection("no rollout found for thread id " + snapshot.codexThreadId);
       }
-      const threadId = outcome === "missing-rollout" ? nextThread : snapshot.codexThreadId ?? nextThread;
+      let threadId = snapshot.codexThreadId ?? nextThread;
+      if (outcome === "missing-rollout") {
+        threadId = snapshot.codexThreadId === nextThread ? previousThread : nextThread;
+      }
       if ((snapshot.confirmLatestTurn || snapshot.confirmQueuedTurn) && recovery.resumedRequest) {
         await confirmResumedExecutorTurn(recovery.resumedRequest, threadId, "idle", snapshot.confirmQueuedTurn);
       }
@@ -3945,6 +3948,100 @@ test("missing rollout and start timeout preserve the non-Git queue across restar
     }
     assert.ok(f.slots.entries(project).every(entry => entry.kind !== "slot"));
     assert.deepEqual(f.automationErrors, []);
+  }
+});
+
+test("quota retry permits one replacement of a missing non-Git chat", async t => {
+  for (const scenario of ["unsent", "settled", "second loss", "unknown", "stop"]) {
+    await t.test(scenario, async () => {
+      const project = "project";
+      const first = fixture("started", undefined, true);
+      const { task } = first;
+      delete task.git;
+      delete task.codexThreadId;
+      task.status = "in_progress";
+      const cwd = first.location(project);
+      task.workingDirectory = cwd;
+      const edit = join(cwd, "partial.txt");
+      writeFileSync(edit, "saved");
+      first.slots.defer(project, task.id, { revision: task.revision, earlyLaunch: { cwd } });
+      const pending = () => first.slots.entries(project).find(entry => entry.kind === "queue");
+      const interruptBeforeSend = async (f: typeof first) => {
+        f.openBoard({ autoMode: true });
+        f.quota.now = Date.now();
+        f.quota.snapshots.push({
+          provider: "Codex", state: "ready", windows: [{ name: "weekly", remaining: 40 }], observedAt: f.quota.now,
+        });
+        f.quota.afterLink = async () => {
+          f.quota.now = f.quota.snapshots[0].observedAt! + 60_000;
+        };
+        f.runtime.scheduleAgentWork();
+        await waitFor(() => f.launched.length === 1 && !f.runtime.projectOperations.size, "quota releases the slot");
+        f.subscriptions.clear();
+        assert.deepEqual(f.sentTurns, []);
+        assert.equal(pending()?.quotaPaused, true);
+        assert.equal(pending()?.turnDispatched, false);
+      };
+      await interruptBeforeSend(first);
+      const original = pending()!.turnRequest!;
+      assert.equal(original.threadId, nextThread);
+      task.revision++;
+      task.history.push({ at: new Date().toISOString(), actor: "user", action: "update", text: "Keep partial.txt" });
+      if (scenario === "second loss") {
+        await interruptBeforeSend(fixture("missing-rollout", undefined, true, first));
+        assert.equal(task.codexThreadId, previousThread);
+      }
+      const f = fixture("missing-rollout", undefined, true, first);
+      f.openBoard({ autoMode: true });
+      if (scenario === "stop") {
+        await f.runtime.stopChat(project, task.id);
+      }
+      if (scenario === "settled") {
+        runtimeTransaction(cwd, entries => {
+          const queue = entries.find(entry => entry.kind === "queue")!;
+          delete queue.turnRequest;
+          delete queue.turnDispatched;
+        });
+      }
+      if (scenario === "unknown") {
+        runtimeTransaction(cwd, entries => {
+          const queue = entries.find(entry => entry.kind === "queue")!;
+          queue.automaticContinuation = true;
+          queue.turnDispatched = true;
+          queue.confirmPreviousTurn = true;
+          queue.restart = { cwd, threadId: nextThread };
+        });
+        f.recovery.request = async () => {
+          throw new CodexRpcRejection("no rollout found for thread id " + nextThread);
+        };
+      }
+      f.runtime.scheduleAgentWork();
+      f.runtime.scheduleAgentWork();
+      if (scenario === "unknown") {
+        await waitFor(() => Boolean(pending()?.turnRecovery?.attempts), "scheduled history check");
+        assert.ok(pending()!.turnRecovery!.notBefore > Date.now());
+        assert.deepEqual(pending()?.turnRequest, original);
+        const frame = { project, board: f.subscriptions.get(project).board };
+        const routingRetries = f.runtime.routingRetries(frame, f.slots.entries(project), russian);
+        const status = visibleRunStatus({ ...frame, routingRetries }, task, false);
+        assert.ok(status.includes(russian("ui.executor_turn_unconfirmed")));
+        assert.match(status, /no rollout found/);
+        assert.deepEqual(f.launched, []);
+      } else if (scenario === "unsent" || scenario === "settled") {
+        await waitFor(() => f.sentTurns.length > 0 || task.status === "blocked", "replacement");
+        assert.deepEqual(f.sentTurns, [previousThread]);
+        assert.notEqual(f.preparedTurns[0].clientId, original.clientId);
+        assert.match(f.launched[0].fallbackHistory, /Keep partial.txt/);
+        assert.equal(f.launched[0].cwd, cwd);
+        task.status = "review";
+        f.completion.resolve(undefined);
+        await waitFor(() => !f.runtime.projectOperations.size, "released replacement");
+      } else {
+        await waitFor(() => task.status === "blocked", "stop or exhausted replacement");
+        assert.deepEqual(f.sentTurns, []);
+      }
+      assert.equal(readFileSync(edit, "utf8"), "saved");
+    });
   }
 });
 

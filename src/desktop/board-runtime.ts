@@ -30,6 +30,7 @@ export interface RuntimeEntry {
   pendingLimits?: PendingLimitChange[];
   revision?: number;
   linkedThread?: { revision: number; codexThreadId: string };
+  replacedThread?: true;
   turnRequest?: TurnReference;
   turnDispatched?: boolean;
   confirmPreviousTurn?: true;
@@ -551,6 +552,14 @@ export function linkQueuedExecutor(project: string, task: QueuedTask, updated: Q
     if (!entry) return false;
     // Publish the chat binding before saving the card, so either snapshot survives a crash.
     if (!entry.reviewReturn && updated.revision !== task.revision && updated.codexThreadId) {
+      if (task.codexThreadId && task.codexThreadId !== updated.codexThreadId) {
+        entry.replacedThread = true;
+        // A client ID belongs to one chat. Prepare a new one only after the replacement is linked.
+        if (entry.quotaPaused && queuedTurnNotDispatched(entry) && entry.turnRequest?.threadId === task.codexThreadId) {
+          delete entry.turnRequest;
+          delete entry.turnDispatched;
+        }
+      }
       if (!entry.earlyLaunch && !entry.manualRetry) entry.revision = task.revision;
       entry.linkedThread = { revision: updated.revision, codexThreadId: updated.codexThreadId };
       if (legacyAutomaticContinuation(entry) && threadAgentProvider(task.codexThreadId) === "kimi" &&

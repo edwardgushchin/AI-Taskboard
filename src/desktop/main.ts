@@ -935,7 +935,7 @@ function frame(state: ProjectTab) {
       const recovery = sharedRuns.find(entry => matchesQueuedExecutor(entry, task) &&
         (entry.turnRecovery || (entry.reviewReturn && (entry.turnDispatched || entry.confirmPreviousTurn))));
       if (recovery) {
-        if (recovery.automaticContinuation && !turnRecoveryExhausted(recovery)) {
+        if (recovery.automaticContinuation && !recovery.quotaPaused && !turnRecoveryExhausted(recovery)) {
           return [];
         }
         const diagnostic = recovery.turnRecovery?.reason;
@@ -943,7 +943,7 @@ function frame(state: ProjectTab) {
           : diagnostic === "Codex has not confirmed the queued turn's completion."
             ? t("ui.executor_latest_turn_unconfirmed") : diagnostic;
         return [[task.id, {
-          reason: recovery.reviewReturn || recovery.turnRecovery?.startTimeout
+          reason: recovery.reviewReturn || recovery.turnRecovery?.startTimeout || recovery.quotaPaused
             ? [t("ui.executor_turn_unconfirmed"), reason].filter(Boolean).join("\n\n")
             : reason ?? t("ui.executor_turn_unconfirmed"),
           exhausted: turnRecoveryExhausted(recovery),
@@ -10780,9 +10780,11 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       routingRetryAt = pending.routingRetryAt;
       writerRetryAt = pending.writerRetryAt;
       continuation = pending.continuation ?? continuation;
-      // Only an unbound launch can move to another chat. Even an unsent client ID belongs to its original thread.
+      // A quota pause can leave a linked chat with an unsent request or a settled turn.
+      const quotaRestart = pending.quotaPaused && !pending.replacedThread && !pending.confirmPreviousTurn &&
+        !pending.turnRecovery && !pending.recoveryPlan && (!pending.turnRequest || unsentThreadId === task.codexThreadId);
       if (!kimiLaunch && !providerChanged && task.codexThreadId && (restart || manualRetry || earlyThreadId) &&
-          !pending.turnRequest && !confirmPreviousTurn && !pending.linkedThread && !threadChoice &&
+          (quotaRestart || (!pending.turnRequest && !pending.linkedThread)) && !confirmPreviousTurn && !threadChoice &&
           !returnTask && !writeProbeRetry && !continuation.afterMalformedMessage &&
           writerRetryAt === undefined && routingRetryAt === undefined) {
         fallbackHistory = await readProviderHistory();
