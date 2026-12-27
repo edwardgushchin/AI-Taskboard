@@ -224,6 +224,7 @@ export interface TaskEvent {
   expertSkill?: { expertId: string; skillId: string; name: string; source: "plan" | "tool" };
   expertSkillProof?: { phase: "work" | "review"; key?: string; targetHead?: string | null;
     agentId: string; sessionId: string; expertId: string; expertRevision: number; items: Record<string, string>;
+    documents?: Record<string, DocumentScan>;
     outputs?: Record<string, string> };
   expertReviewAttempt?: ReviewSkillAttempt & { revision: number; targetHead: string | null; binding?: string };
   expertPhase?: "work" | "review";
@@ -328,7 +329,23 @@ export function nextScheduledRun(rule: TaskScheduleRule, after: Date, previous?:
   return next.toISOString();
 }
 
-export type SkillCheck = { command: string } | { tool: string; server?: string; arguments?: Record<string, string | number | boolean | null> };
+export interface DocumentScan {
+  policy: "new" | "full";
+  scanner: string;
+  base: string;
+  path: string;
+  blob: string;
+  previousPath?: string;
+  findings: {
+    rule: string;
+    hard: boolean;
+    line: number;
+    column: number;
+    previousLine?: number;
+  }[];
+}
+
+export type SkillCheck = { command: string; documentPolicy?: DocumentScan["policy"] } | { tool: string; server?: string; arguments?: Record<string, string | number | boolean | null> };
 
 export interface StageOutputSchema {
   names: string[];
@@ -479,7 +496,7 @@ export interface Task {
     skillCommand?: Task["skillCommandFailure"];
     turnRequest?: { threadId: string; clientId: string; turnId?: string } };
   lastCheckAttempt?: { revision: number; checks: NonNullable<Task["result"]>["boardChecks"]; priorFailure?: true };
-  result?: { boardChecks?: {
+  result?: { documents?: DocumentScan[]; boardChecks?: {
     name: string; program?: string; mode: string; outcome: string; source?: string; sha256?: string;
     reuse?: { source: string; head: string; tree: string; started: number; reason: string };
     rustReview?: number[];
