@@ -3312,6 +3312,7 @@ test("BOARD_BUSY reading or writing auto-acceptance defers only the affected car
   const runtime = runInNewContext(dispatcherSource + "\n({ scheduleAutoBoard, autoBoards })", {
     ...dispatcherRecovery,
     Date: class extends Date { static now() { return now; } },
+    publishReviewActivity: () => {},
     applicationUpdates: { installing: false }, quotaWait: undefined, quotaPlanPaused: () => false,
     boardBudgetFailure: () => undefined,
     closingProjects: new Set(), subscriptions: new Map([[project, watch]]),
