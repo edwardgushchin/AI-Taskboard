@@ -37,7 +37,7 @@ import { beginTurnRecovery, bindRecoveredExecutorTurn, exhaustExecutorRoutingRet
   recordTurnRecoveryFailure, registerRuntime, rememberExecutor, rememberExecutorTurn, runtimeEntries, runtimeLocation, runtimeTransaction,
   legacyAutomaticContinuation, legacyRecoveryPlanRefusal, settleCrashedExecutorTurn, taskWriterId, turnRecoveryDue, turnRecoveryExhausted, waitingForWriter,
   reviewOutcome, waitForRecoveryPlan } from "./board-runtime.ts";
-import { recordBoardChange, recordProvider } from "../cli/timeline.ts";
+import { recordBoardChange, recordCapacity, recordProvider } from "../cli/timeline.ts";
 import type { ExecutorFollowUp, ExecutorRequeueReason, RuntimeEntry } from "./board-runtime.ts";
 import { queuedRequestMissing, type RolloutEvidence, type TurnReference } from "./codex-queued-turn.ts";
 import { app, BrowserWindow, dialog, MessageChannelMain, ipcMain as electronIpc, Menu, nativeImage, nativeTheme, Notification, protocol, session, shell, Tray } from "electron";
@@ -270,6 +270,7 @@ interface BoardWatch {
   board: Board;
   snapshotRevision?: number;
   runtime?: RuntimeEntry[];
+  capacity?: { value: string; at: number };
   openingRuntime?: RuntimeEntry[];
   stop: () => void;
   reviewAttempts: Map<string, AutoReviewAttempt>;
@@ -324,6 +325,7 @@ const commands = new Map<string, string[]>([
   ...["experts", "expert-get", "expert-save", "expert-skill", "expert-plan", "expert-inbox"].map(name => [name, [name]] as [string, string[]]),
   ["create", ["create"]],
   ["manual-move", ["manual-move"]], ["manual-columns", ["manual-columns"]],
+  ["daily-summary", ["daily-summary"]],
   ["project-usage", ["project-usage"]],
   ["metrics", ["metrics"]],
   ["init", ["init", "--compact"]], ["list", ["list", "--compact"]], ["show", ["show"]], ["update", ["update"]],
@@ -3225,6 +3227,24 @@ function autoBoardIdleUntil(board: Board, now: number): number {
     if (!task.schedule.paused) until = Math.min(until, Date.parse(task.schedule.nextAt));
   }
   return until;
+}
+
+function observeCapacity(watch: BoardWatch, now: number) {
+  const { project, settings, tasks } = watch.board;
+  if (watch.unavailable || isManual(settings) || !watch.runtime) {
+    watch.capacity = undefined;
+    return;
+  }
+  const paused = !settings.autoMode || settings.autoQueue?.paused;
+  const free = agentSlots.available(projectIdentity(project), "executor", settings.taskLimits);
+  const ready = !paused && launchableTasks(tasks, now, settings.autoQueue)
+    .some(task => !task.mergeRepair && hasDispatchPlan(task, settings));
+  const state = paused ? "paused" : ready ? "ready" : "empty";
+  const value = state + free;
+  if (watch.capacity?.value !== value || now - watch.capacity.at >= 120_000) {
+    recordCapacity(project, Number.isFinite(free) ? free : null, state, !watch.capacity);
+    watch.capacity = { value, at: now };
+  }
 }
 
 function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
@@ -10100,6 +10120,9 @@ ipcMain.handle("board:command", async (event, command: unknown, id: unknown, inp
     if (typeof id !== "string" || input !== undefined) return cliFailure("INVALID_INPUT", t("errors.38d774058da8c2d9"));
     return callCli(state.project, [...args, id]);
   }
+  if (command === "daily-summary") {
+    return callCli(state.project, args, input);
+  }
   if (args[0] !== "git" && command !== "project-usage") {
     input = { ...(input as Record<string, unknown> ?? {}), actor: "user" };
   }
@@ -12382,6 +12405,7 @@ else {
             }
           }
           if (watch.unreadMigrationNeeded && !watch.unreadMigration && watch.tabs.size) boardUnread(project);
+          observeCapacity(watch, Date.now());
           const entries = agentSlots.entries(project);
           const context = entries.find(entry => entry.task === "manager:dialogue");
           const goalContext = entries.find(entry => entry.task === "manager:context");

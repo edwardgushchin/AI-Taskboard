@@ -15,6 +15,7 @@ import { pipeline } from "node:stream/promises";
 import { isDeepStrictEqual, promisify, stripVTControlCharacters } from "node:util";
 import { setTimeout as wait } from "node:timers/promises";
 import { TaskboardError } from "../cli/model.ts";
+import { recordCheck } from "../cli/timeline.ts";
 import { redactSecrets } from "../cli/redact.ts";
 import { directory, readJson, removeFile, withLock, writeJson } from "../cli/storage.ts";
 import { executionSettings, checkSettingsKey, planProjectChecks, readProjectChecks } from "./project-check-settings.ts";
@@ -736,6 +737,17 @@ function pruneReports(dir: string, current: string) {
   }
 }
 
+function trackCheck(project: string, request: Result, result: Result, force = false) {
+  const { snapshot, rule, version } = request;
+  const { taskId, tree, stage, paths, head, targetHead, base } = snapshot;
+  const inputs = { version, rule, paths, head, targetHead, base, token: stage === "review" ? snapshot.token : undefined };
+  const environment = { ...result.environment, node: process.version, arch: process.arch };
+  const reused = request.id !== result.id || result.reuse !== undefined;
+  const kind = reused ? "reused" : force || stage === "merge" ? "independent" : "ran";
+  recordCheck(project, taskId, kind, tree, rule.name, inputs, environment, reused ? 0 : result.durationMs);
+  return result;
+}
+
 async function sharedCheck(dir: string, project: string, report: Result, rustImage: RustImage | undefined,
   signal?: AbortSignal, force = false) {
   const { id, snapshot, version, rule } = report;
@@ -812,7 +824,8 @@ export async function integrationCheck(profile: string, project: string, snapsho
   const report = newReport(snapshot, rule, version);
   running.add(report.id);
   try {
-    return await sharedCheck(dir, project, report, settings.rustImage);
+    const result = await sharedCheck(dir, project, report, settings.rustImage);
+    return trackCheck(project, report, result);
   } finally {
     running.delete(report.id);
     removeFile(resultFile(dir, report.id));
@@ -844,7 +857,7 @@ export async function runProjectCheck(profile: string, project: string, source: 
   const check = snapshot.stage === "review"
     ? sharedCheck(dir, project, report, rustImage, signal, force)
     : run(project, resultFile(dir, id), report, rustImage, signal);
-  const result = check.finally(() => {
+  const result = check.then(value => trackCheck(project, report, value, force)).finally(() => {
     running.delete(id);
     active.delete(key);
   });
