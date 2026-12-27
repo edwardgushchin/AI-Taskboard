@@ -189,6 +189,14 @@ test("a goal rechecks CLI cards, profile and capacity before recording a wait or
   const conflict = { code: "REVISION_CONFLICT" };
   const ready = read(false);
   verify(ready, false);
+  const board = cli(project, ["list", "--compact"]);
+  for (const entries of [[], [...slots]]) {
+    const report = goalDecision(board, state, "thread", profile, entries, 1, 4);
+    const occupied = new Set(entries.map(entry => entry.task));
+    const queue = goalQueueCondition(board.tasks, board.tasks, occupied, 1, Date.now(), board.settings.autoQueue, 4);
+    assert.equal(report.waitFor, queue.waitFor);
+    assert.equal(queue.ready, 1 - entries.length);
+  }
   assert.deepEqual(ready.facts.ready, [draft.id]);
   assert.ok(sameGoalDecision(ready, read(false)));
   assert.equal(sameGoalDecision(ready, read(true)), false);

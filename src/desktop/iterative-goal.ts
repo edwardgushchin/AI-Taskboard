@@ -379,13 +379,14 @@ function goalChecks(profile: string, project: string) {
 }
 
 export function goalDecision(board: GoalBoard, state: IterativeGoalState, threadId: string | undefined,
-  profile: string, entries: RuntimeEntry[], limit: number) {
+  profile: string, entries: RuntimeEntry[], limit: number, reserveTarget?: number) {
   const { project, tasks, settings } = board;
   const checks = goalChecks(profile, project);
   const slots = entries.filter(entry => entry.kind === "slot" && entry.role === "executor");
-  const occupied = new Set(slots.map(entry => entry.task));
+  const occupied = new Set(slots.flatMap(entry => entry.task ? [entry.task] : []));
   const planned = tasks.filter(task => !task.mergeRepair && !task.schedule && hasDispatchPlan(task, settings));
-  const ready = launchableTasks(planned, Date.now(), settings.autoQueue, tasks)
+  const now = Date.now();
+  const ready = launchableTasks(planned, now, settings.autoQueue, tasks)
     .filter(task => !occupied.has(task.id)).map(task => task.id);
   const ids = namedGoalCards(project, state);
   const cards = tasks.filter(task => task.id === state.requiredDraftId || ids.has(task.id) ||
@@ -396,6 +397,8 @@ export function goalDecision(board: GoalBoard, state: IterativeGoalState, thread
       nextStep: status === "blocked" ? blocked?.condition : nextStep,
     }));
   return {
+    waitFor: reserveTarget === undefined ? undefined :
+      goalQueueCondition(tasks, planned, occupied, limit, now, settings.autoQueue, reserveTarget, { state, threadId, project }).waitFor,
     facts: { project, goalId: state.goalId, checks, cards, ready, queue: settings.autoQueue,
       freeExecutorSlots: Math.max(0, limit - slots.length) },
     executors: executorSnapshot(entries), limit, profile, settings, cardStamp: board.cardStamp, threadId,
