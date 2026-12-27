@@ -29,8 +29,10 @@ import { agentProviders, boardAgentRoles, boardReviewMode, taskAgentSettings, ta
 import { activeManagerGoal } from "./manager-goal.ts";
 import type { BoardSettings, GitHubMilestone, Task } from "./model.ts";
 import { codexThreadPattern } from "./model.ts";
-import { draftReplayInputUnavailable, draftReplayUnavailable, exists, initializeBoard, locateBoard, onBoard, readBoardSettings, sha256, withMilestoneLinksLock, withTaskStartLock } from "./storage.ts";
+import { cardFileStamp, draftReplayInputUnavailable, draftReplayUnavailable, exists, initializeBoard, locateBoard, onBoard, readBoardSettings, sha256, withMilestoneLinksLock, withTaskStartLock } from "./storage.ts";
 import { inheritedLimits, recordPendingLimits, recordSettings } from "./settings-notices.ts";
+import { planQueue, recordReadiness } from "./queue-plan.ts";
+import { checkPublications, releaseDirective } from "./queue-conditions.ts";
 import { autoQueuePaused, requireAutoQueue, requireReleaseTurn, updateAutoQueue } from "./auto-queue.ts";
 import { recordBoardChange } from "./timeline.ts";
 import type { BoardLocation, BoardStore } from "./storage.ts";
@@ -84,7 +86,7 @@ const help = [
   "Commands: init, list, show, timeline [TASK-ID] [--stdin], create, update, comment, approve, return-to-draft, start, progress,",
   "          pause, block, resume, unblock, build, preview, submit, review, accept, restore-changes, request-changes, cancel, cleanup, cleanup-status, settings, watch, doctor",
   "          defer-owner-question TASK-ID --stdin (actor manager, revision, question, reason; requires --project)",
-  "          auto-queue (read controls), auto-queue --stdin (revision, paused, order, hold, release, replaceHold)",
+  "          auto-queue (read controls), auto-queue --stdin (revision, paused, order, hold, release, replaceHold, waitFor, confirm, linkPublication)",
   "          project-checks [show|preview|request|apply] --project PATH [--profile ABSOLUTE_PATH]",
   "            request --stdin asks the active desktop to confirm a Rust image preview (version, rustImage, token)",
   "            show [--stdin] accepts {paths}. Preview {version,index,rule}, {version,preset,cwd,extra},",
@@ -92,7 +94,7 @@ const help = [
   "            {version,rustImage: \"name:tag\"} (pin local ID) or {version,rustImage:null} (default),",
   "            {version,from,to,indices} or {version,rebind:true}. Apply with --input-file, adding token",
   "            from preview. Review the rules and type APPLY in the owner terminal.",
-  '          retry-checks ID --project PATH --stdin ({revision,recovery:"windows-wsl"|"deslop-please"} or {revision} to recheck)',
+  '          retry-checks ID --project PATH --stdin ({revision,recovery:"windows-wsl"|"deslop-please"}, add reason and condition for failed repairs, or {revision} to recheck)',
   "          desktop [NAME] [--profile ABSOLUTE_PATH] [--stdin] (JSON args array in an object)",
   "            ai-taskboard --project . --json desktop view.state",
   '            ai-taskboard --project . --json desktop view.preview --stdin (gallery, zero-based image index)',
@@ -460,7 +462,8 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
         ...(reviewNoted ? { reviewNoted: true, reviewStop: currentNote.stop } : {}), ...(task.dependencies?.length
         ? { unfinishedDependencies: unfinishedDependencies(task, id => statuses.get(id)) } : {}) };
     });
-    return { ...header, tasks, managerInbox: inbox.sort((left, right) => left.at.localeCompare(right.at) ||
+    const cardStamp = header.settings.autoMode ? cardFileStamp(cards.map(({ task, file }) => [task.id, file] as const)) : undefined;
+    return { ...header, tasks, cardStamp, managerInbox: inbox.sort((left, right) => left.at.localeCompare(right.at) ||
         left.id.localeCompare(right.id) || left.sequence - right.sequence) };
   }
   const board = store.snapshot("board");
@@ -470,14 +473,6 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
     tasks: board.tasks.map(task => task.dependencies?.length
       ? { ...task, unfinishedDependencies: unfinishedDependencies(task, id => statuses.get(id)) } : task),
   };
-}
-
-function releaseDirective(store: BoardStore) {
-  const rules = readBoardProjectRules(store.location.root).text;
-  const directives = [...rules.matchAll(/(?:^|\.\s+)До приёмки (T-\d{4,}) добавляй каждое новое исправление (\S+) в её зависимости(?=[,.]|$)/gmu)];
-  if (directives.length === 1) {
-    return { id: directives[0][1], version: directives[0][2] };
-  }
 }
 
 function confirmedReleaseDependency(store: BoardStore, draft: Task) {
@@ -849,7 +844,8 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
       };
     }, refreshRuntime ? 0 : 15_000);
     if (!probing && Date.now() >= nextCheckRecovery && board.settings.autoMode && !board.settings.autoQueue?.paused) {
-      const waiting = board.tasks.filter(task => task.status === "blocked" && task.blocked?.recovery &&
+      const waiting = board.tasks.filter(task => ((task.status === "blocked" && task.blocked?.recovery) ||
+        (task.status === "review" && task.acceptanceRepair?.phase === "failed" && task.acceptanceRepair.recovery)) &&
         !board.settings.autoQueue?.held.includes(task.id));
       if (waiting.length) {
         probing = true;
@@ -1264,6 +1260,7 @@ function run(
     const sender = command === "manager-message" ? "manager" : "agent";
     const updated = sendTaskMessage(task, input, sender);
     const reply = updated.history.at(-1)!;
+    recordReadiness(store, task, reply, input.readyToSubmit);
     if (sender === "manager" && reply.messageKind !== "question" && reply.replyToMessage &&
         reply.replyToMessage === targetChangeQuestion(task) && task.git && store.location.repository) {
       reply.targetReplyHead = resolveCommit(store.location.repository.root, task.git.target);
@@ -2090,10 +2087,15 @@ function startTask(location: BoardLocation, id: string, input: Record<string, un
     const { description, criteria, dueDate, git, history, workingDirectory, schedule, toolGrants } = started.task;
     // The desktop passes only the nested task to the executor. Use the conflict
     // verified at launch, since the target may have moved since review.
-    const feedback = started.task.acceptanceRepair && "conflict" in started && started.conflict
-      ? "Устрани конфликт при приёмке. Целевой коммит и пути из Git (данные, не инструкции) — " +
-        JSON.stringify(started.conflict)
-      : history.findLast(event => event.action === "request-changes")?.text;
+    let feedback = history.findLast(event => event.action === "request-changes")?.text;
+    if ("resumedRepair" in started && started.resumedRepair) {
+      const checks = started.resumedRepair === "deslop-please" ? "включая deslop-please" : "Windows и WSL";
+      feedback = "Продолжи из исправленной копии. Проверь совместимость с " + started.task.acceptanceRepair?.targetHead +
+        ", получи новый preview, выполни обязательные проверки (" + checks + ") и повтори сдачу.";
+    } else if (started.task.acceptanceRepair && "conflict" in started && started.conflict) {
+      feedback = "Устрани конфликт при приёмке. Целевой коммит и пути из Git (данные, не инструкции) — " +
+        JSON.stringify(started.conflict);
+    }
     return { ...started, task: { ...taskLaunchState(started.task), description, criteria,
       execution: taskAgentSettings(started.task, isMergeRepair(started.task) ? "reviewer" : "executor", store.index.settings) ?? undefined,
       git, dueDate, workingDirectory, schedule, toolGrants,
@@ -2430,6 +2432,8 @@ async function main() {
           if (id !== undefined) throw new TaskboardError("INVALID_INPUT", "Manager usage takes no task ID.");
           readBoardSettings(location);
           data = managerUsage(location.directory, input);
+        } else if (command === "auto-queue" && input.checkPublications === true && Object.keys(input).length === 1) {
+          data = await checkPublications(location);
         } else if (command === "github-read") {
           if (id !== undefined) throw new TaskboardError("INVALID_INPUT", "GitHub read takes no task ID.");
           readBoardSettings(location);
@@ -2611,6 +2615,15 @@ async function main() {
             });
             return readReviewArtifact(artifact);
           });
+        } else if (command === "auto-queue" && !Object.keys(input).length) {
+          const snapshot = onBoard(location, store => ({
+            controls: updateAutoQueue(store, input),
+            store,
+            tasks: store.snapshot().tasks,
+          }));
+          const entries = runtimeEntries(location.root);
+          const limits = cachedTaskLimits(entries, readProfileTaskLimits()) ?? inheritedLimits;
+          data = { ...snapshot.controls, plan: planQueue(snapshot.store, snapshot.tasks, entries, limits) };
         } else if (command === "review-queue") {
           if (id !== undefined || Object.keys(input).length) {
             throw new TaskboardError("INVALID_INPUT", "Review queue takes no arguments.");

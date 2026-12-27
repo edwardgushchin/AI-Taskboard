@@ -17,9 +17,9 @@ import { confirmedQuota, providerLimitSource, type ProviderLimits } from "../src
 import { planAccountQuota, quotaViewPaused, quotaViewState } from "../src/desktop/codex-quota-plan.ts";
 import { isDeepStrictEqual } from "node:util";
 import { availableRoleModel } from "../src/desktop/agent-settings.ts";
-import { launchableTasks, needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
+import { hasDispatchPlan, launchableTasks, needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
 import { isManualExecutorRequest, matchesQueuedExecutor, turnRecoveryDue, turnRecoveryExhausted, waitingForWriter, type RuntimeEntry } from "../src/desktop/board-runtime.ts";
-import { intervalDeadline, iterativeEnabled, type IterativeGoalState } from "../src/desktop/iterative-goal.ts";
+import { executorSnapshot, intervalDeadline, iterativeEnabled, type IterativeGoalState } from "../src/desktop/iterative-goal.ts";
 import { confirmExecutorTurn } from "../src/desktop/codex-queued-turn.ts";
 import { CodexRpcRejection } from "../src/desktop/codex-rpc.ts";
 import { pendingReviewApprovals } from "../src/desktop/automation-delivery.ts";
@@ -175,6 +175,7 @@ function fixture(mode = "human", readVersion?: () => Promise<string | undefined>
     currentActiveGoal: () => iterativeGoal?.goalId,
     goalMessages: () => [],
     intervalDeadline,
+    hasDispatchPlan, executorSnapshot, runtimeEntries: () => queued,
     agentSlots: { ...slots, entries: () => queued, defer: (_: string, id: string) => {
       const index = queued.findIndex(entry => entry.task === id);
       if (index >= 0) queued.splice(index, 1);
@@ -226,6 +227,9 @@ function fixture(mode = "human", readVersion?: () => Promise<string | undefined>
         for (const task of board.tasks) task.unfinishedDependencies = (task.dependencies ?? []).filter((id: string) =>
           board.tasks.find((task: any) => task.id === id)?.status !== "done");
         return { ok: true, data: structuredClone(board) };
+      }
+      if (args[0] === "auto-queue" && input.checkPublications) {
+        return { ok: true, data: board.settings.autoQueue };
       }
       if (args[0] === "milestones") {
         if (milestonesError) return fail(milestonesError);
@@ -472,6 +476,22 @@ test("the iterative goal wakes an idle board without a card write or duplicate t
   assert.equal(f.notices.length, 1);
   assert.equal(f.notices[0][4], "iterate");
 });
+
+for (const code of ["BOARD_BUSY", "BOARD_CORRUPT"]) {
+  test("the iterative goal retains the event after " + code, async () => {
+    const f = fixture();
+    const start = Date.now();
+    f.setIterativeGoal({ goalId: "goal", enabled: true, questions: [], intervalMs: 20_000, nextAt: start });
+    f.failList(code);
+    await f.reconcile(start);
+    assert.deepEqual(f.errors, [code]);
+    assert.equal(f.reads.length, 1);
+    assert.equal(f.notices.length, 0);
+    await f.reconcile(start + 1);
+    assert.equal(f.notices.length, 1);
+    assert.equal(f.notices[0][4], "iterate");
+  });
+}
 
 test("a busy board snapshot defers dispatch without reporting a review failure", async () => {
   const f = fixture();
@@ -1420,6 +1440,29 @@ test("an active goal shares automatic dispatch, integration and exception delive
   assert.equal(events.length, 1);
   assert.match(events[0].error, /CODEX_UNAVAILABLE/);
   assert.equal(f.notices.length, 0, "the goal handles exceptions in its existing context");
+});
+
+test("reopening a board checks publication and resumes once through the normal slot", async () => {
+  const f = fixture();
+  const id = "T-0558";
+  f.add(id, { dependencies: ["T-0722"] });
+  f.add("T-0722", { status: "done" });
+  f.board.settings.autoQueue = {
+    revision: 1, paused: false, order: [], held: [id],
+    conditions: [{ id, publication: { repository: "owner/repo", tag: "v0.2.0-alpha" } }],
+  };
+  const now = Date.now();
+  await f.tick(now);
+  await f.tick(now + 100);
+  assert.equal(f.calls.filter(args => args[0] === "auto-queue").length, 1);
+  assert.deepEqual(f.launches, []);
+  await f.tick(now + 60_001);
+  assert.equal(f.calls.filter(args => args[0] === "auto-queue").length, 2);
+  f.board.settings.autoQueue = { revision: 2, paused: false, order: [], held: [] };
+  await f.tick();
+  await f.tick();
+  assert.deepEqual(f.launches, [id]);
+  f.finish(id);
 });
 
 test("manager queue edits take effect between automatic launches and preserve role limits", async () => {

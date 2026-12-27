@@ -319,8 +319,7 @@ async function inspectImage(tag: string) {
   return localImageId(await localDocker(), tag);
 }
 
-export async function cliProjectChecks(profile: string, project: string, action: string,
-  input: Record<string, unknown>, confirm: Confirmation, inspect = inspectImage, checkActive?: () => void) {
+export function projectCheckState(profile: string, project: string) {
   const identity = checkSettingsKey(project);
   const file = join(profile, "project-checks", identity + ".json");
   const marker = join(project, ".tasks", "review-checks.json");
@@ -341,6 +340,13 @@ export async function cliProjectChecks(profile: string, project: string, action:
   }
   const effectiveRustImage = current.trustedRustWsl ? null : current.rustImage ?? { tag: defaultRustImage };
   const state = { effectiveRustImage, project, profile, identity, fingerprint, saved, status, ...current };
+  return { state, hint, current };
+}
+
+export async function cliProjectChecks(profile: string, project: string, action: string,
+  input: Record<string, unknown>, confirm: Confirmation, inspect = inspectImage, checkActive?: () => void) {
+  const { state, hint, current } = projectCheckState(profile, project);
+  const { identity, saved, status, effectiveRustImage } = state;
   if (action === "show") {
     fields(input, Object.hasOwn(input, "paths") ? "paths" : "");
     return { ...state, ...diagnostics(project, current, input.paths), hint };
