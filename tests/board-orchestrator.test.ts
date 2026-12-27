@@ -7144,7 +7144,7 @@ test("a second skill refusal stops automatic review until a manual retry", { tim
   assert.equal(calls, 2);
   const retry = runtimeEntries(f.project).find(entry => entry.kind === "review-retry")?.reviewRetry;
   assert.equal(retry?.exhausted, true);
-  assert.equal(retry?.reason, "Missing proof");
+  assert.match(retry?.reason ?? "", /required actions.*Retry review/);
   assert.equal((await f.cli(["review", task.id, "--compact"])).data.reviewerApproval, undefined);
 });
 
@@ -7219,6 +7219,84 @@ test("independent reviewer reads deslop findings through task_review_artifact", 
   await watch.done();
   assert.ok(read);
   assert.ok((await cli(["review", task.id, "--compact"])).reviewerApproval);
+});
+
+test("a missing diff proof retries only independent confirmation and preserves the finding", { timeout: 180_000 }, async t => {
+  const { f, cli, head } = await noChangesReviewFixture(t);
+  assert.ok((await f.cli(["settings"], { reviewer: defaultBoardAgents.reviewer })).ok);
+  const draft = plannedDraft({ title: "Recover a saved review", criteria: ["Checked"] });
+  const source = "result.txt";
+  const { data: task } = await f.cli(["create"], {
+    ...draft,
+    expertTeam: {
+      ...draft.expertTeam,
+      review: {
+        lead: "independent-reviewer", reason: "Read the diff", stages: [],
+        skills: ["workflow"], skillChecks: { workflow: { tool: "task_review_diff" } },
+      },
+    },
+  });
+  assert.equal((await f.cli(["approve", task.id])).ok, true);
+  const { data: started } = await f.cli(["start", task.id]);
+  await writeFile(join(started.worktree, source), "Checked");
+  const { data: preview } = await f.cli(["preview", task.id]);
+  const submitted = await f.cli(["submit", task.id], {
+    token: preview.token, message: "feat: add result", summary: "Ready", checks: ["Verified"],
+  });
+  assert.equal(submitted.ok, true, JSON.stringify(submitted));
+
+  const candidate = { summary: "Check again", findings: ["Missing independent run"], needsHuman: false, evidence: [null] };
+  const sessions = new Set<string>();
+  let providerCalls = 0;
+  f.setReviewer(async ({ id, revision, targetHead, currentAttempt, candidateReview }, call, settings, _checkpoint, onAttempt) => {
+    providerCalls++;
+    assert.match(currentAttempt, /task_review_diff.*expert_verify_skills/);
+    if (providerCalls > 1) {
+      assert.deepEqual(candidateReview, candidate);
+      assert.equal(settings?.model, reviewVerifier.model);
+    }
+    const reporter = phaseStageReporter(f.project, "review", id, targetHead);
+    try {
+      const agentId = randomUUID();
+      const attempt = { agentId, sessionId: reporter.sessionId };
+      sessions.add(attempt.sessionId);
+      registerReviewSkillAttempt(f.project, id, revision, targetHead, attempt);
+      onAttempt!(attempt);
+      if (providerCalls === 2) {
+        // The verifier cannot use the first reviewer's proof.
+        return { summary: "Unconfirmed", needsHuman: false, findings: [], evidence: ["Checked"] };
+      }
+      const args = { id, revision, targetHead, paths: [source], contextLines: 0 };
+      const item = { id: randomUUID(), type: "dynamicToolCall", tool: "task_review_diff", arguments: args };
+      reporter.observe({ method: "item/started", params: { threadId: agentId, item } }, agentId);
+      const read = await call(item.tool, args);
+      assert.match(read.data.diff, /Checked/);
+      const contentItems = [{ type: "inputText", text: JSON.stringify(read) }];
+      reporter.observe({
+        method: "item/completed",
+        params: { threadId: agentId, item: { ...item, success: true, contentItems } },
+      }, agentId);
+      const proof = await reporter.verify({ revision, targetHead });
+      assert.ok(proof.ok, JSON.stringify(proof));
+      return candidate;
+    } finally {
+      reporter.close();
+    }
+  });
+  const watch = f.schedule(await cli(["list", "--compact"]), async () => assert.fail("Unexpected manager review"));
+  watch.tick();
+  await watch.done();
+  assert.equal(providerCalls, 2, JSON.stringify(f.reviewNotices));
+  const pending = await cli(["review", task.id, "--compact"]);
+  assert.equal(pending.targetHead, head);
+  assert.equal(pending.reviewerApproval, undefined);
+  watch.tick();
+  await watch.done();
+  assert.equal(providerCalls, 3, JSON.stringify(f.reviewNotices));
+  assert.equal(sessions.size, 3);
+  const returned = await cli(["show", task.id]);
+  assert.equal(returned.status, "in_progress");
+  assert.match(JSON.stringify(returned.history.at(-1)), /Missing independent run/);
 });
 
 test("a saved report retries once in a fresh skill attempt after SKILL_USE_REQUIRED", { timeout: 180_000 }, async t => {

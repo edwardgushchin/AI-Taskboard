@@ -402,6 +402,7 @@ export type PendingReviewDecision = {
 export type ReviewedSubmission = Pick<TaskReview, "targetHead" | "submitted" | "mergeBase" | "description" | "criteria" | "artifacts"> & {
   snapshot?: string;
   report: ReviewReport;
+  verificationCandidate?: { binding: string; report: Partial<ReviewReport> };
   reviewAttempt?: PendingReviewDecision["reviewAttempt"];
   pendingDecision?: PendingReviewDecision;
   pausedDecision?: PendingReviewDecision;

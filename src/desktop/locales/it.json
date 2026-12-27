@@ -1787,6 +1787,7 @@
   "work.review_failed": "Recensione fallita",
   "work.review_policy_refusal": "Codex ha rifiutato la revisione per le norme di utilizzo. Il responsabile deve indagare sulla causa. Risolto il problema, ripeti la revisione dalla scheda.",
   "work.review_admission_failed": "Avvio automatico del revisore interrotto. Verifica il formato della bacheca. Aggiorna AI Taskboard e riapri la bacheca.",
+  "work.review_skill_missing": "Le azioni richieste non sono state confermate in questo tentativo. Riprova la revisione dalla scheda.",
   "work.review_session_lost": "La chat del revisore non è disponibile. La revisione automatica si è fermata. Riprova dalla scheda.",
   "work.review_interrupted": "Recensione interrotta",
   "work.review_needs_human": "La revisione ha bisogno di una decisione",
