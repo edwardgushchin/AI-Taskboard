@@ -746,7 +746,8 @@ function trackCheck(project: string, request: Result, result: Result, force = fa
   const environment = { ...result.environment, node: process.version, arch: process.arch };
   const reused = request.id !== result.id || result.reuse !== undefined;
   const kind = reused ? "reused" : force || stage === "merge" ? "independent" : "ran";
-  recordCheck(project, taskId, kind, tree, rule.name, inputs, environment, reused ? 0 : result.durationMs, comparison);
+  const origin = comparison ? { stage: result.snapshot.stage, id: result.id, started: result.started } : undefined;
+  recordCheck(project, taskId, kind, tree, rule.name, inputs, environment, reused ? 0 : result.durationMs, comparison, origin);
   return result;
 }
 
@@ -840,9 +841,9 @@ export function compareCheckSnapshots(source: Snapshot, merge: Snapshot) {
   return lintBase(source) === lintBase(merge) ? "match" : "different-base";
 }
 
-// Diagnostic only. Compare the submitted preview with its signed original, then
+// Compare the submitted preview with its signed original, then
 // compare execution inputs with the merge request (which has no preview token).
-export function compareReview(profile: string, project: string, evidence: ReviewEvidence,
+function verifiedReview(profile: string, project: string, evidence: ReviewEvidence,
   merge: Snapshot, rule: Rule, version: number, environment: Result["environment"]) {
   if (evidence === "independent") {
     return "independent";
@@ -906,17 +907,23 @@ export function compareReview(profile: string, project: string, evidence: Review
     if (!isDeepStrictEqual(report.environment, environment)) {
       return "different-environment";
     }
-    return compareCheckSnapshots(source, merge);
+    const comparison = compareCheckSnapshots(source, merge);
+    return comparison === "match" ? report : comparison;
   } catch {
     return "unverified-report";
   }
+}
+
+export function compareReview(...args: Parameters<typeof verifiedReview>) {
+  const result = verifiedReview(...args);
+  return typeof result === "string" ? result : "match";
 }
 
 export async function integrationCheck(profile: string, project: string, snapshot: Snapshot, rule: Rule, version: number,
   evidence?: ReviewEvidence) {
   const dir = reports(profile, project);
   const settings = executionSettings(readProjectChecks(profile, project));
-  if ((rule.localPlatform || settings.trustedRustWsl) &&
+  if ((rule.reuseReview || rule.localPlatform || settings.trustedRustWsl) &&
       (settings.version !== version || !settings.rules.some(item => isDeepStrictEqual(item, rule)))) {
     throw new TaskboardError("CHECKS_CHANGED", "Integration rule changed.");
   }
@@ -924,6 +931,21 @@ export async function integrationCheck(profile: string, project: string, snapsho
   running.add(report.id);
   try {
     const independent = evidence === "independent";
+    if (rule.reuseReview && !independent) {
+      let review: Result | string;
+      try {
+        const environment = await checkEnvironment(rule, settings.rustImage);
+        review = verifiedReview(profile, project, evidence, snapshot, rule, version, environment);
+      } catch {
+        review = "unverified-environment";
+      }
+      if (typeof review !== "string") {
+        return trackCheck(project, report, review, false, "credited");
+      }
+      // An uncertain submission requires a real run, even with a warm merge cache.
+      const result = await sharedCheck(dir, project, report, settings.rustImage, undefined, true);
+      return trackCheck(project, report, result, true, review);
+    }
     const result = await sharedCheck(dir, project, report, settings.rustImage, undefined, independent);
     const comparison = compareReview(profile, project, evidence, snapshot, rule, version, result.environment);
     return trackCheck(project, report, result, independent, comparison);

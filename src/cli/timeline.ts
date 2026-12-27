@@ -94,12 +94,14 @@ export function recordProvider(project: string, task: string, attempt: string | 
 }
 
 export function recordCheck(project: string, task: string, result: "ran" | "independent" | "reused",
-  tree: string, rule: string, inputs: unknown, environment: unknown, durationMs: number, comparison?: string) {
+  tree: string, rule: string, inputs: unknown, environment: unknown, durationMs: number, comparison?: string,
+  origin?: { stage: string; id: string; started: number }) {
   const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
   const reason = [hash(rule), tree, hash(inputs), hash(environment), durationMs].join(":");
   const changes = [{ event: "check", task, result, reason }] as Change[];
   if (comparison) {
-    changes.push({ event: "review-merge", task, result: comparison, reason: hash(rule) });
+    const source = origin ? [hash(rule), origin.stage, origin.id, origin.started].join(":") : hash(rule);
+    changes.push({ event: "review-merge", task, result: comparison, reason: source });
   }
   append(project, changes);
 }

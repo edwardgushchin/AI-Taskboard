@@ -31,6 +31,7 @@
   "checks.advisory": "Empfohlen",
   "checks.required": "Pflicht",
   "checks.review": "Vor dem Review",
+  "checks.reuseReview": "Prüfergebnis vor dem Review beim Merge verwenden",
   "checks.merge": "Vor dem Merge",
   "checks.program": "Programm",
   "checks.args": "Argumente (JSON-Array aus Zeichenketten)",

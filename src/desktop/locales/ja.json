@@ -31,6 +31,7 @@
   "checks.advisory": "推奨",
   "checks.required": "必須",
   "checks.review": "レビュー前",
+  "checks.reuseReview": "マージ時にレビュー前のチェック結果を使用する",
   "checks.merge": "マージ前",
   "checks.program": "プログラム",
   "checks.args": "引数（文字列の JSON 配列）",

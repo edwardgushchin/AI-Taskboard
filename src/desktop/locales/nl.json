@@ -31,6 +31,7 @@
   "checks.advisory": "Aanbevolen",
   "checks.required": "Verplicht",
   "checks.review": "Voor beoordeling",
+  "checks.reuseReview": "Gebruik bij het samenvoegen het resultaat van de controle vóór de review",
   "checks.merge": "Voor samenvoegen",
   "checks.program": "Programma",
   "checks.args": "Argumenten (JSON-array van tekenreeksen)",

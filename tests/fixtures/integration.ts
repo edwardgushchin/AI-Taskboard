@@ -62,10 +62,10 @@ export function fixture(t: TestContext, automatic = false) {
     return result.data ?? result.error;
   }
   let version = 0;
-  async function rule(seconds = 30, stages = ["merge"], patterns: string[] = []) {
+  async function rule(seconds = 30, stages = ["merge"], patterns: string[] = [], reuseReview = false) {
     await projectChecks(profile, () => project, project, { version, index: 0, rule: {
       name: "Compatibility", program: "deslop-please", args: [],
-      cwd: ".", patterns, stages, mode: "required", seconds,
+      cwd: ".", patterns, stages, mode: "required", seconds, ...(reuseReview ? { reuseReview } : {}),
     } }, async () => true);
     version++;
   }

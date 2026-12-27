@@ -31,6 +31,7 @@
   "checks.advisory": "Zalecana",
   "checks.required": "Obowiązkowa",
   "checks.review": "Przed przeglądem",
+  "checks.reuseReview": "Użyj przy scalaniu wyniku kontroli sprzed przeglądu",
   "checks.merge": "Przed scaleniem",
   "checks.program": "Program",
   "checks.args": "Argumenty (tablica ciągów JSON)",

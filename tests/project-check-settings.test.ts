@@ -36,6 +36,26 @@ function fixture(t: TestContext) {
   return { profile, project, other, read, save };
 }
 
+test("review credit is opt-in per project and required two-stage rule", async t => {
+  const { profile, other, save, read } = fixture(t);
+  const second = { ...rust, name: "Other" };
+  await save(rust);
+  await save(second, 1, 1);
+  const enabled = { ...rust, reuseReview: true };
+  for (const changes of [
+    { mode: "off" }, { mode: "advisory" }, { stages: ["review"] }, { stages: ["merge"] },
+    { reuseReview: "true" }, { reuseReview: 1 }, { reuseReview: null },
+  ]) {
+    await assert.rejects(save({ ...enabled, ...changes }, 2));
+  }
+  await save(enabled, 2);
+  assert.deepEqual(await read(), { version: 3, rules: [enabled, second] });
+  await projectChecks(profile, () => other, other, { version: 0, index: 0, rule: rust }, yes);
+  assert.deepEqual((await projectChecks(profile, () => other, other, undefined, unexpected))?.rules, [rust]);
+  await save({ ...rust, reuseReview: false }, 3);
+  assert.deepEqual(await read(), { version: 4, rules: [rust, second] });
+});
+
 function cli(project: string, command: string, input: object) {
   const stdout = execFileSync(process.execPath, ["src/cli/main.ts", "--project", project, "--json", command, "--stdin"],
     { encoding: "utf8", input: JSON.stringify(input), windowsHide: true });

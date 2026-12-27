@@ -31,6 +31,7 @@
   "checks.advisory": "Consigliato",
   "checks.required": "Obbligatorio",
   "checks.review": "Prima della revisione",
+  "checks.reuseReview": "Usa il risultato del controllo prima della revisione durante il merge",
   "checks.merge": "Prima del merge",
   "checks.program": "Programma",
   "checks.args": "Argomenti (array JSON di stringhe)",
