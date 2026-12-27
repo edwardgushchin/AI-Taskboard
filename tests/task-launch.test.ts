@@ -31,10 +31,10 @@ import type { DeferredExecutor } from "../src/desktop/board-runtime.ts";
 import { beginTurnRecovery, bindRecoveredExecutorTurn, deferExecutor, forgetExecutor, isManualExecutorRequest, legacyAutomaticContinuation, legacyRecoveryPlanRefusal, linkQueuedExecutor, markQueuedExecutorManual,
   matchesQueuedExecutor, prepareQueuedTurn,
   queueExecutorWriterRetry, queueMissingExecutorContinuations, queueWriteProbeRetry, queuedTurnNotDispatched, recordWriteProbeRetryFailure,
-  recordReviewReturnFailure, recordTurnRecoveryFailure, rememberExecutor, runtimeEntries, runtimeTransaction,
+  recordReviewReturnFailure, recordTurnRecoveryFailure, rememberExecutor, rememberExecutorTurn, runtimeEntries, runtimeTransaction,
   settleCrashedExecutorTurn, taskWriterId, turnRecoveryDue, turnRecoveryExhausted, waitingForWriter, waitForRecoveryPlan } from "../src/desktop/board-runtime.ts";
 import { initializeBoard, onBoard, readBoardSettings } from "../src/cli/storage.ts";
-import { launchableTasks, needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
+import { hasDispatchPlan, launchableTasks, needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
 import { pendingReviewApprovals } from "../src/desktop/automation-delivery.ts";
 import { routingRetryDelayMs } from "../src/desktop/codex-routing-retry.ts";
 import { confirmExecutorTurn, confirmResumedExecutorTurn, queuedRequestMissing, rolloutStamp } from "../src/desktop/codex-queued-turn.ts";
@@ -295,7 +295,7 @@ function fixture(outcome: "busy" | "missing-rollout" | "failed" | "started" | "r
     request: undefined as Parameters<typeof confirmExecutorTurn>[0] | undefined,
     resumedRequest: undefined as Parameters<typeof confirmExecutorTurn>[0] | undefined,
   };
-  const startupFailures: Array<Error & { afterLink?: boolean }> = [];
+  const startupFailures: Array<Error & { afterLink?: boolean; startTimeout?: boolean }> = [];
   type Completion = { reason: string; kimiQuota?: true; disconnected?: boolean; interrupted?: boolean; unconfirmed?: boolean } | undefined;
   const completion = Promise.withResolvers<Completion>();
   const retryCompletion = Promise.withResolvers<Completion>();
@@ -384,7 +384,7 @@ function fixture(outcome: "busy" | "missing-rollout" | "failed" | "started" | "r
     scheduleMaintenance: async () => {}, scheduleAutoReview: () => {}, scheduleDraftDiscussions: () => {},
     scheduleDraftDiscussionChecks: () => {},
     scheduleLimitChat: () => {},
-    autoQueuePaused, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
+    autoQueuePaused, hasDispatchPlan, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
     advancedRepairFailure, reviewsAcceptanceRepair, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer,
     taskAgentSettings, currentActiveGoal: () => undefined, backgroundManagerRequests: new Map(),
     boardGoalResumes: new Map(), replyingTasks: new Set(), rememberTaskCodexThread: () => {},
@@ -422,6 +422,8 @@ function fixture(outcome: "busy" | "missing-rollout" | "failed" | "started" | "r
       waitForRecoveryPlan(location(project), ...args),
     rememberExecutor: (project: string, ...args: Parameters<typeof rememberExecutor> extends [string, ...infer Rest] ? Rest : never) =>
       rememberExecutor(location(project), ...args),
+    rememberExecutorTurn: (project: string, id: string, request: Parameters<typeof rememberExecutorTurn>[2]) =>
+      rememberExecutorTurn(location(project), id, request),
     runtimeEntries: (project: string) => runtimeEntries(location(project)),
     recordProvider: (project: string, task: string, attempt: string | undefined, result: string) =>
       recordProvider(location(project), task, attempt, result),
@@ -459,7 +461,7 @@ function fixture(outcome: "busy" | "missing-rollout" | "failed" | "started" | "r
       assert.ok(reference.threadId === previousThread || reference.threadId === nextThread);
       recovery.reads++;
       await recovery.wait;
-      if (reference.threadId === nextThread) {
+      if (reference.threadId === nextThread && !recovery.request) {
         throw new Error("The other chat still has no terminal record");
       }
       if (recovery.writerBusy) {
@@ -551,7 +553,8 @@ function fixture(outcome: "busy" | "missing-rollout" | "failed" | "started" | "r
         }
         const execution = task.execution ?? { provider: "codex", model: "executor-model", effort: "low" };
         const feedback = task.history.findLast(event => event.action === "request-changes")?.text;
-        return { ok: true, data: { task: { ...structuredClone(task), execution, feedback }, worktree: task.git!.worktree } };
+        const directory = task.git ? { worktree: task.git.worktree } : { cwd: location(project) };
+        return { ok: true, data: { task: { ...structuredClone(task), execution, feedback }, ...directory } };
       }
       if (args[0] === "review") return { ok: true, data: { revision: task.revision, targetHead: task.acceptanceRepair?.targetHead } };
       if (args[0] === "accept") {
@@ -583,7 +586,8 @@ function fixture(outcome: "busy" | "missing-rollout" | "failed" | "started" | "r
       onActivity: (item: RunActivity) => void, _usage: unknown, signal: AbortSignal,
       beforeTurn?: (threadId: string) => Promise<void | (typeof preparedTurns)[number]>,
       _desktopProfile?: string, _recoveringThreadId?: string, requireSavedThread?: boolean,
-      _steer?: unknown, _early?: boolean, _recover?: boolean, _record?: unknown, checkTurnQuota?: () => void) => {
+      _steer?: unknown, _early?: boolean, _recover?: boolean,
+      record?: (request: Parameters<typeof rememberExecutorTurn>[2]) => void, checkTurnQuota?: () => void) => {
       launched.push({ ...snapshot, cwd, startedAt: performance.now() });
       const launchNumber = launched.length;
       const failure = startupFailures.shift();
@@ -602,6 +606,10 @@ function fixture(outcome: "busy" | "missing-rollout" | "failed" | "started" | "r
       }
       const pending = await beforeTurn?.(threadId);
       if (pending) preparedTurns.push(pending);
+      if (failure?.startTimeout && pending) {
+        record?.({ threadId, clientId: pending.clientId });
+        sentTurns.push(threadId);
+      }
       if (failure) throw failure;
       if (outcome !== "recovered") {
         if (quota.afterLink) {
@@ -3744,6 +3752,200 @@ test("the manager can replace a busy chat after its last turn ends", async () =>
   f.completion.resolve(undefined);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(f.runtime.projectOperations.size, 0);
+});
+
+test("a review return cannot start a third time after two timeouts across restarts", async () => {
+  const project = "project";
+  for (const firstSent of [true, false]) {
+    const first = fixture("started", undefined, true);
+    const { task } = first;
+    task.status = "in_progress";
+    task.reviewReturn = task.revision;
+    first.slots.defer(project, task.id, { revision: task.revision, reviewReturn: true });
+    const pending = () => first.slots.entries(project).find(entry => matchesQueuedExecutor(entry, task));
+    const makeDue = () => runtimeTransaction(first.location(project), entries => {
+      const entry = entries.find(row => matchesQueuedExecutor(row, task));
+      assert.ok(entry?.writeProbeRetry);
+      entry.writeProbeRetry.notBefore = 0;
+      if (entry.turnRecovery) {
+        entry.turnRecovery.notBefore = 0;
+      }
+    });
+    const timeout = (sent: boolean) => Object.assign(new Error("Codex start timed out"), {
+      code: sent ? "CODEX_START_UNCONFIRMED" : "CODEX_START_TIMEOUT",
+      afterLink: true,
+      startTimeout: sent,
+    });
+    first.startupFailures.push(timeout(firstSent));
+    first.openBoard();
+    first.runtime.scheduleAgentWork();
+    await waitFor(() => Boolean(pending()?.writeProbeRetry) && !first.runtime.projectOperations.size, "first timeout");
+    first.subscriptions.clear();
+    const original = pending()?.turnRequest;
+    assert.ok(original);
+    assert.equal(pending()?.turnDispatched, firstSent);
+
+    const retry = fixture("started", undefined, true, first);
+    retry.recovery.verdict = "without-execution";
+    retry.startupFailures.push(timeout(true));
+    makeDue();
+    retry.openBoard();
+    retry.runtime.scheduleAgentWork();
+    await waitFor(() => retry.sentTurns.length === 1 && !retry.runtime.projectOperations.size, "retry timed out");
+    retry.subscriptions.clear();
+    assert.equal(retry.recovery.reads, firstSent ? 1 : 0);
+    assert.equal(retry.launched.length, 1);
+    const second = pending()?.turnRequest;
+    assert.ok(second);
+    if (firstSent) {
+      assert.notEqual(second.clientId, original.clientId);
+    } else {
+      assert.equal(second.clientId, original.clientId);
+    }
+    assert.equal(pending()?.turnDispatched, true);
+
+    const reopened = fixture("started", undefined, true, first);
+    reopened.recovery.reason = "History unavailable";
+    makeDue();
+    reopened.openBoard();
+    reopened.runtime.scheduleAgentWork();
+    await waitFor(() => reopened.recovery.reads === 1 && !reopened.runtime.projectOperations.size, "history unavailable");
+    assert.deepEqual(pending()?.turnRequest, second);
+    assert.equal(reopened.launched.length, 0);
+    assert.equal(task.status, "in_progress");
+    reopened.recovery.reason = "";
+    reopened.recovery.verdict = "without-execution";
+    makeDue();
+    reopened.runtime.scheduleAgentWork();
+    await waitFor(() => task.status === "blocked" || reopened.launched.length > 0, "settled second timeout");
+    assert.equal(reopened.recovery.reads, 2);
+    assert.equal(reopened.launched.length, 0);
+    assert.equal(task.status, "blocked");
+    assert.equal(task.blocked?.retryExecutor, true);
+    assert.match(task.blocked?.reason ?? "", /Codex start timed out/);
+    assert.ok(reopened.slots.entries(project).every(entry => entry.kind !== "queue" && entry.kind !== "slot"));
+  }
+});
+
+test("missing rollout and start timeout preserve the non-Git queue across restart", async () => {
+  const project = "project";
+  for (const outcome of ["retry", "exhaust", "stop", "unknown", "active", "unused"] as const) {
+    const first = fixture("missing-rollout", undefined, true);
+    const { task } = first;
+    delete task.git;
+    task.status = "in_progress";
+    const cwd = first.location(project);
+    first.slots.defer(project, task.id, { revision: task.revision, restart: { cwd, threadId: previousThread } });
+    const sent = outcome !== "retry" && outcome !== "exhaust";
+    const timeout = () => Object.assign(new Error("Codex did not start the task in time."), {
+      code: sent ? "CODEX_START_UNCONFIRMED" : "CODEX_START_TIMEOUT", afterLink: true, startTimeout: sent,
+    });
+    first.startupFailures.push(timeout());
+    first.openBoard();
+    const startedAt = Date.now();
+    first.runtime.scheduleAgentWork();
+    const pending = () => first.slots.entries(project).find(entry => entry.kind === "queue");
+    await waitFor(() => first.launched.length === 1 && !first.runtime.projectOperations.size, "timeout releases slot");
+    assert.equal(task.codexThreadId, nextThread);
+    assert.equal(pending()?.writeProbeRetry?.cwd, cwd);
+    assert.equal(pending()?.turnDispatched, sent);
+    assert.ok(pending()!.writeProbeRetry!.notBefore >= startedAt + 5_000, outcome);
+    const reference = pending()!.turnRequest!;
+    assert.equal(reference.threadId, nextThread);
+    assert.deepEqual(first.sentTurns, sent ? [nextThread] : []);
+    first.subscriptions.clear();
+
+    const f = fixture(outcome === "active" ? "recovered" : "started", undefined, true, first);
+    f.openBoard();
+    const frame = { project, board: f.subscriptions.get(project).board };
+    const due = () => runtimeTransaction(cwd, entries => {
+      const queue = entries.find(entry => entry.kind === "queue")!;
+      queue.writeProbeRetry!.notBefore = 0;
+      if (queue.turnRecovery) {
+        queue.turnRecovery.notBefore = 0;
+      }
+    });
+    if (!sent) {
+      const waitingTasks = f.runtime.waitingTasks(frame, f.slots.entries(project), russian);
+      assert.equal(visibleRunStatus({ waitingTasks }, task, false), russian("ui.waiting_for_an_available_executor_cc0934a8"));
+      if (outcome === "exhaust") {
+        f.startupFailures.push(timeout());
+      }
+    } else {
+      f.recovery.request = async <T>(method: string) => {
+        if (outcome !== "active" && outcome !== "unused") {
+          throw new Error("History unavailable");
+        }
+        if (method === "thread/read") {
+          return { thread: { id: nextThread } } as T;
+        }
+        assert.equal(method, "thread/turns/list");
+        const state = outcome === "active" ? { status: "inProgress" } : { status: "failed", completedAt: 1 };
+        return { data: [{ id: "existing", ...state, items: [
+          { type: "userMessage", clientId: reference.clientId },
+        ] }], nextCursor: null } as T;
+      };
+    }
+    due();
+    f.runtime.scheduleAgentWork();
+    f.runtime.scheduleAgentWork();
+    if (outcome === "unknown" || outcome === "stop") {
+      const attempts = outcome === "stop" ? 1 : 4;
+      for (let attempt = 1; attempt <= attempts; attempt++) {
+        if (attempt > 1) {
+          due();
+          f.runtime.scheduleAgentWork();
+        }
+        await waitFor(() => f.recovery.reads === attempt && !f.runtime.projectOperations.size, "one history check");
+        assert.deepEqual(pending()?.turnRequest, reference);
+        assert.equal(pending()?.turnRecovery?.attempts, attempt);
+      }
+      if (outcome === "unknown") {
+        const retry = f.runtime.routingRetries(frame, f.slots.entries(project), russian)[task.id];
+        assert.equal(retry.exhausted, true);
+        assert.ok(retry.reason.includes(russian("ui.executor_turn_unconfirmed")));
+        due();
+      } else {
+        assert.ok((await f.runtime.stopChat(project, task.id)).ok);
+        assert.equal(task.status, "blocked");
+      }
+      f.runtime.scheduleAgentWork();
+      await wait(50);
+      assert.equal(f.recovery.reads, attempts);
+      if (outcome === "unknown") {
+        const result = await f.runtime.launchTask(project, task.id, undefined, false, undefined, undefined,
+          false, false, false, false, { recovery: reference.clientId });
+        assert.equal(result.error.code, "CODEX_START_UNCONFIRMED");
+        assert.equal(f.recovery.reads, attempts + 1);
+        assert.deepEqual(pending()?.turnRequest, reference);
+      }
+      assert.equal(f.launched.length, 0);
+    } else {
+      await waitFor(() => f.runtime.activeAgents.size > 0 || task.status === "blocked", "retry or recovery");
+      assert.equal(f.launched.length, 1, outcome);
+      assert.equal(f.launched[0].cwd, cwd);
+      if (outcome === "unused") {
+        assert.notEqual(f.preparedTurns[0].clientId, reference.clientId);
+      } else {
+        assert.equal(f.preparedTurns[0].clientId, reference.clientId);
+      }
+      assert.deepEqual(f.sentTurns, outcome === "retry" || outcome === "unused" ? [nextThread] : []);
+      if (outcome === "exhaust") {
+        assert.equal(task.status, "blocked");
+      } else {
+        assert.ok(f.runtime.runningTasks.has(project + "\0" + task.id));
+        if (outcome === "active") {
+          assert.equal(f.preparedTurns[0].turnId, "existing");
+          assert.equal(f.preparedTurns[0].recover, true);
+        }
+        task.status = "review";
+        f.completion.resolve(undefined);
+      }
+      await waitFor(() => !f.runtime.projectOperations.size, "release executor");
+    }
+    assert.ok(f.slots.entries(project).every(entry => entry.kind !== "slot"));
+    assert.deepEqual(f.automationErrors, []);
+  }
 });
 
 test("a restart without a pending turn replaces a missing rollout once in the edited worktree", async () => {

@@ -35,6 +35,7 @@ export interface RuntimeEntry {
   confirmPreviousTurn?: true;
   automaticContinuation?: true;
   turnRecovery?: {
+    startTimeout?: true;
     attempts: number; notBefore: number; reason?: string; rollout?: RolloutEvidence;
     writerBusy?: true; checkedRequestRollout?: true; legacyCrashChecked?: true;
   };
@@ -432,13 +433,25 @@ export function queueWriteProbeRetry(project: string, slotId: string, task: Queu
   return runtimeTransaction(project, entries => {
     const slot = entries.find(entry => entry.id === slotId && entry.task === task.id && entry.kind === "slot");
     if (!slot || slot.launchStopped) return false;
-    const queued = entries.find(entry => entry.kind === "queue" && entry.task === task.id);
+    let queued = entries.find(entry => entry.kind === "queue" && entry.task === task.id);
     if (queued) {
-      if (!matchesQueuedExecutor(queued, task) || queued.writeProbeRetry) return false;
-      queued.writeProbeRetry = retry;
+      if (!matchesQueuedExecutor(queued, task) || (queued.writeProbeRetry && !slot.turnRequest)) return false;
+      if (queued.writeProbeRetry && retry.firstTimeout) {
+        // A new request gets its own history checks, but the launch retry is already spent.
+        queued.writeProbeRetry.failure = retry.firstTimeout;
+      }
+      queued.writeProbeRetry ??= retry;
     } else {
-      entries.push({ id: "queue:" + task.id, kind: "queue", owner: 0, task: task.id, revision: task.revision,
-        writeProbeRetry: retry, continuation, newThread });
+      queued = { id: "queue:" + task.id, kind: "queue", owner: 0, task: task.id, revision: task.revision,
+        writeProbeRetry: retry, continuation, newThread };
+      entries.push(queued);
+    }
+    // Save the request and the recovery gate together, before releasing the slot.
+    if (slot.turnRequest) {
+      queued.turnRequest = slot.turnRequest;
+      queued.turnDispatched = true;
+      queued.confirmPreviousTurn = true;
+      queued.turnRecovery = { startTimeout: true, attempts: 0, notBefore: retry.notBefore };
     }
     return true;
   });
@@ -595,7 +608,7 @@ export function waitingForWriter(entry: RuntimeEntry) {
 
 export function turnRecoveryExhausted(entry: RuntimeEntry) {
   return (entry.turnRecovery?.attempts ?? 0) > recoveryDelays.length &&
-    (!waitingForWriter(entry) || legacyAutomaticContinuation(entry));
+    (entry.turnRecovery?.startTimeout === true || !waitingForWriter(entry) || legacyAutomaticContinuation(entry));
 }
 
 function rolloutChanged(evidence: RolloutEvidence | undefined) {
@@ -610,6 +623,9 @@ function rolloutChanged(evidence: RolloutEvidence | undefined) {
 
 export function turnRecoveryDue(entry: RuntimeEntry, now: number) {
   if (!entry.turnRecovery) return true;
+  if (entry.turnRecovery.startTimeout) {
+    return !turnRecoveryExhausted(entry) && entry.turnRecovery.notBefore <= now;
+  }
   if (queuedTurnNotDispatched(entry) || legacyMissingRequest(entry) || legacyRecoveryPlanRefusal(entry)) return true;
   if (waitingForWriter(entry)) {
     return !turnRecoveryExhausted(entry) && entry.turnRecovery.notBefore <= now;
@@ -677,7 +693,9 @@ export function beginTurnRecovery(project: string, slotId: string | undefined, t
     const previous = entry.turnRecovery;
     const legacyPlanRefusal = legacyRecoveryPlanRefusal(entry);
     const recheckRollout = legacyMissingRequest(entry);
-    const attempts = legacyPlanRefusal || recheckRollout || (!waitingForWriter(entry) && rolloutChanged(previous?.rollout)) ? 1 :
+    const reset = !previous?.startTimeout &&
+      (legacyPlanRefusal || recheckRollout || (!waitingForWriter(entry) && rolloutChanged(previous?.rollout)));
+    const attempts = reset ? 1 :
       Math.min((previous?.attempts ?? 0) + 1, recoveryDelays.length + 1);
     const delay = recoveryDelays[Math.min(attempts, recoveryDelays.length) - 1];
     entry.turnRecovery = { ...previous, attempts, notBefore: now + delay,
@@ -744,8 +762,7 @@ export function settleCrashedExecutorTurn(project: string, slotId: string | unde
       entry.revision = task.revision;
       delete entry.restart;
     } else if (verdict === "without-execution") {
-      if (!entry.reviewReturn || !reference || reference.threadId !== task.codexThreadId) return false;
-      if (entry.writeProbeRetry) delete entry.writeProbeRetry.failure;
+      if (!(entry.reviewReturn || entry.turnRecovery?.startTimeout) || !reference || reference.threadId !== task.codexThreadId) return false;
     } else if (!entry.restart || (reference
       ? entry.restart.threadId !== reference.threadId
       : !entry.automaticContinuation)) return false;

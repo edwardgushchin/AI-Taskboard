@@ -2236,6 +2236,9 @@ test("the executor startup deadline distinguishes preflight calls from an unconf
       expire();
       const error = await failure;
       assert.equal(error.code, expectedCode, method);
+      if (method === "turn/start") {
+        assert.equal(Reflect.get(error, "startTimeout"), true);
+      }
       if (expectedCode === "CODEX_PREFLIGHT_TIMEOUT") {
         assert.match(error.message, /60 seconds/);
         assert.match(error.message, new RegExp(method + " \\(\\d+ ms in this request\\)"));

@@ -943,7 +943,7 @@ function frame(state: ProjectTab) {
           : diagnostic === "Codex has not confirmed the queued turn's completion."
             ? t("ui.executor_latest_turn_unconfirmed") : diagnostic;
         return [[task.id, {
-          reason: recovery.reviewReturn
+          reason: recovery.reviewReturn || recovery.turnRecovery?.startTimeout
             ? [t("ui.executor_turn_unconfirmed"), reason].filter(Boolean).join("\n\n")
             : reason ?? t("ui.executor_turn_unconfirmed"),
           exhausted: turnRecoveryExhausted(recovery),
@@ -10457,6 +10457,8 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
   let prepared = false;
   let returnTask: LaunchState | undefined;
   let observedActiveReturn = false;
+  let checkingStartTimeout = false;
+  let turnDispatched = false;
   let monitoring = false;
   let retrySavedChat = false;
   let recoveringThreadId: string | undefined;
@@ -10739,6 +10741,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       }
       if (pending.reviewReturnFailure) return current;
       unsentThreadId = queuedTurnNotDispatched(pending) ? pending.turnRequest?.threadId : undefined;
+      checkingStartTimeout = pending.turnRecovery?.startTimeout === true;
       confirmPreviousTurn = !unsentThreadId && (pending.confirmPreviousTurn === true || pending.turnDispatched === true);
       if (!unsentThreadId && (confirmPreviousTurn || (!returnTask && (!pending.writeProbeRetry || pending.turnDispatched !== false)))) {
         recoveringThreadId = pending.turnRequest?.threadId;
@@ -10789,7 +10792,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         restart = undefined;
         confirmPreviousTurn = false;
       }
-      if (confirmPreviousTurn && !(kimiLaunch || kimiSessionPattern.test(pending.turnRequest?.threadId ?? ""))) {
+      if (confirmPreviousTurn && (checkingStartTimeout || !(kimiLaunch || kimiSessionPattern.test(pending.turnRequest?.threadId ?? "")))) {
         let reference = pending.turnRequest;
         const requireFreshTurn = Boolean(pending.recoveryPlan || legacyRecoveryPlanRefusal(pending) || waitingForWriter(pending));
         if (!beginTurnRecovery(project, releaseSlot.id, task, reference, Boolean(manual))) {
@@ -10799,7 +10802,9 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         const checkpoint = recovery;
         const recoveryRevision = task.revision;
         const threadId = reference?.threadId ?? (automaticContinuation ? restart?.threadId : undefined);
-        if (!threadId) throw new Error(t("ui.executor_turn_unconfirmed"));
+        if (!threadId || (checkingStartTimeout && providerChanged)) {
+          throw new Error(t("ui.executor_turn_unconfirmed"));
+        }
         if (threadId !== task.codexThreadId || threadChoice) {
           throw new Error("The queued start belongs to another Codex thread.");
         }
@@ -10807,13 +10812,13 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
           signal, rollout => { checkpoint.rollout = rollout; },
           Boolean((reference || (automaticContinuation && !returnTask)) && !requireFreshTurn &&
             restart?.threadId === threadId && !writeProbeRetry && routingRetryAt === undefined),
-          Boolean(returnTask), reference && !reference.turnId ? turnId => {
+          Boolean(returnTask || checkingStartTimeout), reference && !reference.turnId ? turnId => {
             signal.throwIfAborted();
             const bound = bindRecoveredExecutorTurn(project, releaseSlot.id, task, reference!, turnId);
             if (!bound) throw new Error("The queued turn changed during confirmation.");
             checkpoint.reference = reference = bound;
           } : undefined)).catch(async error => {
-          if (!reference || !manualRecovery || !turnRecoveryExhausted(pending)) {
+          if (checkingStartTimeout || !reference || !manualRecovery || !turnRecoveryExhausted(pending)) {
             throw error;
           }
           threadChoice = "user";
@@ -10982,12 +10987,12 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     const desktopProfile = app.getPath("userData");
     const fullAccess = executorFullAccess(desktopProfile, project, started.data.task);
     const waitForReturnedChat = Boolean(returnTask && !confirmPreviousTurn);
+    const requireIdle = unsentThreadId || terminalRestart?.requireFreshTurn || continuation.afterMalformedMessage ||
+      (automaticContinuation && threadChoice !== "missing") || (waitForReturnedChat && writerRetryAt !== undefined);
     const task = { ...started.data.task, execution: execution ?? started.data.task.execution, universalHistory: providerHistory,
       fallbackHistory,
       fullAccess: writeProbeRetry?.fullAccess ?? fullAccess,
-      requireIdleSavedChat: unsentThreadId || terminalRestart?.requireFreshTurn || continuation.afterMalformedMessage ||
-        (automaticContinuation && threadChoice !== "missing") ||
-        (waitForReturnedChat && writerRetryAt !== undefined) ? "confirmed" as const : retrySavedChat || waitForReturnedChat,
+      requireIdleSavedChat: !checkingStartTimeout && (requireIdle ? "confirmed" as const : retrySavedChat || waitForReturnedChat),
       confirmLatestTurn: !unsentThreadId && writerRetryAt !== undefined && !waitForReturnedChat,
       confirmQueuedTurn: terminalRestart?.requireFreshTurn ? terminalRestart.reference : undefined,
       ...(providerChanged ? { codexThreadId: undefined } : {}),
@@ -11017,7 +11022,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     }
     if (writeProbeRetry) {
       // Persist the claim before starting Codex so a desktop exit cannot grant another automatic attempt.
-      if (!returnTask && !recoveringWriteProbeTurn && (!slotId ||
+      if (!recoveringWriteProbeTurn && (!slotId ||
           !recordWriteProbeRetryFailure(project, slotId, linked, t("ui.write_probe_retry_interrupted")))) {
         return cliFailure("CHAT_BUSY", "The queued write probe retry is no longer pending.");
       }
@@ -11086,7 +11091,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       return {
         ...pending,
         requireCompletion: routingRetryAt !== undefined || confirmPreviousTurn,
-        requireTerminal: confirmPreviousTurn && !recoveringReviewReturn,
+        requireTerminal: confirmPreviousTurn && !recoveringReviewReturn && !checkingStartTimeout,
         rejected: writeProbeRetry && !returnTask && slotId ? (reason: string) => {
           // An explicit RPC rejection settles this request even if the server closes next.
           if (recordWriteProbeRetryFailure(project, slotId, linked, reason, { rejectedClientId: pending.clientId })) {
@@ -11110,6 +11115,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     }, earlyLaunch && !writeProbeRetry, recoveringWriteProbeTurn || recoveringReviewReturn,
     turnRequest => {
       rememberExecutorTurn(project, id, turnRequest);
+      turnDispatched = true;
       if (writeProbeRetry && !returnTask) {
         recoveringThreadId = turnRequest.threadId;
       }
@@ -11422,7 +11428,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     }
     return { ok: true, data: linked };
   } catch (error) {
-    const launchError = error as { code?: string; turnStartRejected?: true; details?: unknown };
+    const launchError = error as { code?: string; turnStartRejected?: true; startTimeout?: boolean; details?: unknown };
     const { code } = launchError;
     const providerDiscovery = (code === "PROVIDER_TOOLS_UNAVAILABLE" || code === "TOOL_UNAVAILABLE" || code === preflightTimeoutCode
       ? launchError.details : undefined) ?? writeProbeRetry?.providerDiscovery;
@@ -11451,6 +11457,16 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     if (code === "BOARD_BUSY" || (queued && (code === "INVALID_TRANSITION" || code === "REVISION_CONFLICT"))) {
       retryBusyLaunch = code === "BOARD_BUSY" && Boolean(probeLaunch) && !runThreadId && !signal.aborted;
       return cliFailure(code, (error as Error).message);
+    }
+    const startTimeout = code === "CODEX_START_TIMEOUT" || launchError.startTimeout;
+    if (startTimeout && turnDispatched && !signal.aborted && !turnStartRejected && !recovery && probeLaunch) {
+      const { task, slotId, cwd, fullAccess, windowsSandbox } = probeLaunch;
+      turnStartUnconfirmed = true;
+      queueWriteProbeRetry(project, slotId, task, {
+        cwd, fullAccess, windowsSandbox, threadId: task.codexThreadId, notBefore: Date.now() + 5_000,
+        firstTimeout: (error as Error).message,
+      }, continuation, threadChoice || undefined);
+      return cliFailure("CODEX_START_UNCONFIRMED", (error as Error).message);
     }
     if (returnTask && !turnStartRejected && !recovery) {
       const pending = runtimeEntries(project).find(entry => matchesQueuedExecutor(entry, returnTask!));
@@ -11495,7 +11511,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       return cliFailure("CODEX_START_UNCONFIRMED", (error as Error).message);
     }
     if (!signal.aborted && !turnStartRejected && probeLaunch &&
-        (code === writeProbeTimeoutCode || code === preflightTimeoutCode || (returnTask && code === "CODEX_START_TIMEOUT") || writeProbeRetry)) {
+        (code === writeProbeTimeoutCode || code === preflightTimeoutCode || startTimeout || writeProbeRetry)) {
       const { task, slotId, cwd, fullAccess, windowsSandbox } = probeLaunch;
       let reason = (error as Error).message;
       if (!writeProbeRetry) {
