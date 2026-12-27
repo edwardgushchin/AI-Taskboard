@@ -323,6 +323,14 @@ export function changeTask(task: Task, action: string, input: Record<string, unk
   if (action === "comment") {
     requireState(task, [...activeStates, "done"]);
     const changed = record(task, action, boardActor(input), task.status, text(input.text, "text", true));
+    if (input.keepSeparate === true) {
+      requireRevision(task, input.revision, true);
+      requireState(task, ["draft", "ready"]);
+      if (input.actor !== "manager" && input.actor !== "user") {
+        throw new TaskboardError("USER_DIRECTION_REQUIRED", "Record the owner's explicit decision to keep this card separate.");
+      }
+      changed.keepSeparate = { sequence: changed.history.length, decision: text(input.text, "text", true) };
+    }
     if (commentRequest) {
       changed.history.at(-1)!.managerRequestId = commentRequest;
     }

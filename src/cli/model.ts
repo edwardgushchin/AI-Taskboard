@@ -371,6 +371,7 @@ export type DraftDiscussion = (
 };
 
 export interface Task {
+  keepSeparate?: { sequence: number; decision: string };
   awaitingAnswer?: boolean;
   awaitingOwnerAnswer?: boolean;
   deferredOwnerQuestions?: { question: number; review?: number }[];
