@@ -1360,6 +1360,47 @@ const delivery = {
   }] },
 };
 
+test("CLI retries isolate a conflicting fact once and recover the next delivery across restarts", t => {
+  const project = temporaryProject(t);
+  function cli(...args: string[]) {
+    const result = spawnSync(process.execPath, [
+      "--disable-warning=ExperimentalWarning", "src/cli/main.ts", "--project", project, "--json", ...args,
+    ], { encoding: "utf8", windowsHide: true, env: { ...process.env, GIT_CEILING_DIRECTORIES: project } });
+    assert.ifError(result.error);
+    return { status: result.status, reply: JSON.parse(result.stdout), warnings: result.stderr };
+  }
+  assert.equal(cli("init").status, 0);
+  const submit = () => cli("submit", "T-9999");
+  const baseline = submit();
+  assert.equal(baseline.status, 1);
+  assert.equal(baseline.warnings, "");
+  const storage = worklogStorage(project, false);
+  const fact = { ...delivery, turnId: "turn_fact_operation", stamp: worklogMonth() + "-01 10:00 +00:00" };
+  const saved = storage.persist(fact);
+  const original = readProjectWorklog(project).find(block => block.id === saved.entry_ids[0]);
+  assert.ok(original);
+  const conflict = structuredClone(fact);
+  conflict.submission.entries[0]!.title = "Conflicting operation result";
+  const pending = join(project, ".tasks", "pending");
+  const bytes = JSON.stringify(conflict, null, 2);
+  writeFileSync(storage.pendingPath(fact), bytes);
+  writeFileSync(storage.pendingPath(delivery), JSON.stringify(delivery));
+
+  const first = submit();
+  assert.deepEqual({ ...first, warnings: "" }, baseline);
+  assert.match(first.warnings, new RegExp("Conflicting Worklog event identity. WORKLOG_ID_CONFLICT: " + original.id));
+  assert.equal(first.warnings.match(/WORKLOG_ID_CONFLICT/g)?.length, 1);
+  assert.deepEqual(submit(), baseline);
+  const files = readdirSync(pending).filter(name => name.endsWith(".json"));
+  assert.equal(files.length, 1);
+  assert.equal(readFileSync(join(pending, files[0]!), "utf8"), bytes);
+  assert.equal(existsSync(storage.pendingPath(fact)), false);
+  assert.deepEqual(storage.persist(fact).entry_ids, saved.entry_ids);
+  const rows = readProjectWorklog(project);
+  assert.deepEqual(rows.filter(block => block.id === original.id), [original]);
+  assert.equal(rows.filter(block => block.text.includes("turn:before-crash ")).length, 1);
+});
+
 test("a crash after SQLite ATTACH leaves accepted history readable and other months archivable", async t => {
   const project = fixture(t);
   const root = join(project, ".tasks", "worklog");

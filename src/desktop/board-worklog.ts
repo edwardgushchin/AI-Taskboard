@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { readdirSync, statSync } from "node:fs";
+import { readdirSync, renameSync, statSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, win32 } from "node:path";
 import { redactSecrets } from "../cli/redact.ts";
 import { directory, exists, readJson, removeFile, withLock, writeJson } from "../cli/storage.ts";
@@ -242,12 +242,9 @@ function save(project: string, staged: Staged, scheduleArchive: boolean) {
     if (scheduleArchive) scheduleWorklogArchive(root);
     return { recorded: true, staged: false, entry_ids, path };
   } catch (error) {
-    if (error instanceof WorklogConflict) {
-      const detail = staged.turnId.includes("_fact_")
-        ? "Conflicting Worklog event identity." : "This turn already has a different Worklog submission.";
-      throw new InvalidWorklogSubmission(detail + " " + error.message);
+    if (error instanceof WorklogCorrectionError) {
+      throw new InvalidWorklogSubmission(error.message);
     }
-    if (error instanceof WorklogCorrectionError) throw new InvalidWorklogSubmission(error.message);
     throw error;
   }
 }
@@ -269,11 +266,30 @@ export function worklogStorage(project: string, scheduleArchive = true) {
     return { threadId, turnId, stamp, role: role as Role, taskId, submission };
   };
   const commit = (path: string, staged: Staged) => {
-    const saved = save(project, staged, scheduleArchive);
-    withLock(pendingRoot, () => {
-      if (exists(path) && JSON.stringify(recover(path)) === JSON.stringify(staged)) removeFile(path);
+    // Another writer may have replaced this delivery while SQLite held the journal lock.
+    const finishDelivery = (conflict?: WorklogConflict) => withLock(pendingRoot, () => {
+      if (!exists(path) || JSON.stringify(recover(path)) !== JSON.stringify(staged)) {
+        return;
+      }
+      if (conflict) {
+        renameSync(path, join(pendingRoot, `worklog-conflict-${conflict.id}-${randomUUID()}.json`));
+      } else {
+        removeFile(path);
+      }
     });
-    return saved;
+    try {
+      const saved = save(project, staged, scheduleArchive);
+      finishDelivery();
+      return saved;
+    } catch (error) {
+      if (!(error instanceof WorklogConflict)) {
+        throw error;
+      }
+      finishDelivery(error);
+      const detail = staged.turnId.includes("_fact_")
+        ? "Conflicting Worklog event identity." : "This turn already has a different Worklog submission.";
+      throw new InvalidWorklogSubmission(detail + " " + error.message);
+    }
   };
   const persist = (staged: Staged) => {
     directory(join(project, ".tasks"));
