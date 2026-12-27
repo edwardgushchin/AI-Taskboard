@@ -1743,6 +1743,36 @@ test("release dependency repair survives denied manager mail, restart, busy boar
   assert.equal(confirmed.status, "draft");
 });
 
+test("manager write plans expose file warnings and replace areas without dependencies", async t => {
+  const f = fixture(t);
+  assert.equal((await f.cli(["init"], { git: true })).ok, true);
+  const result = await f.run("Plan edits", async act => {
+    const path = "src/desktop/board-actions.ts";
+    const writePlan = { target: "main", files: [{ path, area: "commands" }] };
+    const create = async (title: string) => {
+      const draft = await act("task_create", plannedFields({ title, tags: ["Commands"], writePlan }));
+      assert.equal(draft.ok, true, JSON.stringify(draft));
+      return draft.data;
+    };
+    const first = await create("Add command");
+    const second = await create("Rename command");
+    const show = async () => (await act("task_show", { id: first.id })).data;
+    assert.deepEqual((await show()).writeWarnings, [{ id: second.id, path, area: "commands" }]);
+    const files = [{ path, area: "help" }];
+    const update = await act("task_update", {
+      id: second.id, revision: second.revision, writePlan: { target: "main", files }, note: "Separate functions",
+    });
+    assert.equal(update.ok, true, JSON.stringify(update));
+    const listed = (await act("board_list", { activeOnly: true })).data.tasks;
+    assert.deepEqual(listed.find((task: Task) => task.id === second.id).writePlan.files, files);
+    const card = await show();
+    assert.deepEqual(card.writeWarnings, [{ id: second.id, path, area: "help" }]);
+    assert.equal(card.dependencies, undefined);
+    return { text: "Checked" };
+  });
+  assert.equal(result.ok, true, JSON.stringify(result));
+});
+
 test("manual manager edits personal tasks but cannot launch or move them", async t => {
   const f = fixture(t);
   assert.equal((await f.cli(["init"], { boardType: "manual" })).ok, true);

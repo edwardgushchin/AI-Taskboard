@@ -37,7 +37,7 @@ import { autoQueuePaused, requireAutoQueue, requireReleaseTurn, updateAutoQueue 
 import { recordAcceptancePhase, recordBoardChange } from "./timeline.ts";
 import { BoardStore, type BoardLocation } from "./storage.ts";
 import { setTimeout as delay } from "node:timers/promises";
-import { discoverRepository, invokeGit, resolveCommit, scheduleGitMaintenance, useWatchGitInvoker, type GitResult } from "./git.ts";
+import { discoverRepository, invokeGit, localBranch, resolveCommit, scheduleGitMaintenance, useWatchGitInvoker, type GitResult } from "./git.ts";
 import { boardGitInfo, changeRepository, createGitHubMilestone, deleteGitHubMilestone, githubMilestones, githubRepository, inspectRepository, manageRepositoryBranches, publishRepository, pushRepositoryBranch, readGitHub, repositoryRefs, setGitHubMilestoneDueDate, updateGitHubMilestone } from "./repository.ts";
 import { isMergeRepair, lintEnvironments, previewSubmission, previewTask, submitTask } from "./submission.ts";
 import { boardActor, changeTask, createTask, managerTagReviewId, recordRunLog, requireReturnedDraftApproval, requireTaskApproval } from "./tasks.ts";
@@ -134,6 +134,7 @@ const help = [
   "          server-drain BOARD-ID --stdin (local executable and args for pending queue items)",
   "          message TASK-ID --stdin (text, optional kind), messages TASK-ID (optional afterSequence with --stdin), manager-inbox",
   "          create --stdin (tags required for agent (default) and manager, optional for user)",
+  "          create/update: optional writePlan {target?, files: [{path, area?}]}. Clear with null. See show for writeWarnings.",
   "          spawn-child PARENT --stdin (key, basis, existingId or title, description, criteria, tags, expertTeam and optional dependencies)",
   "          tool-request TASK-ID --stdin (server, tool, reason), tool-grant TASK-ID --stdin (revision, server, tool; restart required)",
   "          tool-revoke TASK-ID --stdin (revision, server, tool; restart required)",
@@ -232,7 +233,7 @@ function compactTask(task: Task, settings: BoardSettings) {
     id, title, description: description.slice(0, 512), status, revision, tags, priority, attachments,
     coverAttachment, codexThreadId, codexArchivePending: task.codexArchivePending, createdAt, updatedAt, blocked, subtasks, criteria: task.criteria, goalThreadId, managerGoalId, summary, nextStep,
     codexArchiveRetry: task.codexArchiveRetry, codexArchiveReconciled: task.codexArchiveReconciled,
-    dependencies, milestone, dueDate: task.dueDate, workingDirectory, schedule, origin, launchRequested, discussionReturn: task.discussionReturn,
+    writePlan: task.writePlan, dependencies, milestone, dueDate: task.dueDate, workingDirectory, schedule, origin, launchRequested, discussionReturn: task.discussionReturn,
     awaitingAnswer: task.awaitingAnswer, draftConfirmed: task.draftConfirmed, reviewReturn: task.reviewReturn,
     deferredOwnerQuestions: task.deferredOwnerQuestions,
     draftBriefRevision: task.draftBriefRevision,
@@ -2095,7 +2096,7 @@ function run(
   if (command === "approve" && !hasDraftConfirmation(task)) {
     throw new TaskboardError("DRAFT_DISCUSSION_REQUIRED", "The agent must confirm the current draft before approval.");
   }
-  const briefFields = ["title", "description", "criteria", "questions", "subtasks", "dependencies"] as const;
+  const briefFields = ["title", "description", "criteria", "questions", "subtasks", "dependencies", "writePlan"] as const;
   if (command === "update" && updated !== task) {
     markOwnerDecision(task, updated);
   }
@@ -2556,6 +2557,18 @@ async function main() {
       throw new TaskboardError("INVALID_PROJECT", "Specify --project for the held draft.");
     }
     const location = locateBoard(values.project ?? process.cwd(), command === "init", command === "init" && input.git === true && input.boardType !== "manual", command === "init" && input.boardType === "manual");
+    if ((command === "create" || command === "update") && input.writePlan != null) {
+      const plan = object(input.writePlan);
+      if (location.repository && !input.workingDirectory) {
+        const branch = plan.target === undefined ? undefined : text(plan.target, "writePlan.target", true);
+        if (branch !== plan.target || branch?.includes("\0")) {
+          throw new TaskboardError("INVALID_INPUT", "Use a local branch name without surrounding whitespace or null bytes.");
+        }
+        input.writePlan = { ...plan, target: localBranch(location.repository, branch) };
+      } else if (plan.target !== undefined) {
+        throw new TaskboardError("INVALID_INPUT", "Only Git tasks have a write target.");
+      }
+    }
     if (command !== "init") guardManual(readBoardSettings(location), command, input);
     if (["worklog-migrate", "recover-test-data"].includes(command) && values.project !== location.root) {
       throw new TaskboardError("INVALID_PROJECT", "Recovery requires --project with the exact canonical board root.");

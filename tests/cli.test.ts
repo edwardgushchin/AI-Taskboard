@@ -2436,6 +2436,63 @@ test("manager assigns matching cards by tag without changing the others", async 
   assert.equal(cli(root, ["show", other.id]).agents, undefined);
 });
 
+test("write plans warn across active Git tasks without blocking separate functions", t => {
+  const root = fixture(t, true);
+  const unrelated = fixture(t, true);
+  for (const project of [root, unrelated]) {
+    cli(project, ["init"]);
+  }
+  cli(root, ["settings"], { reviewMode: "human" });
+  const path = "src/cli/model.ts";
+  const writePlan = { files: [{ path, area: "parse" }] };
+  const fields = { criteria: ["Verified"], writePlan };
+  const old = cli(root, ["create"], { title: "Read source and generate report" });
+  const source = cli(root, ["create"], { ...fields, title: "Parse" });
+  const show = () => cli(root, ["show", source.id, "--compact"]);
+  cli(unrelated, ["create"], { ...fields, title: "Separate project" });
+  cli(root, ["create"], { title: "Other branch", writePlan: { ...writePlan, target: "next" } });
+  assert.equal(show().writeWarnings, undefined);
+  const peer = cli(root, ["create"], {
+    title: "Print", criteria: ["Verified"],
+    writePlan: { target: "refs/heads/main", files: [{ path: "src\\cli\\model.ts", area: "print" }] },
+  });
+  assert.deepEqual(show().writeWarnings, [{ id: peer.id, path, area: "print" }]);
+  assert.equal(show().dependencies, undefined);
+  const saved = cli(root, ["show", old.id]);
+  assert.equal(saved.revision, old.revision);
+  assert.equal(Object.hasOwn(saved, "writePlan"), false);
+  for (const invalid of ["../file", "D:\\file", "/file", "a//b", "a/./b", "a\u0000b", "a\\..\\b"]) {
+    cli(root, ["update", peer.id], {
+      revision: peer.revision, writePlan: { files: [{ path: invalid }] },
+    }, "INVALID_INPUT");
+  }
+  for (const target of [" main", "main ", "main\u0000"]) {
+    cli(root, ["update", peer.id], {
+      revision: peer.revision, writePlan: { ...writePlan, target },
+    }, "INVALID_INPUT");
+  }
+  const commands = { files: [{ path: "src/desktop/board-actions.ts", area: "commands" }] };
+  const changed = cli(root, ["update", peer.id], { revision: peer.revision, writePlan: commands });
+  assert.equal(show().writeWarnings, undefined);
+  cli(root, ["update", source.id], { revision: source.revision, writePlan: commands });
+  assert.deepEqual(show().writeWarnings, [{ id: peer.id, ...commands.files[0] }]);
+  const cleared = cli(root, ["update", peer.id], { revision: changed.revision, writePlan: null });
+  assert.equal(show().writeWarnings, undefined);
+  cli(root, ["update", peer.id], { revision: cleared.revision, writePlan });
+  cli(root, ["update", source.id], { writePlan: { files: [{ path, area: "print" }] } });
+  for (const task of [source, peer]) {
+    approveFixture(root, ["approve", task.id]);
+    cli(root, ["start", task.id]);
+  }
+  assert.deepEqual(show().writeWarnings, [{ id: peer.id, ...writePlan.files[0] }]);
+  const preview = cli(root, ["preview", peer.id]);
+  cli(root, ["submit", peer.id], { token: preview.token, noChanges: true, summary: "Checked", checks: ["Checked"] });
+  assert.deepEqual(show().writeWarnings, [{ id: peer.id, ...writePlan.files[0] }]);
+  const review = cli(root, ["review", peer.id]);
+  cli(root, ["accept", peer.id], { revision: review.revision, targetHead: review.targetHead, message: review.message });
+  assert.equal(show().writeWarnings, undefined);
+});
+
 test("dependencies prevent worktree creation until every dependency is completed", t => {
   const root = fixture(t, true);
   cli(root, ["init"]);
