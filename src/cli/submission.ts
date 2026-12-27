@@ -232,12 +232,31 @@ export function previewSubmission(store: BoardStore, task: Task, compact: boolea
   return { token: snapshot.token, paths, diff: diff.slice(offset, end), ...(end < diff.length ? { nextOffset: end } : {}) };
 }
 
-function checkSubmissionMerge(path: string, context: TaskGit, snapshot: Snapshot & { commitMessage?: string }): string {
+function requireCurrentSnapshot(path: string, context: TaskGit, snapshot: ReturnType<typeof capture>, token: string) {
+  if (snapshot.token === token) {
+    return;
+  }
+  if (snapshot.targetChanged) {
+    checkSubmissionMerge(path, context, snapshot);
+  }
+  throw new TaskboardError("STALE_SNAPSHOT", "Prepare a new submission.", {
+    paths: snapshot.paths, ...(snapshot.targetChanged && { targetChanged: true, target: context.target }),
+  });
+}
+
+function submissionTarget(path: string, context: TaskGit, token?: string): string {
   const targetHead = resolveCommit(path, context.target);
-  if (!targetHead) throw new TaskboardError("TARGET_UNAVAILABLE", "The target branch no longer has a commit.", { target: context.target });
-  if (!snapshot.token.startsWith(targetHead + ".")) {
+  if (!targetHead) {
+    throw new TaskboardError("TARGET_UNAVAILABLE", "The target branch no longer has a commit.", { target: context.target });
+  }
+  if (token !== undefined && !token.startsWith(targetHead + ".")) {
     throw new TaskboardError("STALE_SNAPSHOT", "The target changed during capture.", { targetChanged: true, target: context.target });
   }
+  return targetHead;
+}
+
+function checkSubmissionMerge(path: string, context: TaskGit, snapshot: Snapshot & { commitMessage?: string }): string {
+  const targetHead = submissionTarget(path, context, snapshot.token);
   if (snapshot.paths.length && !isAncestor(path, targetHead, snapshot.head)) {
     // A temporary commit lets Git check the exact snapshot without staging it or moving any ref.
     const candidate = snapshot.commitMessage ? snapshot.head : git(path, [
@@ -540,14 +559,7 @@ export function submitTask(store: BoardStore, task: Task, input: Record<string, 
     requireCleanIndex(path, head);
     const reuse = reusableQaArtifacts(store, task, path, input);
     const snapshot = capture(store, task, path, false, undefined, reuse, input.token);
-    if (snapshot.token !== text(input.token, "token", true)) {
-      if (snapshot.targetChanged) {
-        checkSubmissionMerge(path, context, snapshot);
-      }
-      throw new TaskboardError("STALE_SNAPSHOT", "Prepare a new submission.", {
-        paths: snapshot.paths, ...(snapshot.targetChanged && { targetChanged: true, target: context.target }),
-      });
-    }
+    requireCurrentSnapshot(path, context, snapshot, text(input.token, "token", true));
     const targetHead = checkSubmissionMerge(path, context, snapshot);
     verifyChecks(store, task, snapshot, targetHead, result, environments);
     if (message === null) {
@@ -582,9 +594,14 @@ export function submitTask(store: BoardStore, task: Task, input: Record<string, 
 
   const verifyIntent = () => {
     try {
-      const targetHead = resolveCommit(path, context.target);
-      if (!targetHead) throw new TaskboardError("TARGET_UNAVAILABLE", "Restore the target branch.");
-      verifyChecks(store, task, intent!.snapshot, targetHead, intent!.result, environments);
+      const { snapshot, result } = intent!;
+      if (head === snapshot.head) {
+        // Detect target movement before looking for reports bound to the old preview.
+        const current = capture(store, task, path, false, result, undefined, snapshot.token);
+        requireCurrentSnapshot(path, context, current, snapshot.token);
+      }
+      const targetHead = submissionTarget(path, context, head === snapshot.head ? snapshot.token : undefined);
+      verifyChecks(store, task, snapshot, targetHead, result, environments);
     } catch (error) {
       if (head === intent!.snapshot.head && indexTree(path) === intent!.snapshot.tree) {
         git(path, ["reset", "--mixed", "--quiet", head]);
@@ -594,18 +611,12 @@ export function submitTask(store: BoardStore, task: Task, input: Record<string, 
     }
   };
   if (head === intent.snapshot.head) {
-    verifyIntent();
     const originalTree = git(path, ["show", "-s", "--format=%T", head]).trim();
     const staged = indexTree(path);
     if (staged !== originalTree && staged !== intent.snapshot.tree) {
       throw new TaskboardError("DIRTY_INDEX", "The real Git index no longer matches the prepared submission.", { path });
     }
-    const current = capture(store, task, path, false, intent.result);
-    if (current.token !== intent.snapshot.token) {
-      if (staged !== originalTree) git(path, ["reset", "--mixed", "--quiet", head]);
-      removeFile(pendingPath);
-      throw new TaskboardError("STALE_SNAPSHOT", "The worktree changed. Prepare a new submission.", { paths: current.paths });
-    }
+    verifyIntent();
     git(path, ["add", "-A", "--", "."]);
     if (indexTree(path) !== intent.snapshot.tree) {
       throw new TaskboardError("STALE_SNAPSHOT", "The Git index changed during submission.", { path });
