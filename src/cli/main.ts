@@ -2682,14 +2682,15 @@ async function main() {
           if (input.force !== undefined && (typeof input.force !== "boolean" || input.runChecks !== true)) {
             throw new TaskboardError("INVALID_INPUT", "Supply boolean force with runChecks: true.");
           }
+          checkArtifacts?.();
           if (input.runChecks === true && "tree" in preview && preview.tree && preview.targetHead) {
             const { head, tree, targetHead, token, paths } = preview;
             const checks = await runPreviewChecks(checkProfile(), location.root,
               { taskId: id, head, tree, targetHead, token, paths, stage: "review",
                 ...(preview.base && { base: preview.base }) }, undefined, input.force === true);
+            checkArtifacts?.();
             data = { ...preview, checks };
           }
-          checkArtifacts?.();
           onBoard(location, store => previewTask(store, id, task.revision));
         } else if (command === "review-artifact") {
           if (!id) throw new TaskboardError("INVALID_INPUT", "Supply a task ID.");
