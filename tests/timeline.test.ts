@@ -4,12 +4,15 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { dailySummary } from "../src/cli/daily-summary.ts";
+import { DatabaseSync } from "node:sqlite";
+import { seedDay } from "./fixtures/daily-summary.ts";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 import { claimTeamMailNotification, finishTeamMailNotification, sendTeamMessage } from "../src/cli/expert-team.ts";
 import { initializeBoard, locateBoard, onBoard } from "../src/cli/storage.ts";
-import { recordProvider } from "../src/cli/timeline.ts";
+import { recordCheck, recordProvider } from "../src/cli/timeline.ts";
 import { createAgentSlots } from "../src/desktop/agent-limits.ts";
 import {
   beginTurnRecovery, forgetExecutor, registerRuntime, reviewOutcome, runtimeEntries, runtimeTransaction,
@@ -310,4 +313,78 @@ test("dispatcher rotates old transitions and skips unchanged snapshots", t => {
   const result = query(task);
   assert.equal(result.events.length, 4096);
   assert.ok(result.gaps.includes("runtime:rotated"));
+});
+
+test("daily summary clips concurrent attempts, counts observed capacity and preserves gaps", t => {
+  const { project, board, db, run } = fixture(t);
+  const filter = { date: "2026-03-01", timeZone: "Europe/Moscow" };
+  const read = () => run(["daily-summary"], filter);
+  assert.equal(read().idle, null);
+  run(["create"], plannedDraft({ title: secret }));
+  const stamp = seedDay(project, task, secret);
+  const before = readFileSync(db);
+  const data = read();
+  assert.deepEqual(read(), data);
+  assert.deepEqual(readFileSync(db), before);
+  assert.ok(!JSON.stringify(data).includes(secret));
+  assert.equal(data.from, stamp(0));
+  assert.equal(data.to, stamp(1440));
+  assert.equal(data.workCalendar, 2);
+  assert.equal(data.activeCalendar, 3.5);
+  assert.equal(data.tasks[task].work, 1);
+  assert.ok(Math.abs(data.totals.checks - 1) < 1e-9);
+  assert.deepEqual({ ...data.totals, checks: 1 }, {
+    work: 2.5, review: 0.5, checks: 1, waiting: 1, repair: 0.5, interventions: 1,
+    same: 1, inputs: 1, environment: 1, both: 1, independent: 1, reused: 1,
+  });
+  assert.equal(data.idle, 2.1);
+  assert.equal(data.empty, 2);
+  assert.equal(data.paused, 2 / 60);
+  assert.equal(data.unknown, 22.9);
+  const journal = new DatabaseSync(db);
+  try {
+    journal.exec("UPDATE events SET result='unknown' WHERE event='capacity' AND result IN ('empty','ready')");
+    const unknown = dailySummary(locateBoard(project), filter);
+    assert.equal(unknown.idle, 2.1);
+    assert.equal(unknown.empty, null);
+    journal.exec("DELETE FROM events WHERE seq=3");
+    const partial = dailySummary(locateBoard(project), filter);
+    assert.ok(partial.gaps.includes("missing-event"));
+    assert.ok(partial.unknown > data.unknown);
+  } finally {
+    journal.close();
+  }
+  writeFileSync(join(board, "timeline.gap"), stamp(10));
+  assert.equal(read().idle, null);
+});
+
+test("daily summary rejects malformed filters and respects short and long local days", t => {
+  const { project, run } = fixture(t);
+  const location = locateBoard(project);
+  const timeZone = "America/New_York";
+  for (const date of ["2025-02-29", "2025-03-1a", "2025-03-1e1", "2025-03-09 "]) {
+    assert.throws(() => dailySummary(location, { date, timeZone }), { code: "INVALID_INPUT" });
+  }
+  run(["daily-summary"], { date: "2025-03-09", timeZone: "Mars/Test" }, false);
+  for (const [date, hours] of [["2025-03-09", 23], ["2025-11-02", 25]]) {
+    const data = dailySummary(location, { date, timeZone });
+    assert.equal(data.unknown, hours);
+    assert.equal(data.idle, null);
+  }
+});
+
+test("check telemetry omits command and environment details and distinguishes reuse", t => {
+  const { project, run, query } = fixture(t);
+  const tree = "e".repeat(40);
+  for (const kind of ["ran", "independent", "reused"] as const) {
+    recordCheck(project, task, kind, tree, secret, { command: secret }, { endpoint: secret }, 0);
+  }
+  const checks = query(task).events.filter(item => item.event === "check");
+  assert.equal(checks.length, 3);
+  assert.ok(checks.every(item => !item.reason));
+  const date = checks[0].at.slice(0, 10);
+  const data = run(["daily-summary"], { date, timeZone: "UTC" });
+  assert.equal(data.totals.independent, 1);
+  assert.equal(data.totals.reused, 1);
+  assert.ok(!JSON.stringify(data).includes(secret));
 });

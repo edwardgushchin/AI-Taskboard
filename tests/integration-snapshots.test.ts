@@ -107,6 +107,13 @@ suite("integration snapshots", { concurrency: 2 }, () => {
     await cli(["accept", id], { revision: task.revision, targetHead: git("rev-parse", "HEAD") });
     assert.ok(saved().some(row => row.item.report.snapshot.stage === "merge"));
     disposed(3);
+    const date = new Date().toISOString().slice(0, 10);
+    const summary = await cli(["daily-summary"], { date, timeZone: "UTC" });
+    assert.equal(summary.tasks[id].reused, 2);
+    assert.equal(summary.tasks[id].independent, 2);
+    assert.ok(summary.tasks[id].checks > 0);
+    const repeated = await cli(["daily-summary"], { date, timeZone: "UTC" });
+    assert.deepEqual(repeated.tasks, summary.tasks);
   });
 
   test("review-only rule validates signed evidence and executor reuse", { skip }, async t => {

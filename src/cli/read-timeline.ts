@@ -103,7 +103,8 @@ export function readTimeline(location: BoardLocation, task: string | undefined, 
           gaps.add("runtime:rotated");
         }
         const source = event === "settings" || event === "goal" ? event : "runtime";
-        add({ id: "runtime:" + String(seq).padStart(16, "0"), source, at, task, attempt, event, result, reason } as Event);
+        add({ id: "runtime:" + String(seq).padStart(16, "0"), source, at, task, attempt, event, result,
+          reason: event === "check" ? undefined : reason } as Event);
       }
     } finally {
       db.close();

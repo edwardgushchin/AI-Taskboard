@@ -12,11 +12,12 @@ import { readRecentBoards } from "../src/desktop/recent-boards.ts";
 import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-draft.ts";
 import { electronCheck } from "./electron-check.mjs";
 
+const dailyOnly = process.argv.includes("--daily-only");
 const usageAttributionOnly = process.argv.includes("--usage-attribution-only");
 const usageRefreshOnly = process.argv.includes("--usage-refresh-only");
 const legacyProfileOnly = process.argv.includes("--legacy-profile-only");
 const restartLegacy = process.argv.includes("--legacy-profile-restart");
-const phases = usageAttributionOnly || usageRefreshOnly
+const phases = dailyOnly || usageAttributionOnly || usageRefreshOnly
   ? [[]]
   : legacyProfileOnly
     ? [[], ["--legacy-profile-restart"]]
@@ -58,12 +59,16 @@ const managerId = "00000000-0000-0000-0000-000000000001";
 const projectTitle = "Статистика проекта";
 const applicationTitle = "Статистика по всем проектам";
 let holdProjectReply;
+let dailyRequests = 0;
 let usageRequests = 0;
 let applicationUsageRequests = 0;
 const handle = ipcMain.handle.bind(ipcMain);
 ipcMain.handle = (channel, listener) => {
   if (channel !== "board:command") return handle(channel, listener);
   return handle(channel, async (event, command, ...args) => {
+    if (command === "daily-summary") {
+      dailyRequests++;
+    }
     if (command === "project-usage" || command === "application-usage") usageRequests++;
     if (command === "application-usage") applicationUsageRequests++;
     const hold = command === "project-usage" ? holdProjectReply : undefined;
@@ -295,6 +300,99 @@ async function check() {
   await closeSheet();
 
   const project = testBoard("statistics");
+  if (dailyOnly) {
+    const { seedDay } = await import("../tests/fixtures/daily-summary.ts");
+    const card = cli(project, ["create"], plannedDraft({ title: "Daily statistics" }));
+    seedDay(project, card.id, "Private");
+    const filter = { date: "2026-03-01", timeZone: "Europe/Moscow" };
+    const path = join(project, ".tasks", "tasks", card.id + ".json");
+    const fixture = JSON.parse(readFileSync(path, "utf8"));
+    const history = Array.from({ length: 20_000 }, () => ({
+      action: "progress", actor: "agent", at: "2025-01-01T00:00:00.000Z",
+    }));
+    fixture.history = history.concat(fixture.history);
+    writeFileSync(path, JSON.stringify(fixture));
+    const expected = cli(project, ["daily-summary"], filter);
+    const measure = async () => {
+      const session = window.webContents.debugger;
+      session.attach();
+      try {
+        await session.sendCommand("HeapProfiler.collectGarbage");
+        const heap = await session.sendCommand("Runtime.getHeapUsage");
+        const processes = app.getAppMetrics()
+          .filter(item => item.pid === process.pid || item.pid === window.webContents.getOSProcessId())
+          .map(({ pid, memory }) => ({ pid, privateKB: memory.privateBytes, workingSetKB: memory.workingSetSize }));
+        return { renderer: heap.usedSize, main: process.memoryUsage().heapUsed, processes };
+      } finally {
+        session.detach();
+      }
+    };
+    dialog.showMessageBox = async (_owner, options) => {
+      assert.equal(options.type, "warning", options.message);
+      console.log("Confirming close of the temporary project");
+      return { response: 1, checkboxChecked: false };
+    };
+    await open(testBoard("empty"));
+    console.log("Before opening", await measure());
+    const panel = "document.getElementById('daily-summary')";
+    for (let cycle = 0; cycle < 8; cycle++) {
+      const before = dailyRequests;
+      await open(project);
+      await openStatistics();
+      await waitFor(panel + " && !" + panel + ".hidden");
+      const start = performance.now();
+      await evaluate(`(() => {
+        const panel = document.getElementById("daily-summary");
+        const [date, zone] = panel.querySelectorAll("input");
+        date.value = "2026-03-01";
+        zone.value = "Europe/Moscow";
+        window.dailyPanel = new WeakRef(panel);
+        panel.open = true;
+      })()`);
+      await waitFor(panel + ".querySelector('dl')");
+      console.log("Daily summary, 20005 events, ms", Math.round(performance.now() - start), await measure());
+      const values = await evaluate(panel + ".querySelector('dl') && Array.from(" +
+        panel + ".querySelector('dl').querySelectorAll('dd'), node => node.textContent)");
+      const { workCalendar, activeCalendar, idle, empty, paused, unknown, totals } = expected;
+      assert.deepEqual(values, [workCalendar, activeCalendar, idle, empty, paused, unknown,
+        ...Object.values(totals)].map(value => value.toLocaleString("ru", { maximumFractionDigits: 4 })));
+      if (!cycle) {
+        await evaluate(panel + ".scrollIntoView(); void 0");
+        writeFileSync(join(artifacts, "daily-summary.png"), await capture(window));
+      }
+      assert.equal(dailyRequests, before + 1);
+      if (!cycle) {
+        const changeZone = async zone => {
+          await evaluate(`(() => {
+            const panel = document.getElementById("daily-summary");
+            const field = panel.querySelectorAll("input")[1];
+            field.value = ${JSON.stringify(zone)};
+            field.dispatchEvent(new Event("input"));
+            document.getElementById("daily-show").click();
+          })()`);
+          await waitFor("!document.getElementById('daily-show').disabled");
+        };
+        await changeZone("Europe/Moscow!");
+        assert.equal(await evaluate(panel + ".querySelectorAll('dd').length"), 0);
+        await changeZone("Europe/Moscow");
+        assert.deepEqual(await evaluate("Array.from(" + panel +
+          ".querySelector('dl').querySelectorAll('dd'), node => node.textContent)"), values);
+      }
+      await closeSheet();
+      assert.equal(await evaluate(panel), null);
+      await evaluate(`window.taskboard.closeTab(${JSON.stringify(project)})`);
+      const current = await evaluate("window.taskboard.bootstrap()");
+      assert.notEqual(current.project, project);
+      const closed = (await readApplication()).projects.find(row => row.path === project);
+      assert.equal(closed?.open, false);
+      await delay(1500);
+      console.log("After closing", cycle + 1, await measure());
+      assert.equal(await evaluate("window.dailyPanel.deref() === undefined"), true);
+      assert.equal(dailyRequests, before + (cycle ? 1 : 3));
+    }
+    console.log("Daily statistics matched CLI across eight open/read/close cycles.");
+    return;
+  }
   const archived = cli(project, ["create"], plannedDraft({ title: "Archived statistics fixture" }));
   const archivedReport = tokens("fixture-large", 120, 100);
   for (const id of ["archived", "archived-replay"]) {

@@ -83,7 +83,7 @@ const taskActions = new Set(["approve", "return-to-draft", "request-changes", "c
 const help = [
   "Usage: ai-taskboard [--project PATH] [--json] COMMAND [TASK-ID] [--stdin]",
   "  --project PATH rules list | rules add/update/delete --stdin (manager session, revision, authorization, 1-based index for update/delete)",
-  "Commands: init, list, show, timeline [TASK-ID] [--stdin], create, update, comment, approve, return-to-draft, start, progress,",
+  "Commands: init, list, show, timeline [TASK-ID] [--stdin], daily-summary --stdin, create, update, comment, approve, return-to-draft, start, progress,",
   "          pause, block, resume, unblock, build, preview, submit, review, accept, restore-changes, request-changes, cancel, cleanup, cleanup-status, settings, watch, doctor",
   "          defer-owner-question TASK-ID --stdin (actor manager, revision, question, reason; requires --project)",
   "          auto-queue (read controls), auto-queue --stdin (revision, paused, order, hold, release, replaceHold, waitFor, confirm, linkPublication)",
@@ -2371,6 +2371,14 @@ async function main() {
       if (!result.ok) {
         process.exitCode = 1;
       }
+      return;
+    }
+    if (command === "daily-summary") {
+      if (id !== undefined) {
+        throw new TaskboardError("INVALID_INPUT", "Daily summary takes no task ID.");
+      }
+      const { dailySummary } = await import("./daily-summary.ts");
+      send({ ok: true, data: dailySummary(locateBoard(values.project ?? process.cwd()), input) });
       return;
     }
     if (command === "timeline") {
