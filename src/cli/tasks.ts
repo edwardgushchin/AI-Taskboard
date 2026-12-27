@@ -273,6 +273,13 @@ export function managerTagReviewId(input: Record<string, unknown>) {
   }
 }
 
+export function requireReturnedDraftApproval(task: Task, actor: Task["history"][number]["actor"]) {
+  if (actor !== "user" &&
+      task.history.findLast(event => event.action === "approve" || event.action === "return-to-draft")?.action === "return-to-draft") {
+    throw new TaskboardError("USER_APPROVAL_REQUIRED", "The user must approve this returned draft on the board.");
+  }
+}
+
 export function requireTaskApproval(task: Task, actor: Task["history"][number]["actor"]) {
   requireState(task, ["draft"]);
   const questionAudience = taskQuestionAudience(task);
@@ -281,10 +288,7 @@ export function requireTaskApproval(task: Task, actor: Task["history"][number]["
       questionAudience,
     });
   }
-  if (actor !== "user" &&
-      task.history.findLast(event => event.action === "approve" || event.action === "return-to-draft")?.action === "return-to-draft") {
-    throw new TaskboardError("USER_APPROVAL_REQUIRED", "The user must approve this returned draft on the board.");
-  }
+  requireReturnedDraftApproval(task, actor);
   if (!task.criteria.length) {
     throw new TaskboardError("CRITERIA_REQUIRED", "Add acceptance criteria before approving the task.");
   }

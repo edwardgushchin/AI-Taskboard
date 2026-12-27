@@ -37,7 +37,7 @@ import type { BoardLocation, BoardStore } from "./storage.ts";
 import { discoverRepository, invokeGit, resolveCommit, scheduleGitMaintenance, useWatchGitInvoker, type GitResult } from "./git.ts";
 import { boardGitInfo, changeRepository, createGitHubMilestone, deleteGitHubMilestone, githubMilestones, githubRepository, inspectRepository, manageRepositoryBranches, publishRepository, pushRepositoryBranch, readGitHub, repositoryRefs, setGitHubMilestoneDueDate, updateGitHubMilestone } from "./repository.ts";
 import { isMergeRepair, lintEnvironments, previewSubmission, previewTask, submitTask } from "./submission.ts";
-import { boardActor, changeTask, createTask, managerTagReviewId, recordRunLog, requireTaskApproval } from "./tasks.ts";
+import { boardActor, changeTask, createTask, managerTagReviewId, recordRunLog, requireReturnedDraftApproval, requireTaskApproval } from "./tasks.ts";
 import { recordTokenUsage, recordTokenUsageInput, taskMetrics } from "./token-usage.ts";
 import type { ReviewDecisionTiming } from "./token-usage.ts";
 import { projectUsage } from "./project-usage.ts";
@@ -1055,6 +1055,7 @@ function consolidate(store: BoardStore, source: Task, target: Task, input: Recor
     throw new TaskboardError("USER_DIRECTION_REQUIRED", "Only the manager or owner can consolidate tasks.");
   }
   requireUnstarted(source, input.revision);
+  requireReturnedDraftApproval(source, input.actor);
   requireUnstarted(target, input.targetRevision);
   const revisions = input.dependentRevisions === undefined ? {} : object(input.dependentRevisions);
   const dependents: Task[] = [];
