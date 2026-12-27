@@ -1731,7 +1731,38 @@ function taskStatusBadge(glyph, label, className) {
   return badge;
 }
 
-function cardSignature(task, cover) {
+function reviewCheckId(task) {
+  const stop = task.reviewStop;
+  if (task.status !== "review" || stop?.kind !== "run" || !task.reviewSubmitted || !task.reviewTargetHead) {
+    return;
+  }
+
+  // The board carries only a description preview. Require one explicit assignment
+  // for this notice and commit pair, never an ID mentioned in the request itself.
+  let match;
+  for (const candidate of frame.board.tasks) {
+    if (candidate.id === task.id || candidate.status === "cancelled" ||
+        !candidate.title.endsWith(" " + task.id) ||
+        !/^(?:Независимо проверить |Independent check for )/iu.test(candidate.title)) {
+      continue;
+    }
+    const assignment = candidate.description ?? "";
+    const notice = /(?:запроса ревьюера №\s*|review request #)(\d+)(?=\s)/iu.exec(assignment);
+    const submitted = /\bsubmitted\s+([a-f0-9]{40})(?!\w)/u.exec(assignment);
+    const target = /\btargetHead\s+([a-f0-9]{40})(?!\w)/u.exec(assignment);
+    if (notice?.[1] !== String(stop.sequence) || submitted?.[1] !== task.reviewSubmitted ||
+        target?.[1] !== task.reviewTargetHead) {
+      continue;
+    }
+    if (match) {
+      return;
+    }
+    match = candidate.id;
+  }
+  return match;
+}
+
+function cardSignature(task, cover, checkId) {
   // Only visible card data belongs in this key: chat/log/revision updates must not rebuild it.
   const waitsForExecutor = frame.waitingTasks?.includes(task.id) ?? false;
   const waitsForReview = frame.waitingReviewTasks?.includes(task.id) ?? false;
@@ -1741,7 +1772,8 @@ function cardSignature(task, cover) {
     frame.refreshingTasks?.includes(task.id), frame.reviewingTasks?.[task.id], waitsForReview, frame.retryingReviewTasks?.includes(task.id),
     frame.queuePauses?.[task.id], frame.routingRetries?.[task.id],
     frame.budgetPausedTasks?.includes(task.id), task.status, task.mergeRepair, task.acceptanceRepair,
-    task.acceptanceWaitUnchanged, task.expertPlanPending, task.expertPlanMissing, task.reviewStagePause, task.reviewStop, Boolean(task.codexThreadId),
+    task.acceptanceWaitUnchanged, task.expertPlanPending, task.expertPlanMissing, task.reviewStagePause,
+    task.reviewStop?.kind, checkId, Boolean(task.codexThreadId),
     task.reviewModeOverride?.mode ?? frame.board?.settings.reviewMode, task.reviewApproved,
     task.unfinishedDependencies, task.blocked, task.subtasks?.map(entry => entry.done),
     task.attachments?.length, task.priority, task.dueDate, task.milestone, task.schedule, task.questionAudience, task.reviewHandoff,
@@ -1753,10 +1785,16 @@ function card(task) {
   const audience = task.questionAudience;
   const questionDescription = audience === "owner" ? "task_question.open_dialogue" : "task_question.waiting_for_manager";
   const cover = cardCover(task);
-  const signature = cardSignature(task, cover);
+  const checkId = reviewCheckId(task);
+  const signature = cardSignature(task, cover, checkId);
   const previous = boardCards.get(task.id);
   if (previous?.signature === signature) return previous.node;
-  const card = previous?.node ?? button("", () => showTask(task.id, card.dataset.awaitingAnswer === "true"));
+  const open = () => showTask(task.id, card.dataset.awaitingAnswer === "true");
+  // Keep the two actions as sibling controls instead of nesting a link inside a button.
+  let card = previous?.node;
+  if (!card?.matches(checkId ? "div" : "button")) {
+    card = checkId ? element("div") : button("", open);
+  }
   card.dataset.awaitingAnswer = String(audience === "owner");
   const oldDetails = card.querySelector(".task-card-details");
   const oldImage = card.querySelector(".task-card-cover");
@@ -1784,14 +1822,22 @@ function card(task) {
   }
   const item = element("span", undefined, "task-card-details");
   const heading = element("span", undefined, "task-card-heading");
-  heading.append(element("strong", task.title));
+  const title = element("strong", task.title);
+  if (checkId) {
+    const primary = button("", open, "review-primary");
+    primary.append(title);
+    heading.append(primary);
+  } else {
+    heading.append(title);
+  }
   item.append(heading);
   if (task.status === "review" && task.reviewStop) {
+    const kind = checkId ? "linked" : task.reviewStop.kind;
     const stop = element("span", undefined, "review-stop");
-    stop.append(
-      element("strong", () => t("review_stop." + task.reviewStop.kind)),
-      element("span", task.reviewStop.reason),
-    );
+    stop.append(element("span", () => t("review_stop." + kind)));
+    if (checkId) {
+      stop.append(" · ", button(checkId, () => showTask(checkId), "review-check"));
+    }
     item.append(stop);
   }
   const block = task.status === "blocked" ? task.blocked : undefined;
@@ -2284,7 +2330,7 @@ function laneTools(state, title, tasks, total, count, content) {
   function nextCardKey() {
     const next = matching[visibleLimit];
     if (!next) return null;
-    return JSON.stringify([next.id, matching.length - visibleLimit, cardSignature(next, cardCover(next))]);
+    return JSON.stringify([next.id, matching.length - visibleLimit, cardSignature(next, cardCover(next), reviewCheckId(next))]);
   }
   function fit(availableHeight, bounds) {
     if (collapsed || !matching.length) return;
@@ -6064,6 +6110,17 @@ function stateLabel(done, text, taskId = taskInSheet?.id) {
 }
 
 function taskBriefSections(task) {
+  const current = frame.board?.tasks.find(card => card.id === task.id);
+  const stop = current?.reviewStop;
+  if (stop) {
+    const kind = reviewCheckId(current) ? "linked" : stop.kind;
+    const request = element("section", undefined, "sheet-section");
+    request.append(
+      element("h3", () => t("review_stop." + kind)),
+      element("p", stop.reason, "review-request"),
+    );
+    body.append(request);
+  }
   taskDescription(task.description, task.id);
   const subtasks = task.subtasks?.map(item => stateLabel(item.done, item.title, task.id));
   section(() => t("ui.subtasks_b409bda5"), subtasks);
@@ -9179,6 +9236,7 @@ function update(next) {
         previousBoard?.settings.reviewMode !== frame.board?.settings.reviewMode ||
         JSON.stringify(previousBoard?.settings.manualColumns) !== JSON.stringify(frame.board?.settings.manualColumns) || cleaned || (task && (
         task.revision > taskInSheet.revision ||
+        task.reviewStop?.sequence !== previousBoard?.tasks.find(entry => entry.id === task.id)?.reviewStop?.sequence ||
         (task.revision === taskInSheet.revision && (task.historyLength ?? task.history?.length) !== taskInSheet.history.length) ||
         String(task.unfinishedDependencies) !== String(taskInSheet.unfinishedDependencies))) ||
         (archived && !task && (archived.status !== taskInSheet.status ||

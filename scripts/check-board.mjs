@@ -412,6 +412,122 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
     await checkGoalOrder({ window, evaluate, capture, artifacts, root });
     return;
   }
+  if (process.argv.includes("--review-stop")) {
+    window.setContentSize(1280, 800);
+    const report = [];
+    await evaluate(`
+      const submitted = 'a'.repeat(40);
+      const targetHead = 'b'.repeat(40);
+      const reason = 'Прошу организовать независимый прогон. T-0840 ' +
+        submitted + ' ' + targetHead + ' npm run check';
+      const stopped = (id, title, kind) => task(id, title, {
+        status: 'review', reviewSubmitted: submitted, reviewTargetHead: targetHead,
+        reviewStop: { kind, reason, sequence: 23, request: 21 },
+      });
+      const sourceTask = stopped('T-0839', 'Проверить резерв', 'run');
+      sourceTask.updatedAt = '2026-11-03T12:00:00.000Z';
+      const pending = stopped('T-0842', 'Проверить очередь', 'run');
+      pending.updatedAt = '2026-11-02T12:00:00.000Z';
+      const assignment = 'Для критерия 5 и запроса ревьюера № 23 проверь submitted ' +
+        submitted + ' с targetHead ' + targetHead + '.';
+      const independent = task('T-0840', 'Независимо проверить резерв для T-0839');
+      fixture.board.tasks = [
+        stopped('T-0843', 'Уточнить условия', 'clarify'),
+        stopped('T-0844', 'Выбрать режим', 'owner'),
+        stopped('T-0845', 'Исправить отчёт', 'note'),
+        pending,
+        sourceTask,
+        independent,
+      ];
+      api.command = async (action, id) => {
+        if (action !== 'show') {
+          throw Error(action);
+        }
+        const data = structuredClone(fixture.board.tasks.find(entry => entry.id === id));
+        delete data.reviewStop;
+        return { ok: true, data };
+      };
+      const statusText = id => findCard(id)?.querySelector('.review-stop span')?.textContent;
+      push();
+      settle();
+    `);
+    const verify = async (code, label) => {
+      await check(code, label);
+      report.push(label);
+    };
+    for (const theme of ["light", "dark"]) {
+      nativeTheme.themeSource = theme;
+      await evaluate(`
+        fixture.theme = '${theme}';
+        independent.description = assignment.replace('23', '230');
+        push();
+        settle();
+      `);
+      await verify(`!document.querySelector('.review-check')`, theme + " — другой запрос без ссылки");
+      await evaluate(`
+        independent.description = assignment.replace(targetHead, submitted);
+        push();
+        settle();
+      `);
+      await verify(`!document.querySelector('.review-check')`, theme + " — другой targetHead без ссылки");
+      await evaluate(`
+        independent.description = assignment.replace(submitted, targetHead);
+        push();
+        settle();
+      `);
+      await verify(`!document.querySelector('.review-check')`, theme + " — другой submitted без ссылки");
+      await evaluate(`
+        independent.description = assignment;
+        fixture.board.tasks.push({ ...independent, id: 'T-0846' });
+        push();
+        settle();
+      `);
+      await verify(`!document.querySelector('.review-check')`, theme + " — два поручения без ссылки");
+      await evaluate(`
+        fixture.board.tasks.pop();
+        push();
+        settle();
+      `);
+      await verify(`statusText('T-0839') === 'Ждёт независимой проверки' &&
+        document.querySelectorAll('.review-check').length === 1 &&
+        findCard('T-0839').querySelector('.review-check').textContent === independent.id &&
+        statusText('T-0842') === 'Менеджер организует независимую проверку' &&
+        statusText('T-0843') === 'Менеджер уточняет критерий' &&
+        statusText('T-0844') === 'Нужно решение владельца' &&
+        statusText('T-0845') === 'Ревьюер не одобрил сдачу'`,
+        theme + " — связь, менеджер, уточнение, решение владельца и отказ");
+      const width = await evaluate("findCard('T-0839').offsetWidth");
+      await verify(`innerWidth === 1280 && innerHeight === 800 && ${width} < 260 &&
+        !lane('review').textContent.includes(submitted) &&
+        [...document.querySelectorAll('.review-stop')].every(node =>
+          node.clientHeight <= Math.ceil(parseFloat(getComputedStyle(node).lineHeight) * 2) &&
+          node.scrollWidth === node.clientWidth)`,
+        theme + " — 1280×800, ширина карточки " + width + " px, до двух строк без SHA");
+      await capture("review-" + theme + ".png");
+      await click(".review-check");
+      await evaluate("waitFor(() => taskInSheet?.id === independent.id)");
+      await verify("sheet.open", theme + " — переход в T-0840");
+      await evaluate("sheet.close(); settle()");
+      await click(".review-primary");
+      await evaluate("waitFor(() => taskInSheet?.id === sourceTask.id)");
+      await verify("body.textContent.includes(reason)", theme + " — полный запрос внутри T-0839");
+      await evaluate(`
+        delete sourceTask.reviewStop;
+        push();
+        waitFor(() => !body.textContent.includes(reason));
+      `);
+      await verify("!statusText('T-0839') && !document.querySelector('.review-check')",
+        theme + " — при продолжении ревью запрос и ссылка исчезли");
+      await evaluate(`
+        sheet.close();
+        sourceTask.reviewStop = { kind: 'run', reason, sequence: 23, request: 21 };
+        push();
+        settle();
+      `);
+    }
+    console.log(report.join("\n"));
+    return;
+  }
   if (process.argv.includes("--show-more")) {
     await checkShowMore({ window, evaluate, check, click, capture, artifacts, root });
     console.log(`Show More Chromium checks passed: ${checks}`);
