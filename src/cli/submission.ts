@@ -12,7 +12,7 @@ import { exists, readJson, removeFile, taskWorkingDirectory, writeJson } from ".
 import type { BoardStore } from "./storage.ts";
 import { findTaskWorktree, gitStatus, hasTrackedSubmissionChanges, requireNoGitOperation, usableWorktree } from "./worktree.ts";
 import { artifactSource, artifactSourceExists, inspectRequiredArtifact, isQaArtifact, saveArtifacts, verifySavedArtifact } from "./artifacts.ts";
-import { expertStagesStatus, requireCurrentExpertPlan, requireExpertResults } from "./expert-team.ts";
+import { expertStagesStatus, requireCurrentExpertPlan, requireExpertResults, requireSkillProof } from "./expert-team.ts";
 import { submissionIndexSnapshot } from "./submission-index.ts";
 
 interface Snapshot {
@@ -557,6 +557,23 @@ export function submitTask(store: BoardStore, task: Task, input: Record<string, 
     const snapshot = capture(store, task, path, false, undefined, reuse);
     if (snapshot.token !== text(input.token, "token", true)) {
       throw new TaskboardError("STALE_SNAPSHOT", "The worktree changed. Prepare a new submission.", { paths: snapshot.paths });
+    }
+    const plan = task.expertTeam?.work;
+    for (const scope of plan ? [plan, ...plan.stages] : []) {
+      if (!Object.values(scope.skillChecks ?? {}).some(check => "command" in check && check.documentPolicy)) {
+        continue;
+      }
+      const proof = requireSkillProof(task, "work", "key" in scope ? scope.key : undefined);
+      for (const report of Object.values(proof?.documents ?? {})) {
+        if (report.base !== context.base || git(path, ["rev-parse", "--verify", snapshot.tree + ":" + report.path]).trim() !== report.blob) {
+          throw new TaskboardError("SKILL_USE_REQUIRED", "Repeat the comparison for " + report.path + ".");
+        }
+        const blocking = report.findings.filter(hit => hit.hard && (report.policy === "full" || !hit.previousLine));
+        if (blocking.length) {
+          throw new TaskboardError("CHECKS_REQUIRED", "Resolve document findings in " + report.path + ".", { blocking });
+        }
+        (result.documents ??= []).push(report);
+      }
     }
     const targetHead = checkSubmissionMerge(path, context, snapshot);
     verifyChecks(store, task, snapshot, targetHead, result, environments);

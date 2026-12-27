@@ -123,9 +123,11 @@ function parseSkillChecks(value: unknown, skills: string[] | undefined): Record<
   return Object.fromEntries(Object.entries(object(value)).map(([id, entry]) => {
     if (!skills?.includes(id)) throw new TaskboardError("INVALID_INPUT", "Checks must refer to assigned skill IDs.");
     const check = object(entry);
-    if (check.command !== undefined && Object.keys(check).length === 1) {
+    const policy = check.documentPolicy;
+    if (check.command !== undefined && Object.keys(check).every(key => key === "command" || key === "documentPolicy") &&
+        (policy === undefined || policy === "new" || policy === "full")) {
       const command = text(check.command, "skill command for " + id, true);
-      if (command.length <= 1000 && !/[\r\n\0]/.test(command)) return [id, { command }];
+      if (command.length <= 1000 && !/[\r\n\0]/.test(command)) return [id, policy ? { command, documentPolicy: policy } : { command }];
     }
     if (Object.keys(check).every(key => ["tool", "server", "arguments"].includes(key))) {
       const tool = text(check.tool, "skill tool for " + id, true);
@@ -777,6 +779,12 @@ export function requireSkillProof(task: Task, phase: Phase, key?: string, target
     (!agentId || proof.agentId === agentId) && (!sessionId || proof.sessionId === sessionId));
   if (!scope.skills.every(id => Object.hasOwn(event?.expertSkillProof?.items ?? {}, id))) {
     throw new TaskboardError("SKILL_USE_REQUIRED", "Verify the assigned skill actions before finishing " + (key ?? phase) + ".");
+  }
+  for (const [id, check] of Object.entries(scope.skillChecks ?? {})) {
+    if ("command" in check && check.documentPolicy &&
+        event?.expertSkillProof?.documents?.[id]?.policy !== check.documentPolicy) {
+      throw new TaskboardError("SKILL_USE_REQUIRED", "Run the assigned document comparison for " + id + ".");
+    }
   }
   return event?.expertSkillProof;
 }

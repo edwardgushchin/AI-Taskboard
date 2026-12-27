@@ -23,8 +23,9 @@ import { boardActions } from "../src/desktop/board-actions.ts";
 import { CodexRpcRejection, turnControl } from "../src/desktop/codex-rpc.ts";
 import { leadSkillInstructions, notifyTeamMail, phaseStageReporter, watchTeamMail } from "../src/desktop/expert-tools.ts";
 import { registerReviewSkillAttempt, skillEvidence } from "../src/desktop/skill-evidence.ts";
+import { matchFindings, scanFindings } from "../src/desktop/document-scan.ts";
 import { readStageRunHistory } from "../src/desktop/stage-run-history.ts";
-import type { RunActivity, Task } from "../src/cli/model.ts";
+import type { DocumentScan, RunActivity, Task } from "../src/cli/model.ts";
 
 function fixture(t: TestContext) {
   const parent = realpathSync(tmpdir());
@@ -173,6 +174,153 @@ test("Windows probes the selected Python and retries imports without running the
   assert.equal(result.exitCode, 0, result.stderr);
   assert.equal(result.stdout.trim(), summary);
 });
+
+test("document findings retain moved lines without spending one hit twice", () => {
+  const hit = (line: number, hard = true) => ({ line, hard, rule: "dash", column: 2, previousLine: undefined });
+  const current = [hit(1), hit(3), hit(4), hit(5)];
+  matchFindings("start\na—\nb—\nc—", "a—\nstart\na—\nc—\nb—",
+    [hit(2), hit(3), hit(4, false)], current, "@@ -0,0 +1 @@\n@@ -3 +3,0 @@\n@@ -4,0 +5 @@");
+  assert.deepEqual(current.map(hit => hit.previousLine), [undefined, 2, undefined, 3]);
+  const neighbour = [hit(2)];
+  matchFindings("old\na—", "new\na—", [], neighbour, "@@ -1 +1 @@");
+  assert.equal(neighbour[0].previousLine, undefined);
+});
+
+test("exit 1 needs a complete, consistent scan and valid Unicode positions", () => {
+  const report = {
+    genre: "marketing", score: 70, band: "правка", words: 1, rhythm: { words: 1, sentences: 1 },
+    notes: [], readiness: [], penalties: [], muted_by_genre: { hard_bans: 0, markers: 0 },
+    structure: { paragraphs: 1 }, morph: { tokens: 1 }, lexical: { tokens: 1 }, repeats: { tokens: 1, phrases: [] },
+    hard_bans: [{ name: "Длинное тире", category: "HARD BAN", count: 1, positions: [3] }],
+    hard_ban_count: 1, markers: [], marker_count: 0,
+  };
+  const result = { exitCode: 1, stdout: JSON.stringify(report), stderr: "" };
+  const text = "Я\n😀—";
+  assert.equal(scanFindings(result, text)[0].column, 2);
+  for (const change of [
+    { stdout: "" }, { stdout: result.stdout.slice(0, -1) }, { stderr: "crash" },
+    { timedOut: true }, { exitCode: 0 }, { exitCode: 2 },
+    { stdout: JSON.stringify({ ...report, repeats: undefined }) },
+    { stdout: JSON.stringify({ ...report, structure: {} }) },
+    { stdout: JSON.stringify({ ...report, hard_ban_count: 2 }) },
+  ]) {
+    assert.throws(() => scanFindings({ ...result, ...change }, text), { code: "SKILL_COMMAND_FAILED" });
+  }
+  assert.throws(() => scanFindings(result, "Я"), { code: "SKILL_COMMAND_FAILED" });
+});
+
+const scanner = process.env.TASKBOARD_HUMANIZER_SCAN;
+if (scanner) {
+  for (const policy of ["new", "full"] as const) {
+    test("humanizer-ru 3.34.0 on a temporary Git board: " + policy, { timeout: 600_000 }, async t => {
+      const f = fixture(t);
+      const git = (...args: string[]) => {
+        const result = spawnSync("git", args, { cwd: f.root, encoding: "utf8", windowsHide: true });
+        assert.equal(result.status, 0, result.stderr);
+      };
+      git("init", "--initial-branch=main");
+      git("config", "user.name", "Taskboard");
+      git("config", "user.email", "fixture@example.invalid");
+      const phrase = "Срок — один день.\r\n";
+      const old = "статья.md";
+      const path = "Новая статья.md";
+      const body = phrase.repeat(13) + "Период – май.\r\n";
+      writeFileSync(join(f.root, old), "\ufeff" + phrase.repeat(2) + body);
+      git("add", old);
+      git("commit", "-m", "Initial");
+      const command = 'python "' + scanner + '" "' + path + '" --json';
+      const draft = onBoard(locateBoard(f.root), store => {
+        const task = createTask(store.allocateId(), {
+          actor: "user", title: "Edit one paragraph", description: "Compare the article.", criteria: ["Article updated"],
+        });
+        planNewTask(store, task, {
+          work: {
+            lead: "business-analyst", reason: "Check the article.", stages: [], skills: ["workflow"],
+            skillChecks: { workflow: { command, documentPolicy: policy } },
+          },
+          review: { lead: "business-analyst", reason: "Review the report.", stages: [] },
+        });
+        return store.create({ ...task, status: "ready", draftConfirmed: true, awaitingAnswer: false });
+      });
+      const cli = async <T>(args: string[], input?: object) => {
+        const reply = await callCli<T>(f.root, args, input);
+        assert.ok(reply.ok, JSON.stringify(reply));
+        return reply.data;
+      };
+      const id = draft.id;
+      const { worktree } = await cli<{ worktree: string }>(["start", id], { revision: draft.revision });
+      const revision = f.run(store => store.card(id).revision);
+      const file = join(worktree, path);
+      rmSync(join(worktree, old));
+      const content = "\ufeffЗаметка.\r\n" + body;
+      writeFileSync(file, content);
+      const evidence = skillEvidence(f.root, "work", "session", id);
+      evidence.bind(async <T>() => ({ data: [], nextCursor: null }) as T, "lead");
+      const input = { revision, command };
+      const run = async () => {
+        const reply = await evidence.runCommand(input, async (_, __, argv) => {
+          assert.ok(argv);
+          const output = spawnSync(argv[0], argv.slice(1), {
+            cwd: worktree, encoding: "utf8", windowsHide: true,
+            env: { ...process.env, PYTHONIOENCODING: "utf-8", PYTHONDONTWRITEBYTECODE: "1" },
+          });
+          return { exitCode: output.status ?? -1, stdout: output.stdout, stderr: output.stderr };
+        });
+        assert.ok(reply.ok && "document" in reply.data, JSON.stringify(reply));
+        return reply.data.document as DocumentScan;
+      };
+      const report = await run();
+      assert.equal(report.previousPath, old);
+      assert.equal(report.path, path);
+      assert.equal(report.findings.filter(hit => hit.hard && hit.previousLine).length, 14);
+      assert.equal(readFileSync(file, "utf8"), content);
+      assert.equal((await evidence.verify({ revision })).ok, false);
+      const observe = (id: string) => {
+        const item = {
+          id, type: "mcpToolCall", server: "ai_taskboard", tool: "expert_run_skill_command",
+          arguments: input, status: "completed", result: { isError: false },
+        };
+        for (const method of ["item/started", "item/completed"]) {
+          evidence.observe({ method, params: { threadId: "lead", item } }, "lead");
+        }
+      };
+      observe("scan");
+      const verified = await evidence.verify({ revision });
+      assert.ok(verified.ok, JSON.stringify(verified));
+      const submit = async () => {
+        const { token } = await cli<{ token: string }>(["preview", id, "--compact"]);
+        return callCli<Task>(f.root, ["submit", id], {
+          token, message: "docs: edit article", summary: "Edited.", checks: ["Scanned."],
+        });
+      };
+      const failure = (reply: CliReply<Task>) => {
+        assert.ok(!reply.ok, JSON.stringify(reply));
+        return reply.error;
+      };
+      if (policy === "full") {
+        assert.equal(failure(await submit()).code, "CHECKS_REQUIRED");
+        return;
+      }
+      writeFileSync(file, content + phrase.repeat(4));
+      assert.equal(failure(await submit()).code, "SKILL_USE_REQUIRED");
+      const changed = await run();
+      assert.equal(changed.findings.filter(hit => hit.hard && !hit.previousLine).length, 2);
+      observe("changed");
+      assert.ok((await evidence.verify({ revision })).ok);
+      assert.equal(failure(await submit()).code, "CHECKS_REQUIRED");
+      writeFileSync(file, content);
+      await run();
+      observe("corrected");
+      const corrected = await evidence.verify({ revision });
+      assert.ok(corrected.ok && "skillItems" in corrected.data);
+      assert.deepEqual(corrected.data.skillItems, { workflow: "corrected" });
+      const submitted = await submit();
+      assert.ok(submitted.ok, JSON.stringify(submitted));
+      const review = await cli<Task>(["review", id, "--compact"]);
+      assert.deepEqual(review.result?.documents, [report]);
+    });
+  }
+}
 
 test("scan.py requires summary input and current routed evidence even on zero exit", async t => {
   const f = fixture(t);

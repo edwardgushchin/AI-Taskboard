@@ -155,7 +155,10 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
       // ACP does not provide Codex item events. Observe the board's own MCP execution.
       const item = { id: randomUUID(), type: "mcpToolCall", server: "ai_taskboard", tool: name, arguments: args };
       stages.observe({ method: "item/started", params: { threadId: sessionId, item } }, sessionId);
-      const reply = await stages.runCommand(args as Record<string, unknown>, (command, stdin) => {
+      const reply = await stages.runCommand(args as Record<string, unknown>, (command, stdin, direct) => {
+        if (direct) {
+          return executeSkill(direct, { PYTHONIOENCODING: "utf-8" });
+        }
         const { argv, env } = skillShell(command, stdin);
         return executeSkill(argv, env);
       });

@@ -17,7 +17,7 @@ const s = { type: "string", minLength: 1 };
 const list = { type: "array", items: s };
 const task = { id: s };
 const skillChecks = { type: "object", additionalProperties: { type: "object", additionalProperties: false,
-  properties: { command: s, tool: s, server: s, arguments: { type: "object", additionalProperties: { type: ["string", "number", "boolean", "null"] } } } } };
+  properties: { command: s, documentPolicy: { type: "string", enum: ["new", "full"] }, tool: s, server: s, arguments: { type: "object", additionalProperties: { type: ["string", "number", "boolean", "null"] } } } } };
 export const expertActions = {
   expert_list: { description: "Find board-owned expert IDs, names, groups and availability. Start with a profession or domain query. Read candidate instructions and skill lists with expert_context.",
     properties: { query: { type: "string" } }, required: [] },

@@ -1,3 +1,5 @@
+import { compareDocument } from "./document-scan.ts";
+import type { DocumentScan } from "../cli/model.ts";
 import { scansStdin } from "./skill-command.ts";
 import { isDeepStrictEqual } from "node:util";
 import { locateBoard, onBoard } from "../cli/storage.ts";
@@ -103,7 +105,8 @@ export function skillEvidence(project: string, phase: "work" | "review", session
     provider = request;
     lead = threadId;
   };
-  const runCommand = async (input: Record<string, unknown>, execute: (command: string, stdin?: string) => Promise<{
+  const documents = new Map<string, DocumentScan>();
+  const runCommand = async (input: Record<string, unknown>, execute: (command: string, stdin?: string, argv?: string[]) => Promise<{
     exitCode: number; stdout: string; stderr: string; timedOut?: boolean;
   }>) => {
     const { key, command, revision } = input ?? {};
@@ -112,7 +115,7 @@ export function skillEvidence(project: string, phase: "work" | "review", session
       return cliFailure("INVALID_INPUT", "Supply the current revision and exact command in the assigned executor run.");
     }
     try {
-      const skills = onBoard(locateBoard(project), store => {
+      const { skills, context, policy } = onBoard(locateBoard(project), store => {
         const task = store.card(assignedTask);
         requireState(task, ["in_progress"]);
         requireRevision(task, revision, true);
@@ -132,8 +135,22 @@ export function skillEvidence(project: string, phase: "work" | "review", session
         if (task.skillCommandFailure) {
           store.save({ ...task, skillCommandFailure: undefined });
         }
-        return matches;
+        const policies = new Set(matches.map(id => {
+          const check = scope!.skillChecks[id];
+          return "command" in check ? check.documentPolicy : undefined;
+        }));
+        if (policies.size > 1) {
+          throw new TaskboardError("INVALID_INPUT", "Assign one policy per command.");
+        }
+        return { skills: matches, context: task.git, policy: [...policies][0] };
       });
+      if (policy) {
+        const identity = JSON.stringify([revision, key, command]);
+        documents.delete(identity);
+        const data = await compareDocument(context, command, policy, argv => execute(command, undefined, argv));
+        documents.set(identity, data.document);
+        return { ok: true as const, data };
+      }
       const scan = scansStdin(command);
       if (scan && (typeof input.stdin !== "string" || !input.stdin.trim() || input.stdin.includes("\0"))) {
         return cliFailure("INVALID_INPUT", "Supply the nonempty summary in stdin for scan.py -.");
@@ -297,6 +314,7 @@ export function skillEvidence(project: string, phase: "work" | "review", session
       }
       const { available, items: observedForAgent } = await itemsFor(agentId, Math.max(since, currentReview?.at ?? 0), !!child);
       const failures: string[] = [];
+      const reports: Record<string, DocumentScan> = {};
       const items = Object.fromEntries(Object.entries(scope.skillChecks).flatMap(([skill, check]) => {
         const routed = "command" in check && assignedTask && phase === "work" ? {
           server: "ai_taskboard", tool: skillCommandTool.name,
@@ -304,7 +322,8 @@ export function skillEvidence(project: string, phase: "work" | "review", session
         } : undefined;
         const scopedRead = assignedTask && phase === "review" && "tool" in check &&
           reviewSkillTools.some(tool => tool === check.tool);
-        const match = available.find(item => {
+        const candidates = "command" in check && check.documentPolicy ? available.toReversed() : available;
+        const match = candidates.find(item => {
           if (scopedRead) {
             const args = item.arguments;
             if (args?.id !== id || args.revision !== input.revision ||
@@ -316,6 +335,15 @@ export function skillEvidence(project: string, phase: "work" | "review", session
               return false;
             }
             if (item.type === "mcpToolCall") return actionMatches(item, { ...check, server: "ai_taskboard" });
+          }
+          if ("command" in check && check.documentPolicy) {
+            const report = documents.get(JSON.stringify([revision, key, check.command]));
+            if (!report || !routed || item.type !== "mcpToolCall" || item.arguments?.key !== key ||
+                !actionMatches(item, routed)) {
+              return false;
+            }
+            reports[skill] = report;
+            return true;
           }
           if ("command" in check && scansStdin(check.command)) {
             const stdin = item.arguments?.stdin;
@@ -377,6 +405,7 @@ export function skillEvidence(project: string, phase: "work" | "review", session
         }
       }
       const proof: NonNullable<TaskEvent["expertSkillProof"]> = {
+        ...(Object.keys(reports).length ? { documents: reports } : {}),
         phase, key, targetHead, agentId, sessionId, expertId: scope.expertId, expertRevision: scope.expertRevision, items, outputs,
       };
       return onBoard(location, store => {
