@@ -1,12 +1,16 @@
 import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { onBoard } from "../src/cli/storage.ts";
+import { updateAutoQueue } from "../src/cli/auto-queue.ts";
+import { checkPublications } from "../src/cli/queue-conditions.ts";
+import { createTask } from "../src/cli/tasks.ts";
+import { nextReadyTask } from "../src/desktop/auto-queue.ts";
+import { initializeBoard, locateBoard, onBoard } from "../src/cli/storage.ts";
 import { matchesQueuedExecutor, runtimeEntries } from "../src/desktop/board-runtime.ts";
 
 test("queue controls persist, reject stale edits and gate an automatic start under the board lock", t => {
@@ -119,4 +123,142 @@ test("queue controls persist, reject stale edits and gate an automatic start und
   assert.equal(manualRequest()?.restart?.threadId, threadId);
   assert.equal(cli(["auto-queue"]).data.paused, true);
   assert.deepEqual(cli(["auto-queue"]).data.held, [manual.id]);
+});
+
+test("legacy holds require review before release, replacement or reclassification", t => {
+  const project = mkdtempSync(join(tmpdir(), "queue-legacy-"));
+  t.after(() => {
+    rmSync(project, { recursive: true, maxRetries: 3 });
+    assert.equal(existsSync(project), false);
+  });
+  const location = { root: project, directory: join(project, ".tasks"), repository: null };
+  const id = "T-0001";
+  const other = "T-0002";
+  initializeBoard(location, store => {
+    store.index.settings.autoQueue = { held: [id], order: [], paused: false, revision: 1 };
+    for (const task of [id, other]) {
+      store.create(createTask(task, plannedDraft({ title: task, criteria: ["Done"] })));
+    }
+  });
+  const snapshot = () => onBoard(location, store => ({
+    queue: store.index.settings.autoQueue!,
+    task: store.card(id),
+    other: store.card(other),
+  }));
+  const change = (fields: Record<string, unknown>) => onBoard(location, store =>
+    updateAutoQueue(store, { revision: store.index.settings.autoQueue!.revision, ...fields }));
+  const waitFor = { id, project, reason: "Await decision" };
+  const replaceHold = { id, revision: snapshot().task.revision, dependency: other };
+  const original = snapshot();
+  for (const operation of [{ release: [id] }, { replaceHold }, { hold: [id] }, { waitFor }]) {
+    assert.throws(() => change(operation), { code: "INVALID_TRANSITION" });
+    assert.deepEqual(snapshot(), original);
+  }
+  change({ hold: [other] });
+  const mixed = snapshot();
+  assert.throws(() => change({ release: [other, id], paused: true }), { code: "INVALID_TRANSITION" });
+  assert.throws(() => change({ replaceHold }), { code: "INVALID_TRANSITION" });
+  assert.throws(() => change({ waitFor: { ...waitFor, legacyBasis: " " } }), { code: "INVALID_INPUT" });
+  assert.deepEqual(snapshot(), mixed);
+
+  const legacyBasis = "Original decision verified, no subsequent pause";
+  const key = change({ waitFor: { ...waitFor, legacyBasis } }).conditions![0].key;
+  change({ hold: [id] });
+  const basis = "Decision approved by manager";
+  assert.deepEqual(change({ confirm: { project, key, basis } }).held, [id, other]);
+  const decision = snapshot().task.history.at(-1)!;
+  assert.equal(decision.actor, "manager");
+  for (const detail of [key, legacyBasis, basis]) {
+    assert.ok(decision.text?.includes(detail));
+  }
+  assert.deepEqual(change({ release: [id] }).held, [other]);
+});
+
+test("T-0558 resumes after publication, preserving other gates and rejecting unrelated evidence", async t => {
+  const project = mkdtempSync(join(tmpdir(), "queue publication "));
+  t.after(() => {
+    rmSync(project, { recursive: true, maxRetries: 3 });
+    assert.equal(existsSync(project), false);
+  });
+  const repository = "example/board";
+  const tag = "v0.2.0-alpha";
+  const id = "T-0558";
+  const task = "T-0722";
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: project, windowsHide: true });
+  git("init", "-q");
+  git("remote", "add", "origin", "https://github.com/" + repository + ".git");
+  const location = locateBoard(project, true);
+  const card = createTask(id, plannedDraft({ title: "Continue after release", criteria: ["Done"] }));
+  initializeBoard(location, store => {
+    store.index.settings.autoMode = true;
+    store.index.settings.autoQueue = { held: [id], order: [], paused: false, revision: 1 };
+    store.create({ ...card, status: "ready", summary: "checkpoint" });
+  });
+  const read = () => onBoard(location, store => store.index.settings.autoQueue!);
+  const change = (fields: Record<string, unknown>) => onBoard(location, store =>
+    updateAutoQueue(store, { revision: store.index.settings.autoQueue!.revision, ...fields }));
+  const reason = "Await publication";
+  const waitFor = { id, project, repository, tag, reason, legacyBasis: "Verified original manager instruction and no later pause" };
+  for (const invalid of [{ project: project + "2" }, { repository: "other/board" }, { tag: "v0.2.0-alpha/1" }]) {
+    assert.throws(() => change({ waitFor: { ...waitFor, ...invalid } }));
+  }
+  const key = change({ waitFor }).conditions![0].key;
+  assert.throws(() => change({ confirm: { project, key, basis: "Published" } }));
+  const published = {
+    tag_name: tag, html_url: "https://github.com/" + repository + "/releases/tag/" + tag,
+    draft: false, published_at: "2026-12-01T10:00:00Z",
+  };
+  const check = (response: unknown) => checkPublications(locateBoard(project), () => async endpoint => {
+    assert.equal(endpoint, "repos/" + repository + "/releases/tags/" + tag);
+    return response;
+  });
+  await checkPublications(location, () => async () => {
+    throw new Error("offline");
+  });
+  for (const response of [
+    { tag_name: tag }, { ...published, draft: true }, { ...published, published_at: null },
+    { ...published, tag_name: "v0.2.1-alpha" }, { ...published, html_url: published.html_url.replace("example", "other") },
+  ]) {
+    await check(response);
+    assert.deepEqual(read().held, [id]);
+  }
+  onBoard(location, store => {
+    store.create({ ...createTask(task, plannedDraft({ title: "Publish", criteria: ["Published"] })),
+      milestone: { repository, number: 1, title: tag.slice(1) }, status: "done" });
+  });
+  assert.equal(change({ linkPublication: { project, key, task } }).conditions![0].publication?.task, task);
+  const before = read().revision;
+  await Promise.all([check(published), check(published)]);
+  await check(published);
+  assert.equal(read().revision, before + 1);
+  assert.deepEqual(read().held, []);
+  const resumed = onBoard(location, store => store.card(id));
+  assert.equal(resumed.summary, "checkpoint");
+  assert.ok(resumed.history.at(-1)?.text?.includes(published.html_url));
+  const next = (busy: boolean, unfinishedDependencies: string[]) =>
+    nextReadyTask([{ ...resumed, unfinishedDependencies }], new Map(), () => busy, Date.now(), read());
+  assert.equal(next(true, []), undefined);
+  assert.equal(next(false, [task]), undefined);
+  assert.equal(next(false, [])?.id, id);
+
+  change({ waitFor: { project, id, reason, repository, tag } });
+  await checkPublications(location, () => async () => {
+    change({ hold: [id], paused: true });
+    return published;
+  });
+  assert.deepEqual(read().held, [id]);
+  assert.throws(() => change({ waitFor }));
+  change({ release: [id] });
+  assert.equal(next(false, []), undefined);
+  change({ paused: false });
+  const first = change({ waitFor: { project, id, reason } }).conditions![0].key;
+  const second = change({ waitFor: { project, id, reason } }).conditions![1].key;
+  const confirm = { project, key: first, basis: "Manager verified the decision" };
+  assert.throws(() => change({ confirm: { ...confirm, project: project + "2" } }));
+  assert.throws(() => change({ confirm: { ...confirm, basis: " " } }));
+  change({ confirm });
+  assert.throws(() => change({ confirm }));
+  assert.deepEqual(read().held, [id]);
+  change({ confirm: { ...confirm, key: second } });
+  assert.equal(next(false, [])?.id, id);
 });
