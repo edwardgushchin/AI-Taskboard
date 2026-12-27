@@ -49,18 +49,27 @@ for (const required of [false, true]) {
   });
 }
 
-for (const staged of [false, true]) {
-  const mode = staged ? "after staging" : "before staging";
-  test("restart after saving submit intent and merging the target " + mode, { skip }, async t => {
+for (const { phase, required } of [
+  { phase: "before staging", required: true },
+  { phase: "after staging", required: true },
+  { phase: "after commit", required: false },
+  { phase: "after commit", required: true },
+]) {
+  const name = "restart " + phase + " with a moved target, required checks: " + required;
+  test(name, { skip: required && skip }, async t => {
     const { setup, project, env, git, cli, rule } = fixture(t, true);
     const { id, worktree } = await setup();
     const profile = env.AI_TASKBOARD_CHECK_PROFILE;
     useProfile(t, profile);
-    await rule(90, ["review"]);
-    const { head, tree, token, paths, checks } = await cli(["preview", id, "--compact"], { runChecks: true });
-    assert.equal(checks[0].data.outcome, "passed");
+    if (required) {
+      await rule(90, ["review"]);
+    }
+    const { head, tree, token, paths, checks } = await cli(["preview", id, "--compact"], { runChecks: required });
+    if (required) {
+      assert.equal(checks[0].data.outcome, "passed");
+    }
     const input = { token, message: "fix: resume submission", summary: "Updated", checks: ["Checked"] };
-    const pending = onBoard(locateBoard(project), store => {
+    const saveIntent = () => onBoard(locateBoard(project), store => {
       const path = store.pendingPath(id);
       writeJson(path, {
         action: "submit", revision: store.card(id).revision,
@@ -70,8 +79,14 @@ for (const staged of [false, true]) {
       });
       return path;
     });
-    if (staged) {
+    const pending = saveIntent();
+    if (phase !== "before staging") {
       git("-C", worktree, "add", "app.ts");
+    }
+    let committed: string | undefined;
+    if (phase === "after commit") {
+      git("-C", worktree, "commit", "-m", input.message, "-m", "Task: " + id);
+      committed = git("-C", worktree, "rev-parse", "HEAD");
     }
     git("switch", "-c", "peer");
     writeFileSync(join(project, "peer"), "peer");
@@ -82,6 +97,12 @@ for (const staged of [false, true]) {
     const targetHead = git("rev-parse", "HEAD");
     assert.notEqual(targetHead, head);
     await cli(["preview", id, "--compact"], {}, "PENDING_OPERATION");
+    if (committed) {
+      await cli(["submit", id], input, "STALE_SNAPSHOT");
+      assert.equal((await cli(["show", id])).status, "in_progress");
+      assert.equal(existsSync(pending), false);
+      saveIntent();
+    }
     const result = await recordExecutorResult(project, id, { action: "submit", input }, undefined, profile);
     assert.ok(result.ok, JSON.stringify(result));
     assert.equal(existsSync(pending), false);
@@ -91,11 +112,22 @@ for (const staged of [false, true]) {
     assert.equal(review.targetHead, targetHead);
     assert.equal(review.submitted, git("-C", worktree, "rev-parse", "HEAD"));
     assert.equal(review.reviewMode, "reviewer");
+    if (committed) {
+      assert.equal(review.submitted, committed);
+    }
+    if (!required) {
+      return;
+    }
     const task = await cli(["show", id]);
     const source = task.result.boardChecks[0].source;
     const report = readProjectCheck(profile, project, source.slice(6, -5));
     assert.equal(report.outcome, "passed");
     assert.notEqual(report.id, checks[0].data.runId);
     assert.equal(report.snapshot.targetHead, targetHead);
+    assert.ok(report.snapshot.stage === "review");
+    assert.notEqual(report.snapshot.token, token);
+    if (committed) {
+      assert.equal(report.snapshot.head, committed);
+    }
   });
 }

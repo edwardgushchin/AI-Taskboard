@@ -37,11 +37,12 @@ async function checkSubmission(project: string, id: string, input: Record<string
   const submit = (token: unknown) => callCli<Result>(project, ["submit", id, "--compact"], { ...input, token });
   const checks = rules.some(rule => rule.mode !== "off" && rule.stages.includes("review"));
   let previous: Preview | undefined;
+  let previousToken = input.token;
   async function attempt(): Promise<CliReply<Result>> {
     signal.throwIfAborted();
     const preview = await callCli<Preview>(project, ["preview", id, "--compact"], {
       reuseArtifacts: input.reuseArtifacts,
-      previousToken: input.token,
+      previousToken,
     });
     if (!preview.ok) {
       if (!previous && preview.error.code === "PENDING_OPERATION") {
@@ -53,7 +54,7 @@ async function checkSubmission(project: string, id: string, input: Record<string
     const valid = previous
       ? retryIdentity === previous.retryIdentity && targetHead !== previous.targetHead &&
         (base ?? targetHead) === (previous.base ?? previous.targetHead)
-      : token === input.token || preview.data.targetChanged;
+      : token === previousToken || preview.data.targetChanged;
     if (!valid) {
       return cliFailure("STALE_SNAPSHOT", "The worktree changed. Prepare a new submission.");
     }
@@ -71,10 +72,15 @@ async function checkSubmission(project: string, id: string, input: Record<string
   // Rejoin the tail after each race, including a second external ref update.
   for (let retry = 0; retry < 2 && !reply.ok && reply.error.code === "STALE_SNAPSHOT"; retry++) {
     // Direct submits and interrupted operations can fail before the first preview.
-    const details = reply.error.details as { targetChanged?: boolean; target?: string } | undefined;
+    const details = reply.error.details as { targetChanged?: boolean; target?: string; retryToken?: string } | undefined;
     const target = previous?.target ?? (details?.targetChanged ? details.target : undefined);
     if (!target || (previous && (!previous.targetHead || !previous.retryIdentity))) {
       break;
+    }
+    if (details?.retryToken) {
+      // The CLI verified the commit against the intent. Pin the next preview to that commit.
+      previousToken = details.retryToken;
+      previous = undefined;
     }
     const before = previous;
     reply = await withTargetTurn(project, target, attempt);
