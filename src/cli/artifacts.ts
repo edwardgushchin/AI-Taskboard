@@ -22,16 +22,17 @@ export interface ArtifactBudget {
   remainingBytes: number;
   additionalBytes: number;
   packed: string[];
+  attachmentBytes?: number;
 }
 
-function checkArtifactBudget(bytes: number, entries: number, budget?: ArtifactBudget): void {
-  if (bytes > maxAttachmentBytes || entries > maxArtifactEntries) {
+function checkArtifactBudget(bytes: number, entries: number, budget?: ArtifactBudget, maxBytes = maxAttachmentBytes): void {
+  if (bytes > maxBytes || entries > maxArtifactEntries) {
     const limit = entries > maxArtifactEntries ? "entries" : "bytes";
     const message = limit === "entries"
       ? "Select up to 64 artifact entries per submission or cleanup, including check reports."
-      : "Stored artifacts across all submissions and cleanup exceed 64 MiB for this task.";
+      : "Stored artifacts exceed the available space for this task.";
     throw new TaskboardError("ARTIFACT_LIMIT", message, {
-      ...budget, limit, bytes, entries, maxBytes: maxAttachmentBytes, maxEntries: maxArtifactEntries,
+      ...budget, limit, bytes, entries, maxBytes, maxEntries: maxArtifactEntries,
     });
   }
 }
@@ -369,8 +370,32 @@ function checksum(path: string, copy?: number, expectedBytes?: number): string {
   }
 }
 
+function storedArtifacts(files: { file: string }[]) {
+  const stored = new Map<string, number>();
+  let total = 0;
+  for (const { file } of files) {
+    if (stored.has(file) || !exists(file)) continue;
+    directory(dirname(file));
+    const entry = lstatSync(file);
+    if (!entry.isFile()) throw new TaskboardError("INVALID_STORAGE_PATH", "Expected a regular artifact file.", { path: file });
+    stored.set(file, entry.size);
+    total += entry.size;
+  }
+  return { stored, total };
+}
+
+function unusedAttachmentBytes(task: Task) {
+  return maxAttachmentBytes - task.attachments.reduce((sum, item) => sum + (item.link ? 0 : item.bytes), 0);
+}
+
+export function availableAttachmentBytes(store: BoardStore, task: Task) {
+  const { total } = storedArtifacts(allTaskArtifacts(store, task.id));
+  return unusedAttachmentBytes(task) - Math.max(0, total - maxAttachmentBytes);
+}
+
 export function saveArtifacts(store: BoardStore, id: string, root: string, input: unknown, allowMissing = false,
   options: {
+    resubmission?: Task;
     pinned?: ReadonlyMap<string, string>;
     area?: ArtifactArea;
     reports?: ReadonlyMap<string, Buffer>;
@@ -407,20 +432,11 @@ export function saveArtifacts(store: BoardStore, id: string, root: string, input
   const other = artifactFiles(store, id, area === "artifacts" ? "saved-artifacts" : "artifacts");
   const folder = artifactFolder(store, id, false, area);
   const entries = new Map<string, TaskArtifact>();
-  const stored = new Map<string, number>();
-  let total = 0;
   for (const { file, ...entry } of existing) {
     entries.set(entry.source + "\0" + entry.sha256, entry);
   }
-  for (const { file } of [...existing, ...other]) {
-    if (stored.has(file) || !exists(file)) continue;
-    directory(dirname(file));
-    const entry = lstatSync(file);
-    if (!entry.isFile()) throw new TaskboardError("INVALID_STORAGE_PATH", "Expected a regular artifact file.", { path: file });
-    stored.set(file, entry.size);
-    total += entry.size;
-  }
-  const usedBytes = total;
+  const { stored, total: usedBytes } = storedArtifacts([...existing, ...other]);
+  let total = usedBytes;
   const planned = [];
   const fresh = new Set<string>();
   for (const [source, { path, bytes, report }] of paths) {
@@ -471,8 +487,17 @@ export function saveArtifacts(store: BoardStore, id: string, root: string, input
       packed.push(item.source);
     }
   }
-  const budget = { remainingBytes: maxAttachmentBytes - usedBytes, additionalBytes: total - usedBytes, packed };
-  checkArtifactBudget(total, paths.size + reserved, budget);
+  // Charge only the overflow to attachments. Keep a single manifest and review lifetime.
+  const base = Math.max(maxAttachmentBytes, usedBytes);
+  const budget: ArtifactBudget = {
+    remainingBytes: base - usedBytes, additionalBytes: total - usedBytes, packed,
+  };
+  let limit = base;
+  if (total > base && area === "artifacts" && options.resubmission) {
+    limit = maxAttachmentBytes + unusedAttachmentBytes(options.resubmission);
+    budget.attachmentBytes = total - base;
+  }
+  checkArtifactBudget(total, paths.size + reserved, budget, limit);
   if (options.preview) {
     Object.assign(options.preview, budget);
     return [];

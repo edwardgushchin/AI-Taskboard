@@ -195,6 +195,7 @@ function withArtifactEvidence(store: BoardStore, task: Task, path: string, input
   const pending = result.boardChecks?.filter(check =>
     check.outcome === "missing" && (check.mode === "required" || (preview && input.force === true))).length ?? 0;
   const saved = saveArtifacts(store, task.id, path, files, false, {
+    resubmission: task.history.some(event => event.action === "submit" && event.to === "review") ? task : undefined,
     pinned, reports, reserved: reuse.size + missing.size + pending, preview,
   });
   const reused = Array.from(reuse, ([source, sha256]) => ({ source, sha256 }));
