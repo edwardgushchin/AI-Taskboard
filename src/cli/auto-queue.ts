@@ -1,4 +1,4 @@
-import { changeCondition, heldAfterRelease } from "./queue-conditions.ts";
+import { changeCondition, heldAfterRelease, requireHoldReview } from "./queue-conditions.ts";
 import { reviewDeferredQuestions } from "./draft-owner-answer.ts";
 import semver from "semver";
 import type { BoardSettings, Task } from "./model.ts";
@@ -75,6 +75,7 @@ export function updateAutoQueue(store: BoardStore, input: Record<string, unknown
     if (!previous.held.includes(id) || !["draft", "ready", "blocked"].includes(task.status)) {
       throw new TaskboardError("INVALID_TRANSITION", "Only a held waiting task can replace its hold with a dependency.");
     }
+    requireHoldReview(previous, id);
     const dependencies = [...new Set([...(task.dependencies ?? []), dependency])];
     const updated = changeTask(task, "update", { revision, dependencies, actor: "manager", preserveStatus: true,
       note: "Replace the automatic queue hold with a dependency on " + dependency + "." });
@@ -97,6 +98,9 @@ export function updateAutoQueue(store: BoardStore, input: Record<string, unknown
         new Set(value).size !== value.length) throw new TaskboardError("INVALID_INPUT", "Use distinct task IDs for " + name + ".");
     const savedOrder = name === "order" ? new Set(previous.order) : undefined;
     for (const id of value) {
+      if (name === "hold" || name === "release") {
+        requireHoldReview(previous, id);
+      }
       if (savedOrder?.has(id)) continue;
       if (name === "release" && previous.held.includes(id)) continue;
       const task = store.card(id);

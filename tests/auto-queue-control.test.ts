@@ -125,6 +125,55 @@ test("queue controls persist, reject stale edits and gate an automatic start und
   assert.deepEqual(cli(["auto-queue"]).data.held, [manual.id]);
 });
 
+test("legacy holds require review before release, replacement or reclassification", t => {
+  const project = mkdtempSync(join(tmpdir(), "queue-legacy-"));
+  t.after(() => {
+    rmSync(project, { recursive: true, maxRetries: 3 });
+    assert.equal(existsSync(project), false);
+  });
+  const location = { root: project, directory: join(project, ".tasks"), repository: null };
+  const id = "T-0001";
+  const other = "T-0002";
+  initializeBoard(location, store => {
+    store.index.settings.autoQueue = { held: [id], order: [], paused: false, revision: 1 };
+    for (const task of [id, other]) {
+      store.create(createTask(task, plannedDraft({ title: task, criteria: ["Done"] })));
+    }
+  });
+  const snapshot = () => onBoard(location, store => ({
+    queue: store.index.settings.autoQueue!,
+    task: store.card(id),
+    other: store.card(other),
+  }));
+  const change = (fields: Record<string, unknown>) => onBoard(location, store =>
+    updateAutoQueue(store, { revision: store.index.settings.autoQueue!.revision, ...fields }));
+  const waitFor = { id, project, reason: "Await decision" };
+  const replaceHold = { id, revision: snapshot().task.revision, dependency: other };
+  const original = snapshot();
+  for (const operation of [{ release: [id] }, { replaceHold }, { hold: [id] }, { waitFor }]) {
+    assert.throws(() => change(operation), { code: "INVALID_TRANSITION" });
+    assert.deepEqual(snapshot(), original);
+  }
+  change({ hold: [other] });
+  const mixed = snapshot();
+  assert.throws(() => change({ release: [other, id], paused: true }), { code: "INVALID_TRANSITION" });
+  assert.throws(() => change({ replaceHold }), { code: "INVALID_TRANSITION" });
+  assert.throws(() => change({ waitFor: { ...waitFor, legacyBasis: " " } }), { code: "INVALID_INPUT" });
+  assert.deepEqual(snapshot(), mixed);
+
+  const legacyBasis = "Original decision verified, no subsequent pause";
+  const key = change({ waitFor: { ...waitFor, legacyBasis } }).conditions![0].key;
+  change({ hold: [id] });
+  const basis = "Decision approved by manager";
+  assert.deepEqual(change({ confirm: { project, key, basis } }).held, [id, other]);
+  const decision = snapshot().task.history.at(-1)!;
+  assert.equal(decision.actor, "manager");
+  for (const detail of [key, legacyBasis, basis]) {
+    assert.ok(decision.text?.includes(detail));
+  }
+  assert.deepEqual(change({ release: [id] }).held, [other]);
+});
+
 test("T-0558 resumes after publication, preserving other gates and rejecting unrelated evidence", async t => {
   const project = mkdtempSync(join(tmpdir(), "queue publication "));
   t.after(() => {

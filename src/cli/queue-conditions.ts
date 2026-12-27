@@ -18,6 +18,21 @@ export function releaseDirective(store: BoardStore) {
 
 type Queue = NonNullable<BoardSettings["autoQueue"]>;
 
+export function requireHoldReview(queue: Queue, id: string, legacyBasis?: unknown) {
+  const legacy = queue.held.includes(id) && !queue.manual?.includes(id) &&
+    !queue.conditions?.some(item => item.id === id);
+  if (legacy && legacyBasis === undefined) {
+    throw new TaskboardError("INVALID_TRANSITION",
+      "Review " + id + " before changing its legacy hold. Verify the original reason and absence of later pauses with waitFor.legacyBasis.");
+  }
+  if (!legacy && legacyBasis !== undefined) {
+    throw new TaskboardError("INVALID_TRANSITION", "Only an unclassified legacy hold can be converted.");
+  }
+  if (legacy) {
+    return text(legacyBasis, "legacyBasis", true);
+  }
+}
+
 export function heldAfterRelease(queue: Queue, release: string[]) {
   return queue.held.filter(id => !release.includes(id) || queue.conditions?.some(item => item.id === id));
 }
@@ -78,17 +93,8 @@ export function changeCondition(store: BoardStore, queue: Queue, field: string, 
       }
       condition.publication = { repository, tag };
     }
-    const legacy = queue.held.includes(id) && !queue.manual?.includes(id) && !conditions.some(item => item.id === id);
-    let manual = queue.manual;
-    if (input.legacyBasis !== undefined) {
-      if (!legacy) {
-        throw new TaskboardError("INVALID_TRANSITION", "Only an unclassified legacy hold can be converted.");
-      }
-      condition.legacyBasis = text(input.legacyBasis, "legacyBasis", true);
-    } else if (legacy) {
-      manual = [...(manual ?? []), id];
-    }
-    const next = { ...queue, manual, held: [...new Set([...queue.held, id])], conditions: [...conditions, condition] };
+    condition.legacyBasis = requireHoldReview(queue, id, input.legacyBasis);
+    const next = { ...queue, held: [...new Set([...queue.held, id])], conditions: [...conditions, condition] };
     return save(store, next, condition, "Ожидание");
   }
   const condition = conditions.find(item => item.project === project && item.key === input.key);
