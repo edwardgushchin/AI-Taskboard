@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { stripTypeScriptTypes } from "node:module";
 import { runInNewContext } from "node:vm";
@@ -10,7 +11,8 @@ import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fulfillCheckOrder, managerCheckOrder, retryCheckOrders } from "../src/desktop/check-orders.ts";
-import { projectChecks } from "../src/desktop/project-check-settings.ts";
+import { readManagerHistory, managerUnread } from "../src/desktop/manager-history.ts";
+import { checkSettingsKey, projectChecks } from "../src/desktop/project-check-settings.ts";
 import { fixture } from "./fixtures/integration.ts";
 
 const enable = "Переключи проверки на Windows и WSL archlinux";
@@ -93,7 +95,13 @@ test("only the scoped dialogue order can switch a bound snapshot", async t => {
   await send(enable, "control");
   await cli(["comment", id], { text: enable });
   writeFileSync(join(project, "order.json"), JSON.stringify({ role: "user", text: enable }));
-  for (const text of ["owner: " + enable, enable + "2", enable + "\n", enable + " и отключи проверки"]) {
+  for (const text of [
+    "owner: " + enable,
+    enable + "2",
+    enable + ", когда будет готова T-07801",
+    enable + "\n",
+    enable + " и отключи проверки",
+  ]) {
     await send(text);
   }
   await fulfill("CONFIRMATION_REQUIRED");
@@ -119,6 +127,71 @@ test("only the scoped dialogue order can switch a bound snapshot", async t => {
 });
 
 if (process.platform === "win32") {
+  test("T-0780 waits for the installed runner and delivers once across restarts", async t => {
+    const { project, profile, env, show, fulfill } = await board(t);
+    const mock = new URL("./fixtures/local-rust.mjs", import.meta.url);
+    Object.assign(env, {
+      NODE_OPTIONS: "--import=" + mock.href,
+      TEST_WSL_DISTRO: "archlinux",
+      TEST_REAL_ARCHLINUX: "0",
+    });
+    const message = await dialogue(profile, project)(enable + ", когда будет готова T-0780.");
+    const file = join(profile, "project-checks", checkSettingsKey(project) + ".order.json");
+    const history = () => readManagerHistory(project, null, "chat")?.turns.flatMap(turn => turn.items) ?? [];
+    const worker = new URL("../src/desktop/check-orders.ts", import.meta.url);
+    const settings = new URL("../src/desktop/project-check-settings.ts", import.meta.url);
+    // A pre-update runner returns the original rules without local platform expansion.
+    const legacy = `
+      import { registerHooks } from "node:module";
+      registerHooks({
+        resolve(specifier, context, next) {
+          if (context.parentURL === "${worker.href}" && specifier === "./project-check-settings.ts") {
+            const source = 'export * from "${settings.href}"; export const executionSettings = value => value;';
+            return { shortCircuit: true, url: "data:text/javascript," + encodeURIComponent(source) };
+          }
+          return next(specifier, context);
+        }
+      });
+    `;
+    function restart(prelude = "") {
+      const script = prelude + `
+        const { retryCheckOrders } = await import("${worker.href}");
+        await retryCheckOrders(process.argv[1], project => console.log(project));
+      `;
+      return execFileSync(process.execPath, ["--input-type=module", "-e", script, profile], {
+        windowsHide: true, env, encoding: "utf8",
+      }).trim();
+    }
+    assert.equal(restart(legacy), "");
+    assert.equal((readJson(file) as { reason: string }).reason, "T-0780");
+    assert.equal((await show()).version, 9);
+    assert.deepEqual(history(), []);
+    Object.assign(env, { TEST_WSL_MISSING: "1" });
+    assert.equal(restart(), "");
+    assert.equal((await show()).version, 9);
+    assert.deepEqual(history(), []);
+    Object.assign(env, { TEST_WSL_MISSING: "" });
+    // Resume after the one-minute tool retry interval.
+    assert.equal(restart(`
+      const now = Date.now();
+      Date.now = () => now + 61_000;
+    `), project);
+    assert.equal((await show()).version, 10);
+    assert.equal((await fulfill()).message, message);
+    assert.equal(restart(), "");
+    assert.equal(history().length, 1);
+    assert.equal(history()[0]?.id, message + "-checks");
+    assert.match(history()[0]!.text, /Windows.*WSL archlinux/);
+    const unread = managerUnread(project);
+    assert.equal(unread.length, 1);
+    // Replay a crash between history persistence and acknowledgement.
+    writeJson(file, { ...readJson(file) as object, delivered: false });
+    assert.equal(restart(), "");
+    assert.equal(history().length, 1);
+    assert.deepEqual(managerUnread(project), unread);
+    assert.equal(existsSync(join(env.TEMP, "docker-called")), false);
+  });
+
   test("a v9 environment block can recover only after the saved order switches both platforms", async t => {
     const { project, profile, cli, env, id, fulfill, show } = await board(t);
     const mock = new URL("./fixtures/local-rust.mjs", import.meta.url);
@@ -141,6 +214,13 @@ if (process.platform === "win32") {
     assert.equal((await show()).version, 9);
     Object.assign(env, { TEST_WSL_MISSING: "" });
     assert.equal((await fulfill()).result, "applied");
+    const notified: string[] = [];
+    await retryCheckOrders(profile, path => notified.push(path));
+    await retryCheckOrders(profile, path => notified.push(path));
+    assert.deepEqual(notified, [project]);
+    const turns = readManagerHistory(project, null, "chat")?.turns ?? [];
+    assert.equal(turns.length, 1);
+    assert.match(turns[0]!.items[0]!.text, /Windows.*WSL archlinux/);
     const ready = await cli(["retry-checks", id], { revision: waiting.revision });
     assert.equal(ready.status, "ready");
     assert.equal((await show()).version, 10);

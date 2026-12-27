@@ -12351,9 +12351,12 @@ else {
     }
     Menu.setApplicationMenu(null);
     setInterval(scheduleRecurringTasks, 10_000).unref();
-    void retryCheckOrders(profile);
+    const resumeCheckOrders = () => retryCheckOrders(profile, project => {
+      broadcastBoardChat(project, "orchestrator-history");
+    });
+    void resumeCheckOrders();
     setInterval(() => {
-      void retryCheckOrders(profile);
+      void resumeCheckOrders();
       scheduleCodexArchives();
       scheduleReviewerChatReclaim();
     }, 10_000).unref();

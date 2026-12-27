@@ -1,11 +1,15 @@
+import { randomUUID } from "node:crypto";
 import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { TaskboardError } from "../cli/model.ts";
 import { directory, readJson, withLock, writeJson } from "../cli/storage.ts";
-import { checkSettingsKey, cliProjectChecks, projectCheckState } from "./project-check-settings.ts";
+import { saveManagerHistory } from "./manager-history.ts";
+import * as settings from "./project-check-settings.ts";
 
-const enable = /^переключи проверки на Windows и WSL archlinux(?: после готовности обеих сред)?[.!]?$/iu;
+const { checkSettingsKey, cliProjectChecks, projectCheckState } = settings;
+
+const enable = /^переключи проверки на Windows и WSL archlinux(?: после готовности обеих сред|(?:, когда будет готова| после готовности) (T-0780))?[.!]?$/iu;
 const cancel = /^отмени переключение проверок на Windows и WSL archlinux[.!]?$/iu;
 const target = "archlinux";
 
@@ -19,6 +23,9 @@ type Order = {
   fingerprint: string;
   version: number;
   result: "pending" | "applied" | "revoked" | "stale";
+  feature?: "T-0780";
+  receipt?: string;
+  delivered?: boolean;
   updated?: string;
   reason?: string;
 };
@@ -43,7 +50,8 @@ function boundCheckSnapshot(profile: string, project: string) {
 
 // Called only for a new, unquoted dialogue message from the application frame.
 export function managerCheckOrder(profile: string, project: string, message: string, text: string) {
-  if (!enable.test(text) && !cancel.test(text)) {
+  const match = enable.exec(text);
+  if (!match && !cancel.test(text)) {
     return;
   }
   const { dir, file } = storage(profile, project);
@@ -64,8 +72,16 @@ export function managerCheckOrder(profile: string, project: string, message: str
       stale();
     }
     const order: Order = {
-      project, board: checkSettingsKey(board), profile: checkSettingsKey(profile), message, text,
-      created: new Date().toISOString(), fingerprint: current.fingerprint, version: current.version,
+      project,
+      board: checkSettingsKey(board),
+      profile: checkSettingsKey(profile),
+      message,
+      text,
+      created: new Date().toISOString(),
+      fingerprint: current.fingerprint,
+      version: current.version,
+      feature: match?.[1] ? "T-0780" : undefined,
+      receipt: randomUUID(),
       result: current.trustedRustWsl === target ? "applied" : "pending",
     };
     writeJson(file, order);
@@ -90,7 +106,16 @@ export async function fulfillCheckOrder(profile: string, project: string) {
   function record(result: Order["result"], reason?: string) {
     return withLock(dir, () => {
       verify();
-      const next = { ...order, result, reason, updated: new Date().toISOString() };
+      const next = {
+        ...original,
+        receipt: original.receipt ?? randomUUID(),
+        result,
+        reason,
+        updated: new Date().toISOString(),
+      };
+      if (reason === undefined) {
+        delete next.reason;
+      }
       writeJson(file, next);
       return next;
     }, 0);
@@ -105,6 +130,13 @@ export async function fulfillCheckOrder(profile: string, project: string) {
       record("stale");
     }
     stale();
+  }
+  if (order.feature === "T-0780") {
+    const rules = settings.executionSettings?.({ ...state, trustedRustWsl: target }).rules ?? [];
+    const platforms = new Set(rules.filter(rule => rule.program === "cargo").map(rule => rule.localPlatform));
+    if (!platforms.has("Windows") || !platforms.has("WSL " + target)) {
+      return order.reason === "T-0780" ? order : record("pending", "T-0780");
+    }
   }
   const edit = { version: order.version, trustedRustWsl: target };
   try {
@@ -128,9 +160,43 @@ export async function fulfillCheckOrder(profile: string, project: string) {
   }
 }
 
+function deliverResult(profile: string, order: Order) {
+  const { project, receipt, result } = order;
+  if (!receipt || order.delivered || result === "pending") {
+    return false;
+  }
+  const { dir, file } = storage(profile, project);
+  return withLock(dir, () => {
+    if (!isDeepStrictEqual(readJson(file), order) || order.profile !== checkSettingsKey(profile) ||
+        order.board !== checkSettingsKey(join(project, ".tasks"))) {
+      stale();
+    }
+    const answers = {
+      applied: "Проверки проекта теперь выполняются на Windows и в WSL archlinux.",
+      revoked: "Переключение проверок на Windows и WSL archlinux отменено.",
+      stale: "Настройки изменились. Переключение проверок на Windows и WSL archlinux не выполнено.",
+    };
+    const at = order.updated ?? order.created;
+    const added = saveManagerHistory(project, Date.parse(at), receipt, {
+      lane: "chat",
+      items: [{
+        id: order.message + "-checks",
+        at,
+        type: "agentMessage",
+        title: "",
+        text: answers[result],
+        phase: "final_answer",
+        status: "completed",
+      }],
+    });
+    writeJson(file, { ...order, delivered: true });
+    return added;
+  }, 0);
+}
+
 let scanning = false;
 
-export async function retryCheckOrders(profile: string) {
+export async function retryCheckOrders(profile: string, notify?: (project: string) => void) {
   const dir = join(profile, "project-checks");
   if (scanning || !existsSync(dir)) {
     return;
@@ -144,10 +210,16 @@ export async function retryCheckOrders(profile: string) {
       }
       try {
         const order = readJson(join(dir, name)) as Order;
-        if (order.result === "pending" && (!order.updated || Date.now() - Date.parse(order.updated) >= 60_000) &&
-            existsSync(order.project) &&
-            name === checkSettingsKey(order.project) + ".order.json") {
-          await fulfillCheckOrder(profile, order.project);
+        if (order.delivered || !existsSync(order.project) || name !== checkSettingsKey(order.project) + ".order.json") {
+          continue;
+        }
+        if (order.result === "pending" && order.reason !== "T-0780" && order.updated &&
+            Date.now() - Date.parse(order.updated) < 60_000) {
+          continue;
+        }
+        const outcome = order.result === "pending" ? await fulfillCheckOrder(profile, order.project) : order;
+        if (deliverResult(profile, outcome)) {
+          notify?.(order.project);
         }
       } catch (error) {
         console.warn("Could not resume project checks order.", error);
