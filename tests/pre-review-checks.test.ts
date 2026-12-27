@@ -288,7 +288,7 @@ async function scenario(mode: string) {
     await fixture("Audit", "", { outcome: "timeout", exitCode: null });
     if (mode === "manager") {
       await fixture("Audit", "warning: advisory");
-      const reply = await recordExecutorResult(project, id, { action: "submit", input: submit() }, undefined, profile);
+      const reply = await recordExecutorResult(project, id, { action: "submit", input: submit() });
       assert.ok(reply.ok, JSON.stringify(reply));
     } else {
       cli(["submit", id], { ...submit(), lintExceptions: exceptions });

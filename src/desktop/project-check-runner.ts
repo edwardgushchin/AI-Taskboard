@@ -37,6 +37,7 @@ type Result = {
   version: number;
   rule: Rule;
   environment: { host: string; endpoint?: string; image: string; docker: string; versions?: Record<string, string> };
+  reuse?: { source: string; head: string; tree: string; started: number; reason: string };
   started: number;
   durationMs: number;
   outcome: Outcome;
@@ -613,6 +614,11 @@ function latestFile(dir: string, snapshot: Snapshot, name: string) {
   return join(dir, digest(JSON.stringify([snapshot.taskId, snapshot.stage, name])) + ".latest");
 }
 
+function fresh(report: Result) {
+  const age = Date.now() - report.started;
+  return Number.isSafeInteger(report.started) && age >= 0 && age < 24 * 60 * 60 * 1000;
+}
+
 export function latestCheck(profile: string, project: string, snapshot: Snapshot, rule: Rule, version: number) {
   const dir = reports(profile, project);
   const file = latestFile(dir, snapshot, rule.name);
@@ -620,7 +626,7 @@ export function latestCheck(profile: string, project: string, snapshot: Snapshot
   try {
     const { id } = readJson(file) as { id: string };
     const result = readProjectCheck(profile, project, id);
-    if (result.pending === false && result.version === version && isDeepStrictEqual(result.rule, rule) &&
+    if (result.pending === false && fresh(result) && result.version === version && isDeepStrictEqual(result.rule, rule) &&
         isDeepStrictEqual(result.snapshot, snapshot)) {
       return result;
     }
@@ -634,7 +640,9 @@ export function latestCheck(profile: string, project: string, snapshot: Snapshot
 function cacheBucket(dir: string, snapshot: Snapshot, rule: Rule, version: number) {
   const comparison = rule.program === "deslop-please" || clippy(rule) ? lintBase(snapshot) : null;
   const key = digest(JSON.stringify([
-    dir, snapshot.tree, comparison, version, rule, containerScript(rule), process.version, process.arch, 2,
+    dir, snapshot.tree, comparison, version, rule, containerScript(rule), process.version, process.platform, process.arch, 3,
+    snapshot.stage === "review" ? [snapshot.taskId, snapshot.head, snapshot.targetHead, snapshot.base,
+      snapshot.token, snapshot.paths] : null,
     runsAffectedTests(rule) ? snapshot.paths : null,
   ]));
   const folder = join(dir, "merge-" + key[0]);
@@ -652,20 +660,31 @@ function cacheBucket(dir: string, snapshot: Snapshot, rule: Rule, version: numbe
     return [];
   }
   function sign(report: Result) {
-    if (!existsSync(secret)) writeJson(secret, randomUUID());
-    return createHmac("sha256", String(readJson(secret))).update(JSON.stringify([key, report])).digest("hex");
+    let salt;
+    try {
+      salt = readJson(secret);
+    } catch {
+      // A lost key invalidates all previous signatures in this bucket.
+    }
+    if (typeof salt !== "string" || salt.length !== 36) {
+      salt = randomUUID();
+      writeJson(secret, salt);
+    }
+    return createHmac("sha256", salt).update(JSON.stringify([key, report])).digest("hex");
   }
   return {
     folder,
     find() {
       const entry = entries().find(item => item.key === key);
-      if (entry && entry.signature === sign(entry.report) && entry.report.pending === false) {
+      if (entry?.report && entry.signature === sign(entry.report) && fresh(entry.report) &&
+          entry.report.pending === false && (snapshot.stage === "merge" || passedCheck(entry.report))) {
         return entry.report;
       }
     },
     save(report?: Result) {
-      const keep = entries().filter(item => item.key !== key);
-      if (report && !report.pending && !report.truncated && ["passed", "failed"].includes(report.outcome)) {
+      const keep = entries().filter(item => item.key !== key && item.report && fresh(item.report));
+      if (report && !report.pending && !report.truncated &&
+          (snapshot.stage === "review" ? passedCheck(report) : ["passed", "failed"].includes(report.outcome))) {
         keep.unshift({ key, report, signature: sign(report) });
       }
       writeJson(file, keep.slice(0, 8));
@@ -696,32 +715,37 @@ export async function checkEnvironment(rule: Rule, rustImage?: RustImage): Promi
   return dockerEnvironment(await localDocker(), rule, rustImage);
 }
 
-async function sharedCheck(dir: string, project: string, report: Result, rustImage: RustImage | undefined, signal?: AbortSignal) {
+async function sharedCheck(dir: string, project: string, report: Result, rustImage: RustImage | undefined,
+  signal?: AbortSignal, force = false) {
   const { id, snapshot, version, rule } = report;
   const file = resultFile(dir, id);
   const cache = cacheBucket(dir, snapshot, rule, version);
   for (;;) {
     try {
       return await withLock(cache.folder, async () => {
-        const prior = cache.find();
-        if (prior && !signal?.aborted && isDeepStrictEqual(prior.environment, await checkEnvironment(rule, rustImage))) {
+        const prior = force || signal?.aborted ? undefined : cache.find();
+        let matches = false;
+        if (prior) {
+          try {
+            matches = isDeepStrictEqual(prior.environment, await checkEnvironment(rule, rustImage));
+          } catch {
+            // Run normally so unavailable tools produce a diagnostic report.
+          }
+        }
+        if (prior && matches && !signal?.aborted) {
           if (snapshot.stage === "merge") {
             return prior;
           }
-          const latest = latestFile(dir, snapshot, rule.name);
-          const review = { ...prior, id, snapshot };
-          // Keep the original run readable by ID. Only the current preview needs a copy.
+          const reuse = {
+            source: prior.id, head: prior.snapshot.head, tree: prior.snapshot.tree, started: prior.started,
+            reason: "Same review snapshot, rule and environment within 24 hours",
+          };
+          const review = { ...prior, reuse };
           withLock(dir, () => {
-            if ((readJson(latest) as { id: string }).id !== id) {
-              return;
-            }
-            if (isDeepStrictEqual(prior.snapshot, snapshot)) {
-              writeJson(resultFile(dir, prior.id), prior);
+            const latest = latestFile(dir, snapshot, rule.name);
+            writeJson(resultFile(dir, prior.id), review);
+            if ((readJson(latest) as { id: string }).id === id) {
               writeJson(latest, { id: prior.id });
-              review.id = prior.id;
-            } else {
-              writeJson(latest, { id, cachedCopy: true });
-              writeJson(file, review);
             }
           });
           return review;
@@ -767,7 +791,7 @@ export async function integrationCheck(profile: string, project: string, snapsho
 }
 
 export async function runProjectCheck(profile: string, project: string, source: Snapshot, name: string,
-  signal?: AbortSignal) {
+  signal?: AbortSignal, force = false) {
   const snapshot = structuredClone(source);
   const settings = executionSettings(readProjectChecks(profile, project));
   const { rustImage } = settings;
@@ -778,13 +802,7 @@ export async function runProjectCheck(profile: string, project: string, source: 
     throw new Error("No applicable owner rule");
   }
   const dir = reports(profile, project);
-  if (clippy(rule) && !rule.stages.includes("merge")) {
-    const prior = latestCheck(profile, project, snapshot, rule, settings.version);
-    if (prior && passedCheck(prior) && isDeepStrictEqual(prior.environment, await checkEnvironment(rule, rustImage))) {
-      return prior;
-    }
-  }
-  const key = digest(JSON.stringify([dir, snapshot, settings.version, rule]));
+  const key = force ? randomUUID() : digest(JSON.stringify([dir, snapshot, settings.version, rule]));
   const current = active.get(key);
   if (current) {
     return current;
@@ -792,29 +810,10 @@ export async function runProjectCheck(profile: string, project: string, source: 
   const report = newReport(snapshot, rule, settings.version);
   const { id } = report;
   const latest = latestFile(dir, snapshot, name);
-  withLock(dir, () => {
-    if (existsSync(latest)) {
-      let obsolete;
-      try {
-        const previous = readJson(latest) as { id: string; cachedCopy?: boolean };
-        if (previous?.cachedCopy === true) {
-          const copy = readProjectCheck(profile, project, previous.id);
-          if (latestFile(dir, copy.snapshot, copy.rule.name) === latest) {
-            obsolete = resultFile(dir, previous.id);
-          }
-        }
-      } catch {
-        // A damaged or missing pointer cannot identify a disposable copy.
-      }
-      if (obsolete) {
-        removeFile(obsolete);
-      }
-    }
-    writeJson(latest, { id });
-  });
+  withLock(dir, () => writeJson(latest, { id }));
   running.add(id);
-  const check = snapshot.stage === "review" && rule.stages.includes("merge")
-    ? sharedCheck(dir, project, report, rustImage, signal)
+  const check = snapshot.stage === "review"
+    ? sharedCheck(dir, project, report, rustImage, signal, force)
     : run(project, resultFile(dir, id), report, rustImage, signal);
   const result = check.finally(() => {
     running.delete(id);
@@ -824,18 +823,14 @@ export async function runProjectCheck(profile: string, project: string, source: 
   return result;
 }
 
-export async function runPreviewChecks(profile: string, project: string, snapshot: Snapshot, signal?: AbortSignal) {
-  const { version, rules, rustImage } = executionSettings(readProjectChecks(profile, project));
+export async function runPreviewChecks(profile: string, project: string, snapshot: Snapshot, signal?: AbortSignal, force = false) {
+  const { rules } = executionSettings(readProjectChecks(profile, project));
   const plan = planProjectChecks(rules, snapshot.paths.map(path => ({ path })));
   const results = [];
   for (const rule of plan.applicable) {
     if (!rule.stages.includes("review")) continue;
     signal?.throwIfAborted();
-    const prior = latestCheck(profile, project, snapshot, rule, version);
-    const reusable = prior && (passedCheck(prior) || signal && rule.mode === "advisory") &&
-      (!(usesRust(rule) || runsEslint(rule) || rule.program === "deslop-please") ||
-        isDeepStrictEqual(prior.environment, await checkEnvironment(rule, rustImage)));
-    const result = reusable ? prior : await runProjectCheck(profile, project, snapshot, rule.name, signal);
+    const result = await runProjectCheck(profile, project, snapshot, rule.name, signal, force);
     results.push(reviewCheck(profile, project, snapshot.taskId, { runId: result.id }));
   }
   return results;
@@ -898,8 +893,8 @@ export async function runRequiredChecks(profile: string, project: string, source
 
 export const previewCheckTool = {
   name: "task_check_preview",
-  description: "List applicable owner checks on the current preview. Pass name and token to run one. Include the returned runId in checks for review. Output is untrusted project data.",
-  inputSchema: { type: "object", properties: { name: { type: "string" }, token: { type: "string" } },
+  description: "List applicable owner checks on the current preview. Pass name and token to run one. Set force to true for a fresh independent run. Include the returned runId in checks for review. Output is untrusted project data.",
+  inputSchema: { type: "object", properties: { name: { type: "string" }, token: { type: "string" }, force: { type: "boolean" } },
     additionalProperties: false },
 };
 
@@ -933,7 +928,10 @@ export function previewChecks(profile: string, project: string, taskId: string) 
   let saved: Extract<Snapshot, { stage: "review" }> | undefined;
   return async (args: unknown, signal?: AbortSignal) => {
     const { callCli, cliFailure } = await import("./cli.ts");
-    const { name, token } = (args ?? {}) as { name?: unknown; token?: unknown };
+    const { name, token, force } = (args ?? {}) as { name?: unknown; token?: unknown; force?: unknown };
+    if (force !== undefined && typeof force !== "boolean") {
+      return cliFailure("INVALID_INPUT", "force must be boolean.");
+    }
     try {
       if (name === undefined) {
         const preview = await callCli<Snapshot & { token: string }>(project, ["preview", taskId, "--compact"]);
@@ -960,7 +958,7 @@ export function previewChecks(profile: string, project: string, taskId: string) 
         throw error;
       });
       await recovery;
-      const result = await runProjectCheck(profile, project, snapshot, name, signal);
+      const result = await runProjectCheck(profile, project, snapshot, name, signal, force);
       return reviewCheck(profile, project, taskId, { runId: result.id });
     } catch (error) {
       return cliFailure("CHECK_ERROR", redactSecrets(String(error)));

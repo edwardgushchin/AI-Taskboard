@@ -430,7 +430,7 @@ function verifyChecks(store: BoardStore, task: Task, snapshot: Snapshot, targetH
       run.outcome === "passed" && !passed ? "findings" : run.outcome;
     const report = { name, mode, outcome, lintExceptions: exceptions.length ? exceptions : undefined, cwd: rule.cwd, command: [rule.program, ...rule.args.map(redactSecrets)],
       expected: "Complete successful check with no new or worsened diagnostics", runId: run?.id, output: run?.output,
-      exitCode: run?.exitCode, ...(usesRust(rule) && { environment: run?.environment }), version, preview };
+      reuse: run?.reuse, exitCode: run?.exitCode, ...(usesRust(rule) && { environment: run?.environment }), version, preview };
     if (!passed && !pending && mode === "required") {
       failures.push(report);
     }
@@ -444,7 +444,7 @@ function verifyChecks(store: BoardStore, task: Task, snapshot: Snapshot, targetH
       ? JSON.parse(run.output).exceptions.flatMap(({ status }: { status: string }, index: number) =>
         status === "existing" ? [] : [index + 1])
       : undefined;
-    checks.push({ name, mode, outcome, source, sha256, program: rule.program, rustReview, lintReview });
+    checks.push({ name, mode, outcome, source, sha256, ...(run.reuse && { reuse: run.reuse }), program: rule.program, rustReview, lintReview });
     files.set(source, sha256);
     if (!result.boardChecks) {
       writeJson(join(reports(profile, project), source), report);
