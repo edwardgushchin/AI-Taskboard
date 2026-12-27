@@ -8667,6 +8667,32 @@ test("manager launches multiple tasks through the task start path and reports ea
   assert.deepEqual(readJson(f.chatBinding), { provider: "codex", id: f.threadId });
 });
 
+test("manager links a saved answer on a ready card only with a matching owner instruction", async t => {
+  const { f, cli } = await noChangesReviewFixture(t);
+  const { id } = await cli(["create"], plannedDraft({ title: "Report format" }));
+  await cli(["approve", id]);
+  const question = await cli(["expert-message", id], {
+    actor: "agent", to: "owner", kind: "question", text: "Use CSV?",
+  });
+  const chat = (text: string) => cli(["chat", id], { model: "fixture", effort: "low", text });
+  const answer = await chat("Yes");
+  const confirmation = await chat(`Link answer #${answer.history.length} to question #${question.sequence}`);
+  const result = await f.run("Relay my confirmed answer", async act => {
+    const link = {
+      id, to: id, kind: "decision", text: "See the owner's answer", replyTo: question.sequence,
+      ownerAnswerSequence: answer.history.length,
+    };
+    assert.equal((await act("team_message", link)).error.code, "INVALID_INPUT");
+    const sent = await act("team_message", { ...link, ownerConfirmationSequence: confirmation.history.length });
+    assert.ok(sent.ok, JSON.stringify(sent.error));
+    return { text: "Answer delivered." };
+  });
+  assert.ok(result.ok, JSON.stringify(result.error));
+  const saved = await cli(["show", id, "--compact"]);
+  assert.deepEqual(saved.openOwnerQuestionSequences, []);
+  assert.equal(saved.status, "ready");
+});
+
 test("resume owner question links only the selected answer and dispatches the saved worktree once", async t => {
   const { f, cli, head } = await noChangesReviewFixture(t);
   const criteria = ["Publish and archive"];

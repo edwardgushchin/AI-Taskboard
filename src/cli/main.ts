@@ -238,7 +238,7 @@ function compactTask(task: Task, settings: BoardSettings) {
     draftBriefRevision: task.draftBriefRevision,
     managerCanApproveDraft: managerCanApproveDraft(task, settings),
     approvalRequirements: status === "draft" ? approvalRequirements(task, settings) : undefined,
-    questionAudience: taskQuestionAudience(task),
+    ...taskQuestionState(task),
     ...(ownerNoticeHistory.length ? { ownerNoticeHistory } : {}),
     draftDiscussion, historyLength: task.history.length,
     correctedCommandQuestion: correctedDraftCommand(task, settings),
@@ -2260,7 +2260,8 @@ function startTask(location: BoardLocation, id: string, input: Record<string, un
   const checkAutomaticStart = (store: BoardStore, task: Task) => {
     if (input.autoMode !== true) return;
     requireAutoQueue(store.index.settings, id, input.autoQueueRevision);
-    if (task.status === "ready" && taskQuestionAudience(task)) {
+    const audience = taskQuestionAudience(task);
+    if (audience === "owner" || (task.status === "ready" && audience)) {
       throw new TaskboardError("INVALID_TRANSITION", "The task is waiting for an answer.");
     }
     requireReleaseTurn(store, { ...task, mergeRepair: isMergeRepair(task) });

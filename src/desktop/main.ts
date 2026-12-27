@@ -3510,7 +3510,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
         const result = await launchTask(project, task.id, undefined, false, task.revision, undefined, Boolean(task.schedule), false, false,
           Boolean(board.settings.autoMode), false, controls?.revision ?? 0);
         if (!result.ok) {
-          if (["BOARD_BUSY", "REVISION_CONFLICT", "INVALID_TRANSITION", "LAUNCH_IN_PROGRESS", "CHAT_BUSY", "EXECUTOR_LIMIT", "REVIEWER_LIMIT",
+          if (["BOARD_BUSY", "REVISION_CONFLICT", "INVALID_TRANSITION", "PENDING_OPERATION", "LAUNCH_IN_PROGRESS", "CHAT_BUSY", "EXECUTOR_LIMIT", "REVIEWER_LIMIT",
               "PROVIDER_QUOTA", "BOARD_CODEX_BUDGET", "PROJECT_CLOSING", "DEPENDENCIES_INCOMPLETE", "EXPERT_PLAN_REQUIRED", "EXPERT_PLAN_STALE",
               "AUTO_MODE_DISABLED", "AUTO_QUEUE_PAUSED", "AUTO_QUEUE_CHANGED", "AUTO_RELEASE_WAIT"].includes(result.error.code)) {
             queue.launches.delete(attempt);
@@ -4089,6 +4089,7 @@ async function launchDeferredExecutor(project: string, { task, entry }: Deferred
   if (result.ok) {
     return entry?.resumeOnReopen;
   }
+  if (result.error.code === "PENDING_OPERATION") return;
   if (entry?.resumeOnReopen &&
       ["BOARD_BUSY", "REVISION_CONFLICT", "CODEX_START_UNCONFIRMED", "AUTO_QUEUE_CHANGED"].includes(result.error.code)) {
     return true;
@@ -10645,9 +10646,10 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     }
   };
   try {
-    const known = !revisionRequest && !newThread && revision !== undefined
+    // Team mail changes the question state without changing the task revision.
+    const known = !revisionRequest && !newThread && !autoMode && !queued && !scheduled && revision !== undefined
       ? subscriptions.get(project)?.board.tasks.find(task => task.id === id && task.revision === revision &&
-        (task.status === "ready" || task.status === "in_progress"))
+        task.questionAudience !== "owner" && (task.status === "ready" || task.status === "in_progress"))
       : undefined;
     let current: CliReply<LaunchState> = revisionRequest
       ? await callCli<LaunchState>(project, ["request-changes", id, "--compact"], { ...revisionRequest.input, launchDetails: true })

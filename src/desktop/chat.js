@@ -1743,6 +1743,13 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
   let latestOwnerQuestion;
   let notificationQuestion;
   const openOwnerQuestions = new Set(task.openOwnerQuestionSequences);
+  const linkedAnswers = new Map();
+  for (const event of task.history) {
+    const mail = event.expertMessage;
+    if (mail?.ownerAnswerSequence && mail.replyTo) {
+      linkedAnswers.set(mail.ownerAnswerSequence, mail.replyTo);
+    }
+  }
   let managerQuestions = [];
   for (const { event, index } of events) {
     const returned = event.actor === "reviewer" && event.action === "request-changes";
@@ -1841,6 +1848,13 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
     entry.dataset.actor = event.actor;
     const coordination = returned || ownerQuestion || (event.actor === "manager" && event.text);
     entry.append(element("span", author, "chat-author"));
+    if (ownerQuestion || (event.action === "chat" && event.actor === "user")) {
+      const sequence = event.expertMessage?.replyTo ?? linkedAnswers.get(index + 1);
+      const reference = () => sequence
+        ? "#" + (index + 1) + " · " + t("ui.internal_reply", { sequence })
+        : "#" + (index + 1);
+      entry.append(element("span", reference, "chat-reference"));
+    }
     if (task.unavailableChat === index) {
       entry.append(element("span", () => task.unavailableChatReason || t("task_chat.unavailable_settings"), "chat-status"));
     } else if (task.pendingLimitChat?.includes(index)) {
@@ -2288,7 +2302,7 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
     controls.append(draftReviewButton(false));
   }
   controls.append(send);
-  const canAnswer = openOwnerQuestions.size && ["in_progress", "review"].includes(task.status);
+  const canAnswer = openOwnerQuestions.size && ["ready", "in_progress", "review"].includes(task.status);
   if (!canAnswer || !openOwnerQuestions.has(draft.ownerQuestionSequence)) {
     delete draft.ownerQuestionSequence;
   }

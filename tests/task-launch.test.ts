@@ -1,3 +1,4 @@
+import { plannedDraft } from "./fixtures/planned-draft.ts";
 import localization from "../src/desktop/localization.cjs";
 import { waitingForKimi } from "../src/desktop/kimi-limits.ts";
 import { startKimiRun } from "../src/desktop/kimi-run.ts";
@@ -304,6 +305,7 @@ function fixture(outcome: "busy" | "missing-rollout" | "failed" | "started" | "r
     logWait: undefined as Promise<void> | undefined,
     beforeRemember: undefined as (() => void) | undefined,
     useDiskSettings: false,
+    boardCli: undefined as ((args: string[], input: object) => unknown) | undefined,
   };
   const subscriptions = new Map<string, any>();
   const savedSettings = new Map<string, Partial<import("../src/cli/model.ts").BoardSettings>>();
@@ -354,7 +356,7 @@ function fixture(outcome: "busy" | "missing-rollout" | "failed" | "started" | "r
       deferExecutor(location(project), id, pending, expectedRevision),
   };
   const runtime = runInNewContext(stripTypeScriptTypes(lifecycle) +
-    `\n({launchTask, launchManagerTask, returnTaskToDraft, scheduleAgentWork, scheduleRecurringTasks, beginOperation, confirmProjectClose,
+    `\n({scheduleAutoBoard, launchTask, launchManagerTask, returnTaskToDraft, scheduleAgentWork, scheduleRecurringTasks, beginOperation, confirmProjectClose,
       closingProjects, projectOperations, runningTasks, replyingTasks, activeAgents, stopChat, stopProjectOperations,
       beginRestart: () => { restartQuiescing = true; }, nextDeferredExecutor, launchDeferredExecutor,
       installRuntimePoll: ${installRuntimePoll},
@@ -499,6 +501,10 @@ function fixture(outcome: "busy" | "missing-rollout" | "failed" | "started" | "r
       return recovery.verdict;
     },
     callCli: async (project: string, args: string[], input: any) => {
+      if (faults.boardCli && ["list", "show", "start", "block"].includes(args[0])) {
+        calls.push({ args, input });
+        return faults.boardCli(args, input);
+      }
       const board = subscriptions.get(project)?.board;
       if (args[0] === "list") {
         return { ok: true, data: structuredClone({
@@ -1642,6 +1648,90 @@ test("manager task_start preserves review feedback and explicitly resumes a queu
       }
     });
   }
+});
+
+test("owner reply starts one executor despite an older subscription at the same revision", async () => {
+  const f = fixture("started", undefined, true);
+  const root = f.location("project");
+  const id = f.task.id;
+  const cli = (args: string[], input?: object) => {
+    const output = execFileSync(process.execPath, [
+      "--disable-warning=ExperimentalWarning", fileURLToPath(new URL("../src/cli/main.ts", import.meta.url)),
+      "--project", root, "--json", ...args, ...(input ? ["--stdin"] : []),
+    ], { input: JSON.stringify(input), encoding: "utf8", windowsHide: true });
+    return JSON.parse(output).data;
+  };
+  cli(["create"], plannedDraft({ title: "Report format" }));
+  onBoard({ root, directory: join(root, ".tasks"), repository: null }, store => {
+    store.index.settings.autoMode = true;
+    store.saveIndex();
+    const task = store.card(id);
+    store.save({ ...task, status: "in_progress", codexThreadId: previousThread, awaitingAnswer: false, awaitingOwnerAnswer: false });
+  });
+  const ask = () => cli(["expert-message", id], {
+    actor: "agent", to: "owner", kind: "question", text: "Use CSV?",
+  }).sequence;
+  const question = ask();
+  const blocked = cli(["block", id], { reason: "Format", condition: "Confirm format" });
+  const chat = (text: string) => cli(["chat", id], { text, model: "fixture", effort: "low" }).history.length;
+  const answer = chat("CSV");
+  const show = () => cli(["show", id, "--compact"]);
+  cli(["unblock", id], { revision: show().revision, reason: blocked.blocked.reason });
+  const list = () => cli(["list", "--compact"]);
+  const confirmation = chat(`Ответ #${answer} на вопрос #${question}`);
+  const stale = list();
+  assert.equal(stale.tasks[0].questionAudience, "owner");
+  assert.deepEqual(cli(["auto-queue"]).plan.waiting, [
+    { id, reason: "answer-required", openOwnerQuestionSequences: [question] },
+  ]);
+  const reply = {
+    actor: "manager", to: id, kind: "decision", replyTo: question, text: "See saved answer",
+    ownerAnswerSequence: answer, ownerConfirmationSequence: confirmation,
+  };
+  const sent = cli(["expert-message", id], reply);
+  assert.deepEqual(cli(["expert-message", id], reply), sent);
+  assert.deepEqual(show().openOwnerQuestionSequences, []);
+  assert.equal(show().revision, stale.tasks[0].revision);
+  f.openBoard(stale.settings);
+  f.subscriptions.get("project").board.tasks = stale.tasks;
+  let lateQuestion: number | undefined;
+  f.faults.boardCli = (args, input) => {
+    const data = cli(args, input);
+    if (args[0] === "list") {
+      data.project = "project";
+      if (!lateQuestion) {
+        lateQuestion = ask();
+      }
+    }
+    if (args[0] === "start") {
+      Object.assign(f.task, data.task);
+    }
+    return { ok: true, data };
+  };
+  const watch = f.subscriptions.get("project");
+  watch.reviewerRuns = new Map();
+  f.runtime.scheduleAutoBoard(watch);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.automationErrors, []);
+  assert.equal(f.launched.length, 0);
+  assert.equal(show().status, "ready");
+  assert.deepEqual(show().openOwnerQuestionSequences, [lateQuestion]);
+  cli(["expert-message", id], {
+    actor: "user", to: id, kind: "decision", replyTo: lateQuestion, text: "Confirmed",
+  });
+  assert.equal(show().revision, stale.tasks[0].revision);
+  f.runtime.scheduleAutoBoard(watch);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.automationErrors, []);
+  assert.equal(f.launched.length, 1);
+  assert.equal(show().status, "in_progress");
+  f.runtime.scheduleAutoBoard(watch);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.sentTurns.length, 1);
+  assert.equal(f.calls.filter(call => call.args[0] === "start").length, 1);
+  assert.equal(f.calls.some(call => call.args[0] === "block"), false);
+  f.task.status = "review";
+  f.completion.resolve(undefined);
 });
 
 test("an approved snapshot skips the redundant card read while the CLI checks the launch revision", async () => {
