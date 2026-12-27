@@ -1955,7 +1955,8 @@ function reply(profile: string, project: string, prompt: string, images: string[
         const inheritedHistory = session?.universalHistory ?? options.universalHistory;
         const response = await request<{ turn: NonNullable<TurnNotification["turn"]> }>("turn/start", {
           threadId: thread.id, effort,
-          ...(!research ? { sandboxPolicy: { type: "readOnly", networkAccess: false } } : {}),
+          // Codex persists the turn policy. Other clients cannot resolve our process-local profile.
+          ...(!fullAccess ? { sandboxPolicy: { type: "readOnly", networkAccess: research } } : {}),
           ...(options.finalAnswerSchema ? { outputSchema: options.finalAnswerSchema } : {}),
           ...(session?.messageId ? { clientUserMessageId: session.messageId } : {}),
           ...(reviewClientId || draftClientId ? { clientUserMessageId: reviewClientId ?? draftClientId } : {}),
