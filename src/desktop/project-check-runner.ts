@@ -923,9 +923,10 @@ export async function integrationCheck(profile: string, project: string, snapsho
   const report = newReport(snapshot, rule, version);
   running.add(report.id);
   try {
-    const result = await sharedCheck(dir, project, report, settings.rustImage);
+    const independent = evidence === "independent";
+    const result = await sharedCheck(dir, project, report, settings.rustImage, undefined, independent);
     const comparison = compareReview(profile, project, evidence, snapshot, rule, version, result.environment);
-    return trackCheck(project, report, result, false, comparison);
+    return trackCheck(project, report, result, independent, comparison);
   } finally {
     running.delete(report.id);
     removeFile(resultFile(dir, report.id));
