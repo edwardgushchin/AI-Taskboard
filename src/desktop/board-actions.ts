@@ -70,11 +70,21 @@ const actions = {
   },
   board_set_auto_mode: { description: "Enable or disable automatic dispatch on the current agent board. Give the reason for your decision. Returns the saved state of the same setting as the Auto mode button. Available to the conversational manager and goal manager without a separate confirmation.",
     properties: { enabled: { type: "boolean" }, reason }, required: ["enabled", "reason"] },
-  board_auto_queue: { description: "Read or control the live automatic queue. Read first, then pass its queue revision when changing controls. order lists preferred task IDs first. An empty order restores normal ordering. Use hold for a separate decision or action. If an existing hold was set solely to wait for acceptance of a known card, use replaceHold with the held card's id and revision and the prerequisite's dependency ID. This adds the dependency before releasing the hold and preserves other dependencies. Send replaceHold on its own with the queue revision. Use release for other holds when their reasons are resolved. Pausing dispatch leaves running work and review active.",
+  board_auto_queue: { description: "Read or control the live automatic queue. Read first, then pass its queue revision when changing controls. order lists preferred task IDs first. An empty order restores normal ordering. Use hold for an unconditional manual pause. For conditional waits use waitFor with project, id and reason. For publication include origin repository and exact tag. Use linkPublication with project, key and task when the publication card appears. For other conditions use confirm with project, key and basis. Review legacy holds without manual or conditions. Only include legacyBasis when the original condition and absence of later manual pauses are verified. Never infer confirmation from text. If an existing hold was set solely to wait for acceptance of a known card, use replaceHold with the held card's id and revision and the prerequisite's dependency ID. This adds the dependency before releasing the hold and preserves other dependencies. Send replaceHold on its own with the queue revision. Use release only for manual holds. Pausing dispatch leaves running work and review active.",
     properties: { revision: { type: "integer", minimum: 0 }, paused: { type: "boolean" },
       order: { type: "array", uniqueItems: true, items: taskReference.id },
       hold: { type: "array", uniqueItems: true, items: taskReference.id },
       release: { type: "array", uniqueItems: true, items: taskReference.id },
+      waitFor: { type: "object", properties: {
+        project: { type: "string" }, id: taskReference.id, reason: { type: "string" },
+        repository: { type: "string" }, tag: { type: "string" }, legacyBasis: { type: "string" },
+      }, required: ["project", "id", "reason"], additionalProperties: false },
+      confirm: { type: "object", properties: {
+        project: { type: "string" }, key: { type: "string" }, basis: { type: "string" },
+      }, required: ["project", "key", "basis"], additionalProperties: false },
+      linkPublication: { type: "object", properties: {
+        project: { type: "string" }, key: { type: "string" }, task: taskReference.id,
+      }, required: ["project", "key", "task"], additionalProperties: false },
       replaceHold: { type: "object", properties: { ...taskReference, dependency: taskReference.id },
         required: ["id", "revision", "dependency"], additionalProperties: false } }, required: [] },
   provider_tools: { description: "Discover MCP tools and apps in this provider session, including availability and task-assignment limitations. Built-in tools follow the provider permission profile.", properties: {}, required: [] },
@@ -678,6 +688,7 @@ export function boardActions(project: string, attachments: { path: string; name:
       const release = current.data.settings.autoMode ? earliestOpenRelease(current.data.tasks) : undefined;
       return { ok: true, data: {
         enabled: current.data.settings.autoMode ?? false, reviewMode: boardReviewMode(current.data.settings),
+        project,
         queue: autoQueueSettings(current.data.settings),
         plan: result.data.plan,
         limits: current.data.settings.taskLimits,

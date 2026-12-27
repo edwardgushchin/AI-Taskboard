@@ -32,6 +32,7 @@ import { codexThreadPattern } from "./model.ts";
 import { draftReplayInputUnavailable, draftReplayUnavailable, exists, initializeBoard, locateBoard, onBoard, readBoardSettings, sha256, withMilestoneLinksLock, withTaskStartLock } from "./storage.ts";
 import { inheritedLimits, recordPendingLimits, recordSettings } from "./settings-notices.ts";
 import { planQueue, recordReadiness } from "./queue-plan.ts";
+import { checkPublications, releaseDirective } from "./queue-conditions.ts";
 import { autoQueuePaused, requireAutoQueue, requireReleaseTurn, updateAutoQueue } from "./auto-queue.ts";
 import { recordBoardChange } from "./timeline.ts";
 import type { BoardLocation, BoardStore } from "./storage.ts";
@@ -85,7 +86,7 @@ const help = [
   "Commands: init, list, show, timeline [TASK-ID] [--stdin], create, update, comment, approve, return-to-draft, start, progress,",
   "          pause, block, resume, unblock, build, preview, submit, review, accept, restore-changes, request-changes, cancel, cleanup, cleanup-status, settings, watch, doctor",
   "          defer-owner-question TASK-ID --stdin (actor manager, revision, question, reason; requires --project)",
-  "          auto-queue (read controls), auto-queue --stdin (revision, paused, order, hold, release, replaceHold)",
+  "          auto-queue (read controls), auto-queue --stdin (revision, paused, order, hold, release, replaceHold, waitFor, confirm, linkPublication)",
   "          project-checks [show|preview|request|apply] --project PATH [--profile ABSOLUTE_PATH]",
   "            request --stdin asks the active desktop to confirm a Rust image preview (version, rustImage, token)",
   "            show [--stdin] accepts {paths}. Preview {version,index,rule}, {version,preset,cwd,extra},",
@@ -471,14 +472,6 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
     tasks: board.tasks.map(task => task.dependencies?.length
       ? { ...task, unfinishedDependencies: unfinishedDependencies(task, id => statuses.get(id)) } : task),
   };
-}
-
-function releaseDirective(store: BoardStore) {
-  const rules = readBoardProjectRules(store.location.root).text;
-  const directives = [...rules.matchAll(/(?:^|\.\s+)До приёмки (T-\d{4,}) добавляй каждое новое исправление (\S+) в её зависимости(?=[,.]|$)/gmu)];
-  if (directives.length === 1) {
-    return { id: directives[0][1], version: directives[0][2] };
-  }
 }
 
 function confirmedReleaseDependency(store: BoardStore, draft: Task) {
@@ -2432,6 +2425,8 @@ async function main() {
           if (id !== undefined) throw new TaskboardError("INVALID_INPUT", "Manager usage takes no task ID.");
           readBoardSettings(location);
           data = managerUsage(location.directory, input);
+        } else if (command === "auto-queue" && input.checkPublications === true && Object.keys(input).length === 1) {
+          data = await checkPublications(location);
         } else if (command === "github-read") {
           if (id !== undefined) throw new TaskboardError("INVALID_INPUT", "GitHub read takes no task ID.");
           readBoardSettings(location);
