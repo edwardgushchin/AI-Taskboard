@@ -2436,6 +2436,42 @@ test("manager assigns matching cards by tag without changing the others", async 
   assert.equal(cli(root, ["show", other.id]).agents, undefined);
 });
 
+test("write plans follow the effective working directory when returning to Git", t => {
+  const root = fixture(t, true);
+  cli(root, ["init"]);
+  const path = "src/cli/model.ts";
+  const files = [{ path, area: "commands" }];
+  const peer = cli(root, ["create"], { title: "Peer", writePlan: { files } });
+  const draft = cli(root, ["create"], { title: "Move", writePlan: { files } });
+  const show = (id: string) => cli(root, ["show", id, "--compact"]);
+  const update = (fields: object) => cli(root, ["update", draft.id], fields);
+  const shared = update({ workingDirectory: root });
+  assert.deepEqual(shared.writePlan, { files });
+  assert.equal(show(peer.id).writeWarnings, undefined);
+  assert.equal(show(draft.id).writeWarnings, undefined);
+
+  const restored = update({ workingDirectory: null });
+  assert.deepEqual(restored.writePlan, { target: "refs/heads/main", files });
+  assert.deepEqual(show(peer.id).writeWarnings, [{ id: draft.id, ...files[0] }]);
+  assert.deepEqual(show(draft.id).writeWarnings, [{ id: peer.id, ...files[0] }]);
+
+  update({ workingDirectory: root });
+  const changed = [{ path, area: "options" }];
+  assert.deepEqual(update({ writePlan: { files: changed } }).writePlan, { files: changed });
+  cli(root, ["update", draft.id], { writePlan: { files, target: "other" } }, "INVALID_INPUT");
+  update({ workingDirectory: null, writePlan: { files: changed, target: "other" } });
+  assert.equal(show(peer.id).writeWarnings, undefined);
+  assert.equal(update({ workingDirectory: null }).writePlan.target, "refs/heads/other");
+  update({ workingDirectory: root });
+  const current = update({ workingDirectory: null });
+  assert.deepEqual(current.writePlan, { target: "refs/heads/main", files: changed });
+  assert.deepEqual(show(peer.id).writeWarnings, [{ id: draft.id, ...changed[0] }]);
+  update({ workingDirectory: root });
+  assert.equal(update({ workingDirectory: null, writePlan: null }).writePlan, undefined);
+  assert.equal(show(peer.id).writeWarnings, undefined);
+  assert.equal(update({ workingDirectory: null }).writePlan, undefined);
+});
+
 test("write plans warn across active Git tasks without blocking separate functions", t => {
   const root = fixture(t, true);
   const unrelated = fixture(t, true);

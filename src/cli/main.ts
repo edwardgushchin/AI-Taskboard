@@ -1183,6 +1183,27 @@ function consolidate(store: BoardStore, source: Task, target: Task, input: Recor
   }
 }
 
+function withWriteTarget(location: BoardLocation, input: Record<string, unknown>, task?: Task) {
+  const directory = input.workingDirectory === undefined ? task?.workingDirectory : input.workingDirectory;
+  const restore = input.workingDirectory === null && !task?.writePlan?.target;
+  const value = input.writePlan === undefined && restore ? task?.writePlan : input.writePlan;
+  if (value == null) {
+    return input;
+  }
+  const plan = object(value);
+  if (!location.repository || directory) {
+    if (plan.target !== undefined) {
+      throw new TaskboardError("INVALID_INPUT", "Only Git tasks have a write target.");
+    }
+    return input;
+  }
+  const branch = plan.target === undefined ? undefined : text(plan.target, "writePlan.target", true);
+  if (branch !== plan.target || branch?.includes("\0")) {
+    throw new TaskboardError("INVALID_INPUT", "Use a local branch name without surrounding whitespace or null bytes.");
+  }
+  return { ...input, writePlan: { ...plan, target: localBranch(location.repository, branch) } };
+}
+
 function run(
   store: BoardStore,
   command: string,
@@ -1342,7 +1363,7 @@ function run(
     return createWithAttachments(store, assignTags(store, child), undefined);
   }
   if (command === "create") {
-    const task = createTask(store.allocateId(), input);
+    const task = createTask(store.allocateId(), withWriteTarget(store.location, input));
     if (isManual(store.index.settings)) {
       if (input.initialStatus !== undefined && input.actor !== "user") throw new TaskboardError("MANUAL_BOARD", "Начальную колонку выбирает пользователь.");
       const column = store.index.settings.manualColumns!.find(c => c.id === (input.initialStatus ?? store.index.settings.manualColumns![0].id));
@@ -2076,6 +2097,9 @@ function run(
     const saved = store.save(linked);
     return filters.compact ? { ...taskLaunchState(saved), queued: true } : saved;
   }
+  if (command === "update") {
+    input = withWriteTarget(store.location, input, task);
+  }
   let updated = changeTask(task, command, discussionReturn ? { ...input, actor: "agent" } : input);
   if (consolidationSource) {
     updated.history.at(-1)!.consolidationSource = consolidationSource;
@@ -2557,18 +2581,6 @@ async function main() {
       throw new TaskboardError("INVALID_PROJECT", "Specify --project for the held draft.");
     }
     const location = locateBoard(values.project ?? process.cwd(), command === "init", command === "init" && input.git === true && input.boardType !== "manual", command === "init" && input.boardType === "manual");
-    if ((command === "create" || command === "update") && input.writePlan != null) {
-      const plan = object(input.writePlan);
-      if (location.repository && !input.workingDirectory) {
-        const branch = plan.target === undefined ? undefined : text(plan.target, "writePlan.target", true);
-        if (branch !== plan.target || branch?.includes("\0")) {
-          throw new TaskboardError("INVALID_INPUT", "Use a local branch name without surrounding whitespace or null bytes.");
-        }
-        input.writePlan = { ...plan, target: localBranch(location.repository, branch) };
-      } else if (plan.target !== undefined) {
-        throw new TaskboardError("INVALID_INPUT", "Only Git tasks have a write target.");
-      }
-    }
     if (command !== "init") guardManual(readBoardSettings(location), command, input);
     if (["worklog-migrate", "recover-test-data"].includes(command) && values.project !== location.root) {
       throw new TaskboardError("INVALID_PROJECT", "Recovery requires --project with the exact canonical board root.");
