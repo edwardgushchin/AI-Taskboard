@@ -228,8 +228,7 @@ async function scenario(mode: string) {
       });
       assert.ok(!changed.reply.ok && changed.reply.error.code === "STALE_SNAPSHOT");
       writeFileSync(b, "new\n");
-      const stale = await submitOnce(first);
-      assert.ok(!stale.ok && stale.error.code === "STALE_SNAPSHOT");
+      cli(["submit", id], first.input, "STALE_SNAPSHOT");
       const conflict = await delayed("conflicting", async () => advance("overlap", "a.ts"));
       assert.ok(!conflict.reply.ok && conflict.reply.error.code === "MERGE_CONFLICT", JSON.stringify(conflict.reply));
       assert.equal(conflict.attempts, 1);

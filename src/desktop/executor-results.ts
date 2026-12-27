@@ -26,6 +26,7 @@ type Preview = {
   target?: string;
   targetHead: string | null;
   retryIdentity?: string;
+  targetChanged?: boolean;
 };
 type Result = { status: string; revision: number };
 
@@ -34,13 +35,15 @@ async function checkSubmission(project: string, id: string, input: Record<string
   signal.throwIfAborted();
   const { rules } = readProjectChecks(profile, project);
   const submit = (token: unknown) => callCli<Result>(project, ["submit", id, "--compact"], { ...input, token });
-  if (!rules.some(rule => rule.mode !== "off" && rule.stages.includes("review"))) {
-    return submit(input.token);
-  }
+  const checks = rules.some(rule => rule.mode !== "off" && rule.stages.includes("review"));
   let previous: Preview | undefined;
+  let previousToken = input.token;
   async function attempt(): Promise<CliReply<Result>> {
     signal.throwIfAborted();
-    const preview = await callCli<Preview>(project, ["preview", id, "--compact"], { reuseArtifacts: input.reuseArtifacts });
+    const preview = await callCli<Preview>(project, ["preview", id, "--compact"], {
+      reuseArtifacts: input.reuseArtifacts,
+      previousToken,
+    });
     if (!preview.ok) {
       if (!previous && preview.error.code === "PENDING_OPERATION") {
         return submit(input.token);
@@ -51,12 +54,12 @@ async function checkSubmission(project: string, id: string, input: Record<string
     const valid = previous
       ? retryIdentity === previous.retryIdentity && targetHead !== previous.targetHead &&
         (base ?? targetHead) === (previous.base ?? previous.targetHead)
-      : token === input.token;
+      : token === previousToken || preview.data.targetChanged;
     if (!valid) {
       return cliFailure("STALE_SNAPSHOT", "The worktree changed. Prepare a new submission.");
     }
     signal.throwIfAborted();
-    if (tree && targetHead) {
+    if (checks && tree && targetHead) {
       await runPreviewChecks(profile, project, { taskId: id, head, token, paths, tree, targetHead, stage: "review",
         ...(base && { base }) }, signal);
       signal.throwIfAborted();
@@ -65,14 +68,22 @@ async function checkSubmission(project: string, id: string, input: Record<string
     return submit(token);
   }
 
-  let reply = await attempt();
+  let reply = checks ? await attempt() : await submit(input.token);
   // Rejoin the tail after each race, including a second external ref update.
   for (let retry = 0; retry < 2 && !reply.ok && reply.error.code === "STALE_SNAPSHOT"; retry++) {
-    if (!previous?.target || !previous.targetHead || !previous.retryIdentity) {
+    // Direct submits and interrupted operations can fail before the first preview.
+    const details = reply.error.details as { targetChanged?: boolean; target?: string; retryToken?: string } | undefined;
+    const target = previous?.target ?? (details?.targetChanged ? details.target : undefined);
+    if (!target || (previous && (!previous.targetHead || !previous.retryIdentity))) {
       break;
     }
+    if (details?.retryToken) {
+      // The CLI verified the commit against the intent. Pin the next preview to that commit.
+      previousToken = details.retryToken;
+      previous = undefined;
+    }
     const before = previous;
-    reply = await withTargetTurn(project, previous.target, attempt);
+    reply = await withTargetTurn(project, target, attempt);
     if (before === previous) {
       break;
     }

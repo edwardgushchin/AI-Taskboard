@@ -45,23 +45,34 @@ export function taskCheckout(store: BoardStore, task: Pick<Task, "id" | "git">, 
 }
 
 function capture(store: BoardStore, task: Task, path: string, includeDiff: boolean, storedResult?: SubmitIntent["result"],
-  reuse?: ReadonlyMap<string, string>) {
+  reuse?: ReadonlyMap<string, string>, previousToken?: unknown) {
   const artifactEvidence = storedResult ? storedResult.artifactEvidence : captureArtifactEvidence(task, path, reuse);
   const snapshot = submissionIndexSnapshot(store, path, task.git?.target, includeDiff);
-  const { head, tree, base } = snapshot;
-  const identity = [task.id, task.revision, head, tree];
-  const settings = readProjectChecks(checkProfile(), store.location.root);
-  // A retry may refresh only the target SHA. Keep every other token input pinned.
-  const retryIdentity = settings.version ? createHash("sha256").update(JSON.stringify([
-    ...identity, settings, base, artifactEvidence, task.git!.target, snapshot.paths,
-  ])).digest("hex") : undefined;
-  if (settings.version) {
-    identity.push(JSON.stringify(settings), resolveCommit(path, task.git!.target)!);
+
+  const target = task.git!.target;
+  const targetHead = resolveCommit(path, target);
+  if (!targetHead) {
+    throw new TaskboardError("TARGET_UNAVAILABLE", "The target branch no longer has a commit.", { target });
   }
-  if (base) identity.push(base);
-  if (artifactEvidence?.length) identity.push(JSON.stringify(artifactEvidence));
-  const token = createHash("sha256").update(JSON.stringify(identity)).digest("hex");
-  return { ...snapshot, token, artifactEvidence, retryIdentity };
+  const comparison = comparisonBase(path, snapshot.head, targetHead).base ?? targetHead;
+  const settings = readProjectChecks(checkProfile(), store.location.root);
+  const tokens = snapshotTokens(task, snapshot, settings, comparison, artifactEvidence, targetHead, previousToken);
+  return { ...snapshot, artifactEvidence, ...tokens };
+}
+
+function snapshotTokens(task: Task, snapshot: Omit<Snapshot, "token">, settings: ReturnType<typeof readProjectChecks>,
+  comparison: string, artifactEvidence: SubmitIntent["result"]["artifactEvidence"], targetHead: string, previousToken?: unknown) {
+  const { head, tree, base } = snapshot;
+  const target = task.git!.target;
+  // Rebuild the old token with today's inputs. Only the target commit may differ.
+  const retryIdentity = createHash("sha256").update(JSON.stringify([
+    task.id, task.revision, head, tree, settings, base, comparison, artifactEvidence, target, snapshot.paths,
+  ])).digest("hex");
+  const tokenFor = (sha: string) => sha + "." + createHash("sha256").update(retryIdentity + sha).digest("hex");
+  const token = tokenFor(targetHead);
+  const prior = typeof previousToken === "string" && /^([a-f0-9]{40}|[a-f0-9]{64})\.[a-f0-9]{64}$/.exec(previousToken);
+  const targetChanged = prior && prior[1] !== targetHead && tokenFor(prior[1]) === previousToken;
+  return { token, retryIdentity, ...(targetChanged && { targetChanged: true }) };
 }
 
 function indexTree(path: string): string {
@@ -224,7 +235,7 @@ export function previewSubmission(store: BoardStore, task: Task, compact: boolea
   const { path, context } = taskCheckout(store, task);
   const page = input.paths !== undefined;
   const reuse = reusableQaArtifacts(store, task, path, input);
-  const { base, ...snapshot } = capture(store, task, path, !compact && !page, undefined, reuse);
+  const { base, ...snapshot } = capture(store, task, path, !compact && !page, undefined, reuse, input.previousToken);
   requireCleanIndex(path, snapshot.head);
   if (!page) {
     const targetHead = checkSubmissionMerge(path, context, snapshot);
@@ -259,9 +270,21 @@ export function previewSubmission(store: BoardStore, task: Task, compact: boolea
   return { preview: { token: snapshot.token, paths, diff: diff.slice(offset, end), ...(end < diff.length ? { nextOffset: end } : {}) } };
 }
 
+function staleSnapshot(context: TaskGit, snapshot: ReturnType<typeof capture>): never {
+  throw new TaskboardError("STALE_SNAPSHOT", "The worktree changed. Prepare a new submission.", {
+    paths: snapshot.paths,
+    ...(snapshot.targetChanged && { targetChanged: true, target: context.target }),
+  });
+}
+
 function checkSubmissionMerge(path: string, context: TaskGit, snapshot: Snapshot & { commitMessage?: string }): string {
   const targetHead = resolveCommit(path, context.target);
   if (!targetHead) throw new TaskboardError("TARGET_UNAVAILABLE", "The target branch no longer has a commit.", { target: context.target });
+  if (!snapshot.token.startsWith(targetHead + ".")) {
+    throw new TaskboardError("STALE_SNAPSHOT", "The target changed during capture.", {
+      targetChanged: true, target: context.target,
+    });
+  }
   if (snapshot.paths.length && !isAncestor(path, targetHead, snapshot.head)) {
     // A temporary commit lets Git check the exact snapshot without staging it or moving any ref.
     const candidate = snapshot.commitMessage ? snapshot.head : git(path, [
@@ -567,9 +590,9 @@ export function submitTask(store: BoardStore, task: Task, input: Record<string, 
     const result = resultOf(input);
     requireCleanIndex(path, head);
     const reuse = reusableQaArtifacts(store, task, path, input);
-    const snapshot = capture(store, task, path, false, undefined, reuse);
+    const snapshot = capture(store, task, path, false, undefined, reuse, input.token);
     if (snapshot.token !== text(input.token, "token", true)) {
-      throw new TaskboardError("STALE_SNAPSHOT", "The worktree changed. Prepare a new submission.", { paths: snapshot.paths });
+      staleSnapshot(context, snapshot);
     }
     const plan = task.expertTeam?.work;
     let renames: Map<string, string> | undefined;
@@ -627,11 +650,28 @@ export function submitTask(store: BoardStore, task: Task, input: Record<string, 
     writeJson(pendingPath, intent);
   }
 
-  const verifyIntent = () => {
+  const verifyIntent = (commit?: string) => {
     try {
       const targetHead = resolveCommit(path, context.target);
       if (!targetHead) throw new TaskboardError("TARGET_UNAVAILABLE", "Restore the target branch.");
-      verifyChecks(store, task, intent!.snapshot, targetHead, intent!.result, environments);
+      const { snapshot, result } = intent!;
+      if (!snapshot.token.startsWith(targetHead + ".")) {
+        const settings = readProjectChecks(checkProfile(), store.location.root);
+        const comparison = comparisonBase(path, commit ?? snapshot.head, targetHead).base ?? targetHead;
+        // The intent adds the merge base after signing the uncommitted snapshot.
+        const original = snapshotTokens(task, { ...snapshot, base: undefined }, settings, comparison,
+          result.artifactEvidence, targetHead, snapshot.token);
+        const changed = original.targetChanged && input.token === snapshot.token;
+        const retryToken = changed && commit
+          ? snapshotTokens(task, { ...snapshot, head: commit, base: comparison }, settings, comparison,
+            result.artifactEvidence, targetHead).token
+          : undefined;
+        throw new TaskboardError("STALE_SNAPSHOT", "The submission target changed.", {
+          paths: snapshot.paths,
+          ...(changed && { targetChanged: true, target: context.target, retryToken }),
+        });
+      }
+      verifyChecks(store, task, snapshot, targetHead, result, environments);
     } catch (error) {
       if (head === intent!.snapshot.head && indexTree(path) === intent!.snapshot.tree) {
         git(path, ["reset", "--mixed", "--quiet", head]);
@@ -641,18 +681,20 @@ export function submitTask(store: BoardStore, task: Task, input: Record<string, 
     }
   };
   if (head === intent.snapshot.head) {
-    verifyIntent();
     const originalTree = git(path, ["show", "-s", "--format=%T", head]).trim();
     const staged = indexTree(path);
     if (staged !== originalTree && staged !== intent.snapshot.tree) {
       throw new TaskboardError("DIRTY_INDEX", "The real Git index no longer matches the prepared submission.", { path });
     }
-    const current = capture(store, task, path, false, intent.result);
+    const current = capture(store, task, path, false, intent.result, undefined, intent.snapshot.token);
     if (current.token !== intent.snapshot.token) {
-      if (staged !== originalTree) git(path, ["reset", "--mixed", "--quiet", head]);
+      if (staged !== originalTree) {
+        git(path, ["reset", "--mixed", "--quiet", head]);
+      }
       removeFile(pendingPath);
-      throw new TaskboardError("STALE_SNAPSHOT", "The worktree changed. Prepare a new submission.", { paths: current.paths });
+      staleSnapshot(context, current);
     }
+    verifyIntent();
     git(path, ["add", "-A", "--", "."]);
     if (indexTree(path) !== intent.snapshot.tree) {
       throw new TaskboardError("STALE_SNAPSHOT", "The Git index changed during submission.", { path });
@@ -675,7 +717,7 @@ export function submitTask(store: BoardStore, task: Task, input: Record<string, 
     removeFile(pendingPath);
     return task;
   }
-  verifyIntent();
+  verifyIntent(head);
   const updated = store.save(record({
     ...task, result: intent.result, git: { ...context, submission: { sha: head, message, base: intent.snapshot.base } },
   }, "submit", "agent", "review", intent.result.summary));
