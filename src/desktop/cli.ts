@@ -70,12 +70,41 @@ export const acceptanceActivity = {
 
 const pendingAcceptances = new Map<string, number>();
 
+// Only contended submissions reserve a turn. Ordinary checks can overlap merges.
+const targetTurns = new Map<string, Map<string, Promise<void>>>();
+
+export async function withTargetTurn<T>(project: string, target: string, run: () => Promise<T>): Promise<T> {
+  const turns = targetTurns.get(project) ?? new Map<string, Promise<void>>();
+  targetTurns.set(project, turns);
+  const previous = turns.get(target);
+  const turn = Promise.withResolvers<void>();
+  turns.set(target, turn.promise);
+  try {
+    await previous;
+    return await run();
+  } finally {
+    turn.resolve();
+    if (turns.get(target) === turn.promise) {
+      turns.delete(target);
+      if (!turns.size) {
+        targetTurns.delete(project);
+      }
+    }
+  }
+}
+
 export async function duringAcceptance<T>(project: string, id: string, run: () => Promise<T>): Promise<T> {
   const key = project + "\0" + id;
   const previous = pendingAcceptances.get(key) ?? 0;
   pendingAcceptances.set(key, previous + 1);
   try {
     if (!previous) acceptanceActivity.changed?.(project, id, true);
+    if (targetTurns.has(project)) {
+      const card = await callCli<{ git?: { target: string } }>(project, ["show", id, "--compact"]);
+      if (card.ok && card.data.git) {
+        return await withTargetTurn(project, card.data.git.target, run);
+      }
+    }
     return await run();
   } finally {
     const remaining = pendingAcceptances.get(key)! - 1;
