@@ -1763,6 +1763,7 @@
   "work.review_failed": "Überprüfung fehlte",
   "work.review_policy_refusal": "Codex hat die Prüfung aufgrund der Nutzungsrichtlinien abgelehnt. Der Manager muss die Ursache klären. Danach die Prüfung auf der Karte erneut starten.",
   "work.review_admission_failed": "Der automatische Start der Prüfung wurde gestoppt. Prüfen Sie das Boardformat. Aktualisieren Sie AI Taskboard und öffnen Sie das Board erneut.",
+  "work.review_skill_missing": "Die erforderlichen Schritte wurden bei diesem Versuch nicht bestätigt. Wiederholen Sie die Prüfung auf der Karte.",
   "work.review_session_lost": "Der Chat des Prüfers ist nicht verfügbar. Die automatische Prüfung wurde gestoppt. Wiederholen Sie die Prüfung auf der Karte.",
   "work.review_interrupted": "Überprüfung unterbrochen",
   "work.review_needs_human": "Überprüfung braucht eine Entscheidung",

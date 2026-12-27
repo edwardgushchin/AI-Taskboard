@@ -1789,6 +1789,7 @@
   "work.review_failed": "Review failed",
   "work.review_policy_refusal": "Codex rejected the review request under its usage policy. The manager should investigate. Once resolved, select “Retry review” on the card.",
   "work.review_admission_failed": "Automatic reviewer startup stopped. Check that the board format is supported. Update AI Taskboard and reopen the board.",
+  "work.review_skill_missing": "The reviewer did not verify the required actions in this attempt. Select “Retry review” on the card.",
   "work.review_session_lost": "The reviewer chat is unavailable. Automatic review stopped. Select “Retry review” on the card.",
   "work.review_interrupted": "Review interrupted",
   "work.review_needs_human": "Review needs a decision",

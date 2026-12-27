@@ -1763,6 +1763,7 @@
   "work.review_failed": "Recensie mislukt",
   "work.review_policy_refusal": "Codex heeft de beoordeling geweigerd op grond van het gebruiksbeleid. De manager moet de oorzaak onderzoeken. Start na de oplossing de beoordeling opnieuw via de kaart.",
   "work.review_admission_failed": "De automatische start van de beoordelaar is gestopt. Controleer het bordformaat. Werk AI Taskboard bij en open het bord opnieuw.",
+  "work.review_skill_missing": "De vereiste acties zijn bij deze poging niet bevestigd. Probeer de beoordeling opnieuw via de kaart.",
   "work.review_session_lost": "De chat van de beoordelaar is niet beschikbaar. De automatische beoordeling is gestopt. Probeer het opnieuw via de kaart.",
   "work.review_interrupted": "Reviews onderbroken",
   "work.review_needs_human": "Review heeft een beslissing nodig",

@@ -8738,6 +8738,10 @@ function reviewRetryFor(task: Board["tasks"][number], settings: Board["settings"
     if (retry.invalidReports && retry.exhausted && !retry.manual) {
       return { ...retry, exhausted: undefined };
     }
+    if (retry.skillRetry && retry.exhausted &&
+        retry.reason === "Verify the assigned skill actions before finishing review.") {
+      return { ...retry, reason: t("work.review_skill_missing") };
+    }
     return retry;
   }
 }
@@ -8973,6 +8977,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
   reviewOperations.set(key, operation);
   let usage: TokenUsageReport | undefined;
   let skillAttempt: ReviewSkillAttempt | undefined;
+  let verificationCandidate: ReviewedSubmission["verificationCandidate"];
   let checkpointToRemove: string | undefined;
   let missingRolloutBinding: string | undefined;
   let policyRefusal = false;
@@ -8986,6 +8991,14 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
     resumeStagePause,
     run(settings, context, call, reviewSignal, submissionSequence) {
       const evidence = JSON.parse(context);
+      if (evidence.reviewTeam?.skills?.length) {
+        evidence.currentAttempt = "Repeat all reviewTeam.skillChecks actions in this turn, even during independent " +
+          "confirmation, corrections or retries. When assigned task_review_diff, read a nonempty submitted diff " +
+          "without comparison using the current revision and targetHead. Call expert_verify_skills with revision " +
+          "and targetHead and confirm success before reporting findings or approval. Preserve substantiated findings " +
+          "and requirements for independent runs.";
+        context = JSON.stringify(evidence);
+      }
       if (task.acceptanceRepair && (task.acceptanceRepair.targetHead !== evidence.targetHead ||
           task.revision !== evidence.revision || task.reviewSubmitted !== evidence.submitted)) {
         throw new TaskboardError("REVIEW_MODE_CHANGED", "The repair changed before the reviewer started.");
@@ -9032,6 +9045,10 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
         const binding = retry?.manual && !retry.reconcile ? manualBinding : JSON.stringify(identity);
         let checkpoint: { binding: string; threadId?: string; candidate?: Partial<ReviewReport>; correctionUsed?: true;
           turn?: ReviewTurn; restart?: true; dailyShareRevision?: number } = { binding };
+        const previousCandidate = reports.get(id)?.verificationCandidate;
+        if (retry?.skillRetry && !retry.manual && previousCandidate?.binding === binding) {
+          checkpoint.candidate = previousCandidate.report;
+        }
         try {
           const saved = readJson(path) as typeof checkpoint;
           if (retry?.missingRollout && missingCodexThread(retry.missingRollout, saved.threadId)) {
@@ -9184,6 +9201,9 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
             text: t("ui.independent_confirmation_gpt_6_1_sol_715d9f57"),
             status: "completed", phase: "commentary", at: new Date().toISOString() };
           onActivity([verification]);
+          if (evidence.reviewTeam?.skills?.length) {
+            verificationCandidate = { binding: JSON.stringify(identity), report: candidate };
+          }
           return await reviewPass(reviewVerifier, JSON.stringify({ ...evidence, candidateReview: candidate }));
         } catch (error) {
           if (error instanceof CodexProviderOverload) {
@@ -9274,8 +9294,9 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
     saveReviewReports(project, reports);
     onBoardBusy?.(retryAfter);
   };
-  const retrySkill = (reviewed: ReviewedSubmission, decision: PendingReviewDecision, reason: string) => {
+  const retrySkill = (reviewed: ReviewedSubmission, decision: PendingReviewDecision) => {
     const exhausted = Boolean(decision.skillRetry);
+    const reason = t("work.review_skill_missing");
     delete reviewed.snapshot;
     delete reviewed.reviewAttempt;
     delete reviewed.pendingDecision;
@@ -9329,7 +9350,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
       }
       if (!reusingPause && !decided.ok && decided.error.code === "SKILL_USE_REQUIRED") {
         usage = pending.reviewerUsage;
-        retrySkill(saved, pending, decided.error.message);
+        retrySkill(saved, pending);
         return;
       }
       delete saved.pendingDecision;
@@ -9367,6 +9388,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
       signal.throwIfAborted();
       const previous = reports.get(id);
       skillAttempt = undefined;
+      verificationCandidate = undefined;
       const result = await review("task_review", { id });
       if (!result.ok) {
         if (result.error.code === "BOARD_CODEX_BUDGET") {
@@ -9510,6 +9532,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
       const reviewed = reports.get(id)!;
       if (reviewed !== previous) {
         reviewed.reviewAttempt = skillAttempt;
+        reviewed.verificationCandidate = verificationCandidate;
         saveReviewReports(project, reports);
       }
       signal.throwIfAborted();
@@ -9541,7 +9564,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
         return;
       }
       if (!decided.ok && decided.error.code === "SKILL_USE_REQUIRED") {
-        retrySkill(reviewed, pendingDecision, decided.error.message);
+        retrySkill(reviewed, pendingDecision);
         return;
       }
       if (retry) {
