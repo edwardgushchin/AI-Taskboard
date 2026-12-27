@@ -143,6 +143,18 @@ function reusableQaArtifacts(store: BoardStore, task: Task, path: string, input:
   return verified;
 }
 
+export function checkRepairArtifacts(store: BoardStore, task: Task, path: string) {
+  const reuse = new Map<string, string>();
+  for (const { source, sha256 } of task.result?.qaArtifacts ?? []) {
+    if (!artifactSourceExists(path, source)) {
+      const kind = task.result?.artifactEvidence?.find(item => item.source === source)?.kind;
+      verifySavedArtifact(store, task.id, source, sha256, kind);
+      reuse.set(source, sha256);
+    }
+  }
+  captureArtifactEvidence(task, path, reuse);
+}
+
 function withArtifactEvidence(store: BoardStore, task: Task, path: string, input: Record<string, unknown>,
   result: SubmitIntent["result"], evidence: SubmitIntent["result"]["artifactEvidence"]): SubmitIntent["result"] {
   const reuse = reusableQaArtifacts(store, task, path, input);

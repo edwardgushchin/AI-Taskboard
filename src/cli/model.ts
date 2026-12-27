@@ -416,6 +416,12 @@ export interface Task {
     message: string;
     reason?: string;
     waitingTarget?: { head: string; notBefore: number };
+    recovery?: NonNullable<Task["blocked"]>["recovery"] & {
+      reason: string;
+      issue?: string;
+      originalTarget: string;
+      version?: number;
+    };
   };
   acceptanceWait?: {
     fingerprint: string;
@@ -558,7 +564,7 @@ export function taskReviewModeVersion(task: Pick<Task, "reviewModeOverride">, se
 export const advancedRepairReason = "The target advanced after repair checks. Verify the new target before accepting.";
 
 export function advancedRepairFailure(repair: Task["acceptanceRepair"]) {
-  return repair?.phase === "failed" && repair.reason === advancedRepairReason;
+  return repair?.phase === "failed" && !repair.recovery && repair.reason === advancedRepairReason;
 }
 
 export function reviewsAcceptanceRepair(task: Pick<Task, "acceptanceRepair" | "reviewModeOverride">, settings: BoardSettings): boolean {

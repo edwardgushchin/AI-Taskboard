@@ -5,11 +5,11 @@ import { deslopBinary } from "../desktop/deslop-please.ts";
 import { submissionSettings } from "../desktop/project-check-settings.ts";
 import { autoQueuePaused } from "./auto-queue.ts";
 import { dependencyStatus, unfinishedDependencies } from "./dependencies.ts";
-import { isAncestor, resolveCommit } from "./git.ts";
+import { inspectMergeTree, isAncestor, resolveCommit } from "./git.ts";
 import { isManual } from "./manual-board.ts";
-import { record, requireRevision, TaskboardError, type Task } from "./model.ts";
+import { text, record, requireRevision, TaskboardError, type Task } from "./model.ts";
 import { onBoard, sha256, type BoardLocation, type BoardStore } from "./storage.ts";
-import { hasUnresolvedCheckFailure, taskCheckout } from "./submission.ts";
+import { checkRepairArtifacts, hasUnresolvedCheckFailure, taskCheckout } from "./submission.ts";
 import { taskQuestionAudience } from "./task-messages.ts";
 import { changeTask } from "./tasks.ts";
 
@@ -66,6 +66,29 @@ function checkGit(store: BoardStore, task: Task) {
       !isAncestor(path, git.base, head) || !isAncestor(path, git.base, target)) {
     throw new TaskboardError("TARGET_CHANGED", "Check the original worktree, base and target branch.");
   }
+  if (task.acceptanceRepair) {
+    if (!git.submission || head === git.submission.sha || !isAncestor(path, git.submission.sha, head) ||
+        !isAncestor(path, task.acceptanceRepair.recovery?.originalTarget ?? task.acceptanceRepair.targetHead, head)) {
+      throw new TaskboardError("REPAIR_UNFINISHED", "Commit the conflict resolution on the original task branch.");
+    }
+    if (!isAncestor(path, target, head) && inspectMergeTree(path, target, head).status !== "clean") {
+      throw new TaskboardError("TARGET_CHANGED", "Resolve compatibility with the new target before retrying.");
+    }
+    checkRepairArtifacts(store, task, path);
+  }
+  return target;
+}
+
+export function checkRepairStart(store: BoardStore, task: Task) {
+  const recovery = task.acceptanceRepair?.recovery;
+  if (!recovery) {
+    return;
+  }
+  const wait = queueWait(store, task);
+  if (wait || environment(store.location.root).version !== recovery.version || hasUnresolvedCheckFailure(task)) {
+    throw new TaskboardError("CHECKS_REQUIRED", wait ?? "Recheck the Windows + WSL environment.");
+  }
+  checkGit(store, task);
 }
 
 function environment(project: string) {
@@ -103,13 +126,14 @@ export async function recoverChecks(location: BoardLocation, candidates: Candida
       return;
     }
     let issue = failure;
+    let target: string | undefined;
     if (!issue) {
       try {
         const { store, task } = onBoard(location, store => ({ store, task: store.card(candidate.id) }));
-        if (task.revision !== candidate.revision || task.status !== "blocked") {
+        if (task.revision !== candidate.revision || task.status !== candidate.status) {
           continue;
         }
-        checkGit(store, task);
+        target = checkGit(store, task);
       } catch (error) {
         issue = (error as Error).message;
       }
@@ -117,11 +141,12 @@ export async function recoverChecks(location: BoardLocation, candidates: Candida
     onBoard(location, store => {
       const task = store.card(candidate.id);
       const block = task.blocked;
-      const retry = block?.recovery;
-      if (task.status !== "blocked" || task.revision !== candidate.revision || !block || retry?.kind !== "windows-wsl") {
+      const repair = task.status === "review" && task.acceptanceRepair?.phase === "failed" ? task.acceptanceRepair : undefined;
+      const retry = repair?.recovery ?? (task.status === "blocked" ? block?.recovery : undefined);
+      if (task.revision !== candidate.revision || retry?.kind !== "windows-wsl") {
         return;
       }
-      if (hasUnresolvedCheckFailure(task)) {
+      if (block && hasUnresolvedCheckFailure(task)) {
         const condition = retry.condition + "\nResolve the required check failure before automatic recovery.";
         const blocked = { ...block, recovery: undefined, condition };
         store.save(record({ ...task, blocked }, "check-environment", "agent", "blocked", condition));
@@ -135,6 +160,30 @@ export async function recoverChecks(location: BoardLocation, candidates: Candida
         issue = retry.required.some(key => !current.required.includes(key))
           ? "Restore the mandatory checks or confirm the changed requirements with retry-checks."
           : queueWait(store, task);
+      }
+      if (repair?.recovery) {
+        const failed = hasUnresolvedCheckFailure(task);
+        if (failed) {
+          issue = "Resolve the required check failure before automatic recovery.";
+        }
+        if (issue) {
+          if (failed || repair.recovery.issue !== issue) {
+            const recovery = failed ? undefined : { ...repair.recovery, issue };
+            store.save(record({ ...task, acceptanceRepair: { ...repair, recovery } }, "check-environment", "agent", "review", issue));
+          }
+        } else if (target && profile) {
+          const recovery = { ...repair.recovery, issue: undefined, version: profile.version };
+          const queued = {
+            ...repair, recovery, phase: "queued" as const, targetHead: target,
+            attempts: target === repair.targetHead ? Math.max(0, repair.attempts - 1) : 0,
+          };
+          store.save(record({ ...task, acceptanceRepair: queued }, "check-environment", "agent", "review",
+            "Windows + WSL verified. Resume the saved repair and repeat submission checks."));
+        }
+        return;
+      }
+      if (!block) {
+        return;
       }
       if (issue) {
         const condition = retry.condition + "\nWindows + WSL: " + issue;
@@ -153,6 +202,25 @@ export async function retryChecks(location: BoardLocation, id: string, input: Re
   const task = onBoard(location, store => {
     const current = store.card(id);
     requireRevision(current, input.revision, true);
+    const repair = current.acceptanceRepair;
+    if (current.status === "review" && repair?.phase === "failed") {
+      if (repair.recovery && input.recovery === undefined) {
+        return current;
+      }
+      if (input.recovery !== "windows-wsl") {
+        throw new TaskboardError("INVALID_INPUT", "Expected recovery: windows-wsl.");
+      }
+      const reason = text(input.reason, "reason", true);
+      const condition = text(input.condition, "condition", true);
+      if (!current.git?.worktree || !current.git.submission || !repair.attempts || current.expertStage ||
+          hasUnresolvedCheckFailure(current)) {
+        throw new TaskboardError("INVALID_TRANSITION", "Expected a repair stopped only by the Rust check environment.");
+      }
+      const required = requiredChecks(submissionSettings(location.root));
+      const recovery = { kind: "windows-wsl" as const, reason, condition, required, originalTarget: repair.targetHead };
+      return store.save(record({ ...current, acceptanceRepair: { ...repair, recovery } },
+        "check-environment", "manager", "review", reason + "\n" + condition));
+    }
     if (current.status === "blocked" && current.blocked?.recovery && input.recovery === undefined) {
       return current;
     }
