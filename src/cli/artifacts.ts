@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readSync, readdirSync, realpathSync, renameSync, rmdirSync, writeSync } from "node:fs";
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readSync, readdirSync, realpathSync, renameSync, rmdirSync, writeFileSync, writeSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, sep, win32 } from "node:path";
 import { maxAttachmentBytes, member, number, object, TaskboardError, strings, taskIdPattern } from "./model.ts";
 import type { ArtifactKind, Task } from "./model.ts";
@@ -17,8 +17,12 @@ type ArtifactArea = "artifacts" | "saved-artifacts";
 
 function checkArtifactBudget(bytes: number, entries: number): void {
   if (bytes > maxAttachmentBytes || entries > maxArtifactEntries) {
-    throw new TaskboardError("ARTIFACT_LIMIT", "A task can keep up to 64 MiB and 64 artifact entries. Select the files needed for review.", {
-      bytes, entries, maxBytes: maxAttachmentBytes, maxEntries: maxArtifactEntries,
+    const limit = entries > maxArtifactEntries ? "entries" : "bytes";
+    const message = limit === "entries"
+      ? "Select up to 64 artifact entries per submission or cleanup, including check reports."
+      : "Stored artifacts across all submissions and cleanup exceed 64 MiB for this task.";
+    throw new TaskboardError("ARTIFACT_LIMIT", message, {
+      limit, bytes, entries, maxBytes: maxAttachmentBytes, maxEntries: maxArtifactEntries,
     });
   }
 }
@@ -346,13 +350,26 @@ function checksum(path: string, copy?: number, expectedBytes?: number): string {
 }
 
 export function saveArtifacts(store: BoardStore, id: string, root: string, input: unknown, allowMissing = false,
-  pinned?: ReadonlyMap<string, string>, area: ArtifactArea = "artifacts") {
+  options: {
+    pinned?: ReadonlyMap<string, string>;
+    area?: ArtifactArea;
+    reports?: ReadonlyMap<string, Buffer>;
+    reserved?: number;
+    preview?: boolean;
+  } = {}) {
+  const { pinned, area = "artifacts", reports, reserved = 0 } = options;
   const selected = strings(input, "artifacts");
-  if (!selected.length) return [];
-  const paths = new Map<string, { path: string; bytes: number }>();
+  const paths = new Map<string, { path: string; bytes: number; report?: Buffer }>();
+  for (const [source, report] of reports ?? []) {
+    paths.set(source, { path: source, bytes: report.length, report });
+  }
+  checkArtifactBudget(0, paths.size + reserved);
   for (const value of selected) {
     const parts = pathParts(value);
     const source = parts.join("/");
+    if (reports?.has(source)) {
+      throw new TaskboardError("INVALID_ARTIFACT_PATH", "This path belongs to a check report.", { source });
+    }
     const original = sourcePath(root, parts, allowMissing || pinned?.has(source));
     if (!original) {
       if (pinned?.has(source)) throw new TaskboardError("ARTIFACT_NOT_FOUND", "Capture the required artifact before submitting.", { source });
@@ -363,7 +380,7 @@ export function saveArtifacts(store: BoardStore, id: string, root: string, input
       throw new TaskboardError("ARTIFACT_DIRECTORY", "Select individual files needed for review.", { path: source });
     }
     paths.set(source, { path, bytes: entry.size });
-    checkArtifactBudget(entry.size, paths.size);
+    checkArtifactBudget(entry.size, paths.size + reserved);
   }
   if (!paths.size) return [];
   const existing = artifactManifest(store, id, area);
@@ -383,13 +400,12 @@ export function saveArtifacts(store: BoardStore, id: string, root: string, input
     stored.set(file, entry.size);
     total += entry.size;
   }
-  checkArtifactBudget(total, entries.size + other.length);
   const planned = [];
-  for (const [source, { path, bytes }] of paths) {
-    if (!sourcePath(root, pathParts(source))?.entry.isFile()) {
+  for (const [source, { path, bytes, report }] of paths) {
+    if (!report && !sourcePath(root, pathParts(source))?.entry.isFile()) {
       throw new TaskboardError("ARTIFACT_CHANGED", "The selected file changed before copying.", { path });
     }
-    const sha256 = checksum(path, undefined, bytes);
+    const sha256 = report ? createHash("sha256").update(report).digest("hex") : checksum(path, undefined, bytes);
     if (pinned?.has(source) && pinned.get(source) !== sha256) {
       throw new TaskboardError("ARTIFACT_CHANGED", "The required artifact changed after preview.", { source });
     }
@@ -400,8 +416,11 @@ export function saveArtifacts(store: BoardStore, id: string, root: string, input
     }
     const key = source + "\0" + sha256;
     if (!entries.has(key)) entries.set(key, { source, sha256 });
-    checkArtifactBudget(total, entries.size + other.length);
-    planned.push({ source, path, bytes, sha256, file });
+    planned.push({ source, path, bytes, sha256, file, report });
+  }
+  checkArtifactBudget(total, paths.size + reserved);
+  if (options.preview) {
+    return [];
   }
   artifactFolder(store, id, true, area);
   const created: string[] = [];
@@ -409,8 +428,8 @@ export function saveArtifacts(store: BoardStore, id: string, root: string, input
   const existingKeys = new Set(existing.map(({ source, sha256 }) => source + "\0" + sha256));
   const buckets = new Set<string>();
   try {
-    for (const { source, path, bytes, sha256, file } of planned) {
-      if (!sourcePath(root, pathParts(source))?.entry.isFile()) {
+    for (const { source, path, bytes, sha256, file, report } of planned) {
+      if (!report && !sourcePath(root, pathParts(source))?.entry.isFile()) {
         throw new TaskboardError("ARTIFACT_CHANGED", "The selected file changed before copying.", { path });
       }
       const parent = dirname(file);
@@ -421,7 +440,9 @@ export function saveArtifacts(store: BoardStore, id: string, root: string, input
         try {
           const copy = openSync(temporary, "wx");
           try {
-            if (checksum(path, copy, bytes) !== sha256) {
+            if (report) {
+              writeFileSync(copy, report);
+            } else if (checksum(path, copy, bytes) !== sha256) {
               throw new TaskboardError("ARTIFACT_CHANGED", "The artifact changed while copying.", { path: source });
             }
             fsyncSync(copy);
