@@ -3552,7 +3552,11 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           const previousRetry = queue.integrations.get(attempt);
           queue.integrations.delete(busyAttempt);
           queue.integrations.set(attempt, Infinity);
-          const postponeBusy = (retryAfter: number) => {
+          const postponeBusy = (retryAfter: number, source: "review" | "accept" = "review") => {
+            // The accept CLI records its own deferrals. A blocked review never reaches it.
+            if (source === "review") {
+              recordAcceptancePhase(project, task, "deferred", "BOARD_BUSY retry review after lock release");
+            }
             // A target update invalidates the review snapshot, but not the delay for this submission.
             if (previousRetry === undefined) {
               queue.integrations.delete(attempt);
@@ -3586,7 +3590,11 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
             continue;
           }
           if (review.data.reviewMode !== "reviewer" || review.data.revision !== task.revision) continue;
-          if (review.data.stale) { retryStaleSubmission(task.id + ": submission changed"); continue; }
+          if (review.data.stale) {
+            recordAcceptancePhase(project, task, "deferred", "STALE_SUBMISSION restore submission for retry");
+            retryStaleSubmission(task.id + ": submission changed");
+            continue;
+          }
           if (review.data.reviewerApproval?.targetHead !== review.data.targetHead) {
             if (review.data.reviewSkillActionIssue) continue;
             if (reviewTaskPaused(project, task, board.settings)) {
@@ -3642,7 +3650,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
               if (latest.ok && (latest.data.status !== "review" || latest.data.revision !== review.data.revision)) continue;
             }
             if (accepted.error.code === "BOARD_BUSY") {
-              postponeBusy(Math.max(now, Date.now()) + boardBusyReviewDelay);
+              postponeBusy(Math.max(now, Date.now()) + boardBusyReviewDelay, "accept");
               continue;
             }
             integrationFailed("accept " + task.id + ": " + accepted.error.message);

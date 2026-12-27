@@ -8091,6 +8091,12 @@ test("reviewer acceptance waits without changing the target or invalidating appr
   assert.equal(waiting.revision, task.revision);
   assert.equal(waiting.acceptanceWait.error.code, "LOCAL_CHANGES_CONFLICT");
   assert.deepEqual(waiting.acceptanceWait.paths, ["source.txt"]);
+  const phases = () => cli(root, ["timeline", task.id]).events.filter(
+    (entry: { event: string }) => entry.event === "acceptance");
+  const deferred = phases().at(-1);
+  assert.equal(deferred.result, "deferred");
+  assert.equal(deferred.reason, "r" + task.revision + " LOCAL_CHANGES_CONFLICT retry when local changes or target HEAD change");
+  t.diagnostic(deferred.at + " " + deferred.result + " " + deferred.reason);
   assert.deepEqual(readFileSync(index), indexBefore);
   assert.equal(git(root, "hash-object", "--no-filters", "--", source), fileBefore);
   assert.equal(git(root, "rev-parse", "HEAD"), originalHead);
@@ -8107,6 +8113,7 @@ test("reviewer acceptance waits without changing the target or invalidating appr
   const changed = cli(root, ["accept", task.id, "--compact"], accept);
   assert.equal(changed.status, "review");
   assert.notEqual(changed.acceptanceWait.fingerprint, waiting.acceptanceWait.fingerprint);
+  assert.equal(phases().at(-1).reason, deferred.reason);
   git(root, "stash", "push", "-m", "Keep local content");
   git(root, "commit", "--allow-empty", "-m", "chore: advance target");
   const newHead = git(root, "rev-parse", "HEAD");

@@ -26,6 +26,7 @@ import { CodexRpcRejection } from "../src/desktop/codex-rpc.ts";
 import { pendingReviewApprovals } from "../src/desktop/automation-delivery.ts";
 import { reviewsAcceptanceRepair, taskAgentSettings, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer } from "../src/cli/model.ts";
 import { reviewSkillActionIssue } from "../src/cli/expert-team.ts";
+import { recordAcceptancePhase } from "../src/cli/timeline.ts";
 import { writeJson } from "../src/cli/storage.ts";
 import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
 
@@ -196,6 +197,11 @@ function fixture(mode = "human", readVersion?: () => Promise<string | undefined>
       !board.settings.autoMode || taskReviewMode(board.tasks.find((task: any) => task.id === review.id), board.settings) !== review.mode
         ? undefined : slots.acquire("project", role, board.settings.taskLimits),
     publishReviewActivity: () => {},
+    recordAcceptancePhase: (_project: string, task: { id: string; revision: number }, result: "deferred", reason: string) => {
+      if (watch.timelineRoot) {
+        recordAcceptancePhase(watch.timelineRoot, task, result, reason);
+      }
+    },
     reviewSubmission: async (_: unknown, id: string, _retryLimit: number, _mode: string,
       onReadBusy?: (retryAfter: number) => void) => {
       reviews.push(id);
@@ -2021,12 +2027,18 @@ for (const staleAt of ["review", "accept"] as const) {
     });
     cli(["review-approve", id], { revision, targetHead, summary: "Reviewed", evidence: ["Read the change"] });
 
+    let busy = staleAt === "review";
     let injectEdit = true;
     const reviewResults: boolean[] = [];
     const acceptResults: string[] = [];
     const f = fixture("reviewer");
+    f.watch.timelineRoot = root;
     f.watch.runCli = (args: string[], input: unknown) => {
       const [command] = args;
+      if (busy && command === "review") {
+        busy = false;
+        return { ok: false, error: { code: "BOARD_BUSY", message: "Board locked" } };
+      }
       if (injectEdit && command === staleAt) {
         writeFileSync(submittedFile, "unsubmitted edit\n");
         injectEdit = false;
@@ -2044,8 +2056,22 @@ for (const staleAt of ["review", "accept"] as const) {
     const snapshot = cli(["list", "--compact"]);
     Object.assign(f.board, { settings: snapshot.settings, tasks: snapshot.tasks });
 
-    const now = Date.now();
+    const phases = () => cli(["timeline", id]).events.filter(
+      (event: { event: string }) => event.event === "acceptance");
+    if (busy) {
+      await f.tick();
+      const deferred = phases().at(-1);
+      assert.equal(deferred.result, "deferred");
+      assert.equal(deferred.reason, "r" + revision + " BOARD_BUSY retry review after lock release");
+      assert.deepEqual(acceptResults, []);
+      t.diagnostic(deferred.at + " " + deferred.result + " " + deferred.reason);
+    }
+    const now = Date.now() + 1000;
     await f.tick(now);
+    const stale = phases().at(-1);
+    assert.equal(stale.result, "deferred");
+    assert.equal(stale.reason, "r" + revision + " STALE_SUBMISSION restore submission for retry");
+    t.diagnostic(stale.at + " " + stale.result + " " + stale.reason);
     assert.deepEqual(reviewResults, [staleAt === "review"]);
     assert.deepEqual(acceptResults, staleAt === "accept" ? ["STALE_SUBMISSION"] : []);
     const waiting = cli(["show", id, "--compact"]);
@@ -2080,6 +2106,10 @@ for (const staleAt of ["review", "accept"] as const) {
     assert.equal(cli(["show", id, "--compact"]).status, "done");
     assert.equal(readFileSync(join(root, "source.txt"), "utf8"), "submitted\n");
     assert.equal(f.integrationAttempts(), 0);
+    const events = phases();
+    assert.equal(events.at(-1).result, "accepted");
+    assert.equal(events.filter((event: { result: string }) => event.result === "deferred").length,
+      staleAt === "review" ? 2 : 1);
   });
 }
 

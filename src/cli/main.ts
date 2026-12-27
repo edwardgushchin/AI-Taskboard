@@ -2757,6 +2757,9 @@ async function main() {
             }));
             if (automatic && task.status === "done") {
               recordAcceptancePhase(location.root, automatic, "accepted", task.git?.accepted);
+            } else if (automatic && task.acceptanceWait) {
+              recordAcceptancePhase(location.root, automatic, "deferred",
+                task.acceptanceWait.error.code + " retry when local changes or target HEAD change");
             }
             return task.status === "done" ? cleanAcceptedTask(store, task) : task;
           })).catch(error => {
