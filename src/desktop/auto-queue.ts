@@ -3,6 +3,7 @@ import type { BoardSettings, Task } from "../cli/model.ts";
 import { earliestOpenRelease, releaseWait } from "../cli/auto-queue.ts";
 
 export type QueueTask = Pick<Task, "id" | "status" | "priority" | "dueDate" | "milestone" | "schedule" | "launchRequested"> & {
+  questionAudience?: "owner" | "manager";
   readySince?: string; unfinishedDependencies?: string[]; mergeRepair?: boolean;
 };
 
@@ -43,7 +44,8 @@ export function launchableTasks<T extends QueueTask>(tasks: T[], now: number, qu
   boardTasks: readonly QueueTask[] = tasks) {
   if (queue?.paused) return [];
   const release = earliestOpenRelease(boardTasks);
-  return tasks.filter(task => task.status === "ready" && !queue?.held.includes(task.id) && !releaseWait(task, release) &&
+  return tasks.filter(task => task.status === "ready" && !task.questionAudience &&
+    !queue?.held.includes(task.id) && !releaseWait(task, release) &&
     !task.unfinishedDependencies?.length && (!task.schedule || (!task.schedule.paused && Date.parse(task.schedule.nextAt) <= now)));
 }
 

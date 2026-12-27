@@ -8,6 +8,29 @@ import { goalQueueCondition } from "../src/desktop/iterative-goal.ts";
 const task = (id: string, extra: Partial<QueueTask> = {}): QueueTask => ({ id, status: "ready", priority: "normal", ...extra });
 const milestone = (number: number) => ({ repository: "owner/repo", number, title: "Release" });
 
+test("an empty reserve can use an independent goal draft once while another card waits", () => {
+  const waiting = task("T-0001", { questionAudience: "owner" });
+  const dependent = task("T-0002", { unfinishedDependencies: [waiting.id] });
+  const draft = {
+    ...task("T-0003", { status: "draft" }),
+    managerGoalId: "goal",
+    managerCanApproveDraft: true as const,
+  };
+  const board = [waiting, dependent, draft, { ...draft, id: "T-0004", managerGoalId: "another" }];
+  const goal = { project: "project", state: { goalId: "goal", questions: [] } };
+  const first = goalQueueCondition(board, board, new Set(), 4, Date.now(), undefined, 1, goal);
+  assert.equal(first.ready, 0);
+  assert.deepEqual(first.confirmedDrafts, [draft.id]);
+  const saved = { ...goal, state: { ...goal.state, reserveDrafts: first.reserveDrafts } };
+  const repeated = goalQueueCondition(board, board, new Set(), 4, Date.now(), undefined, 1, saved);
+  assert.equal(repeated.waitFor, first.waitFor);
+  assert.deepEqual(repeated.confirmedDrafts, []);
+  const pause = { revision: 1, paused: true, held: [], order: [] };
+  const paused = goalQueueCondition(board, board, new Set(), 4, Date.now(), pause, 1, goal);
+  assert.equal(paused.waitFor, undefined);
+  assert.equal(paused.confirmedDrafts, undefined);
+});
+
 test("a stale plan is reassessed only when a ready task would launch", () => {
   const now = Date.parse("2026-11-29T00:00:00Z");
   const ready = { ...task("T-0001"), expertPlanPending: true as const };
