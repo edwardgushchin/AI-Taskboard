@@ -479,6 +479,7 @@ export interface Task {
   lastCheckAttempt?: { revision: number; checks: NonNullable<Task["result"]>["boardChecks"]; priorFailure?: true };
   result?: { boardChecks?: {
     name: string; program?: string; mode: string; outcome: string; source?: string; sha256?: string;
+    reuse?: { source: string; head: string; tree: string; started: number; reason: string };
     rustReview?: number[];
     lintReview?: string[];
   }[];

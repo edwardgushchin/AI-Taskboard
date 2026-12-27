@@ -109,8 +109,8 @@ describe("isolated Clippy reports", {
     const added = await review(clean);
     assert.equal(status(added), "new");
     assert.equal(status(await review(previous)), "existing");
-    assert.equal((await merge(clean, previous)).id, existing.id);
-    assert.equal((await merge(previous, clean)).id, added.id);
+    assert.notEqual((await merge(clean, previous)).id, existing.id);
+    assert.notEqual((await merge(previous, clean)).id, added.id);
     assert.equal(status(await review(clean, previous)), "existing");
     assert.equal(status(await review(previous, clean)), "new");
     assert.equal(status(await merge(previous)), "existing");

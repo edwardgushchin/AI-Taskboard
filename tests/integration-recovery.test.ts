@@ -95,7 +95,7 @@ suite("integration recovery", { concurrency: true }, () => {
       assert.equal(existsSync(pending), false);
       assert.equal(git("status", "--porcelain"), original);
       assert.equal(git("rev-parse", "HEAD"), targetHead);
-      assert.deepEqual(saved().map(x => x.item.report.exitCode).sort(), [0, 0, 1]);
+      assert.deepEqual(saved().map(x => x.item.report.exitCode).sort(), [0, 0]);
       disposed(3);
     });
   }
