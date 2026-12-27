@@ -538,6 +538,10 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
         assert.match(instructions, /verify the paths and checksums/);
       }
       if (!reviewTurn && !manualTurn && !cleanupTurn) {
+        if (prompt.startsWith("AI Taskboard queue: test notice")) {
+          assert.match(instructions, /incoming draft questions/);
+          assert.match(instructions, /pendingDraftQuestions.*owner decisions to the owner/);
+        }
         assert.match(instructions, /reviewer approval can unblock dependent work.*before dispatching more independent work/);
         assert.match(instructions, /Lifecycle cleanup and its diagnostics are internal/);
         assert.match(instructions, /only what changes the recipient's work/);
@@ -8461,6 +8465,91 @@ test("manager can create and dispatch a task in an existing working directory", 
     return { text: "Запущено." };
   });
   assert.equal(result.ok, true, JSON.stringify(result.error));
+});
+
+test("background task_wait handles other drafts during and between waits", { timeout: 90_000 }, async t => {
+  const f = fixture(t);
+  const cli = async (args: string[], input?: unknown) => {
+    const result = await f.cli(args, input);
+    assert.equal(result.ok, true, JSON.stringify(result));
+    return result.data;
+  };
+  await cli(["init"], { git: false });
+  await cli(["settings"], { autoMode: true });
+  const create = (title: string) => cli(["create"], plannedDraft({ title, workingDirectory: f.project }));
+  const first = await create("Running");
+  const during = await create("Format");
+  const between = await create("Encoding");
+  const read = await create("Delimiter");
+  const other = fixture(t);
+  await other.cli(["init"], { git: false });
+  const foreign = (await other.cli(["create"], plannedDraft({ title: "Other board" }))).data;
+  assert.equal(foreign.id, first.id);
+  const ask = (id: string, text: string) => cli(["expert-message", id], {
+    actor: "agent", to: "manager", kind: "question", text,
+  });
+  f.setRunning(first.id, true);
+  const board = await cli(["list", "--compact"]);
+  f.schedule(board, async act => {
+    const wait = () => act("task_wait", { ids: [first.id] });
+    const waiting = wait();
+    assert.equal(f.boardListeners.size, 1);
+    const unrelated = await other.cli(["expert-message", foreign.id], {
+      actor: "agent", to: "manager", kind: "question", text: "Other project?",
+    });
+    assert.equal(unrelated.ok, true);
+    await other.pushBoard();
+    const question = await ask(during.id, "Which format?");
+    await f.pushBoard();
+    const event = (await waiting).data;
+    assert.equal(event.tasks[0].running, true);
+    assert.equal(event.inbox.length, 1);
+    assert.equal(event.inbox[0].id, during.id);
+    assert.equal(event.inbox[0].sequence, question.sequence);
+    assert.equal(event.inbox[0].draftQuestion, true);
+    assert.equal(f.boardListeners.size, 0);
+    const answer = async (id: string, replyTo: number, text: string) => {
+      const reply = await act("team_message", { id, to: id, kind: "update", replyTo, text });
+      assert.equal(reply.ok, true, JSON.stringify(reply));
+      return reply.data.sequence;
+    };
+    await answer(during.id, question.sequence, "Use CSV.");
+    const next = await ask(between.id, "Which encoding?");
+    const immediate = (await wait()).data;
+    assert.equal(immediate.inbox.length, 1);
+    assert.equal(immediate.inbox[0].id, between.id);
+    assert.equal(immediate.tasks[0].running, true);
+    const reply = await answer(between.id, next.sequence, "Use UTF-8.");
+    assert.ok(Number.isInteger(reply));
+    assert.equal(await answer(between.id, next.sequence, "Use UTF-8."), reply);
+    const pending = await ask(read.id, "Which delimiter?");
+    const inbox = (await act("manager_inbox", {})).data;
+    assert.equal(inbox.length, 1);
+    assert.equal(inbox[0].id, read.id);
+    const reminder = (await wait()).data;
+    assert.equal(reminder.tasks[0].running, true);
+    assert.deepEqual(structuredClone(reminder.pendingDraftQuestions), [{ id: read.id, sequence: pending.sequence }]);
+    assert.equal(reminder.inbox.length, 0);
+    const resumed = wait();
+    await f.pushBoard();
+    await f.pushBoard();
+    assert.equal(f.boardListeners.size, 1);
+    await answer(read.id, pending.sequence, "Use a comma.");
+    assert.deepEqual(await cli(["manager-inbox"]), []);
+    f.setRunning(first.id, false);
+    await f.pushBoard();
+    const finished = (await resumed).data;
+    assert.equal(finished.tasks[0].running, false);
+    assert.equal(finished.inbox.length, 0);
+    assert.equal(f.boardListeners.size, 0);
+    return { text: "Handled" };
+  });
+  const result = await f.automaticNotice(board);
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal((await other.cli(["manager-inbox"])).data[0].text, "Other project?");
+  assert.equal((await cli(["show", between.id])).history.filter(
+    (item: { expertMessage?: { from: string } }) => item.expertMessage?.from === "manager"
+  ).length, 1);
 });
 
 test("the manager cannot approve a draft with a newly saved question", async t => {

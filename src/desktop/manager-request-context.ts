@@ -165,7 +165,7 @@ export function managerRequestContext({
     : reviewIds ? autoReviewInstructions : (isManual(settings)
       ? [manualContext(settings), managerTagInstructions, russianWriting].join("\n")
       : boardInstructions) + (autoNotice ?
-    " Handle only the specified expert plans, addressed executor questions, review stops, post-merge checks, blockers or integration failures in this short run. Do not create or resume a goal. " +
+    " Handle only the specified expert plans, addressed executor questions, review stops, post-merge checks, blockers or integration failures and incoming draft questions in this short run. Do not create or resume a goal. " +
     "Read manager_inbox, handle the specified notices and acknowledge them with manager_ack. Do not retry an unchanged blocker. " +
     "For a merge conflict, organize repair with task_start resolveConflicts:true in the same card and worktree without asking permission to start repair. " +
     "Require a new submission and review after repair; human acceptance stays with the user. Do not perform routine dispatch or accept human-mode submissions. " : "") + (
