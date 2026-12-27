@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from "no
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { skillCommandArgs } from "../cli/expert-team.ts";
-import { git, gitBlob } from "../cli/git.ts";
+import { git, gitBlob, renamedPaths } from "../cli/git.ts";
 import { TaskboardError, type DocumentScan, type TaskGit } from "../cli/model.ts";
 
 type Result = { exitCode: number; stdout: string; stderr: string; timedOut?: boolean };
@@ -99,22 +99,14 @@ function snapshot(root: string, base: string, path: string) {
       const previous = git(root, ["rev-parse", "--verify", base + ":" + path]).trim();
       return { blob, previous, previousPath: path };
     }
-    const removed = git(root, ["ls-files", "--deleted", "-z"], env).split("\0").filter(Boolean);
-    for (let i = 0; i < removed.length; i += 32) {
-      git(root, ["update-index", "--remove", "--", ...removed.slice(i, i + 32)], env);
+    if (!git(root, ["ls-files", "--deleted", "-z"], env)) {
+      return { blob };
     }
-    const changes = git(root, ["diff", "--cached", "--name-status", "-z", "-M", base], env).split("\0");
-    let previousPath = path;
-    for (let i = 0; i < changes.length - 1;) {
-      const status = changes[i++];
-      const source = changes[i++];
-      if (status.startsWith("R")) {
-        if (changes[i++] === path) {
-          previousPath = source;
-        }
-      } else if (status === "A" && source === path) {
-        return { blob };
-      }
+    // Include competing destinations so one deletion cannot count as two renames.
+    git(root, ["add", "-A", "--", "."], env);
+    const previousPath = renamedPaths(root, base, undefined, env).get(path);
+    if (!previousPath) {
+      return { blob };
     }
     const previous = git(root, ["rev-parse", "--verify", base + ":" + previousPath]).trim();
     return { blob, previous, previousPath };
@@ -140,28 +132,21 @@ export function matchFindings(before: string, after: string, old: Finding[], cur
   while (right <= lines.length && left <= original.length) {
     mapped.set(right++, left++);
   }
-  // Reserve unchanged lines first. A duplicate inserted earlier must not consume their evidence.
+  // A surviving line owns its old findings even if the new context cleared them.
+  const retained = new Set(mapped.values());
   const available = new Map<string, number[]>();
-  const key = (f: Finding, content: string) => JSON.stringify([f.rule, f.hard, f.column, content]);
+  const key = (f: Finding, content: string, line?: number) => JSON.stringify([f.rule, f.hard, f.column, content, line]);
   for (const finding of old) {
-    const id = key(finding, original[finding.line - 1]);
+    const id = key(finding, original[finding.line - 1], retained.has(finding.line) ? finding.line : undefined);
     const matches = available.get(id) ?? [];
     matches.push(finding.line);
     available.set(id, matches);
   }
   for (const finding of current) {
-    const matches = available.get(key(finding, lines[finding.line - 1]));
-    const line = mapped.get(finding.line);
-    if (line && matches?.includes(line)) {
-      finding.previousLine = matches.splice(matches.indexOf(line), 1)[0];
-    }
-  }
-  for (const finding of current) {
-    if (!finding.previousLine && !mapped.has(finding.line)) {
-      const moved = available.get(key(finding, lines[finding.line - 1]))?.pop();
-      if (moved) {
-        finding.previousLine = moved;
-      }
+    const id = key(finding, lines[finding.line - 1], mapped.get(finding.line));
+    const previousLine = available.get(id)?.pop();
+    if (previousLine !== undefined) {
+      finding.previousLine = previousLine;
     }
   }
 }

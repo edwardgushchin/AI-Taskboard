@@ -184,6 +184,10 @@ test("document findings retain moved lines without spending one hit twice", () =
   const neighbour = [hit(2)];
   matchFindings("old\na—", "new\na—", [], neighbour, "@@ -1 +1 @@");
   assert.equal(neighbour[0].previousLine, undefined);
+  const copy = [hit(4)];
+  matchFindings("old\na—\nend", "new\na—\nend\na—", [hit(2)], copy,
+    "@@ -1 +1 @@\n@@ -3,0 +4 @@");
+  assert.equal(copy[0].previousLine, undefined);
 });
 
 test("exit 1 needs a complete, consistent scan and valid Unicode positions", () => {
@@ -297,6 +301,20 @@ if (scanner) {
         assert.ok(!reply.ok, JSON.stringify(reply));
         return reply.error;
       };
+      const source = join(worktree, old);
+      cpSync(join(f.root, old), source);
+      assert.equal(failure(await submit()).code, "SKILL_USE_REQUIRED");
+      const copy = await run();
+      assert.equal(copy.previousPath, undefined);
+      assert.equal(copy.findings.filter(hit => hit.hard && !hit.previousLine).length, 14);
+      observe("copy");
+      assert.ok((await evidence.verify({ revision })).ok);
+      assert.equal(failure(await submit()).code, "CHECKS_REQUIRED");
+      rmSync(source);
+      assert.equal(failure(await submit()).code, "SKILL_USE_REQUIRED");
+      assert.deepEqual(await run(), report);
+      observe("renamed");
+      assert.ok((await evidence.verify({ revision })).ok);
       if (policy === "full") {
         assert.equal(failure(await submit()).code, "CHECKS_REQUIRED");
         return;
