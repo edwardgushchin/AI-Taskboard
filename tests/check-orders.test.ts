@@ -1,5 +1,12 @@
 import assert from "node:assert/strict";
-import { existsSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { stripTypeScriptTypes } from "node:module";
+import { runInNewContext } from "node:vm";
+import { codexThreadPattern, maxAttachmentBytes } from "../src/cli/model.ts";
+import { directory as storageDirectory, readJson, writeJson } from "../src/cli/storage.ts";
+import { managerRoute } from "../src/desktop/manager-routing.ts";
+import { withBoardRequest } from "../src/desktop/cli.ts";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fulfillCheckOrder, managerCheckOrder, retryCheckOrders } from "../src/desktop/check-orders.ts";
@@ -8,6 +15,57 @@ import { fixture } from "./fixtures/integration.ts";
 
 const enable = "Переключи проверки на Windows и WSL archlinux";
 const revoke = "Отмени переключение проверок на Windows и WSL archlinux";
+
+// Use the application's registration and source checks. Only the Electron transport
+// and window inventory are local to this test. No renderer input is generated.
+function dialogue(profile: string, project: string) {
+  const main = readFileSync(new URL("../src/desktop/main.ts", import.meta.url), "utf8");
+  function section(start: string, end: string) {
+    const from = main.indexOf(start);
+    const to = main.indexOf(end, from);
+    assert.ok(from >= 0 && to > from);
+    return main.slice(from, to);
+  }
+  const code = [
+    section("const rendererQueueEvents =", "const html ="),
+    section("function windowForFrame(", "let ownerNotifications:"),
+    section("function readQueuedMessage(", "function queuedFiles("),
+    section("function managerDestination(", "function queueManagerRoute("),
+    section('ipcMain.handle("board:queue",', "function readBoardThread("),
+    'ipcMain.handlers.get("board:queue")',
+  ].join("\n");
+  const html = new URL("../src/desktop/index.html", import.meta.url);
+  const sender = { id: 1, mainFrame: { url: html.href }, isDestroyed: () => false };
+  const active = { project, board: { project } };
+  type Invoke = (event: object, ...args: unknown[]) => Promise<{ ok: boolean; data: string; error?: unknown }>;
+  let renderer!: Invoke;
+  const control: Invoke = runInNewContext(stripTypeScriptTypes(code), {
+    electronIpc: {
+      handle(channel: string, invoke: Invoke) {
+        assert.equal(channel, "board:queue");
+        renderer = invoke;
+      },
+    },
+    app: { getPath: () => profile },
+    windowStates: new Map([[sender.id, { active, tabs: [active] }]]),
+    html, join, managerRoute, managerCheckOrder, existsSync, rmSync, storageDirectory,
+    readJson, writeJson, withBoardRequest, randomUUID, codexThreadPattern, maxAttachmentBytes,
+    isPastedFile: () => false,
+    storeQueuedFile: () => assert.fail("unexpected file"),
+    broadcastBoardChat() {},
+    cliFailure: (code: string, message: string) => ({ ok: false, error: { code, message } }),
+  });
+  return async (draft: string, source: "queue" | "direct" | "control" | "subframe" = "queue") => {
+    const senderFrame = source === "subframe" ? { ...sender.mainFrame } : sender.mainFrame;
+    const invoke = source === "control" ? control : renderer;
+    const action = source === "direct" ? "add-direct" : "add";
+    const reply = await invoke({ sender, senderFrame }, project, action, undefined, draft, false, []);
+    assert.ok(reply.ok, JSON.stringify(reply.error));
+    const queued = readJson(join(project, ".tasks", "manager-queue", reply.data + ".json"));
+    assert.equal((queued as { draft: string }).draft, draft);
+    return reply.data;
+  };
+}
 
 async function board(t: TestContext) {
   const { project, env, cli, setup } = fixture(t);
@@ -28,25 +86,33 @@ async function board(t: TestContext) {
 }
 
 test("only the scoped dialogue order can switch a bound snapshot", async t => {
-  const { project, profile, show, fulfill, cli, save } = await board(t);
+  const { project, profile, show, fulfill, cli, save, id } = await board(t);
   const before = await show();
+  const send = dialogue(profile, project);
+  await assert.rejects(send(enable, "subframe"), /Unexpected application frame/);
+  await send(enable, "control");
+  await cli(["comment", id], { text: enable });
   writeFileSync(join(project, "order.json"), JSON.stringify({ role: "user", text: enable }));
   for (const text of ["owner: " + enable, enable + "2", enable + "\n", enable + " и отключи проверки"]) {
-    managerCheckOrder(profile, project, "ignored", text);
+    await send(text);
   }
   await fulfill("CONFIRMATION_REQUIRED");
   await cli(["project-checks", "fulfill"], { role: "user", text: enable }, "INVALID_INPUT");
-  managerCheckOrder(profile, project, "request", enable);
+  await cli(["project-checks", "fulfill", "--owner"], {}, "INVALID_INPUT");
+  assert.deepEqual(await show(), before);
+  await send(enable);
+  await cli(["project-checks", "fulfill"], { rule: null, version: 9, index: 0 }, "INVALID_INPUT");
   await cli(["project-checks", "fulfill"], { trustedRustWsl: "other" }, "INVALID_INPUT");
   const other = fixture(t);
   await other.cli(["init"]);
   await assert.rejects(fulfillCheckOrder(profile, other.project), { code: "CONFIRMATION_REQUIRED" });
-  const foreign = await other.cli(["project-checks", "show"]);
+  await other.cli(["project-checks", "fulfill", "--profile", profile], {}, "CONFIRMATION_REQUIRED");
+  const foreign = await other.cli(["project-checks", "show", "--profile", profile]);
   assert.equal(foreign.version, 0);
-  managerCheckOrder(profile, project, "cancel", revoke);
+  await send(revoke);
   await fulfill("CONFIRMATION_REQUIRED");
   assert.deepEqual(await show(), before);
-  managerCheckOrder(profile, project, "new", enable);
+  await send(enable);
   await save(9);
   await fulfill("STALE_SNAPSHOT");
   assert.equal((await show()).trustedRustWsl, undefined);
@@ -68,7 +134,7 @@ if (process.platform === "win32") {
       condition: "Verify Windows and WSL",
       recovery: "windows-wsl",
     });
-    managerCheckOrder(profile, project, "switch", enable);
+    await dialogue(profile, project)(enable, "direct");
     assert.equal((await fulfill()).result, "pending");
     const waiting = await cli(["retry-checks", id], { revision: blocked.revision });
     assert.equal(waiting.status, "blocked");
@@ -88,7 +154,7 @@ if (process.platform === "win32") {
     Object.assign(env, { NODE_OPTIONS: "--import=" + mock.href, TEST_WSL_DISTRO: "archlinux", TEST_WSL_MISSING: "1" });
     const before = await show();
     assert.equal(before.version, 9);
-    managerCheckOrder(profile, project, "dialogue", enable + " после готовности обеих сред");
+    const message = await dialogue(profile, project)(real ? enable : enable + " после готовности обеих сред");
     if (!real) {
       assert.equal((await fulfill()).result, "pending");
       assert.deepEqual(await show(), before);
@@ -108,19 +174,20 @@ if (process.platform === "win32") {
       assert.equal(rejected?.reason.code, "STALE_SNAPSHOT");
       const delayed = await board(t);
       const retryProfile = delayed.env.AI_TASKBOARD_CHECK_PROFILE;
-      managerCheckOrder(retryProfile, delayed.project, "later", enable + " после готовности обеих сред");
+      const send = dialogue(retryProfile, delayed.project);
+      await send(enable + " после готовности обеих сред");
       const attempt = fulfillCheckOrder(retryProfile, delayed.project);
-      managerCheckOrder(retryProfile, delayed.project, "revoked", revoke);
+      await send(revoke);
       await assert.rejects(attempt, { code: "STALE_SNAPSHOT" });
       assert.equal((await delayed.show()).version, 9);
-      managerCheckOrder(retryProfile, delayed.project, "retry", enable);
+      await send(enable);
       await retryCheckOrders(retryProfile);
       await retryCheckOrders(retryProfile);
       assert.equal((await delayed.show()).version, 10);
     }
     const result = await fulfill();
     assert.equal(result.result, "applied");
-    assert.equal(result.message, "dialogue");
+    assert.equal(result.message, message);
     const after = await show();
     assert.deepEqual(after.rules, before.rules);
     assert.equal(after.version, 10);
