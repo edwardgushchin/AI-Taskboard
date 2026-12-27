@@ -6402,10 +6402,18 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   const iterationReceipt = pendingIteration;
   let observed = iterationReceipt?.decision;
   let dispatchedState: IterativeGoalState | undefined;
-  const saveStep = async (before: IterativeGoalState, next: IterativeGoalState, waiting = false) => {
+  const saveStep = async (
+    before: IterativeGoalState,
+    next: IterativeGoalState & { step: string },
+    source: "report" | "final"
+  ) => {
+    const waiting = Boolean(next.requiredDraftId || reserveWait(next.step));
     const { decision } = await readDecision(next);
     if (waiting && observed && !sameGoalDecision(observed, decision)) {
       throw new TaskboardError("REVISION_CONFLICT", "Read goal_read and reassess the waiting condition against the current board.");
+    }
+    if (source === "report" && preparesReserve && next.reserveTurn && waiting) {
+      next.reserveTurn.waiting = true;
     }
     onBoard(runtimeLocation(project), store => {
       verifyDecision(store, decision, before);
@@ -7382,11 +7390,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         if (iteration) {
           const before = readIterativeGoal(project, iteration.id);
           const state = structuredClone(before);
-          const waiting = Boolean(requiredDraftId || reserveWait(text));
-          if (preparesReserve && state.reserveTurn && waiting) {
-            state.reserveTurn.waiting = true;
-          }
-          await saveStep(before, { ...state, step: text.trim(), requiredDraftId }, waiting);
+          await saveStep(before, { ...state, step: text.trim(), requiredDraftId }, "report");
           reserveReported = true;
           if (complete) {
             if (!running.goal || running.changingGoal || saved.goal.status !== "active") {
@@ -8268,7 +8272,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       if (reserveCompleted && state.reserveTurn) {
         state.reserveTurn.completed = true;
       }
-      await saveStep(before, { ...state, step: response.text.trim() });
+      await saveStep(before, { ...state, step: response.text.trim() }, "final");
     } else if (preparesReserve && response.goalStatus === "active" && !response.text.trim()) {
       reserveInterrupted = true;
     }

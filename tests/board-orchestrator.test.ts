@@ -2627,7 +2627,7 @@ test("release dispatch rechecks the queue and milestone under the start lock", {
   assert.deepEqual(gitLaunches, [ordinary.id]);
 });
 
-test("a goal iteration rejects stale waiting reports and consumes an event once", async t => {
+async function goalIterationFixture(t: TestContext) {
   const f = fixture(t);
   await f.cli(["init"], { git: false });
   await f.cli(["settings"], { autoMode: true, reviewMode: "human", taskLimits: { executor: 1 } });
@@ -2639,8 +2639,39 @@ test("a goal iteration rejects stale waiting reports and consumes an event once"
   const snapshot = { goalId: id, questions: [], enabled: true, step: "Waiting for: obsolete T-0001" };
   saveIterativeGoal(f.project, snapshot);
   const board = (await f.cli(["list", "--compact"])).data;
-  const step = { id, snapshot, epoch: board.settings.autoModeEnabledAt, questions: [],
-    executors: executorSnapshot(runtimeEntries(f.project)), limit: 1, reasons: [{ kind: "instructions" }] };
+  const step = {
+    id,
+    snapshot,
+    epoch: board.settings.autoModeEnabledAt,
+    questions: [],
+    executors: executorSnapshot(runtimeEntries(f.project)),
+    limit: 1,
+    reasons: [{ kind: "instructions" }]
+  };
+  return { f, id, draft, board, step };
+}
+
+test("a goal iteration cannot save a rejected wait in its final answer without goal_read", async t => {
+  const { f, id, draft, board, step } = await goalIterationFixture(t);
+  const text = "Waiting for: executor on T-0001";
+  const result = await f.iterate(board, step, async act => {
+    const blocked = await f.cli(["block", draft.id], {
+      allowUnstarted: true,
+      reason: "Missing approval",
+      condition: "Ask owner"
+    });
+    assert.ok(blocked.ok, JSON.stringify(blocked));
+    const stale = await act("goal_report", { text });
+    assert.equal(stale.error?.code, "REVISION_CONFLICT", JSON.stringify(stale));
+    return { text, goalStatus: "active" };
+  });
+  assert.notEqual(readIterativeGoal(f.project, id).step, text);
+  assert.equal(result.ok, false);
+  assert.match(result.error.message, /goal_read/);
+});
+
+test("a goal iteration rejects stale waiting reports and consumes an event once", async t => {
+  const { f, id, draft, board, step } = await goalIterationFixture(t);
   let starts = 0;
   const configure = async (version: number) => {
     const rule = { name: "Rust", program: "cargo", args: ["test"], cwd: ".", mode: version ? "off" : "required",
