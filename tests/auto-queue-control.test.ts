@@ -8,10 +8,11 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { updateAutoQueue } from "../src/cli/auto-queue.ts";
 import { checkPublications } from "../src/cli/queue-conditions.ts";
+import { planQueue } from "../src/cli/queue-plan.ts";
 import { createTask } from "../src/cli/tasks.ts";
 import { nextReadyTask } from "../src/desktop/auto-queue.ts";
 import { initializeBoard, locateBoard, onBoard } from "../src/cli/storage.ts";
-import { matchesQueuedExecutor, runtimeEntries } from "../src/desktop/board-runtime.ts";
+import { matchesQueuedExecutor, recordReviewReturnFailure, runtimeEntries } from "../src/desktop/board-runtime.ts";
 
 test("queue controls persist, reject stale edits and gate an automatic start under the board lock", t => {
   const project = mkdtempSync(join(tmpdir(), "taskboard-auto-controls-"));
@@ -50,6 +51,12 @@ test("queue controls persist, reject stale edits and gate an automatic start und
   assert.equal(cli(["start", task.id], { revision: ready.revision, autoMode: true, autoQueueRevision: 4 }).ok, true);
   assert.equal(cli(["auto-queue"], { revision: 4, hold: [task.id] }).error.code, "INVALID_TRANSITION");
 
+  const { revision, git } = cli(["show", task.id]).data;
+  const readyMessage = cli(["message", task.id], {
+    text: "Ready", readyToSubmit: { revision, head: git.base },
+  });
+  assert.equal(readyMessage.ok, true, readyMessage.error?.message);
+  assert.equal(cli(["auto-queue"]).data.plan.next.replyTo, readyMessage.data.sequence);
   const reviewed = onBoard({ root: project, directory: join(project, ".tasks"), repository: null }, store =>
     store.save({ ...store.card(task.id), status: "review" }));
   const reason = "Carry this feedback into the next turn.";
@@ -58,9 +65,13 @@ test("queue controls persist, reject stale edits and gate an automatic start und
   const pending = () => runtimeEntries(project).find(entry => matchesQueuedExecutor(entry, returned.data));
   const request = pending();
   assert.ok(request?.reviewReturn);
+  assert.equal(cli(["auto-queue"]).data.plan.next.reason, "changes-requested");
+  const oldReminder = cli(["manager-message", task.id], { text: "Submit", replyTo: readyMessage.data.sequence });
+  assert.equal(oldReminder.error.code, "INVALID_TRANSITION");
   assert.equal(cli(["auto-queue"], { revision: 4, order: [task.id] }).error.code, "INVALID_TRANSITION");
   assert.equal(cli(["auto-queue"], { revision: 4, hold: [task.id] }).ok, true);
   assert.deepEqual(cli(["auto-queue"]).data.held, [task.id]);
+  assert.equal(cli(["auto-queue"]).data.plan.waiting[0].reason, "paused");
   assert.deepEqual(pending(), request);
   assert.equal(cli(["show", task.id]).data.history.at(-1).text, reason);
   const dispatch = {
@@ -84,6 +95,20 @@ test("queue controls persist, reject stale edits and gate an automatic start und
   const manual = cli(["create"], plannedDraft({ title: "Manual start and resume", criteria: ["Done"] })).data;
   confirmFixtureDraft(project, manual.id);
   const manualReady = cli(["approve", manual.id]).data;
+  const plan = () => cli(["auto-queue"]).data.plan;
+  const failure = { reason: "CODEX_LAUNCH_FAILED", condition: "Retry after recovery" };
+  const stale = { ...returned.data, reviewReturn: returned.data.reviewReturn - 1 };
+  assert.equal(recordReviewReturnFailure(project, stale, failure), false);
+  assert.equal(plan().next.action, "resume");
+  assert.equal(recordReviewReturnFailure(project, returned.data, failure), true);
+  const recovering = plan();
+  assert.equal(recovering.next.id, manual.id);
+  assert.equal(recovering.next.action, "start");
+  assert.deepEqual(recovering.alternatives, []);
+  assert.deepEqual(recovering.waiting, [{ id: task.id, reason: "review-return-block-pending" }]);
+  assert.deepEqual(plan(), recovering);
+  assert.deepEqual(pending()?.reviewReturnFailure, failure);
+
   assert.equal(cli(["auto-queue"], { revision: 6, paused: true, hold: [manual.id] }).ok, true);
   const started = cli(["start", manual.id], {
     revision: manualReady.revision,
@@ -228,9 +253,13 @@ test("T-0558 resumes after publication, preserving other gates and rejecting unr
   });
   assert.equal(change({ linkPublication: { project, key, task } }).conditions![0].publication?.task, task);
   const before = read().revision;
+  const plan = () => onBoard(location, store =>
+    planQueue(store, store.snapshot().tasks, [], { manager: 0, executor: 1, reviewer: 1 }));
+  assert.deepEqual(plan().waiting, [{ id, reason: "paused" }]);
   await Promise.all([check(published), check(published)]);
   await check(published);
   assert.equal(read().revision, before + 1);
+  assert.equal(plan().next?.id, id);
   assert.deepEqual(read().held, []);
   const resumed = onBoard(location, store => store.card(id));
   assert.equal(resumed.summary, "checkpoint");
@@ -259,6 +288,8 @@ test("T-0558 resumes after publication, preserving other gates and rejecting unr
   change({ confirm });
   assert.throws(() => change({ confirm }));
   assert.deepEqual(read().held, [id]);
+  assert.equal(plan().next, null);
   change({ confirm: { ...confirm, key: second } });
+  assert.equal(plan().next?.id, id);
   assert.equal(next(false, [])?.id, id);
 });

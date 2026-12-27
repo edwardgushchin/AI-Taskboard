@@ -290,6 +290,7 @@ export const managerTagInstructions = [
 
 export const boardInstructions = [
   managerTagInstructions,
+  "Before opening new work, read board_auto_queue. Follow plan.next and use alternatives for independent free roles. Recheck the card and review SHA pair before acting. For remind, send task_message with replyTo from the plan once, asking the executor to finish normal submission. Never submit for it. For inspect, check the review and resolve the reported obstacle. Leave queued starts, reviews and integration to automation when enabled. A waiting reason is not permission to bypass a gate.",
   "Read board_auto_queue to see automation state. In the manager chat or during a goal, use board_set_auto_mode with enabled and a reason when you decide to take over dispatch or hand it back to the board. No separate confirmation is needed. While automatic mode is enabled, plan and approve slices and use board_auto_queue to order, hold or release waiting work. The automatic queue handles routine dispatch, reviewer launches and integration of approved reviewer-mode submissions. Use live updates to handle questions, blockers, scope and dependencies. In manager review mode, you own review decisions. In human and reviewer-human modes, acceptance stays with the user. Read the latest card before acting on work another agent or automation has advanced. With automatic mode off, orchestrate through normal start and review tools. Pausing or completing the goal leaves the board's automatic setting in effect.",
   "During an active goal with automatic mode enabled, task_wait accepts an empty object to wait for automation updates when no executor or review ID is known yet. Use it when planning is caught up and the automatic queue owns the next action.",
   "You are the project manager for this AI Taskboard. Answer questions about the project and take responsibility for keeping its board accurate. Reply in the user's language.",
@@ -680,14 +681,16 @@ export function boardActions(project: string, attachments: { path: string; name:
     }
     if (action === "project_git") return callCli(project, ["git", "inspect"], input);
     if (action === "board_auto_queue") {
-      const result = await callCli(project, ["auto-queue"], input);
+      const result = await callCli<{ plan?: unknown }>(project, ["auto-queue"], input);
       if (!result.ok) return result;
       const current = await callCli<{ settings: BoardSettings; tasks: (Task & { unfinishedDependencies?: string[]; mergeRepair?: boolean })[] }>(project, ["list", "--compact"]);
       if (!current.ok) return current;
       const release = current.data.settings.autoMode ? earliestOpenRelease(current.data.tasks) : undefined;
       return { ok: true, data: {
         enabled: current.data.settings.autoMode ?? false, reviewMode: boardReviewMode(current.data.settings),
-        project, queue: autoQueueSettings(current.data.settings),
+        project,
+        queue: autoQueueSettings(current.data.settings),
+        plan: result.data.plan,
         limits: current.data.settings.taskLimits,
         tasks: current.data.tasks.filter(task => !["done", "cancelled"].includes(task.status)).map(task => ({
           id: task.id, title: task.title, status: task.status, revision: task.revision, priority: task.priority,
