@@ -92,7 +92,7 @@ const help = [
   "            {version,rustImage: \"name:tag\"} (pin local ID) or {version,rustImage:null} (default),",
   "            {version,from,to,indices} or {version,rebind:true}. Apply with --input-file, adding token",
   "            from preview. Review the rules and type APPLY in the owner terminal.",
-  '          retry-checks ID --project PATH --stdin ({revision,recovery:"windows-wsl"} or {revision} to recheck)',
+  '          retry-checks ID --project PATH --stdin ({revision,recovery:"windows-wsl"|"deslop-please"} or {revision} to recheck)',
   "          desktop [NAME] [--profile ABSOLUTE_PATH] [--stdin] (JSON args array in an object)",
   "            ai-taskboard --project . --json desktop view.state",
   '            ai-taskboard --project . --json desktop view.preview --stdin (gallery, zero-based image index)',

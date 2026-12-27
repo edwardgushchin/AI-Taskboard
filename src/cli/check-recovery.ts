@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { relative } from "node:path";
 import { probeRust } from "../desktop/local-rust.ts";
-import { deslopBinary } from "../desktop/deslop-please.ts";
+import { deslopBinary, probeDeslop } from "../desktop/deslop-please.ts";
 import { submissionSettings } from "../desktop/project-check-settings.ts";
 import { autoQueuePaused } from "./auto-queue.ts";
 import { dependencyStatus, unfinishedDependencies } from "./dependencies.ts";
@@ -23,18 +23,22 @@ function requiredChecks(settings: ReturnType<typeof submissionSettings>) {
 }
 
 export function armRecovery(project: string, task: Task, kind: unknown) {
-  if (kind !== "windows-wsl") {
-    throw new TaskboardError("INVALID_INPUT", "Expected recovery: windows-wsl.");
+  if (kind !== "windows-wsl" && kind !== "deslop-please") {
+    throw new TaskboardError("INVALID_INPUT", "Expected recovery: windows-wsl or deslop-please.");
   }
   const block = task.blocked;
   const event = task.history.findLast(entry => entry.to === "blocked");
   if (task.status !== "blocked" || !block || event?.actor !== "agent" || event.from !== "in_progress" ||
       block.executorStopped || block.unconfirmedTurn || block.retryExecutor || block.skillCommand ||
       !task.git?.worktree || task.acceptanceRepair || task.expertStage || hasUnresolvedCheckFailure(task)) {
-    throw new TaskboardError("INVALID_TRANSITION", "Expected an executor blocked only by the Rust check environment.");
+    throw new TaskboardError("INVALID_TRANSITION", "Expected an executor blocked only by the check environment.");
   }
   const condition = block.recovery?.condition ?? block.condition;
-  const required = requiredChecks(submissionSettings(project));
+  const settings = submissionSettings(project);
+  if (kind === "deslop-please") {
+    requireDeslop(settings);
+  }
+  const required = requiredChecks(settings);
   return { ...task, blocked: { ...block, recovery: { kind, condition, required } as const } };
 }
 
@@ -68,9 +72,19 @@ function checkGit(store: BoardStore, task: Task) {
   }
 }
 
-function environment(project: string) {
+function requireDeslop(settings: ReturnType<typeof submissionSettings>) {
+  if (!settings.rules.some(rule => rule.mode === "required" && rule.program === "deslop-please")) {
+    throw new TaskboardError("CHECKS_REQUIRED", "No mandatory deslop-please check in the project profile.");
+  }
+}
+
+function environment(project: string, kind: "windows-wsl" | "deslop-please") {
   const settings = submissionSettings(project);
   const { trustedRustWsl, version, rules } = settings;
+  if (kind === "deslop-please") {
+    requireDeslop(settings);
+    return { kind, version, required: requiredChecks(settings) } as const;
+  }
   if (!trustedRustWsl) {
     throw new TaskboardError("CHECKS_REQUIRED", "Windows + WSL is not enabled for this project.");
   }
@@ -81,19 +95,37 @@ function environment(project: string) {
     throw new TaskboardError("CHECKS_REQUIRED", "Install deslop-please for the mandatory project check.");
   }
   const architecture = rules.some(rule => rule.mode === "required" && rule.program === "rust-architecture");
-  return { trustedRustWsl, version, architecture, required: requiredChecks(settings) };
+  return { kind, trustedRustWsl, version, architecture, required: requiredChecks(settings) } as const;
 }
 
 // Probe once per board, outside the write lock. A manual resume or a newer block wins.
 export async function recoverChecks(location: BoardLocation, candidates: Candidate[], signal?: AbortSignal) {
+  for (const kind of ["deslop-please", "windows-wsl"] as const) {
+    const group = candidates.filter(task => task.blocked?.recovery?.kind === kind);
+    if (group.length && !signal?.aborted) {
+      await recoverGroup(location, group, kind, signal);
+    }
+  }
+}
+
+async function recoverGroup(location: BoardLocation, candidates: Candidate[], kind: "windows-wsl" | "deslop-please",
+    signal?: AbortSignal) {
   const project = location.root;
+  const label = kind === "windows-wsl" ? "Windows + WSL" : kind;
   let failure: string | undefined;
   let profile: ReturnType<typeof environment> | undefined;
   try {
-    profile = environment(project);
-    const platforms = await probeRust(profile.trustedRustWsl);
-    if (profile.architecture && platforms.some(platform => !platform.versions.rustc.startsWith("rustc 1.92."))) {
-      failure = "rust-architecture requires rustc 1.92.x on Windows and WSL.";
+    profile = environment(project, kind);
+    if (profile.kind === "deslop-please") {
+      const deadline = AbortSignal.timeout(10_000);
+      if (!await probeDeslop(signal ? AbortSignal.any([signal, deadline]) : deadline)) {
+        failure = "Install the required version of deslop-please.";
+      }
+    } else {
+      const platforms = await probeRust(profile.trustedRustWsl);
+      if (profile.architecture && platforms.some(platform => !platform.versions.rustc.startsWith("rustc 1.92."))) {
+        failure = "rust-architecture requires rustc 1.92.x on Windows and WSL.";
+      }
     }
   } catch (error) {
     failure = (error as Error).message;
@@ -118,7 +150,7 @@ export async function recoverChecks(location: BoardLocation, candidates: Candida
       const task = store.card(candidate.id);
       const block = task.blocked;
       const retry = block?.recovery;
-      if (task.status !== "blocked" || task.revision !== candidate.revision || !block || retry?.kind !== "windows-wsl") {
+      if (task.status !== "blocked" || task.revision !== candidate.revision || !block || retry?.kind !== kind) {
         return;
       }
       if (hasUnresolvedCheckFailure(task)) {
@@ -128,7 +160,7 @@ export async function recoverChecks(location: BoardLocation, candidates: Candida
         return;
       }
       if (!issue && profile) {
-        const current = environment(project);
+        const current = environment(project, kind);
         if (current.version !== profile.version || current.trustedRustWsl !== profile.trustedRustWsl) {
           return;
         }
@@ -137,13 +169,14 @@ export async function recoverChecks(location: BoardLocation, candidates: Candida
           : queueWait(store, task);
       }
       if (issue) {
-        const condition = retry.condition + "\nWindows + WSL: " + issue;
+        const condition = retry.condition + "\n" + label + ": " + issue;
         if (block.condition !== condition) {
           store.save(record({ ...task, blocked: { ...block, condition } }, "check-environment", "agent", "blocked", condition));
         }
         return;
       }
-      const reason = "Windows + WSL " + profile?.trustedRustWsl + " verified. Run a fresh preview and required checks before submission.";
+      const resource = profile?.trustedRustWsl ? label + " " + profile.trustedRustWsl : label;
+      const reason = resource + " verified. Run a fresh preview and required checks before submission.";
       store.save(changeTask(task, "unblock", { revision: task.revision, reason }));
     });
   }
@@ -157,7 +190,8 @@ export async function retryChecks(location: BoardLocation, id: string, input: Re
       return current;
     }
     const armed = armRecovery(location.root, current, input.recovery);
-    return store.save(record(armed, "check-environment", "manager", "blocked", "Wait for Windows + WSL."));
+    const resource = input.recovery === "windows-wsl" ? "Windows + WSL" : "deslop-please";
+    return store.save(record(armed, "check-environment", "manager", "blocked", "Wait for " + resource + "."));
   });
   await recoverChecks(location, [task]);
   return onBoard(location, store => store.card(id));

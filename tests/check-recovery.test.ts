@@ -14,6 +14,28 @@ import { cliProjectChecks, projectChecks } from "../src/desktop/project-check-se
 const block = { reason: "Docker prohibited", condition: "Verify Windows and WSL" };
 const recovery = "windows-wsl";
 
+test("only a mandatory deslop tool can resume its blocked executor", async t => {
+  const { cli, setup, rule } = fixture(t);
+  const { id, worktree } = await setup();
+  const edit = readFileSync(join(worktree, "app.ts"), "utf8");
+  const request = {
+    reason: "Linter unavailable",
+    condition: "Restore the mandatory linter",
+    recovery: "deslop-please",
+  };
+  await cli(["block", id], request, "CHECKS_REQUIRED");
+  await rule(30, ["review"]);
+  const stopped = await cli(["block", id], request);
+  const held = await cli(["retry-checks", id], { revision: stopped.revision });
+  assert.equal(held.status, "blocked");
+  assert.match(held.blocked.condition, /Automatic mode is off/);
+  await cli(["settings"], { autoMode: true });
+  const ready = await cli(["retry-checks", id], { revision: held.revision });
+  assert.equal(ready.status, "ready");
+  await cli(["retry-checks", id], { revision: held.revision }, "REVISION_CONFLICT");
+  assert.equal(readFileSync(join(worktree, "app.ts"), "utf8"), edit);
+});
+
 test("only explicit executor environment blocks can be armed", async t => {
   const { cli, setup } = fixture(t);
   const { id } = await setup(false);
