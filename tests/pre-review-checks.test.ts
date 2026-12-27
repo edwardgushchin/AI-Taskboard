@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
@@ -14,7 +14,7 @@ import { defaultDesktopProfile } from "../src/desktop/agent-limits.ts";
 import { boardActions } from "../src/desktop/board-actions.ts";
 import { recordExecutorResult } from "../src/desktop/executor-results.ts";
 import { cliProjectChecks, projectChecks } from "../src/desktop/project-check-settings.ts";
-import { reports, runProjectCheck, type Snapshot } from "../src/desktop/project-check-runner.ts";
+import { readProjectCheck, reports, runProjectCheck, type Snapshot } from "../src/desktop/project-check-runner.ts";
 import { locateBoard, onBoard, writeJson } from "../src/cli/storage.ts";
 import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
 
@@ -44,6 +44,7 @@ async function scenario(mode: string) {
   const root = mkdtempSync(join(tmpdir(), "pre-review-"));
   const signal = new AbortController().signal;
   try {
+    const home = process.env.HOME;
     Object.assign(process.env, { HOME: root, APPDATA: root, XDG_CONFIG_HOME: root, NODE_COMPILE_CACHE: join(root, "cache") });
     // Repeated CLI snapshots otherwise start the Git for Windows launcher for every Git call.
     if (process.platform === "win32") {
@@ -83,6 +84,10 @@ async function scenario(mode: string) {
     writeFileSync(join(project, "docs", "design.md"), "# Adapter\n");
     git("add", ".");
     git("commit", "-m", "initial");
+    if (mode === "moving") {
+      // Two different comparison bases with identical files.
+      git("commit", "--allow-empty", "-m", "task base");
+    }
     cli(["init"]);
     const autoMode = mode === "reviewer" || mode === "manager";
     const reviewMode = mode === "moving" ? "reviewer" : mode === "stellar" ? "human" : mode;
@@ -156,9 +161,9 @@ async function scenario(mode: string) {
     const base = git("rev-parse", "HEAD");
     let version = 0;
     async function rule(name: string, mode = "required", patterns: string[] = [], index = version,
-      program = "python", args = [name]) {
+      program = "python", args = [name], seconds = 1) {
       await projectChecks(profile, () => project, project, { version, index, rule: {
-        name, mode, patterns, stages: ["review"], cwd: ".", program, args, seconds: 1,
+        name, mode, patterns, stages: ["review"], cwd: ".", program, args, seconds,
       } }, async () => true);
       version++;
     }
@@ -204,6 +209,14 @@ async function scenario(mode: string) {
       };
       const first = request();
       assert.equal((await submitOnce(first, AbortSignal.abort())).ok, false);
+      const parent = git("rev-parse", "HEAD^");
+      const rewritten = await delayed("rewritten", async () => {
+        git("update-ref", target, parent, base);
+        assert.equal(git("merge-base", target, base), parent);
+      });
+      assert.ok(!rewritten.reply.ok && rewritten.reply.error.code === "STALE_SNAPSHOT");
+      assert.equal(rewritten.attempts, 1);
+      git("update-ref", target, base, parent);
       const changed = await delayed("changed", async () => {
         advance("external");
         writeFileSync(b, "different\n");
@@ -224,6 +237,12 @@ async function scenario(mode: string) {
       } finally {
         await interrupted.terminate();
       }
+      // The CLI and the worker must find the same installed analyzer on Unix.
+      if (home && process.platform !== "win32") {
+        process.env.AI_TASKBOARD_CHECK_PROFILE = profile;
+        process.env.HOME = home;
+      }
+      await rule("Lint", "required", ["**/*.ts"], 0, "deslop-please", [], 60);
       const result = await delayed("two-merges", async () => {
         await duringAcceptance(project, id, async () => advance("one"));
         await duringAcceptance(project, id, async () => advance("two"));
@@ -234,18 +253,35 @@ async function scenario(mode: string) {
       assert.equal(review.targetHead, targets.at(-1));
       const task = cli(["show", id, "--compact"]);
       assert.equal(task.status, "review");
-      assert.equal(task.result.boardChecks[0].outcome, "no-match");
+      const runs = readdirSync(reports(profile, project))
+        .filter(file => file.endsWith(".json"))
+        .map(file => readProjectCheck(profile, project, file.slice(0, -5)))
+        .sort((left, right) => left.started - right.started);
+      assert.deepEqual(runs.map(run => run.snapshot.targetHead), [targets.at(-3), targets.at(-1)]);
+      for (const run of runs) {
+        assert.equal(run.rule.mode, "required");
+        assert.equal(run.rule.program, "deslop-please");
+        assert.equal(run.outcome, "passed");
+        assert.equal(run.reuse, undefined);
+        assert.equal(run.snapshot.base, base);
+      }
+      const [original, refreshed] = runs.map(run => run.snapshot);
+      assert.ok(original.stage === "review" && refreshed.stage === "review");
+      assert.notEqual(original.token, refreshed.token);
+      assert.equal(task.result.boardChecks[0].source, "check-" + runs[1].id + ".json");
       assert.equal(task.reviewApproval, undefined);
-      console.log("Moving target", targets.slice(-3), "attempts", result.attempts, task.status);
+      console.log("Moving target", targets.slice(-3), "attempts", result.attempts, task.status,
+        "required checks", runs.map(run => [run.id, run.snapshot.targetHead, run.outcome]));
       await withTargetTurn(project, target, async () => {
         const queued = duringAcceptance(project, id, async () => order.push("merge"));
+        const next = withTargetTurn(project, target, async () => order.push("next"));
         await withTargetTurn(project, "refs/heads/other", async () => order.push("branch"));
         await withTargetTurn("another project", target, async () => order.push("project"));
-        const next = withTargetTurn(project, target, async () => order.push("next"));
+        assert.deepEqual(order, ["branch", "project"]);
         order.push("retry");
         return { queued, next };
       }).then(({ queued, next }) => Promise.all([queued, next]));
-      assert.deepEqual(order, ["branch", "project", "retry", "next", "merge"]);
+      assert.deepEqual(order, ["branch", "project", "retry", "merge", "next"]);
       return;
     }
     await rule("Lint");

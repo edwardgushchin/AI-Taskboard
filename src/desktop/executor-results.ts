@@ -47,14 +47,18 @@ async function checkSubmission(project: string, id: string, input: Record<string
       }
       return preview;
     }
-    const { head, token, paths, tree, targetHead, target, retryIdentity } = preview.data;
-    if (previous ? retryIdentity !== previous.retryIdentity || targetHead === previous.targetHead : token !== input.token) {
+    const { head, token, paths, tree, targetHead, base, retryIdentity } = preview.data;
+    const valid = previous
+      ? retryIdentity === previous.retryIdentity && targetHead !== previous.targetHead &&
+        (base ?? targetHead) === (previous.base ?? previous.targetHead)
+      : token === input.token;
+    if (!valid) {
       return cliFailure("STALE_SNAPSHOT", "The worktree changed. Prepare a new submission.");
     }
     signal.throwIfAborted();
     if (tree && targetHead) {
       await runPreviewChecks(profile, project, { taskId: id, head, token, paths, tree, targetHead, stage: "review",
-        ...(preview.data.base && { base: preview.data.base }) }, signal);
+        ...(base && { base }) }, signal);
       signal.throwIfAborted();
     }
     previous = preview.data;

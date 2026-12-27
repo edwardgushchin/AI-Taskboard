@@ -71,24 +71,31 @@ export const acceptanceActivity = {
 const pendingAcceptances = new Map<string, number>();
 
 // Only contended submissions reserve a turn. Ordinary checks can overlap merges.
-const targetTurns = new Map<string, Map<string, Promise<void>>>();
+type Target = string | Promise<string | undefined>;
+type Turn = { target: Target; done: Promise<void> };
+const targetTurns = new Map<string, Set<Turn>>();
 
-export async function withTargetTurn<T>(project: string, target: string, run: () => Promise<T>): Promise<T> {
-  const turns = targetTurns.get(project) ?? new Map<string, Promise<void>>();
+export async function withTargetTurn<T>(project: string, target: Target, run: () => Promise<T>): Promise<T> {
+  const turns = targetTurns.get(project) ?? new Set<Turn>();
   targetTurns.set(project, turns);
-  const previous = turns.get(target);
-  const turn = Promise.withResolvers<void>();
-  turns.set(target, turn.promise);
+  // Reserve the position before waiting for an acceptance's branch lookup.
+  const earlier = [...turns];
+  const { promise, resolve } = Promise.withResolvers<void>();
+  const turn = { target, done: promise };
+  turns.add(turn);
   try {
-    await previous;
+    const branch = await target;
+    for (const prior of earlier) {
+      if (branch && branch === await prior.target) {
+        await prior.done;
+      }
+    }
     return await run();
   } finally {
-    turn.resolve();
-    if (turns.get(target) === turn.promise) {
-      turns.delete(target);
-      if (!turns.size) {
-        targetTurns.delete(project);
-      }
+    resolve();
+    turns.delete(turn);
+    if (!turns.size) {
+      targetTurns.delete(project);
     }
   }
 }
@@ -100,10 +107,9 @@ export async function duringAcceptance<T>(project: string, id: string, run: () =
   try {
     if (!previous) acceptanceActivity.changed?.(project, id, true);
     if (targetTurns.has(project)) {
-      const card = await callCli<{ git?: { target: string } }>(project, ["show", id, "--compact"]);
-      if (card.ok && card.data.git) {
-        return await withTargetTurn(project, card.data.git.target, run);
-      }
+      const target = callCli<{ git?: { target: string } }>(project, ["show", id, "--compact"])
+        .then(card => card.ok ? card.data.git?.target : undefined);
+      return await withTargetTurn(project, target, run);
     }
     return await run();
   } finally {
