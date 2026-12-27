@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { join } from "node:path";
 import { checkProfile, planProjectChecks, readProjectChecks, submissionSettings } from "../desktop/project-check-settings.ts";
-import { checkEnvironment, usesRust, latestCheck, passedCheck, reports } from "../desktop/project-check-runner.ts";
+import { checkEnvironment, usesRust, runsEslint, latestCheck, passedCheck, reports } from "../desktop/project-check-runner.ts";
 import { redactSecrets } from "./redact.ts";
 import { createHash } from "node:crypto";
 import { git, isAncestor, mergeTree, requireRepository, resolveCommit, skipAutoMaintenance, type Worktree } from "./git.ts";
@@ -149,6 +149,18 @@ function reusableQaArtifacts(store: BoardStore, task: Task, path: string, input:
     verified.set(source, previous.sha256);
   }
   return verified;
+}
+
+export function checkRepairArtifacts(store: BoardStore, task: Task, path: string) {
+  const reuse = new Map<string, string>();
+  for (const { source, sha256 } of task.result?.qaArtifacts ?? []) {
+    if (!artifactSourceExists(path, source)) {
+      const kind = task.result?.artifactEvidence?.find(item => item.source === source)?.kind;
+      verifySavedArtifact(store, task.id, source, sha256, kind);
+      reuse.set(source, sha256);
+    }
+  }
+  captureArtifactEvidence(task, path, reuse);
 }
 
 function withArtifactEvidence(store: BoardStore, task: Task, path: string, input: Record<string, unknown>,
@@ -315,8 +327,11 @@ function reviewPlan(rules: ReviewRules, paths: string[]) {
   return planProjectChecks(rules.filter(rule => rule.stages.includes("review")), paths.map(path => ({ path })));
 }
 
-function needsEnvironment(rule: ReviewRules[number]) {
-  return rule.program === "deslop-please" || usesRust(rule);
+function environmentKey(rule: ReviewRules[number]) {
+  if (rule.localPlatform) {
+    return "local:" + rule.name;
+  }
+  return runsEslint(rule) ? "eslint" : rule.program;
 }
 
 // Read the card under the lock, then capture and probe outside it. submitTask
@@ -325,7 +340,7 @@ export async function lintEnvironments(project: string, input: Record<string, un
   readTask: () => { store: BoardStore; task: Task }) {
   const environments: Environments = new Map();
   const { rules, rustImage } = submissionSettings(project);
-  if (!rules.some(rule => rule.mode !== "off" && rule.stages.includes("review") && needsEnvironment(rule))) {
+  if (!rules.some(rule => rule.mode !== "off" && rule.stages.includes("review"))) {
     return environments;
   }
   const { store, task } = readTask();
@@ -342,8 +357,8 @@ export async function lintEnvironments(project: string, input: Record<string, un
     }
   }
   for (const rule of reviewPlan(rules, snapshot.paths).applicable) {
-    const key = rule.localPlatform ? rule.name : rule.program;
-    if (!needsEnvironment(rule) || environments.has(key)) {
+    const key = environmentKey(rule);
+    if (environments.has(key)) {
       continue;
     }
     try {
@@ -432,6 +447,7 @@ function verifyChecks(store: BoardStore, task: Task, snapshot: Snapshot, targetH
   const checks: NonNullable<typeof result.boardChecks> = [];
   const failures = [];
   const files = new Map<string, string>();
+  const evidence = new Map<string, object>();
   const { tree, head, paths, token } = snapshot;
   const preview = { stage: "review" as const, taskId: task.id, tree, head, targetHead, paths, token,
     ...comparisonBase(project, head, targetHead) };
@@ -443,11 +459,11 @@ function verifyChecks(store: BoardStore, task: Task, snapshot: Snapshot, targetH
       continue;
     }
     const run = latestCheck(profile, project, preview, rule, version);
-    const environment = environments?.get(rule.localPlatform ? rule.name : rule.program);
+    const environment = environments?.get(environmentKey(rule));
     if (environment instanceof TaskboardError && mode === "required") {
       throw environment;
     }
-    const current = run && (!needsEnvironment(rule) || isDeepStrictEqual(run.environment, environment));
+    const current = run && isDeepStrictEqual(run.environment, environment);
     const passed = current && passedCheck(run);
     const candidates = current && !passed ? lintCandidates(run) : [];
     const pending = candidates.length > 0 && candidates.every(item => requests.has(item.id));
@@ -460,7 +476,7 @@ function verifyChecks(store: BoardStore, task: Task, snapshot: Snapshot, targetH
       run.outcome === "passed" && !passed ? "findings" : run.outcome;
     const report = { name, mode, outcome, lintExceptions: exceptions.length ? exceptions : undefined, cwd: rule.cwd, command: [rule.program, ...rule.args.map(redactSecrets)],
       expected: "Complete successful check with no new or worsened diagnostics", runId: run?.id, output: run?.output,
-      exitCode: run?.exitCode, ...(usesRust(rule) && { environment: run?.environment }), version, preview };
+      reuse: run?.reuse, exitCode: run?.exitCode, ...(usesRust(rule) && { environment: run?.environment }), version, preview };
     if (!passed && !pending && mode === "required") {
       failures.push(report);
     }
@@ -474,10 +490,10 @@ function verifyChecks(store: BoardStore, task: Task, snapshot: Snapshot, targetH
       ? JSON.parse(run.output).exceptions.flatMap(({ status }: { status: string }, index: number) =>
         status === "existing" ? [] : [index + 1])
       : undefined;
-    checks.push({ name, mode, outcome, source, sha256, program: rule.program, rustReview, lintReview });
+    checks.push({ name, mode, outcome, source, sha256, ...(run.reuse && { reuse: run.reuse }), program: rule.program, rustReview, lintReview });
     files.set(source, sha256);
     if (!result.boardChecks) {
-      writeJson(join(reports(profile, project), source), report);
+      evidence.set(source, report);
     }
   }
   if (requests.size) {
@@ -498,8 +514,18 @@ function verifyChecks(store: BoardStore, task: Task, snapshot: Snapshot, targetH
     return;
   }
   if (files.size) {
-    const saved = saveArtifacts(store, task.id, reports(profile, project), [...files.keys()], false, files);
-    result.reviewArtifacts = [...result.reviewArtifacts ?? [], ...saved];
+    const dir = reports(profile, project);
+    try {
+      for (const [source, report] of evidence) {
+        writeJson(join(dir, source), report);
+      }
+      const saved = saveArtifacts(store, task.id, dir, [...files.keys()], false, files);
+      result.reviewArtifacts = [...result.reviewArtifacts ?? [], ...saved];
+    } finally {
+      for (const source of evidence.keys()) {
+        removeFile(join(dir, source));
+      }
+    }
   }
   result.boardChecks = checks;
 }

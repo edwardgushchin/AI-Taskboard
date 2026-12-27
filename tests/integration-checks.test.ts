@@ -31,6 +31,7 @@ test("approved merge failure returns once, respects holds, preserves local state
   const manual = await cli(accept, { ...input, autoMode: false }, "INTEGRATION_CHECK_FAILED");
   assert.equal(manual.details.tree, tree);
   assert.equal(runs.size, 1);
+  assert.equal(saved().length, 0);
   const returned = await cli(accept, input);
   assert.equal(returned.status, "in_progress");
   assert.equal(returned.reviewReturn, returned.revision);
@@ -40,14 +41,14 @@ test("approved merge failure returns once, respects holds, preserves local state
   assert.equal(git("rev-parse", "HEAD"), targetHead);
   assert.equal(git("write-tree"), index);
   assert.equal(readFileSync(join(project, "local"), "utf8"), "edited");
-  assert.deepEqual(saved().map(x => x.item.report.exitCode).sort(), [0, 0, 1]);
+  assert.deepEqual(saved().map(x => x.item.report.exitCode).sort(), [0, 0]);
   for (let i = 0; i < 2; i++) {
     await cli(accept, input, "REVIEW_REQUIRED");
   }
   const current = await cli(["show", id]);
   assert.equal(current.history.filter((e: any) => e.action === "request-changes").length, 1);
-  assert.equal(runs.size, 3);
-  t.diagnostic("After two retries: checks=3 returns=1");
+  assert.equal(runs.size, 4);
+  t.diagnostic("After two retries: checks=4 returns=1");
   writeFileSync(join(worktree, "app.ts"), "void 4;\n" + middle);
   const fixed = await submit();
   input.revision = fixed.revision;
@@ -59,5 +60,5 @@ test("approved merge failure returns once, respects holds, preserves local state
   assert.equal(git("rev-parse", "HEAD^{tree}"), expected);
   t.diagnostic("Accepted merge tree=" + expected);
   saved();
-  disposed(4);
+  disposed(5);
 });

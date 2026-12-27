@@ -119,6 +119,11 @@ test("isolated", () => {
 `);
   await cli(["preview", id, "--compact"], { runChecks: true });
   assert.equal(existsSync(join(worktree, "node_modules")), false);
+  const mock = new URL("./fixtures/submission-probes.mjs", import.meta.url);
+  Object.assign(env, { NODE_OPTIONS: "--import=" + mock.href, TEST_DOCKER_IMAGE: "sha256:" + "2".repeat(64) });
+  const changed = await submit("CHECKS_REQUIRED");
+  assert.deepEqual(changed.details.reports.map((report: { name: string }) => report.name), ["npm run check", "Node.js · headless"]);
+  Object.assign(env, { NODE_OPTIONS: process.env.NODE_OPTIONS, TEST_DOCKER_IMAGE: undefined });
   const task = await submit();
   assert.equal(task.status, "review");
   for (const name of ["invalid.ts", "reject"]) {

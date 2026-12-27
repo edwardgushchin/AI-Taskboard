@@ -15,7 +15,7 @@ ChildProcess.prototype.spawn = function (options) {
   if (file !== "docker") {
     throw new Error("Unexpected local probe");
   }
-  const lock = new DatabaseSync(join(tmpdir(), "board", ".tasks", ".lock.sqlite"));
+  const lock = new DatabaseSync(join(process.env.TEST_BOARD_ROOT ?? join(tmpdir(), "board"), ".tasks", ".lock.sqlite"));
   try {
     lock.exec("BEGIN IMMEDIATE");
   } catch (error) {
@@ -25,8 +25,9 @@ ChildProcess.prototype.spawn = function (options) {
     lock.close();
   }
   const endpoint = process.platform === "win32" ? "npipe:////./pipe/docker_engine" : "unix:///var/run/docker.sock";
-  const output = command === "context" ? JSON.stringify(endpoint) : "linux/amd64 26";
+  const image = process.env.TEST_DOCKER_IMAGE;
+  const output = command === "context" ? JSON.stringify(endpoint) : command === "image" ? image : "linux/amd64 26";
   options.file = process.execPath;
-  options.args = [process.execPath, "-e", command === "image" ? "process.exit(1)" : "console.log(" + JSON.stringify(output) + ")"];
+  options.args = [process.execPath, "-e", output ? "console.log(" + JSON.stringify(output) + ")" : "process.exit(1)"];
   return spawn.call(this, options);
 };
