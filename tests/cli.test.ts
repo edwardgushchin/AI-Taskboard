@@ -5784,6 +5784,56 @@ function submitFixture(root: string, edit: (worktree: string) => void, target?: 
   return { task: reviewed, worktree };
 }
 
+test("tool requests survive reading and unblocking until individually answered", { timeout: 120_000 }, t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const { id } = cli(root, ["create"], { title: "Check tools", criteria: ["Check the API"] });
+  approveFixture(root, ["approve", id]);
+  cli(root, ["start", id]);
+  // Reproduce the original sequence numbers without launching a process for every prior event.
+  onBoard(locateBoard(root), store => {
+    const task = store.card(id);
+    while (task.history.length < 120) {
+      task.history.push({ at: task.updatedAt, action: "coordination", actor: "manager", text: "Earlier update" });
+    }
+    store.save(task);
+  });
+  cli(root, ["tool-request", id], { server: "docs", tool: "read", reason: "Read API" });
+  const other = cli(root, ["message", id], { kind: "question", text: "Keep the defaults?" });
+  cli(root, ["manager-message", id], { text: "Use the local fixture instead" });
+  const update = cli(root, ["message", id], { text: "Tool request is obsolete" });
+  const blocked = cli(root, ["block", id], { reason: "Waiting for a decision", condition: "Confirm plan" });
+  cli(root, ["manager-ack", id], { through: update.sequence });
+  const questions = (messages: { kind: string; sequence: number; text: string }[]) =>
+    messages.filter(item => item.kind === "question").map(item => [item.sequence, item.text]);
+  const request = [121, 'Tool requested: {"server":"docs","tool":"read"}. Read API'];
+  const remaining = [other.sequence, "Keep the defaults?"];
+  assert.deepEqual(questions(cli(root, ["manager-inbox"])), [request, remaining]);
+  cli(root, ["unblock", id], { revision: blocked.revision, reason: "Local fixture available" });
+
+  function check(expected: (string | number)[][]) {
+    const snapshot = cli(root, ["list", "--compact"]);
+    for (const messages of [snapshot.managerInbox, cli(root, ["manager-inbox"])]) {
+      assert.deepEqual(questions(messages), expected);
+    }
+    const card = cli(root, ["show", id]);
+    assert.deepEqual(card.toolGrants ?? [], []);
+    for (const view of [snapshot.tasks[0], cli(root, ["show", id, "--compact"])]) {
+      assert.equal(view.status, "ready");
+      assert.equal(view.questionAudience, expected.length ? "manager" : undefined);
+    }
+    const plan = cli(root, ["auto-queue"]).plan;
+    assert.deepEqual(plan.waiting, expected.length ? [{ id, reason: "answer-required" }] : []);
+    assert.equal(plan.next?.action, expected.length ? undefined : "start");
+  }
+
+  check([request, remaining]);
+  cli(root, ["manager-message", id], { kind: "decision", replyTo: 121, text: "Close without access" });
+  check([remaining]);
+  cli(root, ["manager-message", id], { replyTo: other.sequence, text: "Keep defaults" });
+  check([]);
+});
+
 test("queue plan binds one submission reminder to executor revision and HEAD", t => {
   const root = fixture(t, true);
   cli(root, ["init"]);

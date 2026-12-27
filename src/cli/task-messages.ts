@@ -283,6 +283,15 @@ function obsoleteRepairQuestion(task: Task, index: number) {
     task.history.findLastIndex(item => item.action === "acceptance-target-changed") > index;
 }
 
+function directManagerReply(task: Task, event: TaskEvent) {
+  if (event.action !== "coordination" || event.actor !== "manager" || event.expertMessage ||
+      event.messageKind === "question" || event.replyToMessage === undefined) return;
+  const source = task.history[event.replyToMessage - 1];
+  if (source && !source.expertMessage && !isTargetChange(source)) {
+    return event.replyToMessage;
+  }
+}
+
 export function taskQuestionState(task: Task, targetResponse?: ReturnType<typeof latestTargetResponse>): {
   draftManagerQuestionText?: string;
   questionAudience?: "owner" | "manager";
@@ -325,10 +334,10 @@ export function taskQuestionState(task: Task, targetResponse?: ReturnType<typeof
         waitingForManager = true;
         if (task.status === "draft") draftManagerQuestionText ??= event.text;
       }
-    } else if (event.actor === "manager" && !mail && event.replyToMessage !== undefined) {
-      const source = task.history[event.replyToMessage - 1];
-      if (source && !source.expertMessage && !isTargetChange(source)) {
-        answered.add(event.replyToMessage);
+    } else if (!mail) {
+      const replyTo = directManagerReply(task, event);
+      if (replyTo !== undefined) {
+        answered.add(replyTo);
       }
     } else if (mail?.replyTo !== undefined) {
       const question = task.history[mail.replyTo - 1]?.expertMessage;
@@ -1017,8 +1026,13 @@ export function needsManagerAttention(kind: string) {
 export function managerInbox(tasks: Task[]) {
   return tasks.flatMap(task => {
     const targetQuestion = targetChangeQuestion(task);
+    const active = ["ready", "in_progress", "blocked", "review"].includes(task.status);
     const answered = new Set<number>();
     for (const event of task.history) {
+      const replyTo = directManagerReply(task, event);
+      if (replyTo !== undefined) {
+        answered.add(replyTo);
+      }
       const mail = event.expertMessage;
       if (mail?.from === "manager" && mail.replyTo !== undefined && event.messageKind !== "question" &&
           activeManagerQuestion(task, task.history[mail.replyTo - 1])?.from === mail.to &&
@@ -1031,7 +1045,8 @@ export function managerInbox(tasks: Task[]) {
       if (message.sequence === request || obsoleteRepairQuestion(task, message.sequence - 1)) {
         return false;
       }
-      if (message.sequence === targetQuestion || activeManagerQuestion(task, task.history[message.sequence - 1])) {
+      const direct = active && message.kind === "question" && !message.expertMessage;
+      if (direct || message.sequence === targetQuestion || activeManagerQuestion(task, task.history[message.sequence - 1])) {
         return !answered.has(message.sequence);
       }
       return message.draftQuestion || message.sequence > (task.managerReadThrough ?? 0);

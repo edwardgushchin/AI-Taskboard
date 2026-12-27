@@ -736,16 +736,40 @@ select:hover:not(:disabled) {
   gap: 10px; text-align: left; padding: 11px clamp(8px, .7vw, 12px);
   border: 0; border-radius: inherit; background: transparent; cursor: pointer;
 }
+.review-request {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .review-stop {
-  display: grid;
-  gap: 4px;
-  padding: 8px;
-  border-radius: 6px;
-  background: color-mix(in srgb, var(--text) 6%, transparent);
+  color: var(--muted);
   font-size: 13px;
   line-height: 1.4;
-  overflow-wrap: anywhere;
-  white-space: pre-line;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.task-card .review-primary,
+.task-card .review-check {
+  display: inline;
+  padding: 0;
+  min-height: 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  text-align: left;
+  white-space: normal;
+}
+.review-primary::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+}
+.task-card .review-check {
+  position: relative;
+  color: var(--blue);
+  text-decoration: underline;
+  white-space: nowrap;
 }
 .task-card-heading { display: flex; align-items: start; gap: var(--card-group-gap); min-width: 0; }
 .task-card-heading strong { flex: 1; min-width: 0; }
