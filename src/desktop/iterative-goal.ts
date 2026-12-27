@@ -1,10 +1,13 @@
 import { recordBoardChange } from "../cli/timeline.ts";
 import { createRequire } from "node:module";
 import { basename, join } from "node:path";
-import { taskIdPattern, type BoardSettings } from "../cli/model.ts";
+import { taskIdPattern, TaskboardError, type Task, type BoardSettings } from "../cli/model.ts";
 import type { taskActivity } from "../cli/task-activity.ts";
-import { exists, readJson, writeJson } from "../cli/storage.ts";
-import { launchableTasks, type QueueTask } from "./auto-queue.ts";
+import { exists, readJson, writeJson, cardFileStamp, type BoardStore } from "../cli/storage.ts";
+import { hasDispatchPlan, launchableTasks, type DispatchTask, type QueueTask } from "./auto-queue.ts";
+
+import { projectCheckState } from "./project-check-settings.ts";
+import type { RuntimeEntry } from "./board-runtime.ts";
 
 type MarkdownBlock = {
   type: string;
@@ -30,6 +33,7 @@ export type IterativeGoalState = {
   waitFor?: string;
   questions: string[];
   step?: string;
+  observation?: ReturnType<typeof goalDecision>["facts"];
   requiredDraftId?: string;
   retryAt?: number;
   enabled?: boolean;
@@ -255,6 +259,17 @@ type ReserveTask = QueueTask & {
 
 type ReserveDraftReceipt = { id: string; briefRevision: number };
 
+function namedGoalCards(project: string, state: IterativeGoalState) {
+  const projectName = basename(project).toLowerCase();
+  const named = new Set<string>();
+  for (const [, project, id] of (state.step ?? "").matchAll(/(?:#([\p{L}\p{N}_.-]+)\/)?\b(T-[0-9]{4,})\b/gu)) {
+    if (!project || project.toLowerCase() === projectName) {
+      named.add(id);
+    }
+  }
+  return named;
+}
+
 export function goalQueueCondition(tasks: ReserveTask[], planned: ReserveTask[], occupied: ReadonlySet<string>,
   limit: number, now: number, controls?: BoardSettings["autoQueue"], target = 2 * (limit || 1),
   goal?: { state: IterativeGoalState; threadId?: string; project: string }) {
@@ -276,11 +291,7 @@ export function goalQueueCondition(tasks: ReserveTask[], planned: ReserveTask[],
   const confirmedDrafts: string[] = [];
   if (goal) {
     const { state, threadId } = goal;
-    const projectName = basename(goal.project).toLowerCase();
-    const named = new Set<string>();
-    for (const [, project, id] of (state.step ?? "").matchAll(/(?:#([\p{L}\p{N}_.-]+)\/)?\b(T-[0-9]{4,})\b/gu)) {
-      if (!project || project.toLowerCase() === projectName) named.add(id);
-    }
+    const named = namedGoalCards(goal.project, state);
     const candidates = tasks.filter(task => task.managerCanApproveDraft && !occupied.has(task.id) &&
       (state.requiredDraftId ? task.id === state.requiredDraftId :
         named.has(task.id) || (task.managerGoalId ? task.managerGoalId === state.goalId : Boolean(threadId && task.goalThreadId === threadId))));
@@ -345,4 +356,73 @@ export function goalEventConditions(state: IterativeGoalState, tasks: {
     }
   }
   return { handled, reasons };
+}
+
+type GoalBoard = {
+  project: string;
+  settings: BoardSettings;
+  cardStamp?: string;
+  tasks: (DispatchTask & Pick<Task, "revision" | "blocked" | "nextStep" | "managerGoalId" | "goalThreadId">)[];
+};
+
+export function executorSnapshot(entries: RuntimeEntry[]) {
+  return JSON.stringify(entries.filter(entry => entry.kind === "executor-release" ||
+    (entry.kind === "slot" && entry.role === "executor"))
+    .map(entry => [entry.id, entry.task, entry.turnRequest?.turnId]));
+}
+
+function goalChecks(profile: string, project: string) {
+  const { state, hint } = projectCheckState(profile, project);
+  const { version, status, fingerprint, identity, rules, trustedRustWsl, effectiveRustImage } = state;
+  return { version, status, fingerprint, identity, hint, trustedRustWsl, effectiveRustImage,
+    rules: rules.map(({ name, mode, stages }) => ({ name, mode, stages })) };
+}
+
+export function goalDecision(board: GoalBoard, state: IterativeGoalState, threadId: string | undefined,
+  profile: string, entries: RuntimeEntry[], limit: number) {
+  const { project, tasks, settings } = board;
+  const checks = goalChecks(profile, project);
+  const slots = entries.filter(entry => entry.kind === "slot" && entry.role === "executor");
+  const occupied = new Set(slots.map(entry => entry.task));
+  const planned = tasks.filter(task => !task.mergeRepair && !task.schedule && hasDispatchPlan(task, settings));
+  const ready = launchableTasks(planned, Date.now(), settings.autoQueue, tasks)
+    .filter(task => !occupied.has(task.id)).map(task => task.id);
+  const ids = namedGoalCards(project, state);
+  const cards = tasks.filter(task => task.id === state.requiredDraftId || ids.has(task.id) ||
+    (task.managerGoalId ? task.managerGoalId === state.goalId : threadId && task.goalThreadId === threadId))
+    .map(({ id, revision, status, blocked, nextStep, unfinishedDependencies }) => ({
+      id, revision, status, unfinishedDependencies,
+      reason: status === "blocked" ? blocked?.reason : undefined,
+      nextStep: status === "blocked" ? blocked?.condition : nextStep,
+    }));
+  return {
+    facts: { project, goalId: state.goalId, checks, cards, ready, queue: settings.autoQueue,
+      freeExecutorSlots: Math.max(0, limit - slots.length) },
+    executors: executorSnapshot(entries), limit, profile, settings, cardStamp: board.cardStamp, threadId,
+  };
+}
+
+export function sameGoalDecision(left: ReturnType<typeof goalDecision>, right: ReturnType<typeof goalDecision>) {
+  return left.facts.project === right.facts.project && left.facts.goalId === right.facts.goalId &&
+    left.threadId === right.threadId && left.cardStamp === right.cardStamp && left.executors === right.executors &&
+    left.limit === right.limit && JSON.stringify(left.settings) === JSON.stringify(right.settings) &&
+    JSON.stringify(left.facts.checks) === JSON.stringify(right.facts.checks);
+}
+
+// The CLI compact list uses the same file identity for its card cache. Check it
+// under the writer lock without loading every card's history on the UI thread.
+export function verifyGoalDecision(store: BoardStore, decision: ReturnType<typeof goalDecision>,
+  before: IterativeGoalState, goalId: string | undefined, threadId: string | undefined,
+  entries: RuntimeEntry[], limit: number) {
+  const project = store.location.root;
+  const settings = store.index.settings;
+  if (project !== decision.facts.project || goalId !== decision.facts.goalId || goalId !== before.goalId || threadId !== decision.threadId ||
+      !settings.autoMode || settings.autoQueue?.paused || !iterativeEnabled(settings, before) ||
+      JSON.stringify(settings) !== JSON.stringify(decision.settings) ||
+      JSON.stringify(readIterativeGoal(project, before.goalId)) !== JSON.stringify(before) ||
+      limit !== decision.limit || executorSnapshot(entries) !== decision.executors ||
+      JSON.stringify(goalChecks(decision.profile, project)) !== JSON.stringify(decision.facts.checks) ||
+      cardFileStamp(store.indexedCards()) !== decision.cardStamp) {
+    throw new TaskboardError("REVISION_CONFLICT", "The goal, board, check profile or executor availability changed. Recheck on the next event.");
+  }
 }

@@ -68,8 +68,8 @@ import { projectRulesTool, appendRuleTool, goalChatTools, goalWorkTools, manager
 import { russianWriting } from "../src/desktop/russian-writing.ts";
 import { autoQueuePaused, autoQueueSettings, earliestOpenRelease, releaseWait, updateAutoQueue } from "../src/cli/auto-queue.ts";
 import { recordBoardChange } from "../src/cli/timeline.ts";
-import { launchableTasks, needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
-import { acknowledgeInterval, advanceInterval, goalQueueCondition, intervalDeadline, iterativeEnabled, ownerIterationDirective,
+import { hasDispatchPlan, launchableTasks, needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
+import { goalDecision, sameGoalDecision, verifyGoalDecision, executorSnapshot, acknowledgeInterval, advanceInterval, goalQueueCondition, intervalDeadline, iterativeEnabled, ownerIterationDirective,
   goalEventConditions, goalReserveTarget, iterationDirectiveAfterEdit, normalizeGoalRules,
   readIterativeGoal, saveIterativeGoal } from "../src/desktop/iterative-goal.ts";
 import { automationDelivery, pendingReviewApprovals } from "../src/desktop/automation-delivery.ts";
@@ -116,7 +116,7 @@ const dispatcherSource = stripTypeScriptTypes(main.statements.map(node => node.g
   text.startsWith("const projectClosing =") || text.startsWith("let restartQuiescing =") ||
   text.startsWith("function scheduleAutoBoard(")).join("\n"));
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII=", "base64");
-const dispatcherRecovery = { onBoard, runtimeLocation, queueMissingExecutorContinuations, taskWriterId, TaskboardError,
+const dispatcherRecovery = { hasDispatchPlan, executorSnapshot, runtimeEntries, onBoard, runtimeLocation, queueMissingExecutorContinuations, taskWriterId, TaskboardError,
   autoQueuePaused,
   quotaPlanSettings: () => ({ enabled: false }),
   readAutoBoardVersion: async () => undefined,
@@ -125,6 +125,7 @@ const dispatcherRecovery = { onBoard, runtimeLocation, queueMissingExecutorConti
 const quotaAdmission = stripTypeScriptTypes(main.statements.map(node => node.getText(main)).filter(text =>
   text.startsWith("function quotaPlanPaused(") || text.startsWith("function taskQuotaProvider(")).join("\n"));
 const handlerDependencies = [
+  "function reserveWait(",
   "const boardBusyReviewDelay =",
   "const managerNoticeKey =", "const managerRecoveryDelays =", "function nextQueuedDialogue(",
   "function queuedAttachmentError(", "function queuedAttachmentFailure(", "function storeQueuedFile(",
@@ -354,7 +355,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
     quotaInterruption, refreshQuota: async () => [], quotaPlanSettings,
     currentActiveGoal: activeManagerGoal, currentManagerGoal: managerGoalState, managerGoalBinding,
     acknowledgeInterval, intervalDeadline, iterativeEnabled, ownerIterationDirective, iterationDirectiveAfterEdit,
-    normalizeGoalRules, readIterativeGoal, saveIterativeGoal,
+    normalizeGoalRules, readIterativeGoal, saveIterativeGoal, goalDecision, sameGoalDecision, verifyGoalDecision, structuredClone,
     applicationUpdates, applicationUpdateTools, updateOwner: undefined, updateProject: undefined,
     scheduleAutoBoard: () => {}, scheduleDraftDiscussions: () => {}, scheduleLimitChat: () => {},
     scheduleDraftDiscussionChecks: () => {},
@@ -516,7 +517,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
         onWaiting: (waiting: boolean) => void; onTurnEnded: (turn?: TerminalGoalTurn) => void;
         onCloseInterrupted?: (turnId: string, status: "interrupted" | "completed") => void;
         goal?: string; resumeGoal?: boolean; resumeExpectedObjective?: string; onGoalSet: () => void;
-        finishGoalTurn?: () => boolean;
+        iterativeGoal?: boolean; onTurnStarting?: () => void; finishGoalTurn?: () => boolean;
         onControl: (control: { steer: (text: string, images: string[], id?: string) => Promise<void>; interrupt: () => Promise<void> }) => void;
         onMessage: (id: string) => void;
         onActivity: BoardSession["onActivity"];
@@ -572,14 +573,14 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
         ...(!manualTurn && !cleanupTurn && !reviewTurn && !instructions.includes("This turn repairs") && !prompt.startsWith("AI Taskboard queue:") ? ["board_set_auto_mode"] : []),
         ...(!manualTurn && !cleanupTurn && mode === "manager" ? ["expert_stage", "expert_verify_skills"] : []),
         ...(!reviewTurn && !cleanupTurn && !instructions.includes("This turn repairs") && !prompt.startsWith("AI Taskboard queue:")
-          ? (session.goal || session.resumeGoal
+          ? (session.goal || session.resumeGoal || session.iterativeGoal
             ? ["goal_read", "goal_dialogue", "goal_inbox", "goal_report", "goal_configure_iteration"]
             : ["goal_read", "goal_send", "goal_create", "goal_edit"])
           : []),
-        ...(!reviewTurn && !cleanupTurn && !instructions.includes("This turn repairs") && !session.goal && !session.resumeGoal &&
+        ...(!reviewTurn && !cleanupTurn && !instructions.includes("This turn repairs") && !session.goal && !session.resumeGoal && !session.iterativeGoal &&
           !prompt.startsWith("AI Taskboard queue:") ?
             ["app_check_updates", "app_install_update", "board_import_project_rules", "board_append_project_rule", "board_project_rules"] : []),
-        ...(!reviewTurn && !manualTurn && !cleanupTurn && !session.goal && !session.resumeGoal &&
+        ...(!reviewTurn && !manualTurn && !cleanupTurn && !session.goal && !session.resumeGoal && !session.iterativeGoal &&
           !instructions.includes("This turn repairs") && session.role === "manager" && !prompt.startsWith("AI Taskboard queue:") ?
           ["task_set_review_mode"] : []),
         ...(!manualTurn && !reviewTurn && ownerDialogueUnblocks(prompt).length ? ["task_unblock"] : []),
@@ -592,10 +593,13 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
         assert.equal((_tools as unknown[]).length, 0);
       }
       const newThread = reviewTurn ? dialogueId :
-        session.goal || session.resumeGoal ? threadId : dialogueId;
+        session.goal || session.resumeGoal || session.iterativeGoal ? threadId : dialogueId;
       if (!session.id) {
         if (reviewTurn && saveReviewThread) saveReviewThread(() => session.save(newThread));
         else session.save(newThread);
+      }
+      if (session.iterativeGoal) {
+        session.onTurnStarting!();
       }
       return respond(action, prompt, images, session.id, session.attachmentContext && JSON.parse(session.attachmentContext),
         session.onWaiting, _signal, { objective: session.goal, resume: session.resumeGoal, accepted: session.onGoalSet, delivered: session.onMessage,
@@ -660,6 +664,11 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
     },
     failGoalClear: (message?: string) => { clearGoalError = message; },
     automationError: (error: string) => runtime.boardWorkRequests.get(project)?.automationEvent?.({ error }),
+    iterate: (board: unknown, step: object, reply: Reply) => {
+      respond = reply;
+      return runtime.runBoardRequest(sender, board, "Advance the goal", [], "iterate", false, undefined,
+        undefined, undefined, false, undefined, undefined, step);
+    },
     automaticNotice: (board: unknown) =>
       runtime.runBoardRequest(sender, board, "AI Taskboard queue: test notice", [], false, false, undefined, undefined, undefined, true),
     draftNotice: (board: { managerInbox: unknown[] }, reply?: Reply) => {
@@ -2618,6 +2627,99 @@ test("release dispatch rechecks the queue and milestone under the start lock", {
   assert.deepEqual(gitLaunches, [ordinary.id]);
 });
 
+test("a goal iteration rejects stale waiting reports and consumes an event once", async t => {
+  const f = fixture(t);
+  await f.cli(["init"], { git: false });
+  await f.cli(["settings"], { autoMode: true, reviewMode: "human", taskLimits: { executor: 1 } });
+  const objective = "Review this queue";
+  const id = randomUUID();
+  writeJson(f.binding, { provider: "codex", id: f.threadId, goalId: id, goal: { status: "active", objective } });
+  const draft = (await f.cli(["create"], plannedDraft({ title: "First slice" }))).data;
+  await f.cli(["approve", draft.id]);
+  const snapshot = { goalId: id, questions: [], enabled: true, step: "Waiting for: obsolete T-0001" };
+  saveIterativeGoal(f.project, snapshot);
+  const board = (await f.cli(["list", "--compact"])).data;
+  const step = { id, snapshot, epoch: board.settings.autoModeEnabledAt, questions: [],
+    executors: executorSnapshot(runtimeEntries(f.project)), limit: 1, reasons: [{ kind: "instructions" }] };
+  let starts = 0;
+  const configure = async (version: number) => {
+    const rule = { name: "Rust", program: "cargo", args: ["test"], cwd: ".", mode: version ? "off" : "required",
+      stages: ["review"], seconds: 120, patterns: ["**/*.rs"] };
+    await projectChecks(f.folder, () => f.project, f.project, { version, index: 0, rule }, async () => true);
+  };
+  let release: ReturnType<typeof registerRuntime>;
+  t.after(() => {
+    release?.();
+  });
+  const first = await f.iterate(board, step, async (act, prompt) => {
+    starts++;
+    assert.doesNotMatch(prompt, /obsolete/);
+    const blocked = await f.cli(["block", draft.id], { allowUnstarted: true, reason: "Missing approval", condition: "Ask owner" });
+    assert.ok(blocked.ok, JSON.stringify(blocked));
+    await configure(0);
+    release = registerRuntime(f.project, { kind: "slot", role: "executor", task: draft.id });
+    assert.ok(release);
+    const report = { text: "Waiting for: owner on T-0001" };
+    const stale = await act("goal_report", report);
+    assert.equal(stale.error?.code, "REVISION_CONFLICT", JSON.stringify(stale));
+    const fresh = await act("goal_read", {});
+    const card = fresh.data.observation.cards[0];
+    assert.equal(fresh.data.observation.freeExecutorSlots, 0);
+    assert.equal(fresh.data.observation.checks.version, 1);
+    assert.equal(card.reason, blocked.data.blocked.reason);
+    assert.equal(card.nextStep, blocked.data.blocked.condition);
+    assert.equal(card.revision, blocked.data.revision);
+    const saved = await act("goal_report", report);
+    assert.ok(saved.ok, JSON.stringify(saved));
+    return { text: report.text, goalStatus: "active" };
+  });
+  assert.equal(first.data?.answer, "Waiting for: owner on T-0001", JSON.stringify(first));
+  assert.equal(readIterativeGoal(f.project, id).observation?.cards[0].reason, "Missing approval");
+  f.restartReviewRuntime();
+  const duplicate = await f.iterate(board, step, async () => {
+    starts++;
+    return { text: "Duplicate" };
+  });
+  assert.ok(duplicate.ok, JSON.stringify(duplicate));
+  assert.equal(starts, 1);
+
+  const last = readIterativeGoal(f.project, id);
+  release?.();
+  release = undefined;
+  await configure(1);
+  const resumed = await f.cli(["unblock", draft.id], { reason: "Approved" });
+  assert.ok(resumed.ok, JSON.stringify(resumed));
+  const updated = (await f.cli(["list", "--compact"])).data;
+  const second = await f.iterate(updated, { ...step, snapshot: last }, async (act, prompt) => {
+    starts++;
+    assert.doesNotMatch(prompt, /Missing approval|Ask owner/);
+    const fresh = await act("goal_read", {});
+    const card = fresh.data.observation.cards[0];
+    assert.equal(card.reason, undefined);
+    assert.equal(fresh.data.observation.freeExecutorSlots, 1);
+    assert.equal(fresh.data.observation.checks.version, 2);
+    assert.equal(card.nextStep, resumed.data.nextStep);
+    assert.equal(card.revision, resumed.data.revision);
+    assert.equal(card.status, "ready");
+    return { text: "Ready T-0001", goalStatus: "active" };
+  });
+  assert.equal(second.data?.answer, "Ready T-0001", JSON.stringify(second));
+  assert.equal(starts, 2);
+  const current = readIterativeGoal(f.project, id);
+  const paused = { ...current, enabled: false, intervalMs: 60000 };
+  f.onPrepareProvider(async () => {
+    saveIterativeGoal(f.project, paused);
+  });
+  const interrupted = await f.iterate(updated, { ...step, snapshot: current }, async () => {
+    starts++;
+    return { text: "Should not start" };
+  });
+  assert.equal(interrupted.ok, false);
+  assert.equal(starts, 2);
+  assert.deepEqual(readIterativeGoal(f.project, id), paused);
+  assert.equal(runtimeEntries(f.project).some(entry => entry.task === "manager:context"), false);
+});
+
 test("the goal dispatcher wakes when release order leaves its ready queue below target", async () => {
   const project = "release-goal";
   const goalId = "current-goal";
@@ -2665,6 +2767,12 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
     subscriptions: new Map([[project, watch]]), isManual, taskReviewMode, usesIndependentReviewer, reviewSkillActionIssue,
     launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals, matchesQueuedExecutor,
     projectIdentity: (key: string) => key,
+    runtimeLocation: () => project,
+    runtimeEntries: () => watch.runtime ?? [],
+    app: { getPath: () => project },
+    goalDecision: () => ({ facts: {} }),
+    verifyGoalDecision() {},
+    onBoard: (_project: string, callback: (store: unknown) => void) => callback({ index: board }),
     agentSlots: {
       entries: () => watch.runtime ?? [],
       available: () => !automationPaused,

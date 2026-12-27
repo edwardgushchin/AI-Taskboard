@@ -1,10 +1,21 @@
-import { priorities } from "../cli/model.ts";
+import { priorities, taskReviewMode } from "../cli/model.ts";
 import type { BoardSettings, Task } from "../cli/model.ts";
 import { earliestOpenRelease, releaseWait } from "../cli/auto-queue.ts";
 
 export type QueueTask = Pick<Task, "id" | "status" | "priority" | "dueDate" | "milestone" | "schedule" | "launchRequested"> & {
   readySince?: string; unfinishedDependencies?: string[]; mergeRepair?: boolean;
 };
+
+export type DispatchTask = QueueTask & Pick<Task, "expertStage" | "reviewModeOverride"> & {
+  expertPlanPending?: true;
+  expertWorkPlanned?: boolean;
+  expertReviewPlanned?: boolean;
+};
+
+export function hasDispatchPlan(task: DispatchTask, settings: BoardSettings) {
+  return task.mergeRepair || task.expertStage || (!task.expertPlanPending && task.expertWorkPlanned &&
+    (task.schedule || taskReviewMode(task, settings) === "human" || task.expertReviewPlanned));
+}
 
 type PlanningTask = QueueTask & Pick<Task, "expertLaunchRequested"> & { expertPlanPending?: true; expertPlanMissing?: string };
 
