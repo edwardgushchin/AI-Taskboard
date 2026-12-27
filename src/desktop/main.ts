@@ -3752,7 +3752,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           }
         }
       }
-      if (iterative && iterativeId && state && tab && watch.runtime) {
+      if (iterative && iterativeId && state && tab && watch.runtime && !controls?.paused) {
         const work = boardWorkRequests.get(key);
         if (work) {
           if (state.enabled === undefined && !work.changingGoal) work.switchToIterative?.();
@@ -3830,11 +3830,13 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
                 executorReleaseId: executorRelease?.id, retryReserve, reserveDrafts, confirmedDrafts,
               }).then(result => {
                 if (result.ok && result.data?.error) failed(result.data.error);
-                if (!result.ok && !["BOARD_REQUEST_IN_PROGRESS", "AUTO_MODE_DISABLED", "PROVIDER_QUOTA", "BOARD_CODEX_BUDGET"]
-                  .includes(result.error.code)) failed(result.error.message);
+                if (!result.ok && !["BOARD_REQUEST_IN_PROGRESS", "AUTO_MODE_DISABLED", "PROVIDER_QUOTA", "BOARD_CODEX_BUDGET",
+                  "REVISION_CONFLICT"].includes(result.error.code)) {
+                  failed(result.error.message);
+                }
               }).catch(error => failed((error as Error).message));
-          } else if (!controls?.paused && (resetReserve ||
-              (!waitFor && state.waitFor) || (waitFor && reserveFreeSlots < (state.freeExecutorSlots ?? limit)))) {
+          } else if (resetReserve || (!waitFor && state.waitFor) ||
+              (waitFor && reserveFreeSlots < (state.freeExecutorSlots ?? limit))) {
             const release = agentSlots.claim(project, "manager:context");
             if (release) {
               try {
@@ -3848,6 +3850,12 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
                     freeExecutorSlots: reserveFreeSlots, reserveEpoch, executorReleaseId: executorRelease?.id,
                   });
                 }, 0);
+              } catch (error) {
+                // The next scheduler pass reads a fresh board before making another decision.
+                if (error instanceof TaskboardError && error.code === "REVISION_CONFLICT") {
+                  return;
+                }
+                throw error;
               } finally {
                 release();
               }
@@ -8424,6 +8432,9 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     }
     // A provider may have received the turn even if its acknowledgement was lost.
     const pendingDispatch = (notice && !noticeDispatched) || (iteration && !iterationDispatched);
+    if (iteration && error instanceof TaskboardError && error.code === "REVISION_CONFLICT") {
+      return cliFailure(error.code, error.message);
+    }
     if (error instanceof TaskboardError && error.code === "BOARD_BUSY" &&
         (expectedReviewMode === "manager" || (pendingDispatch && !changes.length && !providerSettled))) {
       return cliFailure(error.code, error.message);
