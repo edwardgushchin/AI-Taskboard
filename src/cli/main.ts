@@ -35,7 +35,8 @@ import { planQueue, recordReadiness } from "./queue-plan.ts";
 import { checkPublications, releaseDirective } from "./queue-conditions.ts";
 import { autoQueuePaused, requireAutoQueue, requireReleaseTurn, updateAutoQueue } from "./auto-queue.ts";
 import { recordBoardChange } from "./timeline.ts";
-import type { BoardLocation, BoardStore } from "./storage.ts";
+import { BoardStore, type BoardLocation } from "./storage.ts";
+import { setTimeout as delay } from "node:timers/promises";
 import { discoverRepository, invokeGit, resolveCommit, scheduleGitMaintenance, useWatchGitInvoker, type GitResult } from "./git.ts";
 import { boardGitInfo, changeRepository, createGitHubMilestone, deleteGitHubMilestone, githubMilestones, githubRepository, inspectRepository, manageRepositoryBranches, publishRepository, pushRepositoryBranch, readGitHub, repositoryRefs, setGitHubMilestoneDueDate, updateGitHubMilestone } from "./repository.ts";
 import { isMergeRepair, lintEnvironments, previewSubmission, previewTask, submitTask } from "./submission.ts";
@@ -72,7 +73,7 @@ import { retryReview, currentReviewNote } from "./retry-review.ts";
 import { desktopActions } from "../desktop/desktop-actions.ts";
 import { requestDesktopControl, requestDesktopRestart } from "../desktop/desktop-restart.ts";
 import { deferExecutor, forgetExecutor, isManualExecutorRequest, linkQueuedExecutor, markQueuedExecutorManual, matchesQueuedExecutor,
-  preserveLegacyFirstLaunch, queueEarlyExecutor, registerRuntime, runtimeEntries } from "../desktop/board-runtime.ts";
+  preserveLegacyFirstLaunch, queueEarlyExecutor, registerRuntime, runtimeEntries, runtimeLocation } from "../desktop/board-runtime.ts";
 import { boardWatchHandoffMs } from "../desktop/board-watch-protocol.ts";
 import { runtimeProcessCheck } from "../desktop/runtime-processes.ts";
 import type { BoardWatchGitReply, BoardWatchGitResult, BoardWatchWorkerUpdate } from "../desktop/board-watch-protocol.ts";
@@ -269,6 +270,90 @@ function taskLaunchState(task: Task) {
   return { questionAudience: taskQuestionAudience(task), expertId: task.expertId, expertTeam: task.expertTeam, expertStage: task.expertStage, expertStages: task.expertStages, acceptanceRepair: task.acceptanceRepair, discussionReturn: task.discussionReturn, id, title, status, revision, createdAt, codexThreadId, codexServiceThreads: task.codexServiceThreads, blocked, summary, nextStep,
     reviewReturn: task.reviewReturn, expertPlanPending: task.expertPlanReview ? true as const : undefined,
     ...(isMergeRepair(task) ? { mergeRepair: true as const } : {}) };
+}
+
+async function desktopLaunch(profile: string, project: string, args: unknown[]) {
+  const sendLaunch = () => requestDesktopControl(profile, { action: "desktop", project, name: "launchTask", args });
+  const [id, options] = args;
+  if (typeof id !== "string" || !taskIdPattern.test(id) || args.length > 2 ||
+      (options != null && (typeof options !== "object" || Array.isArray(options) ||
+        Object.entries(options).some(([key, value]) =>
+          !["newThread", "resumeWithFullAccess"].includes(key) || value !== false)))) {
+    return sendLaunch();
+  }
+
+  // Capture the identity without waiting for the writer or holding a lock across IPC.
+  let location: BoardLocation;
+  let before: Task;
+  try {
+    location = runtimeLocation(project);
+    before = new BoardStore(location).card(id);
+  } catch {
+    // Without a baseline only the desktop can authoritatively answer.
+    return sendLaunch();
+  }
+  let failure: unknown;
+  try {
+    failure = await sendLaunch();
+    if (!failure || typeof failure !== "object" || !("ok" in failure) || failure.ok !== false ||
+        !("error" in failure) || (failure.error as { code?: string } | null)?.code !== "BOARD_BUSY") {
+      return failure;
+    }
+  } catch (error) {
+    if (!(error instanceof TaskboardError && error.code === "BOARD_BUSY")) {
+      throw error;
+    }
+    failure = { ok: false, error: { code: error.code, message: error.message } };
+  }
+
+  const deadline = performance.now() + 15_000;
+  if (before.status !== "ready" && before.status !== "in_progress") {
+    return failure;
+  }
+  for (let pause = 100; ; pause = Math.min(1_000, pause * 2)) {
+    const remaining = Math.floor(deadline - performance.now());
+    if (remaining <= 0) {
+      return failure;
+    }
+    try {
+      const result = onBoard(location, store => {
+        const task = store.card(id);
+        const started = task.revision === before.revision + 1 && task.history.at(-1)?.action === "start";
+        if (task.createdAt !== before.createdAt || (!started && task.revision !== before.revision) ||
+            (task.status !== "in_progress" && task.status !== "ready")) {
+          return failure;
+        }
+        if (task.status === "ready") {
+          return;
+        }
+        const entries = runtimeEntries(location.root).filter(entry => entry.task === id);
+        if (entries.some(entry => entry.launchStopped || entry.stoppedTurn)) {
+          return failure;
+        }
+        const matching = entries.filter(entry => entry.revision === task.revision && !entry.operation &&
+          (!entry.role || entry.role === "executor"));
+        const running = matching.some(entry => entry.kind === "slot" && entry.role === "executor");
+        if (running) {
+          return { ok: true, data: taskLaunchState(task) };
+        }
+        if (matching.some(entry => matchesQueuedExecutor(entry, task))) {
+          return { ok: true, data: { ...taskLaunchState(task), queued: true } };
+        }
+      }, remaining);
+      if (result) {
+        return performance.now() <= deadline ? result : failure;
+      }
+    } catch (error) {
+      if (!(error instanceof TaskboardError && error.code === "BOARD_BUSY")) {
+        return failure;
+      }
+    }
+    const wait = Math.min(pause, Math.floor(deadline - performance.now()));
+    if (wait <= 0) {
+      return failure;
+    }
+    await delay(wait);
+  }
 }
 
 function compactTaskDetails(task: ReturnType<typeof readTaskDetails>, input: Record<string, unknown>) {
@@ -2370,7 +2455,8 @@ async function main() {
         return;
       }
       const project = resolve(values.project ?? process.cwd());
-      const result = await requestDesktopControl(profile, { action: "desktop", project, name: id, args });
+      const result = id === "launchTask" ? await desktopLaunch(profile, project, args)
+        : await requestDesktopControl(profile, { action: "desktop", project, name: id, args });
       if (result && typeof result === "object" && "ok" in result && result.ok === false) {
         send("error" in result ? result : {
           ok: false, error: { code: "DESKTOP_ACTION_FAILED", message: "Desktop action failed.", details: result },

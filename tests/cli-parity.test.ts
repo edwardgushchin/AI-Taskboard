@@ -5,12 +5,16 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { stripTypeScriptTypes } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import { MessageChannel, type MessagePort } from "node:worker_threads";
 import ts from "typescript";
-import { TaskboardError, taskIdPattern, taskReviewMode } from "../src/cli/model.ts";
+import { record, TaskboardError, taskIdPattern, taskReviewMode } from "../src/cli/model.ts";
+import { initializeBoard, onBoard } from "../src/cli/storage.ts";
+import { createTask } from "../src/cli/tasks.ts";
+import { deferExecutor, runtimeEntries, runtimeTransaction } from "../src/desktop/board-runtime.ts";
 import { desktopActions, dispatchDesktopAction } from "../src/desktop/desktop-actions.ts";
 import { serveDesktopRestart } from "../src/desktop/desktop-restart.ts";
 import { projectChecks, readProjectChecks } from "../src/desktop/project-check-settings.ts";
@@ -1824,7 +1828,7 @@ test("Rust, StellarDown and Taskboard templates preview, cancel and save only af
   }
 });
 
-function desktopCli(project: string, profile: string, name: string, input: unknown, expectedExit = 0) {
+function desktopCli(project: string, profile: string, name: string, input: unknown, expectedExit = 0, onReply?: () => void) {
   const argv = [cli, "--project", project, "--profile", profile, "--json", "desktop", name, "--stdin"];
   return new Promise<unknown>((resolve, reject) => {
     const options = { cwd: project, windowsHide: true, timeout: 30_000, maxBuffer: 2 * 1024 * 1024 };
@@ -1836,9 +1840,141 @@ function desktopCli(project: string, profile: string, name: string, input: unkno
         reject(failure);
       }
     });
+    if (onReply) {
+      child.stdout!.once("data", onReply);
+    }
     child.stdin!.end(JSON.stringify(input));
   });
 }
+
+test("desktop launch reconciles BOARD_BUSY with one executor and one deadline", async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "launch-busy-")));
+  const profile = join(root, "profile");
+  const location = { root, directory: join(root, ".tasks"), repository: null };
+  const timers: NodeJS.Timeout[] = [];
+  t.after(() => {
+    for (const timer of timers) {
+      clearTimeout(timer);
+    }
+    rmSync(root, { recursive: true, force: true });
+    assert.equal(existsSync(root), false);
+  });
+  const card = initializeBoard(location, store => store.create({
+    ...createTask(store.allocateId(), { actor: "user", title: "Race" }), status: "ready",
+  }));
+  const id = card.id;
+  const lock = new DatabaseSync(join(location.directory, ".lock.sqlite"));
+  lock.exec("PRAGMA journal_mode=MEMORY; PRAGMA busy_timeout=2000");
+  const busy = { ok: false, error: { code: "BOARD_BUSY", message: "busy" } };
+  let calls = 0;
+  let respond: () => unknown = () => busy;
+  const server = await serveDesktopRestart(profile, async () => assert.fail(), undefined, async request => {
+    assert.equal(request.action, "desktop");
+    assert.equal(request.name, "launchTask");
+    assert.equal(request.args[0], id);
+    calls++;
+    return respond();
+  });
+  const run = (exit = 0, options?: object) =>
+    desktopCli(root, profile, "launchTask", { args: options ? [id, options] : [id] }, exit);
+  const revision = card.revision + 1;
+  const queue = { kind: "queue" as const, id: "queue:" + id, owner: 0, task: id, revision, automaticContinuation: true as const };
+  const slot = { ...queue, kind: "slot" as const, id: "active", role: "executor" as const, owner: process.pid };
+  try {
+    // Another writer owns the board before start and publishes the queue after IPC fails.
+    respond = () => {
+      lock.exec("BEGIN IMMEDIATE");
+      timers.push(setTimeout(() => {
+        lock.exec("COMMIT");
+        onBoard(location, store => {
+          store.save(record(store.card(id), "start", "agent", "in_progress"));
+          assert.ok(deferExecutor(root, id, { revision, automaticContinuation: true }));
+        });
+      }, 300));
+      return busy;
+    };
+    const queued = { ok: true, data: { ok: true, data: { id, revision, queued: true } } };
+    assert.partialDeepStrictEqual(await run(0, { newThread: false }), queued);
+    assert.equal(calls, 1);
+
+    // A repeated command encounters a lock after the write and a thrown IPC error.
+    respond = () => {
+      lock.exec("BEGIN IMMEDIATE");
+      timers.push(setTimeout(() => lock.exec("COMMIT"), 200));
+      throw new TaskboardError("BOARD_BUSY", "busy");
+    };
+    assert.partialDeepStrictEqual(await run(), queued);
+    assert.equal(calls, 2);
+    assert.equal(runtimeEntries(root).length, 1);
+    respond = () => busy;
+    runtimeTransaction(root, entries => entries.splice(0, entries.length, slot));
+    const active = await run();
+    assert.partialDeepStrictEqual(active, { ok: true, data: { ok: true, data: { id, revision } } });
+    assert.equal(JSON.stringify(active).includes('"queued"'), false);
+    assert.deepEqual(await run(1, { newThread: true }), busy);
+    runtimeTransaction(root, entries => {
+      entries[0].launchStopped = true;
+    });
+    assert.deepEqual(await run(1), busy);
+
+    // Neither another task, a stale request nor a reviewer confirms the launch.
+    runtimeTransaction(root, entries => entries.splice(0, entries.length,
+      { ...slot, role: "reviewer" }, { ...queue, task: "T-9999" }, { ...queue, revision: revision - 1 },
+      { ...slot, id: "maintenance", operation: "maintenance" }));
+    let firstBusy = 0;
+    respond = () => {
+      firstBusy = performance.now();
+      for (const ms of [0, 1_200, 6_000]) {
+        timers.push(setTimeout(() => lock.exec("BEGIN IMMEDIATE"), ms));
+        if (ms < 6_000) {
+          timers.push(setTimeout(() => lock.exec("COMMIT"), ms + 700));
+        }
+      }
+      timers.push(setTimeout(() => {
+        runtimeTransaction(root, entries => entries.push(queue));
+        lock.exec("COMMIT");
+      }, 18_000));
+      return busy;
+    };
+    let elapsed = 0;
+    const reply = await desktopCli(root, profile, "launchTask", { args: [id] }, 1, () => {
+      elapsed = performance.now() - firstBusy;
+    });
+    assert.deepEqual(reply, busy);
+    assert.ok(elapsed >= 14_900 && elapsed < 17_000, String(elapsed));
+    clearTimeout(timers.at(-1));
+    if (lock.isTransaction) {
+      lock.exec("COMMIT");
+    }
+    assert.equal(calls, 6);
+    assert.equal(runtimeEntries(root).filter(entry => entry.role === "executor" && !entry.operation).length, 0);
+
+    respond = () => {
+      onBoard(location, store => store.save(record(store.card(id), "comment", "user")));
+      runtimeTransaction(root, entries => entries.splice(0, entries.length, { ...queue, revision: revision + 1 }));
+      return busy;
+    };
+    assert.deepEqual(await run(1), busy);
+    respond = () => {
+      const started = onBoard(location, store => store.save(record(store.card(id), "start", "user")));
+      assert.ok(deferExecutor(root, id, { revision: started.revision, manualStart: true }));
+      return busy;
+    };
+    assert.partialDeepStrictEqual(await run(), { ok: true, data: { data: { revision: revision + 2, queued: true } } });
+    const conflict = { ok: false, error: { code: "REVISION_CONFLICT", message: "changed" } };
+    respond = () => conflict;
+    assert.deepEqual(await run(1), conflict);
+    respond = () => {
+      onBoard(location, store => store.save(record(store.card(id), "cancel", "user", "cancelled")));
+      return busy;
+    };
+    assert.deepEqual(await run(1), busy);
+    assert.equal(calls, 10);
+  } finally {
+    server.close();
+    lock.close();
+  }
+});
 
 test("desktop CLI isolates simultaneous projects, rejects malformed input and reconnects after restart", async t => {
   const parent = realpathSync(tmpdir());
