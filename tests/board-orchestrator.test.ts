@@ -785,7 +785,10 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
           window: { isDestroyed: () => false, webContents: { isDestroyed: () => false, send() {} } },
         }),
         acceptanceTick: () => runtime.scheduleRecurringTasks(),
-        resumeDeferredGoal: () => runtime.resumeWaitingBoardGoal(watch, false),
+        resumeDeferredGoal: (beforeStart?: () => void) => {
+          beforeIterationStart = beforeStart;
+          runtime.resumeWaitingBoardGoal(watch, false);
+        },
         runChanged: () => { for (const listener of boardListeners) listener(watch.board); },
         reloadReviewReports: () => { watch.reviewReports = readReviewReports(folder, project); return watch.reviewReports; },
         reviewing,
@@ -2657,6 +2660,43 @@ async function goalIterationFixture(t: TestContext) {
   };
   return { f, id, draft, board, step };
 }
+
+test("a goal iteration resumes once after a stale daily quota recovery", { timeout: 45_000 }, async t => {
+  const { f, id, board, step } = await goalIterationFixture(t);
+  const interruptedTurnId = randomUUID();
+  const binding = () => readJson(f.binding) as { dailySharePaused?: boolean; interruptedTurnId?: string };
+  writeJson(f.binding, { ...binding(), dailySharePaused: true, interruptedTurnId });
+  const updated = { ...step.snapshot, step: "New observation" };
+  let starts = 0;
+  const watch = f.schedule(board, async () => {
+    starts++;
+    return { text: "Recovered", goalStatus: "active" };
+  });
+  const settle = async () => {
+    while (f.activeOperations()) {
+      await wait(10);
+    }
+    await wait(0);
+  };
+  watch.resumeDeferredGoal(() => saveIterativeGoal(f.project, updated));
+  await settle();
+  assert.deepEqual(readIterativeGoal(f.project, id), updated);
+  assert.equal(binding().interruptedTurnId, interruptedTurnId);
+  assert.equal(binding().dailySharePaused, true);
+  assert.equal(starts, 0);
+  assert.deepEqual(f.reviewNotices, []);
+
+  watch.resumeDeferredGoal();
+  watch.resumeDeferredGoal();
+  await settle();
+  assert.equal(binding().interruptedTurnId, undefined);
+  assert.equal(binding().dailySharePaused, undefined);
+  assert.equal(readIterativeGoal(f.project, id).step, "Recovered");
+  watch.resumeDeferredGoal();
+  await settle();
+  assert.equal(starts, 1);
+  assert.deepEqual(f.reviewNotices, []);
+});
 
 test("a goal iteration preserves a concurrent pause before the turn receipt", async t => {
   const { f, id, board, step } = await goalIterationFixture(t);

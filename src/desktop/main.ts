@@ -5808,7 +5808,7 @@ function resumeWaitingBoardGoal(watch: BoardWatch, contextBusy: boolean) {
         undefined, undefined, false, undefined, undefined, {
           id: saved.goalId ?? saved.id, questions: [], interruptedTurnId: saved.interruptedTurnId,
         }).then(result => {
-          if (!result.ok) {
+          if (!result.ok && !["REVISION_CONFLICT", "BOARD_REQUEST_IN_PROGRESS", "AUTO_MODE_DISABLED"].includes(result.error.code)) {
             broadcastBoardChat(project, "orchestrator-review-error", { error: result.error.message });
           }
         }).catch(error => broadcastBoardChat(project, "orchestrator-review-error", { error: (error as Error).message }));
