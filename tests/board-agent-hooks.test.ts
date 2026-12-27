@@ -4,7 +4,19 @@ import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { test } from "node:test";
 import { boardAgentInstructions, boardWorklog } from "../src/desktop/board-agent-hooks.ts";
+import { leadInstructions } from "../src/desktop/expert-tools.ts";
 import { readProjectWorklog } from "../src/cli/worklog-migration.ts";
+
+test("executor checks share local objects unless the repository must be independent", () => {
+  const instructions = boardAgentInstructions("executor");
+  assert.match(instructions, /git worktree add --detach <path> <commit>/);
+  assert.match(instructions, /unique path .* per check/);
+  assert.match(instructions, /independent clone/);
+  assert.match(instructions, /success, failure or cancellation.*git worktree remove --force <path>/);
+  assert.match(instructions, /git worktree list --porcelain/);
+  assert.match(leadInstructions, /clean checkout.*git status --porcelain/);
+  assert.doesNotMatch(leadInstructions, /ordinary clean clone/);
+});
 
 test("Worklog writes only complete authored blocks and recovers a staged turn after reopening", async t => {
   const project = mkdtempSync(join(tmpdir(), "ai-taskboard-worklog-"));
