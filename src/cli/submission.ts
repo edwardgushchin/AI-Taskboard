@@ -291,14 +291,41 @@ function directorySubmissionSnapshot(task: Task) {
 
 type Environments = Map<string, Awaited<ReturnType<typeof checkEnvironment>> | TaskboardError>;
 
-// Probe installed tools outside the board lock, including for direct CLI submissions.
-export async function lintEnvironments(project: string) {
+type ReviewRules = ReturnType<typeof submissionSettings>["rules"];
+
+function reviewPlan(rules: ReviewRules, paths: string[]) {
+  return planProjectChecks(rules.filter(rule => rule.stages.includes("review")), paths.map(path => ({ path })));
+}
+
+function needsEnvironment(rule: ReviewRules[number]) {
+  return rule.program === "deslop-please" || usesRust(rule);
+}
+
+// Read the card under the lock, then capture and probe outside it. submitTask
+// rechecks the snapshot and settings before using any results.
+export async function lintEnvironments(project: string, input: Record<string, unknown>,
+  readTask: () => { store: BoardStore; task: Task }) {
   const environments: Environments = new Map();
   const { rules, rustImage } = submissionSettings(project);
-  for (const rule of rules) {
+  if (!rules.some(rule => rule.mode !== "off" && rule.stages.includes("review") && needsEnvironment(rule))) {
+    return environments;
+  }
+  const { store, task } = readTask();
+  if (!task.git) {
+    return environments;
+  }
+  let snapshot = readIntent(store.pendingPath(task.id), task)?.snapshot;
+  if (!snapshot) {
+    const { path } = taskCheckout(store, task);
+    const reuse = reusableQaArtifacts(store, task, path, input);
+    snapshot = capture(store, task, path, false, undefined, reuse);
+    if (snapshot.token !== input.token) {
+      return environments;
+    }
+  }
+  for (const rule of reviewPlan(rules, snapshot.paths).applicable) {
     const key = rule.localPlatform ? rule.name : rule.program;
-    if (rule.mode === "off" || !rule.stages.includes("review") || environments.has(key) ||
-        !(rule.program === "deslop-please" || usesRust(rule))) {
+    if (!needsEnvironment(rule) || environments.has(key)) {
       continue;
     }
     try {
@@ -313,10 +340,60 @@ export async function lintEnvironments(project: string) {
   return environments;
 }
 
+const revisionActions = new Set([
+  "create", "comment", "update", "checklist", "progress", "milestone", "attach", "chat", "cover", "check-environment",
+]);
+
+function supersededCheckFailure(task: Task, attempt: NonNullable<Task["lastCheckAttempt"]>) {
+  const result = task.result;
+  if (!Number.isSafeInteger(attempt.revision) || attempt.revision < 1 || attempt.revision >= task.revision ||
+      !task.git?.submission || !result?.boardChecks?.length) {
+    return false;
+  }
+
+  // Legacy events have no revision. Count only known revision changes up to the
+  // last submission. Log entries and team messages can share a card revision.
+  const submitted = task.history.findLastIndex(event => event.action === "submit");
+  if (task.history[submitted]?.to !== "review") {
+    return false;
+  }
+  let minimumRevision = 0;
+  for (let index = 0; index <= submitted; index++) {
+    const event = task.history[index];
+    if (event.to || revisionActions.has(event.action) || event.action.startsWith("draft-discussion-")) {
+      minimumRevision++;
+    }
+    const reviewRevision = event.expertReviewAttempt?.revision ?? event.reviewNote?.revision ?? event.reviewApproval?.revision;
+    if (reviewRevision !== undefined) {
+      minimumRevision = Math.max(minimumRevision, reviewRevision);
+    }
+  }
+  if (minimumRevision <= attempt.revision) {
+    return false;
+  }
+
+  const required = result.boardChecks.filter(check => check.mode === "required");
+  const passed = new Set<string>();
+  for (const check of required) {
+    if (check.outcome === "merge" || check.outcome === "disabled" || check.outcome === "no-match") {
+      continue;
+    }
+    if (check.outcome !== "passed" || !check.source || !check.sha256 ||
+        !result.reviewArtifacts?.some(file => file.source === check.source && file.sha256 === check.sha256)) {
+      return false;
+    }
+    passed.add(check.name);
+  }
+  const previous = attempt.checks?.filter(check => check.mode === "required" &&
+    !["merge", "disabled", "no-match"].includes(check.outcome));
+  return !!previous?.length && previous.every(check => passed.has(check.name));
+}
+
 export function hasUnresolvedCheckFailure(task: Task) {
   const attempt = task.lastCheckAttempt;
-  return attempt?.priorFailure || attempt?.checks?.some(check =>
+  const failed = attempt?.priorFailure || attempt?.checks?.some(check =>
     check.mode === "required" && (check.outcome === "failed" || check.outcome === "findings"));
+  return !!attempt && !!failed && !supersededCheckFailure(task, attempt);
 }
 
 function verifyChecks(store: BoardStore, task: Task, snapshot: Snapshot, targetHead: string,
@@ -333,8 +410,7 @@ function verifyChecks(store: BoardStore, task: Task, snapshot: Snapshot, targetH
     verifyDecisionLinks(project, snapshot.tree, result.lintExceptions);
   }
   if (!rules.length && !result.boardChecks && !requests.size) return;
-  const plan = planProjectChecks(rules.filter(rule => rule.stages.includes("review")),
-    snapshot.paths.map(path => ({ path })));
+  const plan = reviewPlan(rules, snapshot.paths);
   const checks: NonNullable<typeof result.boardChecks> = [];
   const failures = [];
   const files = new Map<string, string>();
@@ -353,8 +429,7 @@ function verifyChecks(store: BoardStore, task: Task, snapshot: Snapshot, targetH
     if (environment instanceof TaskboardError && mode === "required") {
       throw environment;
     }
-    const verifyEnvironment = rule.program === "deslop-please" || usesRust(rule);
-    const current = run && (!verifyEnvironment || isDeepStrictEqual(run.environment, environment));
+    const current = run && (!needsEnvironment(rule) || isDeepStrictEqual(run.environment, environment));
     const passed = current && passedCheck(run);
     const candidates = current && !passed ? lintCandidates(run) : [];
     const pending = candidates.length > 0 && candidates.every(item => requests.has(item.id));

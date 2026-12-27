@@ -70,11 +70,21 @@ const actions = {
   },
   board_set_auto_mode: { description: "Enable or disable automatic dispatch on the current agent board. Give the reason for your decision. Returns the saved state of the same setting as the Auto mode button. Available to the conversational manager and goal manager without a separate confirmation.",
     properties: { enabled: { type: "boolean" }, reason }, required: ["enabled", "reason"] },
-  board_auto_queue: { description: "Read or control the live automatic queue. Read first, then pass its queue revision when changing controls. order lists preferred task IDs first. An empty order restores normal ordering. Use hold for a separate decision or action. If an existing hold was set solely to wait for acceptance of a known card, use replaceHold with the held card's id and revision and the prerequisite's dependency ID. This adds the dependency before releasing the hold and preserves other dependencies. Send replaceHold on its own with the queue revision. Use release for other holds when their reasons are resolved. Pausing dispatch leaves running work and review active.",
+  board_auto_queue: { description: "Read or control the live automatic queue. Read first, then pass its queue revision when changing controls. order lists preferred task IDs first. An empty order restores normal ordering. Use hold for an unconditional manual pause. For conditional waits use waitFor with project, id and reason. For publication include origin repository and exact tag. Use linkPublication with project, key and task when the publication card appears. For other conditions use confirm with project, key and basis. Review legacy holds without manual or conditions. Only include legacyBasis when the original condition and absence of later manual pauses are verified. Never infer confirmation from text. If an existing hold was set solely to wait for acceptance of a known card, use replaceHold with the held card's id and revision and the prerequisite's dependency ID. This adds the dependency before releasing the hold and preserves other dependencies. Send replaceHold on its own with the queue revision. Use release only for manual holds. Pausing dispatch leaves running work and review active.",
     properties: { revision: { type: "integer", minimum: 0 }, paused: { type: "boolean" },
       order: { type: "array", uniqueItems: true, items: taskReference.id },
       hold: { type: "array", uniqueItems: true, items: taskReference.id },
       release: { type: "array", uniqueItems: true, items: taskReference.id },
+      waitFor: { type: "object", properties: {
+        project: { type: "string" }, id: taskReference.id, reason: { type: "string" },
+        repository: { type: "string" }, tag: { type: "string" }, legacyBasis: { type: "string" },
+      }, required: ["project", "id", "reason"], additionalProperties: false },
+      confirm: { type: "object", properties: {
+        project: { type: "string" }, key: { type: "string" }, basis: { type: "string" },
+      }, required: ["project", "key", "basis"], additionalProperties: false },
+      linkPublication: { type: "object", properties: {
+        project: { type: "string" }, key: { type: "string" }, task: taskReference.id,
+      }, required: ["project", "key", "task"], additionalProperties: false },
       replaceHold: { type: "object", properties: { ...taskReference, dependency: taskReference.id },
         required: ["id", "revision", "dependency"], additionalProperties: false } }, required: [] },
   provider_tools: { description: "Discover MCP tools and apps in this provider session, including availability and task-assignment limitations. Built-in tools follow the provider permission profile.", properties: {}, required: [] },
@@ -280,6 +290,7 @@ export const managerTagInstructions = [
 
 export const boardInstructions = [
   managerTagInstructions,
+  "Before opening new work, read board_auto_queue. Follow plan.next and use alternatives for independent free roles. Recheck the card and review SHA pair before acting. For remind, send task_message with replyTo from the plan once, asking the executor to finish normal submission. Never submit for it. For inspect, check the review and resolve the reported obstacle. Leave queued starts, reviews and integration to automation when enabled. A waiting reason is not permission to bypass a gate.",
   "Read board_auto_queue to see automation state. In the manager chat or during a goal, use board_set_auto_mode with enabled and a reason when you decide to take over dispatch or hand it back to the board. No separate confirmation is needed. While automatic mode is enabled, plan and approve slices and use board_auto_queue to order, hold or release waiting work. The automatic queue handles routine dispatch, reviewer launches and integration of approved reviewer-mode submissions. Use live updates to handle questions, blockers, scope and dependencies. In manager review mode, you own review decisions. In human and reviewer-human modes, acceptance stays with the user. Read the latest card before acting on work another agent or automation has advanced. With automatic mode off, orchestrate through normal start and review tools. Pausing or completing the goal leaves the board's automatic setting in effect.",
   "During an active goal with automatic mode enabled, task_wait accepts an empty object to wait for automation updates when no executor or review ID is known yet. Use it when planning is caught up and the automatic queue owns the next action.",
   "You are the project manager for this AI Taskboard. Answer questions about the project and take responsibility for keeping its board accurate. Reply in the user's language.",
@@ -670,14 +681,16 @@ export function boardActions(project: string, attachments: { path: string; name:
     }
     if (action === "project_git") return callCli(project, ["git", "inspect"], input);
     if (action === "board_auto_queue") {
-      const result = await callCli(project, ["auto-queue"], input);
+      const result = await callCli<{ plan?: unknown }>(project, ["auto-queue"], input);
       if (!result.ok) return result;
       const current = await callCli<{ settings: BoardSettings; tasks: (Task & { unfinishedDependencies?: string[]; mergeRepair?: boolean })[] }>(project, ["list", "--compact"]);
       if (!current.ok) return current;
       const release = current.data.settings.autoMode ? earliestOpenRelease(current.data.tasks) : undefined;
       return { ok: true, data: {
         enabled: current.data.settings.autoMode ?? false, reviewMode: boardReviewMode(current.data.settings),
+        project,
         queue: autoQueueSettings(current.data.settings),
+        plan: result.data.plan,
         limits: current.data.settings.taskLimits,
         tasks: current.data.tasks.filter(task => !["done", "cancelled"].includes(task.status)).map(task => ({
           id: task.id, title: task.title, status: task.status, revision: task.revision, priority: task.priority,
@@ -1078,7 +1091,8 @@ export function boardActions(project: string, attachments: { path: string; name:
         await callCli<Task>(project, [command, id], {
           ...fields, actor: "manager", ...(action === "task_block" ? { allowUnstarted: true } : {}),
           ...(action === "task_update" ? { preserveStatus: true } : {}),
-          ...((action === "task_unblock" || action === "task_update") && managerRequestId ? { managerRequestId } : {}),
+          ...((action === "task_unblock" || action === "task_update" || action === "task_comment") && managerRequestId
+            ? { managerRequestId } : {}),
           ...(action === "task_approve" && goal?.id ? { managerGoalId: goal.id } : {}),
         });
     }

@@ -9,12 +9,15 @@ import { fileURLToPath } from "node:url";
 import { fixture } from "./fixtures/integration.ts";
 import { beginCheckReview } from "../src/cli/check-review.ts";
 import { locateBoard, onBoard } from "../src/cli/storage.ts";
+import { hasUnresolvedCheckFailure } from "../src/cli/submission.ts";
 import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
 import { cliProjectChecks, projectChecks } from "../src/desktop/project-check-settings.ts";
 
 const block = { reason: "Docker prohibited", condition: "Verify Windows and WSL" };
 const recovery = "windows-wsl";
 const mock = new URL("./fixtures/local-rust.mjs", import.meta.url);
+
+// Install the mock before registering any tests, including those skipped by a name filter.
 if (process.platform === "win32") {
   const { restore } = await import(mock.href);
   after(restore);
@@ -253,20 +256,74 @@ if (process.platform === "win32") {
     await cli(["resume", id], { reason: "Fix failing test" });
     writeFileSync(file, "fn snapshot() {}");
     await submit("CHECKS_REQUIRED", false);
+    const missing = await cli(["show", id]);
+    assert.equal(missing.lastCheckAttempt.priorFailure, true);
     await cli(["block", id], { ...block, recovery }, "INVALID_TRANSITION");
     Object.assign(env, { TEST_WSL_EXIT: "0" });
+    await cli(["preview", id, "--compact"], { runChecks: true });
+    await cli(["block", id], { ...block, recovery }, "INVALID_TRANSITION");
     const reviewed = await submit();
     assert.equal(reviewed.status, "review");
     assert.equal(reviewed.lastCheckAttempt, undefined);
     await cli(["request-changes", id], { revision: reviewed.revision, reason: "Add coverage", actor: "user" });
     Object.assign(env, { TEST_WSL_MISSING: "1" });
-    const waiting = await cli(["block", id], { ...block, recovery });
+    writeFileSync(file, "fn snapshot_corrected() {}");
+    const qa = join(worktree, ".tasks", "qa");
+    mkdirSync(qa, { recursive: true });
+    const evidence = join(qa, "coverage.txt");
+    writeFileSync(evidence, "coverage");
+    const legacy = await cli(["block", id], block);
+    onBoard(locateBoard(project), store => {
+      const task = store.card(id);
+      const checks = task.result?.boardChecks;
+      assert.ok(checks && task.result);
+      const old = { ...task, lastCheckAttempt: failed.lastCheckAttempt };
+      assert.equal(hasUnresolvedCheckFailure(old), false);
+      assert.equal(hasUnresolvedCheckFailure({ ...task, lastCheckAttempt: missing.lastCheckAttempt }), false);
+      for (const boardChecks of [undefined, [], checks.slice(0, 1),
+        [checks[0], { ...checks[1], outcome: "incomplete" }],
+        [checks[0], { ...checks[1], source: undefined }]]) {
+        assert.equal(hasUnresolvedCheckFailure({ ...old, result: { ...task.result, boardChecks } }), true);
+      }
+      assert.equal(hasUnresolvedCheckFailure({ ...old, history: task.history.filter(event => event.action !== "submit") }), true);
+      store.save(old);
+    });
+    const waiting = await cli(["retry-checks", id], { revision: legacy.revision, recovery });
+    assert.equal(waiting.status, "blocked");
     const partial = await cli(["retry-checks", id], { revision: waiting.revision });
     assert.match(partial.blocked.condition, /WSL Arch/);
     Object.assign(env, { TEST_WSL_MISSING: "" });
-    const ready = await cli(["retry-checks", id], { revision: partial.revision });
+    await watchReady(project, env, [id]);
+    await watchReady(project, env, [id]);
+    const ready = await cli(["show", id]);
     assert.equal(ready.status, "ready");
-    assert.equal((await cli(["show", id])).git.submission.sha, reviewed.git.submission.sha);
+    assert.deepEqual(ready.history.slice(0, legacy.history.length), legacy.history);
+    const transitions = ready.history.slice(legacy.history.length);
+    assert.equal(transitions.filter((event: { action: string }) => event.action === "unblock").length, 1);
+    assert.equal(ready.git.submission.sha, reviewed.git.submission.sha);
+    const start = { autoMode: true, autoQueueRevision: 0, revision: ready.revision };
+    const launched = await cli(["start", id, "--compact"], start);
+    assert.equal(launched.worktree, worktree);
+    await cli(["start", id, "--compact"], start, "REVISION_CONFLICT");
+    assert.equal(readFileSync(file, "utf8"), "fn snapshot_corrected() {}");
+    assert.equal(readFileSync(evidence, "utf8"), "coverage");
+    await submit("CHECKS_REQUIRED", false);
+    assert.equal((await cli(["show", id])).lastCheckAttempt.priorFailure, undefined);
+    Object.assign(env, { TEST_WSL_EXIT: "1" });
+    await submit("CHECKS_REQUIRED");
+    await cli(["comment", id], { text: "Another failure" });
+    await cli(["block", id], { ...block, recovery }, "INVALID_TRANSITION");
+    writeFileSync(file, "fn snapshot_corrected_again() {}");
+    await submit("CHECKS_REQUIRED", false);
+    assert.equal((await cli(["show", id])).lastCheckAttempt.priorFailure, true);
+    await cli(["block", id], { ...block, recovery }, "INVALID_TRANSITION");
+    Object.assign(env, { TEST_WSL_EXIT: "0" });
+    const next = await submit();
+    assert.equal(next.status, "review");
+    assert.equal(next.lastCheckAttempt, undefined);
+    assert.notEqual(next.git.submission.sha, reviewed.git.submission.sha);
+    assert.notEqual(next.result.boardChecks[1].source, reviewed.result.boardChecks[1].source);
+    assert.equal(existsSync(join(env.TEMP, "docker-called")), false);
   });
 
   test("five blocks survive partial recovery, duplicate watches and restart with one start per eligible card", async t => {
@@ -352,12 +409,11 @@ if (process.platform === "win32") {
 
     await switchMode(4, null);
     let switched = false;
-    const watch = () => watchUntil(project, env, async card => {
-      if (!switched && card(id)?.blocked?.condition.includes("not enabled")) {
+    const watch = () => watchReady(project, env, [id, second.id], async () => {
+      if (!switched) {
         switched = true;
         await switchMode(5, "Arch");
       }
-      return card(id)?.status === "ready" && card(second.id)?.status === "ready";
     });
     const results = await Promise.allSettled([watch(), watch()]);
     assert.equal(switched, true);
@@ -388,4 +444,35 @@ if (process.platform === "win32") {
     assert.notEqual((await cli(["preview", id, "--compact"])).token, before.token);
     assert.equal(existsSync(join(env.TEMP, "docker-called")), false);
   });
+
+  async function watchReady(project: string, env: NodeJS.ProcessEnv, ids: string[], enable?: () => Promise<void>) {
+    const child = spawn(process.execPath, [fileURLToPath(new URL("../src/cli/main.ts", import.meta.url)),
+      "--project", project, "--json", "watch", "--compact"], { env, windowsHide: true });
+    const closed = once(child, "close");
+    const timeout = setTimeout(() => child.kill(), 30000);
+    const lines = createInterface({ input: child.stdout });
+    let errors = "";
+    child.stderr.on("data", data => {
+      errors += data;
+    });
+    try {
+      for await (const line of lines) {
+        const result = JSON.parse(line);
+        assert.ok(result.ok, result.error?.message);
+        const card = (key: string) => result.data.tasks.find((task: { id: string }) => task.id === key);
+        if (card(ids[0])?.blocked?.condition.includes("not enabled")) {
+          await enable?.();
+        }
+        if (ids.every(key => card(key)?.status === "ready")) {
+          return;
+        }
+      }
+      assert.fail(errors);
+    } finally {
+      clearTimeout(timeout);
+      lines.close();
+      child.kill();
+      await closed;
+    }
+  }
 }

@@ -295,7 +295,10 @@ export function changeTask(task: Task, action: string, input: Record<string, unk
     typeof input.managerRequestId === "string" && codexThreadPattern.test(input.managerRequestId)
     ? input.managerRequestId : undefined;
   const tagRequest = action === "update" ? managerTagReviewId(input) : undefined;
-  const requestId = unblockRequest ?? tagRequest;
+  const commentRequest = action === "comment" && input.actor === "manager" &&
+    typeof input.managerRequestId === "string" && codexThreadPattern.test(input.managerRequestId)
+    ? input.managerRequestId : undefined;
+  const requestId = unblockRequest ?? tagRequest ?? commentRequest;
   if (requestId && task.history.some(event => event.action === action && event.managerRequestId === requestId)) {
     return task;
   }
@@ -317,8 +320,16 @@ export function changeTask(task: Task, action: string, input: Record<string, unk
     }
     return draft;
   }
-  if (action === "comment" && task.status === "done") {
-    return { ...record(task, action, boardActor(input), task.status, text(input.text, "text", true)), closedAt: task.closedAt };
+  if (action === "comment") {
+    requireState(task, [...activeStates, "done"]);
+    const changed = record(task, action, boardActor(input), task.status, text(input.text, "text", true));
+    if (commentRequest) {
+      changed.history.at(-1)!.managerRequestId = commentRequest;
+    }
+    if (task.status === "done") {
+      changed.closedAt = task.closedAt;
+    }
+    return changed;
   }
   requireState(task, activeStates);
   switch (action) {
@@ -355,8 +366,6 @@ export function changeTask(task: Task, action: string, input: Record<string, unk
         unavailableChat: undefined,
         unavailableChatReason: undefined,
       }, action, boardActor(input, "user"), "cancelled", text(input.reason, "reason", true));
-    case "comment":
-      return record(task, action, boardActor(input), task.status, text(input.text, "text", true));
     case "checklist": {
       requireState(task, task.acceptanceRepair?.phase === "running" ? ["review"] : ["in_progress"]);
       requireRevision(task, input.revision, true);

@@ -1,12 +1,24 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { type ChildProcess, execFileSync, spawnSync } from "node:child_process";
+import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { test } from "node:test";
+import { before, test } from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { fixture } from "./fixtures/integration.ts";
 import { cliProjectChecks, projectChecks, readProjectChecks } from "../src/desktop/project-check-settings.ts";
 import { reviewCheck } from "../src/desktop/project-check-runner.ts";
 import { rustLint } from "../src/desktop/rust-lint.ts";
+import { rustEnvironment } from "../src/desktop/local-rust.ts";
+
+// Avoid starting the Git for Windows launcher for every snapshot command.
+before(() => {
+  if (process.platform === "win32") {
+    const core = execFileSync("git", ["--exec-path"], { encoding: "utf8", windowsHide: true }).trim();
+    if (existsSync(join(core, "git.exe"))) {
+      process.env.PATH = core + ";" + process.env.PATH;
+    }
+  }
+});
 
 test("Clippy counts only snapshot targets even with a registry dependency", t => {
   const { project } = fixture(t);
@@ -62,7 +74,130 @@ test("trusted Rust needs explicit consent and a distribution name", async t => {
   assert.equal(readProjectChecks(profile, project).version, 0);
 });
 
+test("submit probes only Rust rules selected by the current review snapshot", async t => {
+  const { project, env, setup, cli } = fixture(t);
+  writeFileSync(join(project, "old.rs"), "fn old() {}");
+  const { id, worktree } = await setup(false);
+  const profile = env.AI_TASKBOARD_CHECK_PROFILE;
+  const mock = new URL("./fixtures/submission-probes.mjs", import.meta.url);
+  Object.assign(env, { NODE_OPTIONS: "--import=" + mock.href });
+  const log = join(env.TEMP, "probes");
+  writeFileSync(log, "");
+  const rule = {
+    name: "tests", program: "cargo", args: ["test"], cwd: ".", patterns: ["**/*.rs"],
+    stages: ["review"], mode: "required", seconds: 30,
+  };
+  const save = (version: number, patterns: string[]) => projectChecks(profile, () => project, project,
+    { version, index: 0, rule: { ...rule, patterns } }, async () => true);
+  await save(0, rule.patterns);
+  const edit = { version: 1, rustImage: "repo:1" };
+  const inspect = async () => "sha256:" + "1".repeat(64);
+  const image = await cliProjectChecks(profile, project, "preview", edit, async () => false, inspect);
+  assert.ok(image && "token" in image);
+  await projectChecks(profile, () => project, project, { ...edit, token: image.token }, async () => true, inspect);
+  const preview = async (matches: boolean) => {
+    const snapshot = await cli(["preview", id, "--compact"]);
+    const state = await cli(["project-checks", "show"], { paths: snapshot.paths });
+    assert.equal(state.plan.applicable.length, Number(matches));
+    if (!matches) {
+      assert.equal(state.plan.skipped[0].reason, "no-match");
+    }
+    return snapshot.token;
+  };
+  const submit = (token: string, failure?: string) => cli(["submit", id], {
+    token, message: "docs: update notes", summary: "Updated", checks: ["Checked"], paths: ["notes.md"],
+  }, failure);
+  const notes = join(worktree, "notes.md");
+  for (const content of ["first", "second"]) {
+    writeFileSync(notes, content);
+    const result = await submit(await preview(false));
+    assert.equal(result.status, "review");
+    assert.equal(readFileSync(log, "utf8"), "");
+    await cli(["request-changes", id], { actor: "user", revision: result.revision, reason: "More notes" });
+  }
+  const blocked = async () => {
+    const error = await submit(await preview(true), "CHECKS_REQUIRED");
+    assert.match(error.message, /Cannot inspect local check image/);
+    assert.equal(readFileSync(log, "utf8"), "docker context\ndocker version\ndocker image\n");
+    writeFileSync(log, "");
+  };
+  writeFileSync(notes, "third");
+  const stale = await preview(false);
+  const source = join(worktree, "old.rs");
+  writeFileSync(source, "fn changed() {}");
+  await submit(stale, "STALE_SNAPSHOT");
+  assert.equal(readFileSync(log, "utf8"), "");
+  await blocked();
+  writeFileSync(source, "fn old() {}");
+  renameSync(source, join(worktree, "renamed.md"));
+  await blocked();
+  unlinkSync(join(worktree, "renamed.md"));
+  await blocked();
+  writeFileSync(source, "fn old() {}");
+  const before = await preview(false);
+  await save(2, ["**/*.md"]);
+  await submit(before, "STALE_SNAPSHOT");
+  assert.equal(readFileSync(log, "utf8"), "");
+  await blocked();
+});
+
 if (process.platform === "win32") {
+  test("WSL probe retries only transient faults and releases each process and timer", async t => {
+    const mock = new URL("./fixtures/local-rust.mjs?probe", import.meta.url);
+    const { restore, probes } = await import(mock.href);
+    t.after(restore);
+    const original = process.env.TEST_WSL_FAULT;
+    t.after(() => {
+      if (original === undefined) {
+        delete process.env.TEST_WSL_FAULT;
+      } else {
+        process.env.TEST_WSL_FAULT = original;
+      }
+    });
+    const schedule = globalThis.setTimeout;
+    const timer = t.mock.method(globalThis, "setTimeout", (fn: () => void, ms: number) =>
+      schedule(fn, ms === 30_000 && process.env.TEST_WSL_FAULT === "hang" ? 100 : ms));
+    const timers = () => process.getActiveResourcesInfo().filter(name => name === "Timeout").length;
+    const before = timers();
+    const probe = () => rustEnvironment("WSL Arch");
+    process.env.TEST_WSL_FAULT = "spawn";
+    await assert.rejects(probe(), /Could not start wsl.exe/);
+    assert.equal(probes.length, 1);
+    for (const fault of ["service", "hang", "once", "once"]) {
+      const start = performance.now();
+      const count = probes.length;
+      process.env.TEST_WSL_FAULT = fault;
+      if (fault === "once") {
+        assert.equal((await probe()).versions.rustc, "1.92");
+      } else {
+        await assert.rejects(probe(), error => {
+          assert.match(String(error), fault === "hang" ? /timed out/ : /WSL service/);
+          assert.doesNotMatch(String(error), /private-data|rustc|Python/);
+          return true;
+        });
+      }
+      assert.ok(performance.now() - start >= 950);
+      assert.equal(probes.length, count + 2);
+      await nextTurn();
+      assert.equal(timers(), before);
+      probes.slice(count).forEach((ref: WeakRef<ChildProcess>) => {
+        const child = ref.deref();
+        if (child) {
+          assert.ok(child.exitCode !== null || child.signalCode !== null);
+        }
+      });
+    }
+    if (global.gc) {
+      // The mock records callbacks that close over the process being measured.
+      timer.mock.resetCalls();
+      await nextTurn();
+      global.gc();
+      await nextTurn();
+      global.gc();
+      assert.deepEqual(probes.flatMap((ref: WeakRef<object>, i: number) => ref.deref() ? [i] : []), []);
+    }
+  });
+
   test("Windows and Arch WSL independently gate preview, submission and acceptance", async t => {
     const { project, env, git, setup, cli } = fixture(t);
     const { id, worktree } = await setup(false);
@@ -104,8 +239,11 @@ if (process.platform === "win32") {
     assert.match(unavailable.checks[0].data.output, /rustc.*WSL Arch/);
     assert.equal(existsSync(join(root, "runs")), false);
     await submit(unavailable.token, "CHECKS_REQUIRED");
-    Object.assign(env, { TEST_WSL_MISSING: "", TEST_WSL_EXIT: "1" });
+    Object.assign(env, { TEST_WSL_MISSING: "", TEST_WSL_EXIT: "1", TEST_WSL_FAULT: "once" });
     const failed = await preview();
+    assert.equal(readFileSync(join(root, "runs"), "utf8").trim().split("\n").length, 2);
+    assert.equal(failed.checks[1].data.revision.tree, failed.tree);
+    Object.assign(env, { TEST_WSL_FAULT: "" });
     assert.equal(failed.checks[0].data.outcome, "passed");
     assert.equal(failed.checks[1].data.outcome, "failed");
     await submit(failed.token, "CHECKS_REQUIRED");

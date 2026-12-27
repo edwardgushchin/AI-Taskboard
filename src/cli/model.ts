@@ -220,6 +220,7 @@ export interface TaskEvent {
   expertMessage?: { from: string; to: string; replyTo?: number; ownerAnswerSequence?: number; targetHead?: string };
   targetChanged?: true;
   targetReplyHead?: string;
+  readyToSubmit?: { revision: number; head: string | null };
   expertSkill?: { expertId: string; skillId: string; name: string; source: "plan" | "tool" };
   expertSkillProof?: { phase: "work" | "review"; key?: string; targetHead?: string | null;
     agentId: string; sessionId: string; expertId: string; expertRevision: number; items: Record<string, string>;
@@ -491,6 +492,16 @@ export interface Task {
   history: TaskEvent[];
 }
 
+export interface QueueCondition {
+  key: string;
+  project: string;
+  id: string;
+  source: "manager";
+  reason: string;
+  legacyBasis?: string;
+  publication?: { repository: string; tag: string; task?: string };
+}
+
 export interface BoardSettings {
   boardType?: "agent" | "manual";
   manualColumns?: ManualColumn[];
@@ -510,7 +521,8 @@ export interface BoardSettings {
   autoMode?: boolean;
   autoModeEnabledAt?: number;
   iterativeGoal?: string;
-  autoQueue?: { revision: number; paused: boolean; order: string[]; held: string[] };
+  autoQueue?: { revision: number; paused: boolean; order: string[]; held: string[];
+    manual?: string[]; conditions?: QueueCondition[] };
 }
 
 export const defaultBoardAgents = {
