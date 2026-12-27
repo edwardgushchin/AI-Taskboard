@@ -6155,6 +6155,13 @@ function taskBriefSections(task) {
   section(() => t("ui.subtasks_b409bda5"), subtasks);
   const criteria = task.criteria?.map(criterion => chatText(criterion, { taskId: task.id }));
   section(() => t("ui.acceptance_criteria_7e3779c2"), criteria);
+  if (task.writePlan) {
+    const target = task.git?.target ?? task.writePlan.target;
+    const label = () => t("ui.planned_edits") + (target ? " · " + target : "");
+    const entry = file => element("span", [file.id, file.path, file.area].filter(Boolean).join(" · "));
+    section(label, task.writePlan.files.map(entry));
+    section(() => t("ui.shared_edit_paths"), task.writeWarnings?.map(entry));
+  }
 }
 
 function reviewAttemptsDetails(id, open) {

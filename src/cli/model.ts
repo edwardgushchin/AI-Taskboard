@@ -479,6 +479,7 @@ export interface Task {
   closedAt?: string;
   summary: string;
   nextStep: string;
+  writePlan?: { target?: string; files: { path: string; area?: string }[] };
   dependencies?: string[];
   milestone?: GitHubMilestone;
   execution?: { model: string; effort?: string; provider?: AgentProvider };

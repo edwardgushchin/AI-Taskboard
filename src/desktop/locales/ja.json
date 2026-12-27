@@ -404,6 +404,8 @@
   "ui.cancel_recording_4dcdab42": "録音をキャンセルする",
   "ui.stop_and_transcribe_0b723821": "停止して書き写す",
   "ui.add_1e41c69d": "追加",
+  "ui.planned_edits": "変更予定",
+  "ui.shared_edit_paths": "同じファイルを変更する他のタスク",
   "ui.files_8f8e0a0c": "ファイル",
   "ui.tasks_ee4354d6": "タスク",
   "ui.goal_mode_a3ba3229": "ゴールモード",

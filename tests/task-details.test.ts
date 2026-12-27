@@ -5,7 +5,29 @@ import { join } from "node:path";
 import test from "node:test";
 import { git, useWatchGitInvoker } from "../src/cli/git.ts";
 import { initializeBoard, locateBoard, withLock } from "../src/cli/storage.ts";
+import { createTask } from "../src/cli/tasks.ts";
 import { readTaskDetails } from "../src/cli/task-details.ts";
+
+test("write plans exclude cancelled cards and shared working directories", t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "taskboard-plans-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  git(root, ["init", "-b", "main"]);
+  const location = locateBoard(root, true);
+  const fields = {
+    actor: "user", title: "Edit model",
+    writePlan: { target: "refs/heads/main", files: [{ path: "src/cli/model.ts" }] },
+  };
+  initializeBoard(location, store => {
+    store.create(createTask("T-0001", fields));
+    store.create({ ...createTask("T-0002", fields), status: "cancelled" });
+    store.create(createTask("T-0003", { ...fields, workingDirectory: root }));
+  });
+  assert.equal(readTaskDetails(location, "T-0001").writeWarnings, undefined);
+  const shared = readTaskDetails(location, "T-0003");
+  assert.equal(shared.writePlan?.target, undefined);
+  assert.equal(shared.writeWarnings, undefined);
+  assert.equal(shared.dependencies, undefined);
+});
 
 test("task details release the board lock before checking the Git worktree", t => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "taskboard-details-")));
