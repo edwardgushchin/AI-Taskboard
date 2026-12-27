@@ -1,3 +1,4 @@
+import { availableAttachmentBytes } from "./artifacts.ts";
 import { beginBoardOperation } from "../desktop/board-worklog.ts";
 import { draftOwnerAnswers } from "./draft-owner-answer.ts";
 import { recoveringLegacyDraftTurn, resumeLegacyDraft } from "./legacy-draft-discussion.ts";
@@ -260,7 +261,7 @@ function withNewAttachments(
   if (!Array.isArray(sources)) throw new TaskboardError("INVALID_INPUT", "attachmentSources must be an array.");
   if (!sources.length) return save([]);
 
-  let remaining = maxAttachmentBytes - task.attachments.reduce((sum, item) => sum + (item.link ? 0 : item.bytes), 0);
+  let remaining = availableAttachmentBytes(store, task);
   const files = sources.map(source => {
     const file = loadAttachment(object(source), remaining);
     remaining -= file.attachment.link ? 0 : file.attachment.bytes;
@@ -587,7 +588,7 @@ export function restoreReplyImages(store: BoardStore, task: Task, input: Record<
 export function addAttachment(store: BoardStore, task: Task, input: Record<string, unknown>): Task {
   requireState(task, ["draft", "ready", "in_progress", "blocked", "review"]);
   requireRevision(task, input.revision);
-  const limit = maxAttachmentBytes - task.attachments.reduce((sum, item) => sum + (item.link ? 0 : item.bytes), 0);
+  const limit = availableAttachmentBytes(store, task);
   const { attachment, data } = loadAttachment(input, limit);
   const actor = actorFor(input, "agent");
   if (data !== undefined) writeAtomic(join(attachmentFolder(store, task, true), attachment.file), data);
