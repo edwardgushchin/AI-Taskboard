@@ -3605,7 +3605,11 @@ test("internal queue wakes preserve sequential questions through the manager inb
   }, [], true);
   assert.equal(result.ok, true, JSON.stringify(result));
   assert.equal(result.data.error, undefined, JSON.stringify(result));
-  assert.equal((await f.cli(["manager-inbox"])).data.length, 0);
+  const open = (await f.cli(["manager-inbox"])).data;
+  assert.deepEqual(open.map((message: { text: string }) => message.text), [
+    "Choose release A or B",
+    "Confirm the deployment window",
+  ]);
 });
 
 test("ready executor indicator follows confirmed starts and bound turns in either order", t => {
@@ -9051,14 +9055,22 @@ test("a goal delegates a bounded slice, waits for submission, and reviews before
     assert.equal((await f.cli(["messages", slice.id], { afterSequence: -1 })).error.code, "INVALID_INPUT");
     const ack = [{ id: slice.id, through: question.data.sequence }, { id: another.id, through: nextQuestion.data.sequence }];
     assert.equal((await act("manager_ack", { messages: [ack[0], { ...ack[1], through: 999 }] })).error.code, "INVALID_INPUT");
-    assert.deepEqual((await f.cli(["manager-inbox"])).data.map((message: { id: string }) => message.id), [slice.id, another.id]);
+    assert.equal((await f.cli(["show", slice.id])).data.managerReadThrough, routine.data.sequence);
+    assert.deepEqual((await f.cli(["manager-inbox"])).data.map((message: { id: string }) => message.id), [another.id]);
     const callsBeforeAck = f.cliCalls.length;
     assert.deepEqual((await act("manager_ack", { messages: ack })).data, ack);
     assert.deepEqual(f.cliCalls.slice(callsBeforeAck).map(args => args.join(" ")), ["manager-ack"]);
     assert.deepEqual((await act("manager_inbox", {})).data, []);
+    assert.deepEqual((await act("manager_inbox", { replay: true })).data.map(
+      (message: { sequence: number }) => message.sequence), [nextQuestion.data.sequence]);
     await f.pushBoard();
     assert.equal((await act("task_show", { id: another.id })).unreadBoardAttention, undefined);
-    const queued = await act("task_message", { id: another.id, kind: "update", text: "Keep the default config unchanged." });
+    const queued = await act("task_message", {
+      id: another.id,
+      kind: "update",
+      replyTo: nextQuestion.data.sequence,
+      text: "Keep the default config unchanged.",
+    });
     assert.equal(queued.data.notified, false);
     assert.equal((await f.cli(["messages", another.id])).data[0].text, "Keep the default config unchanged.");
     assert.equal((await f.cli(["show", slice.id])).data.revision, started.revision);
