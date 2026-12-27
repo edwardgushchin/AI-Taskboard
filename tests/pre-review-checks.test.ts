@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { createHash, createHmac } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,7 +15,8 @@ import { boardActions } from "../src/desktop/board-actions.ts";
 import { recordExecutorResult } from "../src/desktop/executor-results.ts";
 import { cliProjectChecks, projectChecks } from "../src/desktop/project-check-settings.ts";
 import { readProjectCheck, reports, runProjectCheck, type Snapshot } from "../src/desktop/project-check-runner.ts";
-import { locateBoard, onBoard, writeJson } from "../src/cli/storage.ts";
+import { saveArtifacts, artifactFiles, verifySavedArtifact } from "../src/cli/artifacts.ts";
+import { withTaskStartLock, locateBoard, onBoard, writeJson } from "../src/cli/storage.ts";
 import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
 
 const entry = fileURLToPath(new URL("../src/cli/main.ts", import.meta.url));
@@ -36,6 +37,35 @@ if (isMainThread) {
       });
     }
   });
+} else if (workerData.source) {
+  const { project, id, source, worktree } = workerData;
+  const location = locateBoard(project);
+  const budget = { remainingBytes: 0, additionalBytes: 0, packed: [] };
+  onBoard(location, store => saveArtifacts(store, id, worktree, [source], false, { preview: budget }));
+  assert.equal(budget.remainingBytes, 96_093);
+  assert.equal(budget.additionalBytes, 60_000);
+  parentPort!.postMessage("ready");
+  await once(parentPort!, "message");
+  withTaskStartLock(location, id, () => onBoard(location, store => {
+    const snapshot = () => {
+      const folder = join(project, ".tasks", "artifacts", id);
+      const manifest = readFileSync(join(folder, "manifest.json"), "utf8");
+      const files = readdirSync(folder, { recursive: true }).sort();
+      for (const entry of artifactFiles(store, id)) {
+        verifySavedArtifact(store, id, entry.source, entry.sha256);
+      }
+      return { manifest, files };
+    };
+    const before = snapshot();
+    let result = "saved";
+    try {
+      saveArtifacts(store, id, worktree, [source]);
+    } catch (error) {
+      assert.ok(error instanceof Error && "code" in error && error.code === "ARTIFACT_LIMIT");
+      result = error.code;
+    }
+    parentPort!.postMessage({ source, result, before, after: snapshot() });
+  }));
 } else if (workerData.target) {
   await withTargetTurn(workerData.project, workerData.target, async () => {
     parentPort!.postMessage("held");
@@ -369,9 +399,9 @@ async function scenario(mode: string) {
       await prepare(2);
       const max = 64 * 1024 * 1024;
       const padding = join(worktree, files[2]);
-      truncateSync(padding, max);
-      const probe = cli(["preview", id], { artifacts: files.slice(0, 3) }, "ARTIFACT_LIMIT");
-      truncateSync(padding, 21_817_982 - (probe.bytes - max));
+      truncateSync(padding, 0);
+      const probe = cli(["preview", id], { artifacts: files.slice(0, 3) }).artifactBudget;
+      truncateSync(padding, 21_817_982 - (max - probe.remainingBytes + probe.additionalBytes));
       const revision = send(3);
       const history = manifest();
       assert.equal(history.length, 65);
@@ -406,9 +436,111 @@ async function scenario(mode: string) {
       const excess = rejected(selected, "bytes").bytes - max;
       truncateSync(large, max - excess + 1);
       assert.equal(rejected(selected, "bytes").bytes, max + 1);
-      truncateSync(large, max - excess);
-      send(61);
-      assert.equal(manifest().length, history.length + 64);
+      truncateSync(large, 0);
+      const seed = cli(["preview", id], { artifacts: files.slice(0, 41) }).artifactBudget;
+      truncateSync(large, seed.remainingBytes - seed.additionalBytes - 96_093);
+      revise(send(41));
+      const full = manifest();
+      assert.equal(full.length, 109);
+      assert.deepEqual(full.slice(0, history.length), history);
+      await prepare(4);
+      const writers = [".tasks/qa/a.bin", ".tasks/qa/b.bin"].map(source => {
+        writeFileSync(join(worktree, source), randomBytes(60_000));
+        const worker = new Worker(new URL(import.meta.url), { workerData: { source, project, id, worktree } });
+        return { worker, ready: once(worker, "message"), exit: once(worker, "exit") };
+      });
+      await Promise.all(writers.map(writer => writer.ready));
+      const results = await Promise.all(writers.map(async ({ worker, exit }) => {
+        const done = once(worker, "message");
+        worker.postMessage("save");
+        const [result] = await done;
+        assert.deepEqual(await exit, [0]);
+        return result;
+      }));
+      const first = results.find(item => item.result === "saved");
+      const second = results.find(item => item.result === "ARTIFACT_LIMIT");
+      assert.ok(first && second);
+      assert.deepEqual(JSON.parse(first.before.manifest), full);
+      assert.deepEqual(first.after, second.before);
+      assert.deepEqual(second.before, second.after);
+      const retained = manifest();
+      assert.equal(retained.length, 110);
+      assert.deepEqual(retained.slice(0, full.length), full);
+      assert.equal(retained.at(-1).source, first.source);
+      console.log(first.source, "saved", second.source, "ARTIFACT_LIMIT, unchanged 110 entries");
+      const failure = { artifacts: [second.source], runChecks: true, force: true };
+      const refused = cli(["preview", id], failure, "ARTIFACT_LIMIT");
+      assert.equal(refused.remainingBytes, 36_093);
+      const denied = await recordExecutorResult(project, id, {
+        action: "submit", input: { ...submit(), artifacts: failure.artifacts },
+      }, undefined, profile);
+      assert.ok(!denied.ok && denied.error.code === "ARTIFACT_LIMIT");
+      assert.deepEqual(manifest(), retained);
+      const protocol = ".tasks/qa/verification.txt";
+      const content = "verified\n".repeat(12_000).slice(0, 104_620);
+      writeFileSync(join(worktree, protocol), content);
+      const image = ".tasks/qa/comparison.png";
+      const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+      writeFileSync(join(worktree, image), Buffer.from(png, "base64"));
+      const artifacts = [protocol, image, ...files.slice(1, 60)];
+      const oldRun = await fixture("Lint", randomBytes(45_000).toString("base64"));
+      const retry = { runChecks: true, force: true, artifacts };
+      const oversized = cli(["preview", id], { artifacts }, "ARTIFACT_LIMIT");
+      assert.equal(oversized.limit, "bytes");
+      assert.ok(oversized.packed.includes("check-" + oldRun + ".json"));
+      const extra = cli(["preview", id], { ...retry, artifacts: [...artifacts, files[60]] }, "ARTIFACT_LIMIT");
+      assert.equal(extra.limit, "entries");
+      assert.equal(extra.entries, 65);
+      const replaced = cli(["preview", id], retry);
+      assert.equal(replaced.token, current.token);
+      assert.equal(replaced.checks.length, 3);
+      const lint = replaced.checks.find((check: { data: { name: string } }) => check.data.name === "Lint");
+      assert.ok(lint.data.runId && lint.data.runId !== oldRun);
+      assert.ok(replaced.artifactBudget.packed.includes("check-" + lint.data.runId + ".json"));
+      assert.deepEqual(cli(["preview", id], { artifacts }).artifactBudget, replaced.artifactBudget);
+      assert.deepEqual(manifest(), retained);
+
+      // Use the same signed passing fixtures as the earlier submissions.
+      await fixture("Lint");
+      await fixture("Tests");
+      await fixture("Audit");
+      const plan = cli(["preview", id], { artifacts }).artifactBudget;
+      assert.equal(plan.remainingBytes, 36_093);
+      assert.ok(plan.packed.includes(protocol));
+      assert.ok(plan.additionalBytes <= plan.remainingBytes);
+      const task = cli(["submit", id], { ...submit(), artifacts });
+      assert.equal(manifest().length, 174);
+      assert.deepEqual(manifest().slice(0, retained.length), retained);
+      const readCurrent = (source: string, sha256: string, offset = 0) =>
+        cli(["review-artifact", id], { revision: task.revision, source, sha256, offset });
+      const sha = createHash("sha256").update(content).digest("hex");
+      let page = readCurrent(protocol, sha);
+      let actual = page.text;
+      while (page.nextOffset) {
+        page = readCurrent(protocol, sha, page.nextOffset);
+        actual += page.text;
+      }
+      assert.equal(actual, content);
+      const picture = cli(["review-artifact", id], {
+        revision: task.revision, format: "png", source: image,
+        sha256: createHash("sha256").update(png, "base64").digest("hex"),
+      });
+      assert.equal(picture.pngBase64, png);
+      const savedReports = task.result.boardChecks.filter((check: { source?: string }) => check.source);
+      assert.equal(savedReports.length, 3);
+      for (const report of savedReports) {
+        assert.equal(JSON.parse(readCurrent(report.source, report.sha256).text).name, report.name);
+      }
+      const used = onBoard(locateBoard(project), store => {
+        let bytes = 0;
+        for (const entry of artifactFiles(store, id)) {
+          verifySavedArtifact(store, id, entry.source, entry.sha256);
+          bytes += readFileSync(entry.file).length;
+        }
+        return bytes;
+      });
+      assert.equal(used, max - plan.remainingBytes + plan.additionalBytes);
+      console.log("retry verified 174 entries,", used, "bytes");
       return;
     }
     const reject = (reason: string, error = "CHECKS_REQUIRED") => {

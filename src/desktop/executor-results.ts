@@ -41,6 +41,7 @@ async function checkSubmission(project: string, id: string, input: Record<string
   async function attempt(): Promise<CliReply<Result>> {
     signal.throwIfAborted();
     const preview = await callCli<Preview>(project, ["preview", id, "--compact"], {
+      artifacts: input.artifacts,
       reuseArtifacts: input.reuseArtifacts,
       previousToken,
     });

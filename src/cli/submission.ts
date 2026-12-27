@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { checkProfile, planProjectChecks, readProjectChecks, submissionSettings } from "../desktop/project-check-settings.ts";
+import { checkProfile, executionSettings, planProjectChecks, readProjectChecks, submissionSettings } from "../desktop/project-check-settings.ts";
 import { checkEnvironment, usesRust, runsEslint, latestCheck, passedCheck } from "../desktop/project-check-runner.ts";
 import { redactSecrets } from "./redact.ts";
 import { createHash } from "node:crypto";
@@ -10,7 +10,7 @@ import type { Task, TaskGit } from "./model.ts";
 import { exists, readJson, removeFile, taskWorkingDirectory, writeJson } from "./storage.ts";
 import type { BoardStore } from "./storage.ts";
 import { findTaskWorktree, gitStatus, hasTrackedSubmissionChanges, requireNoGitOperation, usableWorktree } from "./worktree.ts";
-import { artifactSource, artifactSourceExists, inspectRequiredArtifact, isQaArtifact, saveArtifacts, verifySavedArtifact } from "./artifacts.ts";
+import { type ArtifactBudget, artifactSource, artifactSourceExists, inspectRequiredArtifact, isQaArtifact, saveArtifacts, verifySavedArtifact } from "./artifacts.ts";
 import { expertStagesStatus, requireCurrentExpertPlan, requireExpertResults, requireSkillProof } from "./expert-team.ts";
 import { submissionIndexSnapshot } from "./submission-index.ts";
 
@@ -171,7 +171,7 @@ export function checkRepairArtifacts(store: BoardStore, task: Task, path: string
 
 function withArtifactEvidence(store: BoardStore, task: Task, path: string, input: Record<string, unknown>,
   result: SubmitIntent["result"], evidence: SubmitIntent["result"]["artifactEvidence"],
-  reports?: ReadonlyMap<string, Buffer>, preview = false): SubmitIntent["result"] {
+  reports?: ReadonlyMap<string, Buffer>, preview?: ArtifactBudget): SubmitIntent["result"] {
   const reuse = reusableQaArtifacts(store, task, path, input);
   const pinned = new Map(evidence?.map(({ source, sha256 }) => [source, sha256]));
   for (const [source, sha256] of reuse) {
@@ -192,7 +192,8 @@ function withArtifactEvidence(store: BoardStore, task: Task, path: string, input
   }
   const additional = strings(input.artifacts ?? [], "artifacts").map(artifactSource);
   const files = [...new Set([...pinned.keys(), ...previous, ...additional])].filter(source => !reuse.has(source) && !missing.has(source));
-  const pending = result.boardChecks?.filter(check => check.mode === "required" && check.outcome === "missing").length ?? 0;
+  const pending = result.boardChecks?.filter(check =>
+    check.outcome === "missing" && (check.mode === "required" || (preview && input.force === true))).length ?? 0;
   const saved = saveArtifacts(store, task.id, path, files, false, {
     pinned, reports, reserved: reuse.size + missing.size + pending, preview,
   });
@@ -225,12 +226,13 @@ function comparisonBase(path: string, head: string, targetHead: string) {
 }
 
 export function previewSubmission(store: BoardStore, task: Task, compact: boolean, input: Record<string, unknown>) {
+  const artifactBudget: ArtifactBudget = { remainingBytes: 0, additionalBytes: 0, packed: [] };
   if (task.workingDirectory && !task.git) {
     if (input.paths !== undefined) throw new TaskboardError("INVALID_INPUT", "This task has no Git diff.");
     const { path, token, artifactEvidence } = directorySubmissionSnapshot(task);
     withArtifactEvidence(store, task, path, input, { summary: "", checks: [], limitations: [] },
-      artifactEvidence, undefined, true);
-    return { preview: { token, artifactEvidence, paths: [], targetHead: null, noChanges: true, ...(compact ? {} : { diff: "" }) } };
+      artifactEvidence, undefined, artifactBudget);
+    return { preview: { token, artifactEvidence, artifactBudget, paths: [], targetHead: null, noChanges: true, ...(compact ? {} : { diff: "" }) } };
   }
   const { path, context } = taskCheckout(store, task);
   const page = input.paths !== undefined;
@@ -239,14 +241,15 @@ export function previewSubmission(store: BoardStore, task: Task, compact: boolea
   requireCleanIndex(path, snapshot.head);
   if (!page) {
     const targetHead = checkSubmissionMerge(path, context, snapshot);
-    const preview = { ...snapshot, target: context.target, targetHead, ...comparisonBase(path, snapshot.head, targetHead) };
-    const checkArtifacts = () => {
+    const preview = { ...snapshot, artifactBudget, target: context.target, targetHead, ...comparisonBase(path, snapshot.head, targetHead) };
+    const checkArtifacts = (force = false) => {
       const result = {
         summary: "", checks: [], limitations: [],
         lintExceptions: input.lintExceptions === undefined ? undefined : parseExceptions(input.lintExceptions),
       };
-      const reports = verifyChecks(store, task, snapshot, targetHead, result, undefined, true);
-      withArtifactEvidence(store, task, path, input, result, snapshot.artifactEvidence, reports, true);
+      const reports = verifyChecks(store, task, snapshot, targetHead, result, undefined,
+        force ? "rerun" : "preview");
+      withArtifactEvidence(store, task, path, input, result, snapshot.artifactEvidence, reports, artifactBudget);
     };
     return { preview, checkArtifacts };
   }
@@ -446,10 +449,12 @@ export function hasUnresolvedCheckFailure(task: Task) {
 }
 
 function verifyChecks(store: BoardStore, task: Task, snapshot: Snapshot, targetHead: string,
-  result: SubmitIntent["result"], environments?: Environments, previewOnly = false) {
+  result: SubmitIntent["result"], environments?: Environments, previewOnly?: "preview" | "rerun") {
   const profile = checkProfile();
   const project = store.location.root;
-  const { version, rules } = previewOnly ? readProjectChecks(profile, project) : submissionSettings(project);
+  const { version, rules } = previewOnly
+    ? executionSettings(readProjectChecks(profile, project))
+    : submissionSettings(project);
   const requests = new Map(result.lintExceptions?.map(item => [item.id, item]));
   if (result.lintExceptions) {
     if (!usesIndependentReviewer(taskReviewMode(task, store.index.settings))) {
@@ -473,7 +478,8 @@ function verifyChecks(store: BoardStore, task: Task, snapshot: Snapshot, targetH
       checks.push({ name, mode, outcome: skip });
       continue;
     }
-    const run = latestCheck(profile, project, preview, rule, version);
+    // A forced run replaces every applicable review report on this snapshot.
+    const run = previewOnly === "rerun" ? undefined : latestCheck(profile, project, preview, rule, version);
     const environment = environments?.get(environmentKey(rule));
     if (environment instanceof TaskboardError && mode === "required") {
       throw environment;
