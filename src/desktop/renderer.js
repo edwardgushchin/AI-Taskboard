@@ -321,9 +321,6 @@ function boardError(error) {
   if (error.code === "BOARD_BUSY") {
     return t("ui.the_board_is_busy_with_another_operation_try_aga_e9c8de78");
   }
-  if (error.code === "ARTIFACT_LIMIT") {
-    return t("ui.this_task_can_keep_up_to_64_mib_and_64_artifact__5d7c7c7a");
-  }
   if (error.code === "ARTIFACT_DIRECTORY") {
     return [t("ui.select_individual_files_needed_for_review_71f19acd"),
       error.details?.path].filter(Boolean).join("\n");
@@ -464,7 +461,81 @@ async function projectStatistics() {
     body.replaceChildren();
     disposeStatistics = undefined;
   };
-  body.append(scopeButtons, name, help, status, content, retry);
+  const daily = element("details", undefined, "sheet-section");
+  daily.id = "daily-summary";
+  const date = element("input");
+  date.type = "date";
+  date.value = new Intl.DateTimeFormat("sv-SE").format(new Date());
+  const zone = element("input");
+  zone.value = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const output = element("div");
+  output.setAttribute("aria-live", "polite");
+  const show = button(() => t("daily.show"), loadDay);
+  show.id = "daily-show";
+  daily.append(element("summary", () => t("daily.title")));
+  for (const [field, key] of [[date, "daily.date"], [zone, "daily.zone"]]) {
+    const label = element("label");
+    label.append(element("span", () => t(key)), field);
+    field.oninput = clearDay;
+    daily.append(label);
+  }
+  daily.append(show, output);
+  let dayRequest = 0;
+  function clearDay() {
+    dayRequest++;
+    releaseLocalizedTree(output);
+    output.replaceChildren();
+    show.disabled = false;
+  }
+  function displayMetrics(target, values) {
+    const list = element("dl", undefined, "statistics-counts");
+    for (const [key, value] of Object.entries(values)) {
+      list.append(element("dt", () => t("daily." + key)), element("dd", () => value == null
+        ? t("ui.no_data_24fdb418") : value.toLocaleString(localization.locale, { maximumFractionDigits: 4 })));
+    }
+    target.append(list);
+  }
+  async function loadDay() {
+    clearDay();
+    const sequence = dayRequest;
+    show.disabled = true;
+    output.append(element("p", () => t("ui.loading_2ad65fd8")));
+    try {
+      const response = await api.command("daily-summary", undefined, { date: date.value, timeZone: zone.value });
+      if (sequence !== dayRequest || !current()) {
+        return;
+      }
+      if (!response.ok) {
+        throw response.error;
+      }
+      const { totals, tasks, gaps, workCalendar, activeCalendar, idle, empty, paused, unknown } = response.data;
+      clearDay();
+      if (gaps.length) {
+        output.append(element("p", () => t("daily.partial") + " · " + gaps.join(", "), "muted"));
+      }
+      displayMetrics(output, { workCalendar, activeCalendar, idle, empty, paused, unknown, ...totals });
+      for (const [id, values] of Object.entries(tasks)) {
+        const details = element("details");
+        details.append(element("summary", id));
+        displayMetrics(details, Object.fromEntries(Object.entries(values).filter(([, value]) => value)));
+        output.append(details);
+      }
+    } catch (error) {
+      if (sequence !== dayRequest || !current()) {
+        return;
+      }
+      clearDay();
+      output.append(element("p", () => t("ui.could_not_load_statistics_f6605b49") + boardError(error)));
+    }
+  }
+  daily.ontoggle = () => {
+    if (daily.open && !daily.hidden) {
+      loadDay();
+    } else {
+      clearDay();
+    }
+  };
+  body.append(scopeButtons, name, help, daily, status, content, retry);
   function clearContent() {
     releaseLocalizedTree(content);
     content.replaceChildren();
@@ -476,6 +547,9 @@ async function projectStatistics() {
     project.setAttribute("aria-pressed", String(scope === "project"));
     application.setAttribute("aria-pressed", String(scope === "application"));
     name.hidden = scope !== "project";
+    daily.hidden = name.hidden;
+    daily.open = false;
+    clearDay();
     bindLocalized(byId("sheet-title"), "textContent", title);
     bindLocalized(help, "textContent", () => t(scope === "project"
       ? "ui.all_available_project_records_including_closed_a_cae4b7bc" : "ui.statistics_all_projects_help"));

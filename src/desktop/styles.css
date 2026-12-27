@@ -1552,6 +1552,9 @@ pre { max-height: 290px; margin: 0; overflow: auto; background: var(--lane); pad
 
 .statistics-counts { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 16px; margin: 8px 0 16px; }
 .statistics-counts dd { margin: 0; font-variant-numeric: tabular-nums; }
+#daily-summary summary { cursor: pointer; font-weight: 600; }
+#daily-summary label { display: grid; gap: 4px; margin: 8px 0; }
+#daily-summary input { min-width: 0; }
 .statistics-scope { display: flex; flex-wrap: wrap; gap: 8px; }
 .statistics-scope [aria-pressed="true"] { font-weight: 600; border-color: var(--accent); }
 #project-statistics { min-width: 0; overflow-wrap: anywhere; }

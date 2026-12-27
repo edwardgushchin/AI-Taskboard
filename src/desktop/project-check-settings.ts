@@ -344,7 +344,8 @@ export function projectCheckState(profile: string, project: string) {
 }
 
 export async function cliProjectChecks(profile: string, project: string, action: string,
-  input: Record<string, unknown>, confirm: Confirmation, inspect = inspectImage, checkActive?: () => void) {
+  input: Record<string, unknown>, confirm: Confirmation, inspect = inspectImage, checkActive?: () => void,
+  verifyOrder?: () => void) {
   const { state, hint, current } = projectCheckState(profile, project);
   const { identity, saved, status, effectiveRustImage } = state;
   if (action === "show") {
@@ -436,7 +437,7 @@ export async function cliProjectChecks(profile: string, project: string, action:
     throw new TaskboardError("STALE_SNAPSHOT", localization.text("checks.stale"));
   }
   mkdirSync(profile, { recursive: true });
-  return commit(profile, project, identity, current, saved, edit);
+  return commit(profile, project, identity, current, saved, edit, verifyOrder);
 }
 
 // Only the main process supplies the active tab, profile and native confirmation.
@@ -555,7 +556,7 @@ function prepare(project: string, current: Settings, request: unknown, cli: bool
 }
 
 function commit(profile: string, project: string, identity: string, current: Settings,
-  saved: ReturnType<typeof binding>, edit: ReturnType<typeof prepare>) {
+  saved: ReturnType<typeof binding>, edit: ReturnType<typeof prepare>, verifyOrder?: () => void) {
   const dir = join(profile, "project-checks");
   const file = join(dir, identity + ".json");
   const board = join(project, ".tasks");
@@ -570,6 +571,13 @@ function commit(profile: string, project: string, identity: string, current: Set
     }
     for (const rule of edit.changed) {
       validateFolder(project, rule.cwd);
+    }
+    if (verifyOrder) {
+      directory(board);
+      if (!existsSync(join(board, "board.json"))) {
+        throw new TaskboardError("STALE_SNAPSHOT", localization.text("checks.stale"));
+      }
+      verifyOrder();
     }
     const attached = existsSync(join(board, "board.json"));
     if (attached) {

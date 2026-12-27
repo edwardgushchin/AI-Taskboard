@@ -1,8 +1,19 @@
 import { ChildProcess } from "node:child_process";
-import { appendFileSync } from "node:fs";
+import { appendFileSync, existsSync } from "node:fs";
+import { setTimeout as wait } from "node:timers/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+
+// Pause after the executor has checked a snapshot, before the real CLI validates it.
+const gate = process.env.TEST_SUBMIT_GATE;
+if (gate && process.argv.includes("submit")) {
+  appendFileSync(gate, "1");
+  const deadline = Date.now() + 60000;
+  while (existsSync(gate + ".hold") && Date.now() < deadline) {
+    await wait(25);
+  }
+}
 
 const spawn = ChildProcess.prototype.spawn;
 ChildProcess.prototype.spawn = function (options) {

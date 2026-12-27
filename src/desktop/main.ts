@@ -26,6 +26,7 @@ import type { ConfirmedTurnUsage, TurnUsageStatus, UsageWriter } from "./codex-t
 import { CodexTokenUsage, isTerminalUsageStatus } from "./codex-token-usage.ts";
 import localization from "./localization.cjs";
 import { recoverProjectChecks } from "./project-check-runner.ts";
+import { managerCheckOrder, retryCheckOrders } from "./check-orders.ts";
 import { projectChecks, readProjectChecks } from "./project-check-settings.ts";
 import { BackupService } from "./backup-service.ts";
 import { backgroundWorklogArchive } from "./worklog-background.ts";
@@ -36,7 +37,7 @@ import { beginTurnRecovery, bindRecoveredExecutorTurn, exhaustExecutorRoutingRet
   recordTurnRecoveryFailure, registerRuntime, rememberExecutor, rememberExecutorTurn, runtimeEntries, runtimeLocation, runtimeTransaction,
   legacyAutomaticContinuation, legacyRecoveryPlanRefusal, settleCrashedExecutorTurn, taskWriterId, turnRecoveryDue, turnRecoveryExhausted, waitingForWriter,
   reviewOutcome, waitForRecoveryPlan } from "./board-runtime.ts";
-import { recordBoardChange, recordProvider } from "../cli/timeline.ts";
+import { recordBoardChange, recordCapacity, recordProvider } from "../cli/timeline.ts";
 import type { ExecutorFollowUp, ExecutorRequeueReason, RuntimeEntry } from "./board-runtime.ts";
 import { queuedRequestMissing, type RolloutEvidence, type TurnReference } from "./codex-queued-turn.ts";
 import { app, BrowserWindow, dialog, MessageChannelMain, ipcMain as electronIpc, Menu, nativeImage, nativeTheme, Notification, protocol, session, shell, Tray } from "electron";
@@ -269,6 +270,7 @@ interface BoardWatch {
   board: Board;
   snapshotRevision?: number;
   runtime?: RuntimeEntry[];
+  capacity?: { value: string; at: number };
   openingRuntime?: RuntimeEntry[];
   stop: () => void;
   reviewAttempts: Map<string, AutoReviewAttempt>;
@@ -280,6 +282,7 @@ interface BoardWatch {
   reviewerRuns: Map<string, Promise<void>>;
 }
 
+const rendererQueueEvents = new WeakSet<IpcMainInvokeEvent>();
 const ipcMain: Pick<typeof electronIpc, "handle"> & {
   handlers: Map<string, Parameters<typeof electronIpc.handle>[1]>;
 } = {
@@ -293,7 +296,12 @@ const ipcMain: Pick<typeof electronIpc, "handle"> & {
       );
     };
     this.handlers.set(channel, invoke);
-    electronIpc.handle(channel, invoke);
+    electronIpc.handle(channel, (event, ...args) => {
+      if (channel === "board:queue") {
+        rendererQueueEvents.add(event);
+      }
+      return invoke(event, ...args);
+    });
   },
 };
 
@@ -317,6 +325,7 @@ const commands = new Map<string, string[]>([
   ...["experts", "expert-get", "expert-save", "expert-skill", "expert-plan", "expert-inbox"].map(name => [name, [name]] as [string, string[]]),
   ["create", ["create"]],
   ["manual-move", ["manual-move"]], ["manual-columns", ["manual-columns"]],
+  ["daily-summary", ["daily-summary"]],
   ["project-usage", ["project-usage"]],
   ["metrics", ["metrics"]],
   ["init", ["init", "--compact"]], ["list", ["list", "--compact"]], ["show", ["show"]], ["update", ["update"]],
@@ -3220,6 +3229,24 @@ function autoBoardIdleUntil(board: Board, now: number): number {
   return until;
 }
 
+function observeCapacity(watch: BoardWatch, now: number) {
+  const { project, settings, tasks } = watch.board;
+  if (watch.unavailable || isManual(settings) || !watch.runtime) {
+    watch.capacity = undefined;
+    return;
+  }
+  const paused = !settings.autoMode || settings.autoQueue?.paused;
+  const free = agentSlots.available(projectIdentity(project), "executor", settings.taskLimits);
+  const ready = !paused && launchableTasks(tasks, now, settings.autoQueue)
+    .some(task => !task.mergeRepair && hasDispatchPlan(task, settings));
+  const state = paused ? "paused" : ready ? "ready" : "empty";
+  const value = state + free;
+  if (watch.capacity?.value !== value || now - watch.capacity.at >= 120_000) {
+    recordCapacity(project, Number.isFinite(free) ? free : null, state, !watch.capacity);
+    watch.capacity = { value, at: now };
+  }
+}
+
 function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
   if (watch.unavailable || applicationUpdates.installing) {
     return;
@@ -5285,6 +5312,15 @@ ipcMain.handle("board:queue", async (event, project: string, action: unknown, id
       writeJson(path, { id, draft, destination, quotedReferences, goal, created: Date.now(), displayedReviewModeQuestionId,
         direct: action === "add-direct" ? true : undefined,
         files: files.map(storeQueuedFile) });
+      if (rendererQueueEvents.has(event) && state.project === project && !previous && !destination &&
+          !goal && !files.length && !quotedReferences) {
+        try {
+          managerCheckOrder(app.getPath("userData"), project, id, draft);
+        } catch (error) {
+          rmSync(path, { force: true });
+          throw error;
+        }
+      }
     } else return cliFailure("INVALID_INPUT", t("errors.ef091a00af0e1a46"));
     broadcastBoardChat(project, "orchestrator-queue", {}, event.sender);
     return { ok: true, data: adding ? id : null };
@@ -8793,7 +8829,7 @@ function readyReviews(watch: BoardWatch, display?: (task: Board["tasks"][number]
         (!task.reviewApproved && !task.reviewNoted && !task.reviewSkillActionIssue)) &&
       (!task.reviewStagePause || task.reviewStagePause.continueStages || retry?.pauseRevision === task.revision ||
         (pending?.resumeStagePause && pending.revision === task.revision)) &&
-      ((independent && task.reviewHasCommit) || !executorBusy(project, task.id)) &&
+      ((independent && task.reviewHasCommit && !pending) || !executorBusy(project, task.id)) &&
       (!display || display(task, ready, retrying));
   });
 }
@@ -8828,12 +8864,15 @@ function scheduleAutoReview(watch: BoardWatch) {
   if (!tab) return;
   const capacity = availableReviewSlots(watch);
   const ready = readyReviews(watch).filter(task => !reviewTaskPaused(project, task, settings));
-  const independent = ready.filter(task => usesIndependentReviewer(modeOf(task))).slice(0, capacity);
-  for (const task of independent) {
+  let started = 0;
+  for (const task of ready) {
+    if (started >= capacity) break;
+    if (!usesIndependentReviewer(modeOf(task))) continue;
     const { id } = task;
     const mode = modeOf(task);
     const release = reserveAgent(project, "reviewer", "review:" + id, undefined, { id, mode });
     if (!release) continue;
+    started++;
     watch.reviewAttempts.set(id, { key: reviewAttempt(task, settings), targetHead: task.reviewTargetHead });
     watch.reviewerRuns.set(id, release.run(() => reviewSubmission(watch, id, 4, mode)).finally(() => {
       watch.reviewerRuns.delete(id);
@@ -8841,9 +8880,9 @@ function scheduleAutoReview(watch: BoardWatch) {
       publishReviewActivity(project);
     }));
   }
-  if (independent.length) publishReviewActivity(project);
+  if (started) publishReviewActivity(project);
   if (settings.autoMode) scheduleAutoBoard(watch);
-  if (!managerAvailable || capacity <= independent.length) return;
+  if (!managerAvailable || capacity <= started) return;
   const task = ready.find(task => modeOf(task) === "manager");
   if (!task) return;
   watch.managerAutoReviewRunning = true;
@@ -8917,27 +8956,6 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
   const operation = beginOperation(project, t("ui.reviewer_50c42665") + " · " + id, true);
   const { signal } = operation.controller;
   reviewOperations.set(key, operation);
-  const waitForExecutor = async (revision: number) => {
-    signal.throwIfAborted();
-    if (!executorBusy(project, id)) return true;
-    const ready = Promise.withResolvers<boolean>();
-    const updated = (board: Board) => {
-      const task = board.tasks.find(task => task.id === id);
-      if (!task || task.revision > revision || (task.revision === revision && task.status !== "review") ||
-          !usesIndependentReviewer(taskReviewMode(task, board.settings))) ready.resolve(false);
-      else if (!executorBusy(project, id)) ready.resolve(true);
-    };
-    const unsubscribe = observeBoardTasks(watch.board, updated);
-    const abort = () => ready.reject(signal.reason);
-    signal.addEventListener("abort", abort, { once: true });
-    try {
-      updated(watch.board);
-      return await ready.promise;
-    } finally {
-      signal.removeEventListener("abort", abort);
-      unsubscribe();
-    }
-  };
   let usage: TokenUsageReport | undefined;
   let skillAttempt: ReviewSkillAttempt | undefined;
   let checkpointToRemove: string | undefined;
@@ -9479,7 +9497,6 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
         reviewed.reviewAttempt = skillAttempt;
         saveReviewReports(project, reports);
       }
-      if (!(await waitForExecutor(revision)) || executorBusy(project, id)) return;
       signal.throwIfAborted();
       const decision = {
         revision, targetHead, reviewMode, reviewModeVersion, reviewDecision: reviewDecision ?? 0,
@@ -9489,11 +9506,16 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
       const pendingDecision: PendingReviewDecision = resumeStagePause
         ? { ...decision, resumeStagePause: "fresh-report" }
         : decision;
-      if (retry) {
+      const waiting = executorBusy(project, id);
+      if (retry || waiting) {
         reviewed.pendingDecision = pendingDecision;
         saveReviewReports(project, reports);
-        setRetry();
+        if (retry) setRetry();
         if (checkpointToRemove) rmSync(checkpointToRemove, { force: true });
+      }
+      if (waiting) {
+        usage = undefined;
+        return;
       }
       const decided = await recordDecision(reviewer, pendingDecision, {
         reviewArtifacts: resumeStagePause ? reviewed.artifacts : undefined,
@@ -10097,6 +10119,9 @@ ipcMain.handle("board:command", async (event, command: unknown, id: unknown, inp
   if (command === "metrics") {
     if (typeof id !== "string" || input !== undefined) return cliFailure("INVALID_INPUT", t("errors.38d774058da8c2d9"));
     return callCli(state.project, [...args, id]);
+  }
+  if (command === "daily-summary") {
+    return callCli(state.project, args, input);
   }
   if (args[0] !== "git" && command !== "project-usage") {
     input = { ...(input as Record<string, unknown> ?? {}), actor: "user" };
@@ -12335,7 +12360,12 @@ else {
     }
     Menu.setApplicationMenu(null);
     setInterval(scheduleRecurringTasks, 10_000).unref();
+    const resumeCheckOrders = () => retryCheckOrders(profile, project => {
+      broadcastBoardChat(project, "orchestrator-history");
+    });
+    void resumeCheckOrders();
     setInterval(() => {
+      void resumeCheckOrders();
       scheduleCodexArchives();
       scheduleReviewerChatReclaim();
     }, 10_000).unref();
@@ -12375,6 +12405,7 @@ else {
             }
           }
           if (watch.unreadMigrationNeeded && !watch.unreadMigration && watch.tabs.size) boardUnread(project);
+          observeCapacity(watch, Date.now());
           const entries = agentSlots.entries(project);
           const context = entries.find(entry => entry.task === "manager:dialogue");
           const goalContext = entries.find(entry => entry.task === "manager:context");

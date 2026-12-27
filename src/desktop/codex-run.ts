@@ -325,7 +325,10 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     if (name === "expert_stage") return worklog.remind(await stages.report(args));
     if (name === "expert_verify_skills") return worklog.remind(await stages.verify(args));
     if (name === skillCommandTool.name && hasSkillCommand) {
-      return worklog.remind(await stages.runCommand(args as Record<string, unknown>, (command, stdin) => {
+      return worklog.remind(await stages.runCommand(args as Record<string, unknown>, (command, stdin, direct) => {
+        if (direct) {
+          return executeSkill(direct, { PYTHONIOENCODING: "utf-8" });
+        }
         const { argv, env } = skillShell(command, stdin);
         return executeSkill(argv, env);
       }));

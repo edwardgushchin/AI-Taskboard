@@ -106,6 +106,16 @@ export function git(cwd: string, args: string[], overrides?: NodeJS.ProcessEnv, 
   return result.stdout;
 }
 
+export function renamedPaths(cwd: string, base: string, tree?: string, env?: NodeJS.ProcessEnv) {
+  const range = tree ? [base, tree] : ["--cached", base];
+  const fields = git(cwd, ["diff", "--name-status", "-z", "-M", "--diff-filter=R", ...range], env).split("\0");
+  const sources = new Map<string, string>();
+  for (let i = 0; i + 2 < fields.length; i += 3) {
+    sources.set(fields[i + 2], fields[i + 1]);
+  }
+  return sources;
+}
+
 export function gitBlob(cwd: string, oid: string, checkoutPath?: string): Buffer | undefined {
   const args = checkoutPath === undefined
     ? ["cat-file", "blob", oid]

@@ -204,7 +204,7 @@ test("copy defers under writer locks and restores only verified board data", t =
   const active = createWithAttachments(store, createTask("T-0001", { actor: "user", title: "Active" }), attachments);
   const archived = createWithAttachments(store, createTask("T-0002", { actor: "user", title: "Archive" }), attachments);
   store.save(changeTask(archived, "cancel", { reason: "Archive" }));
-  saveArtifacts(store, archived.id, project, ["source.txt"], false, undefined, "saved-artifacts");
+  saveArtifacts(store, archived.id, project, ["source.txt"], false, { area: "saved-artifacts" });
   store.index.settings.name = "Preserved title";
   store.index.settings.archiveAfterDays = 0;
   store.index.settings.autoMode = true;

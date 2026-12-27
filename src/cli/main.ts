@@ -61,6 +61,7 @@ import { approvalRequirements, correctedDraftCommand, resumeDraftCommand, finish
 import { syncTaskStatusNotices } from "../desktop/manager-history.ts";
 import { reconcileSettingsDefaults, syncSettingsNotices } from "../desktop/settings-notices.ts";
 import { requireCheckReview } from "./check-review.ts";
+import { fulfillCheckOrder } from "../desktop/check-orders.ts";
 import { checkProfile, cliProjectChecks } from "../desktop/project-check-settings.ts";
 import { armRecovery, recoverChecks, retryChecks } from "./check-recovery.ts";
 import { createInterface } from "node:readline/promises";
@@ -83,11 +84,11 @@ const taskActions = new Set(["approve", "return-to-draft", "request-changes", "c
 const help = [
   "Usage: ai-taskboard [--project PATH] [--json] COMMAND [TASK-ID] [--stdin]",
   "  --project PATH rules list | rules add/update/delete --stdin (manager session, revision, authorization, 1-based index for update/delete)",
-  "Commands: init, list, show, timeline [TASK-ID] [--stdin], create, update, comment, approve, return-to-draft, start, progress,",
+  "Commands: init, list, show, timeline [TASK-ID] [--stdin], daily-summary --stdin, create, update, comment, approve, return-to-draft, start, progress,",
   "          pause, block, resume, unblock, build, preview, submit, review, accept, restore-changes, request-changes, cancel, cleanup, cleanup-status, settings, watch, doctor",
   "          defer-owner-question TASK-ID --stdin (actor manager, revision, question, reason; requires --project)",
   "          auto-queue (read controls), auto-queue --stdin (revision, paused, order, hold, release, replaceHold, waitFor, confirm, linkPublication)",
-  "          project-checks [show|preview|request|apply] --project PATH [--profile ABSOLUTE_PATH]",
+  "          project-checks [show|preview|request|apply|fulfill] --project PATH [--profile ABSOLUTE_PATH]",
   "            request --stdin asks the active desktop to confirm a Rust image preview (version, rustImage, token)",
   "            show [--stdin] accepts {paths}. Preview {version,index,rule}, {version,preset,cwd,extra},",
   "            {version,trustedRustWsl: \"Arch\"} (trusted Windows + WSL) or null to restore Docker,",
@@ -1082,7 +1083,7 @@ function consolidate(store: BoardStore, source: Task, target: Task, input: Recor
   const update = (card: Task, changes: Record<string, unknown>) => {
     run(store, "update", card.id, undefined, {
       actor: input.actor, revision: card.revision, preserveStatus: true, note, ...changes,
-    }, {}, 0);
+    }, {}, 0, undefined, source.id);
   };
   update(target, {
     description, dependencies,
@@ -1105,6 +1106,7 @@ function run(
   filters: { stdin?: boolean; "input-file"?: string; archived?: boolean; tag?: string; compact?: boolean },
   lockWaitMs: number,
   environments?: Awaited<ReturnType<typeof lintEnvironments>>,
+  consolidationSource?: string,
 ) {
   if (command === "retry-review") {
     if (!id || !taskIdPattern.test(id)) throw new TaskboardError("INVALID_INPUT", "Supply a task ID.");
@@ -1983,6 +1985,9 @@ function run(
     return filters.compact ? { ...taskLaunchState(saved), queued: true } : saved;
   }
   let updated = changeTask(task, command, discussionReturn ? { ...input, actor: "agent" } : input);
+  if (consolidationSource) {
+    updated.history.at(-1)!.consolidationSource = consolidationSource;
+  }
   if (command === "block" && input.providerDiscovery !== undefined) {
     const { method, stage, code, reason, attempt } = object(input.providerDiscovery);
     if (stage !== undefined && stage !== "request" && stage !== "pagination" && stage !== "verification") {
@@ -2342,6 +2347,13 @@ async function main() {
         }
         return;
       }
+      if (id === "fulfill") {
+        if (Object.keys(input).length) {
+          throw new TaskboardError("INVALID_INPUT", "fulfill takes no input.");
+        }
+        send({ ok: true, data: await fulfillCheckOrder(profile, location.root) });
+        return;
+      }
       const data = await cliProjectChecks(profile, location.root, id ?? "show", input, confirmChecks);
       send({ ok: true, data });
       return;
@@ -2432,6 +2444,14 @@ async function main() {
       if (!result.ok) {
         process.exitCode = 1;
       }
+      return;
+    }
+    if (command === "daily-summary") {
+      if (id !== undefined) {
+        throw new TaskboardError("INVALID_INPUT", "Daily summary takes no task ID.");
+      }
+      const { dailySummary } = await import("./daily-summary.ts");
+      send({ ok: true, data: dailySummary(locateBoard(values.project ?? process.cwd()), input) });
       return;
     }
     if (command === "timeline") {
@@ -2657,7 +2677,7 @@ async function main() {
         } else if (command === "preview") {
           if (!id) throw new TaskboardError("INVALID_INPUT", "Supply a task ID.");
           const { store, task } = onBoard(location, store => ({ store, task: previewTask(store, id) }));
-          const preview = previewSubmission(store, task, values.compact === true, input);
+          const { preview, checkArtifacts } = previewSubmission(store, task, values.compact === true, input);
           data = preview;
           if (input.force !== undefined && (typeof input.force !== "boolean" || input.runChecks !== true)) {
             throw new TaskboardError("INVALID_INPUT", "Supply boolean force with runChecks: true.");
@@ -2669,6 +2689,7 @@ async function main() {
                 ...(preview.base && { base: preview.base }) }, undefined, input.force === true);
             data = { ...preview, checks };
           }
+          checkArtifacts?.();
           onBoard(location, store => previewTask(store, id, task.revision));
         } else if (command === "review-artifact") {
           if (!id) throw new TaskboardError("INVALID_INPUT", "Supply a task ID.");

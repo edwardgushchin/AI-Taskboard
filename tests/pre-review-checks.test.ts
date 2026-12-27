@@ -1,18 +1,20 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Worker, isMainThread, workerData } from "node:worker_threads";
+import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
 import { once } from "node:events";
+import { setTimeout as wait } from "node:timers/promises";
+import { duringAcceptance, withTargetTurn } from "../src/desktop/cli.ts";
 import { suite, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { defaultDesktopProfile } from "../src/desktop/agent-limits.ts";
 import { boardActions } from "../src/desktop/board-actions.ts";
 import { recordExecutorResult } from "../src/desktop/executor-results.ts";
 import { cliProjectChecks, projectChecks } from "../src/desktop/project-check-settings.ts";
-import { reports, runProjectCheck, type Snapshot } from "../src/desktop/project-check-runner.ts";
+import { readProjectCheck, reports, runProjectCheck, type Snapshot } from "../src/desktop/project-check-runner.ts";
 import { locateBoard, onBoard, writeJson } from "../src/cli/storage.ts";
 import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
 
@@ -20,8 +22,13 @@ const entry = fileURLToPath(new URL("../src/cli/main.ts", import.meta.url));
 const options = { encoding: "utf8", windowsHide: true } as const;
 
 if (isMainThread) {
+  test("artifact budgets on repeated submissions with check reports", async () => {
+    const worker = new Worker(new URL(import.meta.url), { workerData: "artifacts" });
+    const [code] = await once(worker, "exit");
+    assert.equal(code, 0);
+  });
   suite("pre-review checks", { concurrency: true }, () => {
-    for (const mode of ["human", "reviewer", "reviewer-human", "manager", "stellar"]) {
+    for (const mode of ["human", "reviewer", "reviewer-human", "manager", "stellar", "moving"]) {
       test("workflow / " + mode, async () => {
         const worker = new Worker(new URL(import.meta.url), { workerData: mode });
         const [code] = await once(worker, "exit");
@@ -29,14 +36,20 @@ if (isMainThread) {
       });
     }
   });
+} else if (workerData.target) {
+  await withTargetTurn(workerData.project, workerData.target, async () => {
+    parentPort!.postMessage("held");
+    await once(parentPort!, "message");
+  });
 } else {
-  await scenario(workerData);
+  await scenario(workerData === "artifacts" ? "human" : workerData);
 }
 
 async function scenario(mode: string) {
   const root = mkdtempSync(join(tmpdir(), "pre-review-"));
   const signal = new AbortController().signal;
   try {
+    const home = process.env.HOME;
     Object.assign(process.env, { HOME: root, APPDATA: root, XDG_CONFIG_HOME: root, NODE_COMPILE_CACHE: join(root, "cache") });
     // Repeated CLI snapshots otherwise start the Git for Windows launcher for every Git call.
     if (process.platform === "win32") {
@@ -76,9 +89,14 @@ async function scenario(mode: string) {
     writeFileSync(join(project, "docs", "design.md"), "# Adapter\n");
     git("add", ".");
     git("commit", "-m", "initial");
+    if (mode === "moving") {
+      // Two different comparison bases with identical files.
+      git("commit", "--allow-empty", "-m", "task base");
+    }
     cli(["init"]);
     const autoMode = mode === "reviewer" || mode === "manager";
-    const { reviewModeVersion } = cli(["settings"], { reviewMode: mode === "stellar" ? "human" : mode, autoMode });
+    const reviewMode = mode === "moving" ? "reviewer" : mode === "stellar" ? "human" : mode;
+    const { reviewModeVersion } = cli(["settings"], { reviewMode, autoMode });
     const { id } = cli(["create"], plannedDraft({ title: "Проверить изменения перед ревью" }));
     confirmFixtureDraft(project, id);
     cli(["approve", id]);
@@ -148,11 +166,127 @@ async function scenario(mode: string) {
     const base = git("rev-parse", "HEAD");
     let version = 0;
     async function rule(name: string, mode = "required", patterns: string[] = [], index = version,
-      program = "python", args = [name]) {
+      program = "python", args = [name], seconds = 1) {
       await projectChecks(profile, () => project, project, { version, index, rule: {
-        name, mode, patterns, stages: ["review"], cwd: ".", program, args, seconds: 1,
+        name, mode, patterns, stages: ["review"], cwd: ".", program, args, seconds,
       } }, async () => true);
       version++;
+    }
+    if (mode === "moving") {
+      await rule("Docs", "required", ["**/*.md"]);
+      const target = "refs/heads/main";
+      const targets = [base];
+      const order: string[] = [];
+      const advance = (name: string, file = name) => {
+        git("switch", "-c", name, base);
+        writeFileSync(join(project, file), name + "\n");
+        git("add", file);
+        git("commit", "-m", name);
+        git("switch", "main");
+        git("merge", "--no-ff", name, "-m", "merge " + name);
+        targets.push(git("rev-parse", "HEAD"));
+      };
+      const request = () => ({
+        action: "submit",
+        input: { token: preview().token, message: "fix: submit changes", summary: "Changes", checks: ["verified"] },
+      });
+      const submitOnce = (args: object, abort = signal) =>
+        recordExecutorResult(project, id, args, undefined, profile, abort);
+      const delayed = async (name: string, move: () => Promise<void>) => {
+        const args = request();
+        const gate = join(root, name);
+        writeFileSync(gate + ".hold", "");
+        process.env.TEST_SUBMIT_GATE = gate;
+        const pending = submitOnce(args);
+        try {
+          const deadline = Date.now() + 120000;
+          while (!existsSync(gate) && Date.now() < deadline) {
+            await wait(25);
+          }
+          assert.ok(existsSync(gate), "Submit did not reach the gate");
+          await move();
+        } finally {
+          rmSync(gate + ".hold");
+        }
+        const reply = await pending;
+        delete process.env.TEST_SUBMIT_GATE;
+        return { reply, attempts: readFileSync(gate, "utf8").length };
+      };
+      const first = request();
+      assert.equal((await submitOnce(first, AbortSignal.abort())).ok, false);
+      const parent = git("rev-parse", "HEAD^");
+      const rewritten = await delayed("rewritten", async () => {
+        git("update-ref", target, parent, base);
+        assert.equal(git("merge-base", target, base), parent);
+      });
+      assert.ok(!rewritten.reply.ok && rewritten.reply.error.code === "STALE_SNAPSHOT");
+      assert.equal(rewritten.attempts, 1);
+      git("update-ref", target, base, parent);
+      const changed = await delayed("changed", async () => {
+        advance("external");
+        writeFileSync(b, "different\n");
+      });
+      assert.ok(!changed.reply.ok && changed.reply.error.code === "STALE_SNAPSHOT");
+      writeFileSync(b, "new\n");
+      cli(["submit", id], first.input, "STALE_SNAPSHOT");
+      const conflict = await delayed("conflicting", async () => advance("overlap", "a.ts"));
+      assert.ok(!conflict.reply.ok && conflict.reply.error.code === "MERGE_CONFLICT", JSON.stringify(conflict.reply));
+      assert.equal(conflict.attempts, 1);
+      git("revert", "--no-edit", "-m", "1", "HEAD");
+      targets.push(git("rev-parse", "HEAD"));
+      // Restart the executor after an interrupted turn. No persistent lock may remain.
+      const interrupted = new Worker(new URL(import.meta.url), { workerData: { project, target } });
+      try {
+        assert.deepEqual(await once(interrupted, "message"), ["held"]);
+      } finally {
+        await interrupted.terminate();
+      }
+      // The CLI and the worker must find the same installed analyzer on Unix.
+      if (home && process.platform !== "win32") {
+        process.env.AI_TASKBOARD_CHECK_PROFILE = profile;
+        process.env.HOME = home;
+      }
+      await rule("Lint", "required", ["**/*.ts"], 0, "deslop-please", [], 60);
+      const result = await delayed("two-merges", async () => {
+        await duringAcceptance(project, id, async () => advance("one"));
+        await duringAcceptance(project, id, async () => advance("two"));
+      });
+      assert.ok(result.reply.ok, JSON.stringify(result.reply));
+      assert.equal(result.attempts, 2);
+      const review = cli(["review", id]);
+      assert.equal(review.targetHead, targets.at(-1));
+      const task = cli(["show", id, "--compact"]);
+      assert.equal(task.status, "review");
+      const runs = readdirSync(reports(profile, project))
+        .filter(file => file.endsWith(".json"))
+        .map(file => readProjectCheck(profile, project, file.slice(0, -5)))
+        .sort((left, right) => left.started - right.started);
+      assert.deepEqual(runs.map(run => run.snapshot.targetHead), [targets.at(-3), targets.at(-1)]);
+      for (const run of runs) {
+        assert.equal(run.rule.mode, "required");
+        assert.equal(run.rule.program, "deslop-please");
+        assert.equal(run.outcome, "passed");
+        assert.equal(run.reuse, undefined);
+        assert.equal(run.snapshot.base, base);
+      }
+      const [original, refreshed] = runs.map(run => run.snapshot);
+      assert.ok(original.stage === "review" && refreshed.stage === "review");
+      assert.notEqual(original.token, refreshed.token);
+      assert.equal(task.result.boardChecks[0].source, "check-" + runs[1].id + ".json");
+      assert.equal(task.reviewApproval, undefined);
+      console.log("Moving target", targets.slice(-3), "attempts", result.attempts, task.status,
+        "required checks", runs.map(run => [run.id, run.snapshot.targetHead, run.outcome]));
+      await withTargetTurn(project, target, async () => {
+        const queued = duringAcceptance(project, id, async () => order.push("merge"));
+        const next = withTargetTurn(project, target, async () => order.push("next"));
+        await withTargetTurn(project, "refs/heads/other", async () => order.push("branch"));
+        await withTargetTurn("another project", target, async () => order.push("project"));
+        assert.deepEqual(order, ["branch", "project"]);
+        order.push("retry");
+        return { queued, next };
+      }).then(({ queued, next }) => Promise.all([queued, next]));
+      assert.deepEqual(order, ["branch", "project", "retry", "merge", "next"]);
+      return;
     }
     await rule("Lint");
     await rule("Tests");
@@ -201,6 +335,81 @@ async function scenario(mode: string) {
       saveFixture(run, { outcome: "passed", exitCode: 0, output,
         sha256: createHash("sha256").update(output).digest("hex"), ...fields });
       return run.id;
+    }
+    if (workerData === "artifacts") {
+      const folder = join(project, ".tasks", "artifacts", id);
+      const manifest = () => JSON.parse(readFileSync(join(folder, "manifest.json"), "utf8"));
+      const files = Array.from({ length: 62 }, (_, i) => ".tasks/qa/" + i + ".txt");
+      const prepare = async (round: number) => {
+        writeFileSync(a, "round " + round);
+        mkdirSync(join(worktree, ".tasks/qa"), { recursive: true });
+        for (const name of files) {
+          writeFileSync(join(worktree, name), "revision " + round);
+        }
+        current = preview();
+        await fixture("Lint");
+        await fixture("Tests");
+        await fixture("Audit");
+      };
+      const send = (count: number) => {
+        const artifacts = files.slice(0, count);
+        const plan = cli(["preview", id, "--compact"], { artifacts });
+        assert.equal(plan.token, current.token);
+        const task = cli(["submit", id], { ...submit(), artifacts });
+        assert.equal(task.result.reviewArtifacts.length, count + 3);
+        return task.revision;
+      };
+      const revise = (revision: number) => {
+        cli(["request-changes", id], { revision, reason: "Refresh evidence" });
+      };
+      await prepare(1);
+      revise(send(56));
+      const old = manifest();
+      assert.equal(old.length, 59);
+      await prepare(2);
+      const max = 64 * 1024 * 1024;
+      const padding = join(worktree, files[2]);
+      truncateSync(padding, max);
+      const probe = cli(["preview", id], { artifacts: files.slice(0, 3) }, "ARTIFACT_LIMIT");
+      truncateSync(padding, 21_817_982 - (probe.bytes - max));
+      const revision = send(3);
+      const history = manifest();
+      assert.equal(history.length, 65);
+      assert.deepEqual(history.slice(0, 59), old);
+      let total = 0;
+      for (const { source, sha256 } of history) {
+        const copy = readFileSync(join(folder, sha256, source.split("/").at(-1)));
+        total += copy.length;
+        assert.equal(createHash("sha256").update(copy).digest("hex"), sha256);
+      }
+      assert.equal(total, 21_817_982);
+      const read = (sha256: string, failure?: string) =>
+        cli(["review-artifact", id], { revision, source: files[0], sha256 }, failure);
+      const versions = history.filter((entry: { source: string }) => entry.source === files[0]);
+      assert.equal(read(versions[1].sha256).text, "revision 2");
+      read(versions[0].sha256, "ARTIFACT_NOT_FOUND");
+      revise(revision);
+      await prepare(3);
+      const rejected = (artifacts: string[], limit: string) => {
+        const error = "ARTIFACT_LIMIT";
+        const plan = cli(["preview", id], { artifacts }, error);
+        assert.equal(plan.limit, limit);
+        const refused = cli(["submit", id], { ...submit(), artifacts }, error);
+        assert.deepEqual(refused, plan);
+        assert.deepEqual(manifest(), history);
+        return refused;
+      };
+      assert.equal(rejected(files, "entries").entries, 65);
+      const large = join(worktree, files[0]);
+      truncateSync(large, max);
+      const selected = files.slice(0, 61);
+      const excess = rejected(selected, "bytes").bytes - max;
+      truncateSync(large, max - excess + 1);
+      assert.equal(rejected(selected, "bytes").bytes, max + 1);
+      truncateSync(large, max - excess);
+      send(61);
+      assert.equal(manifest().length, history.length + 64);
+      return;
     }
     const reject = (reason: string, error = "CHECKS_REQUIRED") => {
       const details = cli(["submit", id], submit(), error);

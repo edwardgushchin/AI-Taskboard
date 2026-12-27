@@ -25,57 +25,62 @@ type Preview = {
   tree?: string;
   target?: string;
   targetHead: string | null;
+  retryIdentity?: string;
   targetChanged?: boolean;
 };
 type Result = { status: string; revision: number };
 
-async function submitChecked(project: string, id: string, input: Record<string, unknown>, profile: string,
-  signal: AbortSignal, retry = false): Promise<CliReply<Result>> {
-  signal.throwIfAborted();
-  const preview = await callCli<Preview>(project, ["preview", id, "--compact"], {
-    reuseArtifacts: input.reuseArtifacts, previousToken: input.token,
-  });
-  signal.throwIfAborted();
-  if (!preview.ok) {
-    if (preview.error.code === "PENDING_OPERATION" && !retry) {
-      return callCli(project, ["submit", id, "--compact"], input);
-    }
-    return preview;
-  }
-  const { head, token, paths, tree, target, targetHead, targetChanged } = preview.data;
-  if (token !== input.token && !targetChanged) {
-    return cliFailure("STALE_SNAPSHOT", "The worktree changed. Prepare a new submission.");
-  }
-  if (targetChanged && !retry) {
-    return { ok: false, error: {
-      code: "STALE_SNAPSHOT", message: "Target changed.", details: { targetChanged: true, target },
-    } };
-  }
-  if (tree && targetHead) {
-    await runPreviewChecks(profile, project, { taskId: id, head, token, paths, tree, targetHead, stage: "review",
-      ...(preview.data.base && { base: preview.data.base }) }, signal);
-    signal.throwIfAborted();
-  }
-  return callCli(project, ["submit", id, "--compact"], { ...input, token });
-}
-
-async function submitResult(project: string, id: string, input: Record<string, unknown>, profile: string,
-  signal: AbortSignal) {
+async function checkSubmission(project: string, id: string, input: Record<string, unknown>, profile: string,
+  signal: AbortSignal): Promise<CliReply<Result>> {
   signal.throwIfAborted();
   const { rules } = readProjectChecks(profile, project);
-  let reply = rules.some(rule => rule.mode !== "off" && rule.stages.includes("review"))
-    ? await submitChecked(project, id, input, profile, signal)
-    : await callCli<Result>(project, ["submit", id, "--compact"], input);
-
-  // Let merges proceed during the first check. Each retry takes a fresh turn,
-  // so an external writer cannot starve queued acceptances.
-  for (let retry = 0; retry < 2 && !reply.ok && reply.error.code === "STALE_SNAPSHOT"; retry++) {
-    const details = reply.error.details as { targetChanged?: boolean; target?: string } | undefined;
-    if (!details?.targetChanged || !details.target) {
-      break;
+  const submit = (token: unknown) => callCli<Result>(project, ["submit", id, "--compact"], { ...input, token });
+  const checks = rules.some(rule => rule.mode !== "off" && rule.stages.includes("review"));
+  let previous: Preview | undefined;
+  async function attempt(): Promise<CliReply<Result>> {
+    signal.throwIfAborted();
+    const preview = await callCli<Preview>(project, ["preview", id, "--compact"], {
+      reuseArtifacts: input.reuseArtifacts,
+      previousToken: input.token,
+    });
+    if (!preview.ok) {
+      if (!previous && preview.error.code === "PENDING_OPERATION") {
+        return submit(input.token);
+      }
+      return preview;
+    }
+    const { head, token, paths, tree, targetHead, base, retryIdentity } = preview.data;
+    const valid = previous
+      ? retryIdentity === previous.retryIdentity && targetHead !== previous.targetHead &&
+        (base ?? targetHead) === (previous.base ?? previous.targetHead)
+      : token === input.token || preview.data.targetChanged;
+    if (!valid) {
+      return cliFailure("STALE_SNAPSHOT", "The worktree changed. Prepare a new submission.");
     }
     signal.throwIfAborted();
-    reply = await withTargetTurn(project, details.target, () => submitChecked(project, id, input, profile, signal, true));
+    if (checks && tree && targetHead) {
+      await runPreviewChecks(profile, project, { taskId: id, head, token, paths, tree, targetHead, stage: "review",
+        ...(base && { base }) }, signal);
+      signal.throwIfAborted();
+    }
+    previous = preview.data;
+    return submit(token);
+  }
+
+  let reply = checks ? await attempt() : await submit(input.token);
+  // Rejoin the tail after each race, including a second external ref update.
+  for (let retry = 0; retry < 2 && !reply.ok && reply.error.code === "STALE_SNAPSHOT"; retry++) {
+    // Direct submits and interrupted operations can fail before the first preview.
+    const details = reply.error.details as { targetChanged?: boolean; target?: string } | undefined;
+    const target = previous?.target ?? (details?.targetChanged ? details.target : undefined);
+    if (!target || (previous && (!previous.targetHead || !previous.retryIdentity))) {
+      break;
+    }
+    const before = previous;
+    reply = await withTargetTurn(project, target, attempt);
+    if (before === previous) {
+      break;
+    }
   }
   return reply;
 }
@@ -88,7 +93,7 @@ export async function recordExecutorResult(project: string, id: string, args: un
     const action = member(value.action, actions, "action");
     const input = object(value.input);
     const reply = action === "submit" && profile
-      ? await submitResult(project, id, input, profile, signal)
+      ? await checkSubmission(project, id, input, profile, signal)
       : await callCli<Result>(project, [action, id, "--compact"], input);
     if (action === "submit" && reply.ok && reply.data.status === "review") {
       onSubmitted?.(reply.data.revision);

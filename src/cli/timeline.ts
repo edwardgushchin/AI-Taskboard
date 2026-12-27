@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { lstatSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -83,6 +84,18 @@ function append(project: string, changes: Change[]) {
 export function recordProvider(project: string, task: string, attempt: string | undefined, result: string) {
   const status = ["completed", "failed", "interrupted", "running", "rejected"].includes(result) ? result : "unknown";
   append(project, [{ task, attempt, event: "provider", result: status }]);
+}
+
+export function recordCheck(project: string, task: string, result: "ran" | "independent" | "reused",
+  tree: string, rule: string, inputs: unknown, environment: unknown, durationMs: number) {
+  const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+  const reason = [hash(rule), tree, hash(inputs), hash(environment), durationMs].join(":");
+  append(project, [{ event: "check", task, result, reason }]);
+}
+
+export function recordCapacity(project: string, free: number | null, state: "paused" | "empty" | "ready" | "unknown",
+  initial = false) {
+  append(project, [{ event: initial ? "capacity-start" : "capacity", result: state, reason: free === null ? "unknown" : String(free) }]);
 }
 
 export function recordBoardChange(project: string, event: "goal" | "settings") {
