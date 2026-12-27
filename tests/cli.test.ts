@@ -127,6 +127,132 @@ function cli(root: string, args: string[], input?: unknown, expectedCode?: strin
   return payload.data;
 }
 
+test("outcome planning preserves owner approval after a return to draft", t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const ready = (title: string) => {
+    const draft = cli(root, ["create"], { title, criteria: [title], workingDirectory: root });
+    return approveFixture(root, ["approve", draft.id], { actor: "user" });
+  };
+  const source = ready("Sphere tests");
+  const target = ready("Spatial search");
+  const returned = cli(root, ["return-to-draft", source.id], { actor: "user", revision: source.revision });
+  const merge = {
+    actor: "manager", revision: returned.revision, mergedInto: target.id, targetRevision: target.revision,
+    reason: "Same search result", transferred: "Sphere tests",
+  };
+  const show = (id: string) => cli(root, ["show", id]);
+  const before = [show(source.id), show(target.id)];
+  cli(root, ["cancel", source.id], merge, "USER_APPROVAL_REQUIRED");
+  assert.deepEqual([show(source.id), show(target.id)], before);
+  cli(root, ["approve", source.id], { actor: "manager", revision: returned.revision }, "USER_APPROVAL_REQUIRED");
+  const approved = approveFixture(root, ["approve", source.id], { actor: "user", revision: returned.revision });
+  cli(root, ["cancel", source.id], { ...merge, revision: approved.revision });
+  assert.deepEqual(show(target.id).criteria, ["Spatial search", "Sphere tests"]);
+});
+
+test("outcome planning consolidates sphere checks once and preserves independent and protected work", t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const show = (id: string) => cli(root, ["show", id]);
+  const create = (title: string, dependencies: string[] = []) => cli(root, ["create"], {
+    title, dependencies, criteria: [title], tags: ["search"], workingDirectory: root,
+  });
+  const data = create("Coordinates");
+  const sphere = cli(root, ["create"], {
+    title: "Point in sphere", description: "See https://example.org/sphere",
+    criteria: ["Boundary test"], dependencies: [data.id], workingDirectory: root,
+  });
+  cli(root, ["comment", sphere.id], { text: "Include the boundary" });
+  const approved = approveFixture(root, ["approve", sphere.id], { actor: "user" });
+  const search = create("Spatial search", [sphere.id]);
+  const map = create("Map", [sphere.id, data.id]);
+  const name = create("Name search");
+  const merge = {
+    actor: "manager", revision: approved.revision, mergedInto: search.id, targetRevision: search.revision,
+    dependentRevisions: { [map.id]: map.revision }, reason: "Spatial search consumes the sphere predicate",
+    transferred: "Point in sphere and boundary tests",
+  };
+  const cancel = ["cancel", sphere.id];
+  cli(root, cancel, { ...merge, targetRevision: search.revision + 1 }, "REVISION_CONFLICT");
+  cli(root, cancel, { ...merge, dependentRevisions: { [map.id]: map.revision + 1 } }, "REVISION_CONFLICT");
+  assert.equal(show(search.id).revision, search.revision);
+  cli(root, cancel, merge);
+  cli(root, cancel, merge, "REVISION_CONFLICT");
+  const result = show(search.id);
+  assert.deepEqual(result.criteria, ["Spatial search", "Boundary test"]);
+  assert.ok(result.description.includes("https://example.org/sphere"));
+  assert.deepEqual(result.dependencies, [data.id]);
+  assert.deepEqual(show(map.id).dependencies, [search.id, data.id]);
+  assert.equal(show(name.id).revision, name.revision);
+  const original = show(sphere.id);
+  assert.equal(original.status, "cancelled");
+  assert.ok(original.history.some((event: TaskEvent) => event.text === "Include the boundary"));
+  assert.equal(original.history.at(-1).mergedInto.id, search.id);
+
+  // Replan from the persisted decision in a new CLI process, with current revisions.
+  const snapshot = () => cli(root, ["list"]).tasks as Task[];
+  const before = snapshot();
+  const previous = show(sphere.id);
+  const survivor = show(previous.history.at(-1).mergedInto.id);
+  const replanned = cli(root, ["update", survivor.id], {
+    actor: "manager", revision: survivor.revision, preserveStatus: true,
+    note: "Spatial search still covers point containment",
+    criteria: [...new Set([...survivor.criteria, ...previous.criteria])],
+    dependencies: [...new Set([...survivor.dependencies, ...previous.dependencies])],
+  });
+  assert.equal(replanned.revision, survivor.revision);
+  cli(root, cancel, {
+    ...merge, revision: previous.revision, targetRevision: replanned.revision, dependentRevisions: {},
+  }, "INVALID_TRANSITION");
+  const after = snapshot();
+  assert.deepEqual(after, before);
+  assert.equal(after.length, 5);
+  assert.deepEqual(show(sphere.id), original);
+  assert.deepEqual(show(search.id), result);
+  assert.equal(result.description.split("https://example.org/sphere").length, 2);
+
+  const pin = cli(root, ["comment", name.id], {
+    actor: "manager", revision: name.revision, keepSeparate: true, text: "Owner message 12: Keep name search separate",
+  });
+  assert.equal(show(name.id).keepSeparate.decision, pin.history[pin.keepSeparate.sequence - 1].text);
+  cli(root, ["cancel", name.id], {
+    ...merge, revision: pin.revision, targetRevision: result.revision,
+  }, "PROTECTED_TASK");
+  assert.equal(show(name.id).revision, pin.revision);
+  assert.equal(show(search.id).revision, result.revision);
+});
+
+test("outcome planning rejects indirect cycles and started or submitted work before any transfer", t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const create = (title: string, dependencies: string[] = []) => cli(root, ["create"], {
+    title, dependencies, criteria: [title], workingDirectory: root,
+  });
+  const target = create("Search");
+  const middle = create("Index", [target.id]);
+  const source = create("UI", [middle.id]);
+  const merge = {
+    actor: "manager", revision: source.revision, mergedInto: target.id, targetRevision: target.revision,
+    reason: "Combine", transferred: "UI",
+  };
+  cli(root, ["cancel", source.id], merge, "DEPENDENCY_CYCLE");
+  assert.equal(cli(root, ["show", target.id]).revision, target.revision);
+  assert.equal(cli(root, ["show", source.id]).revision, source.revision);
+  approveFixture(root, ["approve", target.id]);
+  cli(root, ["start", target.id]);
+  const checkProtected = () => {
+    const current = cli(root, ["show", target.id]);
+    cli(root, ["cancel", source.id], { ...merge, targetRevision: current.revision }, "INVALID_TRANSITION");
+    assert.equal(cli(root, ["show", target.id]).revision, current.revision);
+  };
+  checkProtected();
+  cli(root, ["submit", target.id], {
+    token: cli(root, ["preview", target.id]).token, noChanges: true, summary: "Search", checks: ["Verified"],
+  });
+  checkProtected();
+});
+
 test("draft dependency reads and writes require the owner's decision for the named prerequisite", t => {
   const root = fixture(t);
   cli(root, ["init"]);
