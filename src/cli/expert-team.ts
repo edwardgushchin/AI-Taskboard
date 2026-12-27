@@ -1116,6 +1116,12 @@ export function sendTeamMessage(store: BoardStore, taskId: string, sender: strin
   const kind = input.kind ?? "update";
   if (!["update", "question", "decision"].includes(kind as string)) throw new TaskboardError("INVALID_INPUT", "Invalid message kind.");
   const replyTo = input.replyTo === undefined ? undefined : number(input.replyTo, "replyTo");
+  const confirmation = input.ownerConfirmationSequence === undefined
+    ? undefined : number(input.ownerConfirmationSequence, "ownerConfirmationSequence");
+  if (confirmation !== undefined && (sender !== "manager" || kind !== "decision" ||
+      input.ownerAnswerSequence === undefined || replyTo === undefined || parent.status === "draft")) {
+    throw new TaskboardError("INVALID_INPUT", "Only a manager decision can link a saved owner answer.");
+  }
   if (input.resolution !== undefined || input.basis !== undefined) {
     if (sender !== "manager" || to !== parent.id || kind !== "decision" || input.ownerAnswerSequence !== undefined ||
         input.reviewEvidence !== undefined || input.targetHead !== undefined || input.expertPlanQuestion !== undefined) {
@@ -1219,13 +1225,26 @@ export function sendTeamMessage(store: BoardStore, taskId: string, sender: strin
   let ownerAnswerSequence: number | undefined;
   if (input.ownerAnswerSequence !== undefined) {
     ownerAnswerSequence = number(input.ownerAnswerSequence, "ownerAnswerSequence");
-    if (relayQuestion === undefined || !matchesOwnerAnswer(parent.history, relayQuestion, ownerAnswerSequence, sequence)) {
-      throw new TaskboardError("INVALID_INPUT", "An owner answer relay requires a saved owner chat reply quoting this question unambiguously and delivery to its sender.");
+    if (relayQuestion === undefined || !matchesOwnerAnswer(parent.history, relayQuestion, ownerAnswerSequence, sequence, confirmation)) {
+      throw new TaskboardError("INVALID_INPUT", "An owner answer relay requires a saved owner chat reply with a unique quote or explicit owner confirmation and delivery to its sender.");
     }
   } else if (relayQuestion !== undefined && kind === "decision") {
     ownerAnswerSequence = acceptedOwnerAnswer(parent.history, relayQuestion, sequence);
   }
   if (ownerAnswerSequence !== undefined) {
+    if (confirmation !== undefined) {
+      const previous = parent.history.findIndex(event => event.expertMessage?.ownerAnswerSequence === ownerAnswerSequence);
+      if (previous !== -1) {
+        const saved = parent.history[previous];
+        if (saved.expertMessage?.replyTo === replyTo && saved.expertMessage?.ownerConfirmationSequence === confirmation) {
+          return { parentId: parent.id, sequence: previous + 1, at: saved.at };
+        }
+        throw new TaskboardError("INVALID_INPUT", "This answer is already linked.");
+      }
+      if (replyTo === undefined || !taskQuestionState(parent).openOwnerQuestionSequences.includes(replyTo)) {
+        throw new TaskboardError("INVALID_INPUT", "Select an open owner question.");
+      }
+    }
     const source = parent.history[ownerAnswerSequence - 1];
     if (source.expertMessage?.from === "owner") {
       return { parentId: parent.id, sequence: ownerAnswerSequence, at: source.at };
@@ -1243,6 +1262,7 @@ export function sendTeamMessage(store: BoardStore, taskId: string, sender: strin
     ...(reviewEvidence ? { reviewEvidence } : {}),
     messageKind: kind as "update", expertMessage: { from: sender, to, replyTo,
       ...(targetHead ? { targetHead } : {}),
+      ...(confirmation === undefined ? {} : { ownerConfirmationSequence: confirmation }),
       ...(ownerAnswerSequence === undefined ? {} : { ownerAnswerSequence }) },
     ...(dependency?.id ? { draftDependencyId: dependency.id } : {}),
     ...(dependency?.requiresChoice ? { draftDependencyRequiresChoice: true } : {}) };

@@ -1792,7 +1792,7 @@ function cardSignature(task, cover, checkId) {
     task.reviewModeOverride?.mode ?? frame.board?.settings.reviewMode, task.reviewApproved,
     task.reviewApproved && [frame.board?.settings.autoMode, frame.board?.settings.autoQueue?.revision],
     task.unfinishedDependencies, task.blocked, task.subtasks?.map(entry => entry.done),
-    task.attachments?.length, task.priority, task.dueDate, task.milestone, task.schedule, task.questionAudience, task.reviewHandoff,
+    task.attachments?.length, task.priority, task.dueDate, task.milestone, task.schedule, task.questionAudience, task.openOwnerQuestionSequences, task.reviewHandoff,
     !manualBoard() && draftApprovalState(task) === "ready",
     manualColumns().find(c => c.id === task.status)]);
 }
@@ -1891,6 +1891,9 @@ function card(task) {
   if (audience) {
     const label = audience === "owner" ? "task_question.needs_answer" : "task_question.waiting_for_manager";
     const question = taskStatusBadge("question", label, "task-question");
+    if (task.openOwnerQuestionSequences?.length) {
+      question.append(" #" + task.openOwnerQuestionSequences.join(", #"));
+    }
     bindLocalized(question, "title", () => t(questionDescription));
     meta.append(question);
   } else if (!manualBoard() && draftApprovalState(task) === "ready") {

@@ -72,11 +72,11 @@ export function planQueue(store: BoardStore, tasks: Task[], entries: RuntimeEntr
   const release = earliestOpenRelease(tasks);
   const order = new Map(settings.autoQueue?.order.map((id, index) => [id, index]));
   const dates = new Map<number, string>();
-  const waiting: { id: string; reason: string }[] = [];
+  const waiting: { id: string; reason: string; openOwnerQuestionSequences?: number[] }[] = [];
   const steps = active.flatMap(task => {
     const { id, status, revision } = task;
-    const wait = (reason: string) => {
-      waiting.push({ id, reason });
+    const wait = (reason: string, questions?: number[]) => {
+      waiting.push({ id, reason, ...(questions?.length ? { openOwnerQuestionSequences: questions } : {}) });
       return [];
     };
     const step = (rank: number, action: string, reason: string, details = {}) =>
@@ -87,8 +87,9 @@ export function planQueue(store: BoardStore, tasks: Task[], entries: RuntimeEntr
     if (status === "blocked") {
       return wait("blocked");
     }
-    if (task.awaitingAnswer || taskQuestionState(task).questionAudience) {
-      return wait("answer-required");
+    const questions = taskQuestionState(task);
+    if (task.awaitingAnswer || questions.questionAudience) {
+      return wait("answer-required", questions.openOwnerQuestionSequences);
     }
     if (task.acceptanceRepair) {
       return wait("acceptance-repair");

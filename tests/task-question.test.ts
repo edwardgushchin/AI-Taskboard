@@ -7,6 +7,7 @@ import { runInNewContext } from "node:vm";
 import { addChatMessage, readTask } from "../src/cli/archive.ts";
 import { reviewDecisionSequence, sendTeamMessage, teamInbox } from "../src/cli/expert-team.ts";
 import { TaskboardError } from "../src/cli/model.ts";
+import { planQueue } from "../src/cli/queue-plan.ts";
 import { BoardStore, initializeBoard, validateCard } from "../src/cli/storage.ts";
 import { acknowledgeTaskMessages, draftDependencyDecision, draftDependencyRequest, draftDependencySubject, managerInbox,
   currentReviewApproval, sendTaskMessage, taskQuestionAudience, taskQuestionState } from "../src/cli/task-messages.ts";
@@ -705,6 +706,53 @@ test("manager relay saves the owner chat source and closes only the quoted quest
   assert.deepEqual(sendTeamMessage(store, id, "manager", { ...relay, ownerAnswerSequence }), sent);
   sendTeamMessage(store, id, "owner", { to: "reviewer", replyTo: other.sequence, text: "Keep the draft." });
   assert.deepEqual(taskQuestionState(read()), { openOwnerQuestionSequences: [] });
+});
+
+test("ready card links an unquoted answer only on the owner's exact instruction", t => {
+  const root = mkdtempSync(join(tmpdir(), "task-owner-link-"));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const location = { root, directory: join(root, ".tasks"), repository: null };
+  const store = initializeBoard(location, store => store);
+  const id = "T-0001";
+  store.create({ ...createTask(id, { actor: "user", title: "Report" }), status: "ready" });
+  const read = () => readTask(new BoardStore(location), id);
+  const ask = (text: string) => sendTeamMessage(store, id, id, { to: "owner", kind: "question", text }).sequence;
+  const first = ask("Publish?");
+  const second = ask("Keep draft?");
+  const chat = (text: string) => addChatMessage(store, read(), { model: "fixture", effort: "low", text }).history.length;
+  const answer = chat("Yes");
+  const comment = chat("Thanks.");
+  const order = chat(`Ответ #${answer} на вопрос #${first}`);
+  const link = { to: id, kind: "decision", text: "See saved answer", replyTo: first,
+    ownerAnswerSequence: answer, ownerConfirmationSequence: order };
+  const send = (fields = {}) => sendTeamMessage(store, id, "manager", { ...link, ...fields });
+  for (const invalid of [comment, answer, undefined, "3x", "3e0", "0x3", 1.5]) {
+    assert.throws(() => send({ ownerConfirmationSequence: invalid }), TaskboardError);
+  }
+  assert.throws(() => send({ replyTo: second }), TaskboardError);
+  assert.throws(() => send({ ownerAnswerSequence: comment }), TaskboardError);
+  assert.throws(() => sendTeamMessage(store, id, id, link), TaskboardError);
+  assert.deepEqual(taskQuestionState(read()).openOwnerQuestionSequences, [second, first]);
+  const sent = send();
+  assert.deepEqual(send({ text: "Retry" }), sent);
+  assert.deepEqual(taskQuestionState(read()).openOwnerQuestionSequences, [second]);
+  assert.throws(() => send({
+    replyTo: second, ownerConfirmationSequence: chat(`Ответ #${answer} на вопрос #${second}`),
+  }), TaskboardError);
+  const saved = addChatMessage(store, read(), {
+    model: "fixture", effort: "low", text: "Keep it", ownerQuestionSequence: second,
+  });
+  assert.deepEqual(taskQuestionState(saved).openOwnerQuestionSequences, []);
+
+  const limits = { manager: 0, executor: 1, reviewer: 1 };
+  const occupied = { id: "slot", kind: "slot" as const, role: "executor" as const, owner: 1, task: "T-0002" };
+  store.index.settings.autoQueue = { paused: true, order: [], held: [], revision: 1 };
+  assert.equal(planQueue(store, [saved], [], limits).waiting[0].reason, "paused");
+  store.index.settings.autoQueue.paused = false;
+  const dependent = { ...saved, dependencies: ["T-0002"] };
+  assert.equal(planQueue(store, [dependent], [], limits).waiting[0].reason, "dependencies");
+  assert.equal(planQueue(store, [saved], [occupied], limits).waiting[0].reason, "executor-busy");
+  assert.equal(planQueue(store, [saved], [], limits).next?.action, "start");
 });
 
 test("owner reply in the dialogue reaches only the selected sender once", t => {

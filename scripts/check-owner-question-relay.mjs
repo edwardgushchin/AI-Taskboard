@@ -155,7 +155,7 @@ function assertDispatch(runtime, ready) {
   const review = { ...saved, status: "review", expertReviewPlanned: true };
   const board = { project, settings, tasks: [work] };
   const watch = { board, reviewReports: new Map(), reviewAttempts: new Map(), reviewerRuns: new Set() };
-  const candidate = runtime.nextDeferredExecutor(board, watch, { executor: 1, reviewer: 1 }, new Set());
+  const { candidate } = runtime.nextDeferredExecutor(board, watch, { executor: 1, reviewer: 1 }, new Map());
   assert.equal(candidate?.task, ready ? work : undefined);
   board.tasks = [review];
   assert.deepEqual(runtime.readyReviews(watch), ready ? [review] : []);
@@ -281,6 +281,7 @@ async function run() {
   const filtered = () => evaluate(`${filter}.getAttribute('aria-pressed') === 'true' && !${card(multiple)}`);
   await until(filtered, "включён фильтр");
   await inLane(legacy);
+  assert.ok(await evaluate(`${badge(legacy)}.textContent.includes('#79')`));
   await capture("owner-question-before.png");
   await open(legacy, prompt);
   await until(() => evaluate("Boolean(document.querySelector('.owner-question-select option[value=\"79\"]'))"), "выбор №79");
@@ -317,14 +318,24 @@ async function run() {
   assertQuestions(multiple, [second, first]);
   await waitBadge(multiple, true);
   await open(multiple, secondQuote);
-  const saved = cli(["chat", multiple], { ...settings, text: quotedReply(newQuote) });
+  const saved = cli(["chat", multiple], { ...settings, text: "Включить ноябрь." });
+  const confirmation = cli(["chat", multiple], {
+    ...settings, text: `Ответ #${saved.history.length} на вопрос #${first}`,
+  });
   assertQuestions(multiple, [second, first]);
   const request = {
     actor: "manager", to: stage, kind: "decision", replyTo: first,
-    ownerAnswerSequence: saved.history.length, text: "Данные за ноябрь подтверждены.",
+    ownerAnswerSequence: saved.history.length, ownerConfirmationSequence: confirmation.history.length,
+    text: "Решение сохранено в диалоге.",
   };
   cli(["expert-message", multiple], request);
   assertQuestions(multiple, [second]);
+  await until(() => evaluate(`${badge(multiple)}.textContent.includes('#${second}') &&
+    !${badge(multiple)}.textContent.includes('#${first}')`), "остался только второй номер");
+  await until(() => evaluate(`[...document.querySelectorAll('.chat-entry[data-actor=user]')].some(row =>
+    row.textContent.includes('#${saved.history.length}') && row.textContent.includes(' · В ответ на №${first}'))`),
+    "ответ владельца связан с первым вопросом");
+  await capture("owner-question-linked.png");
   await close();
   await waitBadge(multiple, true);
   await evaluate(`${filter}.click()`);

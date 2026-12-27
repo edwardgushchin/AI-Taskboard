@@ -1378,6 +1378,7 @@ body:has(.sheet[open])::after { position: fixed; inset: 0; z-index: 4; content: 
 }
 .chat-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .chat-controls .chat-mic { margin-inline-start: auto; }
+.chat-reference,
 .chat-status { color: var(--muted); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .sheet .notice { flex: none; margin-inline: var(--surface-inset); }
 .form { display: grid; gap: 12px; }

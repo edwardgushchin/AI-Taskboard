@@ -175,11 +175,21 @@ export function dialogueQuotes(text: string) {
   return Array.from(text.matchAll(blocks));
 }
 
-export function matchesOwnerAnswer(history: TaskEvent[], question: number, source: number, delivery: number) {
+export function matchesOwnerAnswer(history: TaskEvent[], question: number, source: number, delivery: number,
+  confirmation?: number) {
   if (!Number.isSafeInteger(source) || source <= question || source >= delivery) return false;
   const answer = history[source - 1];
   if (answer?.action !== "chat" || answer.actor !== "user" || !answer.chat || !answer.text) return false;
 
+  if (confirmation !== undefined) {
+    if (!Number.isSafeInteger(confirmation) || confirmation <= source || confirmation >= delivery ||
+        answer.expertMessage || !answer.text.trim() || /^Quote \d+:/m.test(answer.text)) return false;
+    const order = history[confirmation - 1];
+    if (order?.action !== "chat" || order.actor !== "user" || !order.chat || order.expertMessage) return false;
+    const instruction = order.text?.trim();
+    return instruction === `Ответ #${source} на вопрос #${question}` ||
+      instruction === `Link answer #${source} to question #${question}`;
+  }
   if (answer.expertMessage) {
     return answer.expertMessage.from === "owner" && answer.expertMessage.replyTo === question &&
       answer.expertMessage.to === history[question - 1]?.expertMessage?.from;
@@ -228,7 +238,7 @@ export function confirmedOwnerRelay(history: TaskEvent[], event: TaskEvent, inde
   const question = ownerRelayQuestion(history, mail.replyTo, mail.to);
   if (question === undefined || question > index) return false;
   if (mail.ownerAnswerSequence !== undefined) {
-    return matchesOwnerAnswer(history, question, mail.ownerAnswerSequence, index + 1);
+    return matchesOwnerAnswer(history, question, mail.ownerAnswerSequence, index + 1, mail.ownerConfirmationSequence);
   }
   return event.messageKind === "decision" && (ownerConfirmation.test(event.text?.trim() ?? "") ||
     acceptedOwnerAnswer(history, question, index + 1) !== undefined);
