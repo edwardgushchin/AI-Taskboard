@@ -51,13 +51,17 @@ function capture(store: BoardStore, task: Task, path: string, includeDiff: boole
   const { head, tree, base } = snapshot;
   const identity = [task.id, task.revision, head, tree];
   const settings = readProjectChecks(checkProfile(), store.location.root);
+  // A retry may refresh only the target SHA. Keep every other token input pinned.
+  const retryIdentity = settings.version ? createHash("sha256").update(JSON.stringify([
+    ...identity, settings, base, artifactEvidence, task.git!.target, snapshot.paths,
+  ])).digest("hex") : undefined;
   if (settings.version) {
     identity.push(JSON.stringify(settings), resolveCommit(path, task.git!.target)!);
   }
   if (base) identity.push(base);
   if (artifactEvidence?.length) identity.push(JSON.stringify(artifactEvidence));
   const token = createHash("sha256").update(JSON.stringify(identity)).digest("hex");
-  return { ...snapshot, token, artifactEvidence };
+  return { ...snapshot, token, artifactEvidence, retryIdentity };
 }
 
 function indexTree(path: string): string {
