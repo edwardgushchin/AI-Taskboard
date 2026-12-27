@@ -3,7 +3,7 @@ import { compareLint } from "./lint-comparison.ts";
 import { rustLint } from "./rust-lint.ts";
 import { execFile, spawn } from "node:child_process";
 import { createHash, createHmac, randomUUID } from "node:crypto";
-import { existsSync, createReadStream } from "node:fs";
+import { existsSync, createReadStream, readdirSync, statSync } from "node:fs";
 import { defaultRustImage, localDocker, localImageId, type RustImage } from "./local-docker.ts";
 export { localDocker };
 import { tmpdir } from "node:os";
@@ -624,10 +624,11 @@ export function latestCheck(profile: string, project: string, snapshot: Snapshot
   const file = latestFile(dir, snapshot, rule.name);
   if (!existsSync(file)) return;
   try {
-    const { id } = readJson(file) as { id: string };
+    const { id, signature } = readJson(file) as { id: string; signature?: string };
     const result = readProjectCheck(profile, project, id);
     if (result.pending === false && fresh(result) && result.version === version && isDeepStrictEqual(result.rule, rule) &&
-        isDeepStrictEqual(result.snapshot, snapshot)) {
+        isDeepStrictEqual(result.snapshot, snapshot) && signature &&
+        signature === cacheBucket(dir, snapshot, rule, version).sign(result)) {
       return result;
     }
   } catch {
@@ -659,7 +660,7 @@ function cacheBucket(dir: string, snapshot: Snapshot, rule: Rule, version: numbe
     }
     return [];
   }
-  function sign(report: Result) {
+  function sign(report: Result, create = false) {
     let salt;
     try {
       salt = readJson(secret);
@@ -667,6 +668,9 @@ function cacheBucket(dir: string, snapshot: Snapshot, rule: Rule, version: numbe
       // A lost key invalidates all previous signatures in this bucket.
     }
     if (typeof salt !== "string" || salt.length !== 36) {
+      if (!create) {
+        throw new Error("Missing check signing key");
+      }
       salt = randomUUID();
       writeJson(secret, salt);
     }
@@ -674,18 +678,18 @@ function cacheBucket(dir: string, snapshot: Snapshot, rule: Rule, version: numbe
   }
   return {
     folder,
+    key,
+    sign,
     find() {
       const entry = entries().find(item => item.key === key);
-      if (entry?.report && entry.signature === sign(entry.report) && fresh(entry.report) &&
-          entry.report.pending === false && (snapshot.stage === "merge" || passedCheck(entry.report))) {
+      if (entry?.report && entry.signature === sign(entry.report, true) && fresh(entry.report) && passedCheck(entry.report)) {
         return entry.report;
       }
     },
     save(report?: Result) {
       const keep = entries().filter(item => item.key !== key && item.report && fresh(item.report));
-      if (report && !report.pending && !report.truncated &&
-          (snapshot.stage === "review" ? passedCheck(report) : ["passed", "failed"].includes(report.outcome))) {
-        keep.unshift({ key, report, signature: sign(report) });
+      if (report && passedCheck(report)) {
+        keep.unshift({ key, report, signature: sign(report, true) });
       }
       writeJson(file, keep.slice(0, 8));
     },
@@ -715,11 +719,44 @@ export async function checkEnvironment(rule: Rule, rustImage?: RustImage): Promi
   return dockerEnvironment(await localDocker(), rule, rustImage);
 }
 
+// Keep recent runs readable by ID. Submitted evidence lives in board artifacts.
+function pruneReports(dir: string, current: string) {
+  const files = readdirSync(dir);
+  const candidates = files.filter(name => /^[0-9a-f-]{36}\.json$/.test(name) && name !== current + ".json");
+  if (candidates.length < 128) {
+    return;
+  }
+  const expired = candidates.map(name => ({ name, time: statSync(join(dir, name), { throwIfNoEntry: false })?.mtimeMs ?? 0 }))
+    .sort((a, b) => b.time - a.time).slice(127);
+  for (const { name } of expired) {
+    const path = join(dir, name);
+    if (!existsSync(path + ".pending")) {
+      removeFile(path);
+    }
+  }
+}
+
 async function sharedCheck(dir: string, project: string, report: Result, rustImage: RustImage | undefined,
   signal?: AbortSignal, force = false) {
   const { id, snapshot, version, rule } = report;
   const file = resultFile(dir, id);
   const cache = cacheBucket(dir, snapshot, rule, version);
+  function publish(result: Result) {
+    if (snapshot.stage === "review") {
+      const signature = cache.sign(result, true);
+      withLock(dir, () => {
+        const latest = latestFile(dir, snapshot, rule.name);
+        if (result.reuse) {
+          writeJson(resultFile(dir, result.id), result);
+        }
+        if ((readJson(latest) as { id: string }).id === id) {
+          writeJson(latest, { id: result.id, key: cache.key, signature });
+        }
+        pruneReports(dir, result.id);
+      });
+    }
+    return result;
+  }
   for (;;) {
     try {
       return await withLock(cache.folder, async () => {
@@ -740,20 +777,12 @@ async function sharedCheck(dir: string, project: string, report: Result, rustIma
             source: prior.id, head: prior.snapshot.head, tree: prior.snapshot.tree, started: prior.started,
             reason: "Same review snapshot, rule and environment within 24 hours",
           };
-          const review = { ...prior, reuse };
-          withLock(dir, () => {
-            const latest = latestFile(dir, snapshot, rule.name);
-            writeJson(resultFile(dir, prior.id), review);
-            if ((readJson(latest) as { id: string }).id === id) {
-              writeJson(latest, { id: prior.id });
-            }
-          });
-          return review;
+          return publish({ ...prior, reuse });
         }
         cache.save();
         const result = await run(project, file, report, rustImage, signal);
         cache.save(result);
-        return result;
+        return publish(result);
       }, 0);
     } catch (error) {
       if (!(error instanceof TaskboardError) || error.code !== "BOARD_BUSY") {

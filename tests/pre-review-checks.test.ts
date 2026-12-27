@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -53,6 +53,12 @@ async function scenario(mode: string) {
     const display = mode === "human" && process.env.PRE_REVIEW_DISPLAY_DIR;
     const project = display || join(root, "test board");
     mkdirSync(project);
+    const endpoint = process.platform === "win32" ? "npipe:////./pipe/docker_engine" : "unix:///var/run/docker.sock";
+    const image = "sha256:" + "1".repeat(64);
+    Object.assign(process.env, {
+      NODE_OPTIONS: "--import=" + new URL("./fixtures/submission-probes.mjs", import.meta.url).href,
+      TEST_BOARD_ROOT: project, TEST_DOCKER_IMAGE: image, TEMP: root, TMP: root, TMPDIR: root,
+    });
     const git = (...args: string[]) => execFileSync("git", args, { ...options, cwd: project }).trim();
     function cli(args: string[], input = {}, failure?: string) {
       const result = spawnSync(process.execPath, [entry, "--project", project, "--json", ...args, "--stdin"],
@@ -125,7 +131,7 @@ async function scenario(mode: string) {
       assert.deepEqual(plan.applicable, moved.rules);
       const snapshot = preview();
       const run = await runProjectCheck(profile, project, snapshot, moved.rules[0].name, AbortSignal.abort());
-      writeJson(join(reports(profile, project), run.id + ".json"), { ...run, outcome: "failed", exitCode: 1 });
+      saveFixture(run, { outcome: "failed", exitCode: 1 });
       const failure = cli(["submit", id], submitDocs(snapshot.token), "CHECKS_REQUIRED");
       assert.equal(failure.reports.length, 4);
       assert.equal(failure.reports[0].outcome, "failed");
@@ -176,12 +182,24 @@ async function scenario(mode: string) {
       lines.push([reason, current.token, task.status, "transitions=" + transitions, "reviewer=0 approvals=0"].join(" "));
       return task;
     }
-    // Reserve real run IDs in a disposable profile. Replace only the external tool's response.
+    // Sign simulated outcomes with the disposable profile's key, just as the runner does.
+    function saveFixture(run: Awaited<ReturnType<typeof runProjectCheck>>, fields: object) {
+      const dir = reports(profile, project);
+      const name = createHash("sha256").update(JSON.stringify([id, "review", run.rule.name])).digest("hex");
+      const latest = join(dir, name + ".latest");
+      const { key } = JSON.parse(readFileSync(latest, "utf8"));
+      const secret = JSON.parse(readFileSync(join(dir, "merge-" + key[0], "key.json"), "utf8"));
+      const environment = { host: process.platform, endpoint, docker: "linux/amd64 26", image };
+      const report = { ...run, environment, ...fields };
+      const signature = createHmac("sha256", secret).update(JSON.stringify([key, report])).digest("hex");
+      writeJson(join(dir, run.id + ".json"), report);
+      writeJson(latest, { id: run.id, key, signature });
+    }
+
     async function fixture(name: string, output = "", fields = {}) {
       const run = await runProjectCheck(profile, project, current, name, AbortSignal.abort());
-      const file = join(reports(profile, project), run.id + ".json");
-      writeFileSync(file, JSON.stringify({ ...run, outcome: "passed", exitCode: 0, output,
-        sha256: createHash("sha256").update(output).digest("hex"), ...fields }));
+      saveFixture(run, { outcome: "passed", exitCode: 0, output,
+        sha256: createHash("sha256").update(output).digest("hex"), ...fields });
       return run.id;
     }
     const reject = (reason: string, error = "CHECKS_REQUIRED") => {
@@ -246,7 +264,15 @@ async function scenario(mode: string) {
       reject(JSON.stringify(fields));
     }
     if (mode === "human") {
-      await fixture("Tests");
+      const runId = await fixture("Tests");
+      const file = join(reports(profile, project), runId + ".json");
+      const original = JSON.parse(readFileSync(file, "utf8"));
+      writeJson(file, { ...original, durationMs: original.durationMs + 1 });
+      assert.equal(reject("changed metadata").reports[0].outcome, "missing");
+      writeJson(file, original);
+      process.env.TEST_DOCKER_IMAGE = "sha256:" + "2".repeat(64);
+      reject("changed Python image");
+      process.env.TEST_DOCKER_IMAGE = image;
       await rule("Tests", "required", ["*.ts"], 1);
       reject("changed settings", "STALE_SNAPSHOT");
       current = preview();
@@ -263,6 +289,9 @@ async function scenario(mode: string) {
       const failed = { outcome: "failed", exitCode: 1 };
       await fixture("Lint", lint, failed);
       await fixture("Tests");
+      process.env.TEST_DOCKER_IMAGE = "sha256:" + "2".repeat(64);
+      assert.equal(reject("changed ESLint image").reports[0].lintExceptions, undefined);
+      process.env.TEST_DOCKER_IMAGE = image;
       const candidates = reject("ESLint").reports[0].lintExceptions;
       assert.equal(candidates.length, 2);
       exceptions = candidates.map(({ id }: { id: string }) => ({

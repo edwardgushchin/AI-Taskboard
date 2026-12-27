@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
-import { cpSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, readdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { createHmac } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import { suite, test } from "node:test";
 import { addition, fixture, middle, skip } from "./fixtures/integration.ts";
 import { reports, reviewCheck, previewChecks, runProjectCheck } from "../src/desktop/project-check-runner.ts";
 import { recordExecutorResult } from "../src/desktop/executor-results.ts";
 
-suite("integration snapshots", { concurrency: true }, () => {
+suite("integration snapshots", { concurrency: 2 }, () => {
   test("CLI checks debt before submission and compares the merge with the updated target", { skip }, async t => {
     const { setup, project, git, cli, rule, saved } = fixture(t);
     const { id, submit } = await setup();
@@ -161,6 +161,26 @@ suite("integration snapshots", { concurrency: true }, () => {
     assert.ok(reply.ok, JSON.stringify(reply));
     const task = await cli(["show", id]);
     assert.equal(task.result.boardChecks[0].reuse.source, current.id);
+    const dir = reports(profile, project);
+    const { source, sha256 } = task.result.boardChecks[0];
+    assert.equal(existsSync(join(dir, source)), false);
+    const submittedFile = join(dir, current.id + ".json");
+    utimesSync(submittedFile, 1, 1);
+    // Fill the history to its limit without launching the analyzer 128 times.
+    const files = () => readdirSync(dir).filter(name => name.endsWith(".json"));
+    for (let i = files().length; i < 128; i++) {
+      const id = randomUUID();
+      writeFileSync(join(dir, id + ".json"), JSON.stringify({ ...current, id }));
+    }
+    for (const token of [args.token, args.token, args.token + "changed"]) {
+      const next = await runProjectCheck(profile, project, { ...item.report.snapshot, token }, args.name, undefined, true);
+      assert.equal(next.outcome, "passed", next.output);
+      assert.equal(files().length, 128);
+      assert.ok(existsSync(join(dir, next.id + ".json")));
+    }
+    assert.equal(existsSync(submittedFile), false);
+    const artifact = await cli(["review-artifact", id], { revision: task.revision, source, sha256, format: "text" });
+    assert.equal(JSON.parse(artifact.text).runId, current.id);
   });
 
   test("review cache binds the project and inputs and prunes each bucket", { skip }, async t => {
