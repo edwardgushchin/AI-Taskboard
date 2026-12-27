@@ -29,7 +29,7 @@ import { agentProviders, boardAgentRoles, boardReviewMode, taskAgentSettings, ta
 import { activeManagerGoal } from "./manager-goal.ts";
 import type { BoardSettings, GitHubMilestone, Task } from "./model.ts";
 import { codexThreadPattern } from "./model.ts";
-import { draftReplayInputUnavailable, draftReplayUnavailable, exists, initializeBoard, locateBoard, onBoard, readBoardSettings, sha256, withMilestoneLinksLock, withTaskStartLock } from "./storage.ts";
+import { cardFileStamp, draftReplayInputUnavailable, draftReplayUnavailable, exists, initializeBoard, locateBoard, onBoard, readBoardSettings, sha256, withMilestoneLinksLock, withTaskStartLock } from "./storage.ts";
 import { inheritedLimits, recordPendingLimits, recordSettings } from "./settings-notices.ts";
 import { planQueue, recordReadiness } from "./queue-plan.ts";
 import { checkPublications, releaseDirective } from "./queue-conditions.ts";
@@ -462,7 +462,8 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
         ...(reviewNoted ? { reviewNoted: true, reviewStop: currentNote.stop } : {}), ...(task.dependencies?.length
         ? { unfinishedDependencies: unfinishedDependencies(task, id => statuses.get(id)) } : {}) };
     });
-    return { ...header, tasks, managerInbox: inbox.sort((left, right) => left.at.localeCompare(right.at) ||
+    const cardStamp = header.settings.autoMode ? cardFileStamp(cards.map(({ task, file }) => [task.id, file] as const)) : undefined;
+    return { ...header, tasks, cardStamp, managerInbox: inbox.sort((left, right) => left.at.localeCompare(right.at) ||
         left.id.localeCompare(right.id) || left.sequence - right.sequence) };
   }
   const board = store.snapshot("board");
