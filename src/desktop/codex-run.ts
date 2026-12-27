@@ -947,7 +947,8 @@ export async function startCodexRun(client: Client, project: string, cwd: string
         throw Object.assign(error, { turnStartRejected: true });
       }
       if (startingTurn && rpc.failed) {
-        throw Object.assign(error as Error, { code: "CODEX_START_UNCONFIRMED" });
+        const startTimeout = (error as NodeJS.ErrnoException).code === "CODEX_START_TIMEOUT";
+        throw Object.assign(error as Error, { code: "CODEX_START_UNCONFIRMED", startTimeout });
       }
       throw error;
     }).finally(() => {
