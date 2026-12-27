@@ -473,7 +473,7 @@ export interface Task {
   reviewReturn?: number;
   childWork?: { key: string; basis: string; id: string }[];
   blocked?: { reason: string; condition: string; previousStatus?: "draft" | "ready"; retryExecutor?: true; unconfirmedTurn?: true; executorStopped?: true;
-    recovery?: { kind: "windows-wsl"; condition: string; required: string[] };
+    recovery?: { kind: "windows-wsl" | "deslop-please"; project?: string; condition: string; required: string[] };
     skillCommand?: Task["skillCommandFailure"];
     turnRequest?: { threadId: string; clientId: string; turnId?: string } };
   lastCheckAttempt?: { revision: number; checks: NonNullable<Task["result"]>["boardChecks"]; priorFailure?: true };
