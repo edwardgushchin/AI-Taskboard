@@ -125,7 +125,7 @@ const dispatcherRecovery = { hasDispatchPlan, executorSnapshot, runtimeEntries, 
 const quotaAdmission = stripTypeScriptTypes(main.statements.map(node => node.getText(main)).filter(text =>
   text.startsWith("function quotaPlanPaused(") || text.startsWith("function taskQuotaProvider(")).join("\n"));
 const handlerDependencies = [
-  "function reserveWait(",
+  "const rendererQueueEvents =", "function reserveWait(",
   "const boardBusyReviewDelay =",
   "const managerNoticeKey =", "const managerRecoveryDelays =", "function nextQueuedDialogue(",
   "function queuedAttachmentError(", "function queuedAttachmentFailure(", "function storeQueuedFile(",

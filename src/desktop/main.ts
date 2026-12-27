@@ -26,6 +26,7 @@ import type { ConfirmedTurnUsage, TurnUsageStatus, UsageWriter } from "./codex-t
 import { CodexTokenUsage, isTerminalUsageStatus } from "./codex-token-usage.ts";
 import localization from "./localization.cjs";
 import { recoverProjectChecks } from "./project-check-runner.ts";
+import { managerCheckOrder, retryCheckOrders } from "./check-orders.ts";
 import { projectChecks, readProjectChecks } from "./project-check-settings.ts";
 import { BackupService } from "./backup-service.ts";
 import { backgroundWorklogArchive } from "./worklog-background.ts";
@@ -280,6 +281,7 @@ interface BoardWatch {
   reviewerRuns: Map<string, Promise<void>>;
 }
 
+const rendererQueueEvents = new WeakSet<IpcMainInvokeEvent>();
 const ipcMain: Pick<typeof electronIpc, "handle"> & {
   handlers: Map<string, Parameters<typeof electronIpc.handle>[1]>;
 } = {
@@ -293,7 +295,12 @@ const ipcMain: Pick<typeof electronIpc, "handle"> & {
       );
     };
     this.handlers.set(channel, invoke);
-    electronIpc.handle(channel, invoke);
+    electronIpc.handle(channel, (event, ...args) => {
+      if (channel === "board:queue") {
+        rendererQueueEvents.add(event);
+      }
+      return invoke(event, ...args);
+    });
   },
 };
 
@@ -5285,6 +5292,15 @@ ipcMain.handle("board:queue", async (event, project: string, action: unknown, id
       writeJson(path, { id, draft, destination, quotedReferences, goal, created: Date.now(), displayedReviewModeQuestionId,
         direct: action === "add-direct" ? true : undefined,
         files: files.map(storeQueuedFile) });
+      if (rendererQueueEvents.has(event) && state.project === project && !previous && !destination &&
+          !goal && !files.length && !quotedReferences) {
+        try {
+          managerCheckOrder(app.getPath("userData"), project, id, draft);
+        } catch (error) {
+          rmSync(path, { force: true });
+          throw error;
+        }
+      }
     } else return cliFailure("INVALID_INPUT", t("errors.ef091a00af0e1a46"));
     broadcastBoardChat(project, "orchestrator-queue", {}, event.sender);
     return { ok: true, data: adding ? id : null };
@@ -12321,7 +12337,12 @@ else {
     }
     Menu.setApplicationMenu(null);
     setInterval(scheduleRecurringTasks, 10_000).unref();
+    const resumeCheckOrders = () => retryCheckOrders(profile, project => {
+      broadcastBoardChat(project, "orchestrator-history");
+    });
+    void resumeCheckOrders();
     setInterval(() => {
+      void resumeCheckOrders();
       scheduleCodexArchives();
       scheduleReviewerChatReclaim();
     }, 10_000).unref();
