@@ -2397,6 +2397,14 @@ test("submit handoff isolates two boards and admits each review once without a p
   }
 });
 
+function trackReviewDeferrals() {
+  const phases: string[][] = [];
+  function recordAcceptancePhase(project: string, task: Task, result: string, reason: string) {
+    phases.push([project, task.id, result, reason]);
+  }
+  return { phases, recordAcceptancePhase };
+}
+
 test("executor release dispatch latency", { timeout: 60_000 }, async t => {
   const source = stripTypeScriptTypes(main.statements.map(node => node.getText(main)).filter(text =>
     text.startsWith("function reserveAgent(") || text.startsWith("function scheduleRecurringTasks(")).join("\n"));
@@ -2432,6 +2440,7 @@ test("executor release dispatch latency", { timeout: 60_000 }, async t => {
         ? [{ kind: "queue", task: resume.id, revision: 1, reviewReturn: true }] : [];
       const subscriptions = new Map([[project, watch]]);
       const finishReview = Promise.withResolvers<void>();
+      const { phases, recordAcceptancePhase } = trackReviewDeferrals();
       const errors: string[] = [];
       const launches: string[] = [];
       const times: number[] = [];
@@ -2447,6 +2456,7 @@ test("executor release dispatch latency", { timeout: 60_000 }, async t => {
         agentSlots: { ...slots, entries: () => queue }, projectIdentity: (key: string) => key,
         currentActiveGoal: () => undefined, executorBusy: () => false, runtimeLocation: () => project,
         readBoardSettings: () => settings,
+        recordAcceptancePhase,
         boardRequests: new Map(), boardWorkRequests: new Map(), backgroundManagerRequests: new Map(), chatRuns: new Map(),
         scheduleReleaseMaintenance: async () => {}, scheduleMaintenance: async () => {},
         scheduleAgentWork: () => runtime.scheduleAutoBoard(watch),
@@ -2516,6 +2526,9 @@ test("executor release dispatch latency", { timeout: 60_000 }, async t => {
       }
       assert.deepEqual(errors, []);
       assert.equal(reads, 1);
+      assert.deepEqual(phases, scenario === "accept" ? [] : [
+        [project, review.id, "deferred", "BOARD_BUSY retry review after lock release"],
+      ]);
       const expected = ["pause", "quota", "dependencies"].includes(scenario) ? [] :
         [scenario === "continuation" ? resume.id : ready[0].id];
       if (f) {
@@ -2943,11 +2956,15 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
     reviewerRuns: new Map(),
   };
   const reviewErrors: string[] = [];
+  const reviewActivity: string[] = [];
   const goalWork = new Map();
   const runtime = runInNewContext(dispatcherSource + "\n({ scheduleAutoBoard, autoBoards })", {
     ...dispatcherRecovery,
     applicationUpdates: { installing: false }, quotaWait: undefined, quotaPlanPaused: () => false, boardBudgetFailure: () => undefined, closingProjects: new Set(),
     subscriptions: new Map<string, unknown>([[project, watch], [other.board.project, other]]),
+    publishReviewActivity(root: string) {
+      reviewActivity.push(root);
+    },
     isManual, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer, reviewSkillActionIssue,
     launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals, matchesQueuedExecutor,
     projectIdentity: (key: string) => key,
@@ -3081,6 +3098,7 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
     await wait(1);
   }
   assert.deepEqual(reviewErrors, ["orchestrator-review-error: review T-0001: Review rejected"]);
+  assert.deepEqual(reviewActivity, [other.board.project]);
   await tick();
   assert.equal(observations, previousObservations + 1);
   assert.deepEqual(state, beforeCancellation);
@@ -3422,6 +3440,8 @@ for (const modeChange of [false, true]) {
     const watch = { board, runtime: [], tabs: new Set(), reviewerRuns: new Map<string, Promise<void>>() };
     const errors: string[] = [];
     const providerHeads: string[] = [];
+    const { phases, recordAcceptancePhase } = trackReviewDeferrals();
+    const reviewActivity: string[] = [];
     const reads: string[] = [];
     let decisionWrites = 0;
     let acceptCalls = 0;
@@ -3438,7 +3458,11 @@ for (const modeChange of [false, true]) {
       launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
       agentSlots: createAgentSlots(), projectIdentity: (key: string) => key,
       currentActiveGoal: () => undefined, executorBusy: () => false,
-      boardRequests: new Map(), boardWorkRequests: new Map(), publishReviewActivity: () => {},
+      boardRequests: new Map(), boardWorkRequests: new Map(),
+      recordAcceptancePhase,
+      publishReviewActivity(root: string) {
+        reviewActivity.push(root);
+      },
       dailyShareReview: () => false,
       broadcastBoardChat: (_project: string, _event: string, { error }: { error: string }) => errors.push(error),
       reserveAgent: () => Object.assign(() => { releases++; }, { run: (run: () => unknown) => run() }),
@@ -3486,6 +3510,8 @@ for (const modeChange of [false, true]) {
     await tick();
     if (modeChange) {
       assert.deepEqual(errors, []);
+      assert.deepEqual(phases, []);
+      assert.deepEqual(reviewActivity, []);
       assert.equal(task.status, "review");
       await tick();
       assert.equal(acceptCalls, 1);
@@ -3496,6 +3522,8 @@ for (const modeChange of [false, true]) {
     } else {
       assert.deepEqual(reads, ["advanced"]);
       assert.equal(releases, 1);
+      assert.deepEqual(phases, [[project, task.id, "deferred", "BOARD_BUSY retry review after lock release"]]);
+      assert.deepEqual(reviewActivity, [project]);
       assert.equal(watch.reviewerRuns.size, 0);
       task.reviewTargetHead = "latest";
       busy = false;
@@ -3507,6 +3535,9 @@ for (const modeChange of [false, true]) {
       assert.deepEqual(providerHeads, ["latest"]);
       assert.equal(decisionWrites, 1);
       assert.equal(releases, 2);
+      assert.equal(watch.reviewerRuns.size, 0);
+      assert.equal(phases.length, 1);
+      assert.deepEqual(reviewActivity, [project, project]);
       assert.deepEqual(errors, []);
     }
   });
