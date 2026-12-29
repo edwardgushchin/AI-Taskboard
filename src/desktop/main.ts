@@ -10402,10 +10402,7 @@ ipcMain.handle("board:command", async (event, command: unknown, id: unknown, inp
     if (typeof id !== "string" || input !== undefined) return cliFailure("INVALID_INPUT", t("errors.38d774058da8c2d9"));
     return callCli(state.project, [...args, id]);
   }
-  if (command === "daily-summary") {
-    return callCli(state.project, args, input);
-  }
-  if (args[0] !== "git" && command !== "project-usage") {
+  if (args[0] !== "git" && command !== "project-usage" && command !== "daily-summary") {
     input = { ...(input as Record<string, unknown> ?? {}), actor: "user" };
   }
   const fields = input as Record<string, unknown>;

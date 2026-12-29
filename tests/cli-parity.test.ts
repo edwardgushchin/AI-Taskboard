@@ -15,9 +15,11 @@ import { record, TaskboardError, taskIdPattern, taskReviewMode } from "../src/cl
 import { initializeBoard, onBoard } from "../src/cli/storage.ts";
 import { createTask } from "../src/cli/tasks.ts";
 import { deferExecutor, runtimeEntries, runtimeTransaction } from "../src/desktop/board-runtime.ts";
+import { callCli, cliFailure } from "../src/desktop/cli.ts";
 import { desktopActions, dispatchDesktopAction } from "../src/desktop/desktop-actions.ts";
 import { serveDesktopRestart } from "../src/desktop/desktop-restart.ts";
 import { projectChecks, readProjectChecks } from "../src/desktop/project-check-settings.ts";
+import { seedDay } from "./fixtures/daily-summary.ts";
 
 function source(path: string) {
   return readFileSync(new URL("../" + path, import.meta.url), "utf8");
@@ -359,6 +361,7 @@ function rendererBindings() {
     ["run", "openLink", "release ui.all_releases_b5b6002c"],
     ["projectStatistics", "view.panel statistics", "retry"],
     ["projectStatistics", "command project-usage", "project"],
+    ["projectStatistics", "command daily-summary", "show"],
     ["projectStatistics", "command application-usage", "application"],
     ["openSettingsMenu", "view.menu settings", "app"],
     ["openSettingsMenu", "view.menu board-settings", "board"],
@@ -372,7 +375,7 @@ function rendererBindings() {
     ["mountAppMenu", "view.menu", "item trigger.click bar.keydown document.keydown"],
     ["renderAgentRunStatus", "launchTask", "ui.retry_executor_recovery"],
     ["renderAgentRunStatus", "retryReview", "ui.retry_review"],
-    ["card", "view.task", "button"],
+    ["card", "view.task", "button primary checkId"],
     ["codexTaskAction", "chatStop", "stop"],
     ["codexTaskAction", "launchTask", "launch"],
     ["laneTools", "view.filter", "answerFilter reset options.change toggle"],
@@ -385,6 +388,8 @@ function rendererBindings() {
     ["managerQuestionDialog", "answerBoardQuestion", "skip option form.submit input.input"],
     ["draftComposer", "view.chat", "pin resize.keydown button button field.click"],
     ["draftComposer", "view.work", "dialogueToggle workToggle backgroundToggle log.click"],
+    // The disclosure renders the existing INTEGRATION_CHECK_FAILED reply locally.
+    ["draftComposer", "command accept", "details.toggle"],
     ["draftComposer", "boardGoal", "saveGoal pauseGoal resumeGoal clearGoal clearDialogueGoal goalText.input"],
     ["draftComposer", "boardHistory", "workRetry workOlder olderHistory"],
     ["draftComposer", "view.task", "item"],
@@ -465,7 +470,7 @@ function rendererBindings() {
     ["appendRule", "projectRules", "remove"],
     ["list", "projectChecks", "button checks.add"],
     ["list", "view.template", "rust stellar taskboard"],
-    ["edit", "projectChecks", "ui.cancel_4c6dcc32 ui.remove_ddae809b"],
+    ["edit", "projectChecks", "editor.change ui.cancel_4c6dcc32 ui.remove_ddae809b"],
     ["boardSettings", "projectChecks", "checks"],
     ["boardSettings", "view.panel experts", "experts.title"],
     ["boardSettings", "command settings", "review.change model.change provider.change"],
@@ -1830,6 +1835,10 @@ test("Rust, StellarDown and Taskboard templates preview, cancel and save only af
 
 function desktopCli(project: string, profile: string, name: string, input: unknown, expectedExit = 0, onReply?: () => void) {
   const argv = [cli, "--project", project, "--profile", profile, "--json", "desktop", name, "--stdin"];
+  return runCli(project, argv, input, expectedExit, onReply);
+}
+
+function runCli(project: string, argv: string[], input: unknown, expectedExit: number, onReply?: () => void) {
   return new Promise<unknown>((resolve, reject) => {
     const options = { cwd: project, windowsHide: true, timeout: 30_000, maxBuffer: 2 * 1024 * 1024 };
     const child = execFile(process.execPath, argv, options, (error, stdout, stderr) => {
@@ -1846,6 +1855,123 @@ function desktopCli(project: string, profile: string, name: string, input: unkno
     child.stdin!.end(JSON.stringify(input));
   });
 }
+
+async function dailyPanel(api: Api) {
+  const inputs: { value: string }[] = [];
+  const buttons: { id: string; click: () => Promise<void> }[] = [];
+  const element = (tag: string) => {
+    const item = {
+      value: "", isConnected: true,
+      append() {},
+      replaceChildren() {},
+      setAttribute() {},
+    };
+    if (tag === "input") {
+      inputs.push(item);
+    }
+    return item;
+  };
+  const context = {
+    api, frame: { board: true }, sheet: { open: true }, body: element("body"), projectGeneration: 1,
+    element, projectName: () => "Test", byId: element, openSheet() {}, bindLocalized() {},
+    releaseLocalizedTree() {}, setTimeout() {}, clearTimeout() {},
+    button(_label: unknown, click: () => Promise<void>) {
+      const button = { ...element("button"), id: "", click };
+      buttons.push(button);
+      return button;
+    },
+  };
+  await runInNewContext(rendererFunction("projectStatistics") + "\nprojectStatistics()", context);
+  const show = buttons.find(button => button.id === "daily-show");
+  assert.ok(show);
+  return (date: string, timeZone: string) => {
+    inputs[0].value = date;
+    inputs[1].value = timeZone;
+    return show.click();
+  };
+}
+
+test("daily summary button and both CLI routes agree on data, errors and project selection", async t => {
+  const profile = realpathSync(mkdtempSync(join(tmpdir(), "daily-parity-")));
+  t.after(() => {
+    rmSync(profile, { recursive: true, force: true, maxRetries: 5 });
+    assert.equal(existsSync(profile), false);
+  });
+  const projects = ["With events", "Empty"].map(name => join(profile, name));
+  for (const root of projects) {
+    mkdirSync(root);
+    const location = { root, directory: join(root, ".tasks"), repository: null };
+    initializeBoard(location, store => {
+      if (root === projects[0]) {
+        store.create(createTask(store.allocateId(), { actor: "user", title: "Daily" }));
+      }
+    });
+  }
+  const stamp = seedDay(projects[0], "T-0001", "private");
+  const { control, handlers, senders, context } = desktopWindows(projects);
+  const commands = statements.filter(statement =>
+    statement.startsWith("const commands =") || statement.startsWith('ipcMain.handle("board:command"'));
+  runInNewContext(stripTypeScriptTypes(commands.join("\n")), Object.assign(context, {
+    callCli, cliFailure, t: (key: string) => key,
+    ipcMain: { handlers, handle: handlers.set.bind(handlers) },
+  }));
+  const server = await serveDesktopRestart(profile, async () => assert.fail(), undefined, async request => {
+    assert.equal(request.action, "desktop");
+    return control(request.project, request.name, request.args);
+  });
+  t.after(() => server.close());
+  const [name, action] = boundAction("projectStatistics", "show");
+  const filter = { date: "2026-03-01", timeZone: "Europe/Moscow" };
+  for (const [index, project] of projects.entries()) {
+    const sender = senders[index];
+    const event = { sender, senderFrame: sender.mainFrame };
+    let response: unknown;
+    const api = preload("preload.cjs", async (channel, ...args) => {
+      response = await handlers.get(channel)!(event, ...args);
+      return response;
+    });
+    const calculate = await dailyPanel(api);
+    const read = (input: unknown, exit: number, ids: string[] = []) =>
+      runCli(project, [cli, "--project", project, "--json", "daily-summary", ...ids, "--stdin"], input, exit);
+    const desktopRead = (args: unknown[], exit: number) => desktopCli(project, profile, name, { args }, exit);
+    const invalid = index === 0 ? { ...filter, date: "2026-02-30" } : { ...filter, timeZone: "Mars/Test" };
+    const [error, desktopError] = await Promise.all([
+      read(invalid, 1),
+      desktopRead([action, null, invalid], 1),
+      calculate(invalid.date, invalid.timeZone),
+    ]);
+    assert.partialDeepStrictEqual(error, { ok: false, error: { code: "INVALID_INPUT" } });
+    assert.deepEqual(response, error);
+    assert.deepEqual(desktopError, error);
+
+    const [expected, desktopResult] = await Promise.all([
+      read(filter, 0),
+      desktopRead([action, null, filter, project], 0),
+      calculate(filter.date, filter.timeZone),
+    ]);
+    assert.partialDeepStrictEqual(expected, {
+      ok: true,
+      data: { from: stamp(0), to: stamp(1440), workCalendar: index === 0 ? 2 : 0 },
+    });
+    assert.deepEqual(response, expected);
+    assert.deepEqual(desktopResult, { ok: true, data: expected });
+    const mismatch = [action, undefined, filter, projects[1 - index]];
+    const rejected = await api.command(...mismatch);
+    assert.partialDeepStrictEqual(rejected, { ok: false, error: { code: "INVALID_INPUT" } });
+    assert.deepEqual(await desktopRead(mismatch, 1), rejected);
+    if (index === 0) {
+      const withId = [action, "T-0001", filter];
+      const [idError, windowError, desktopIdError] = await Promise.all([
+        read(filter, 1, ["T-0001"]),
+        api.command(...withId),
+        desktopRead(withId, 1),
+      ]);
+      assert.partialDeepStrictEqual(idError, { ok: false, error: { code: "INVALID_INPUT" } });
+      assert.deepEqual(windowError, idError);
+      assert.deepEqual(desktopIdError, idError);
+    }
+  }
+});
 
 test("desktop launch reconciles BOARD_BUSY with one executor and one deadline", async t => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "launch-busy-")));
