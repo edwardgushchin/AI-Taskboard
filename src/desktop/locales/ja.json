@@ -1,4 +1,5 @@
 {
+  "ui.cli_snapshot_failed": "CLI の一時コピーを検証できませんでした。コマンドは開始されませんでした。",
   "daily.title": "日次サマリー",
   "daily.date": "日付",
   "daily.zone": "IANA タイムゾーン",

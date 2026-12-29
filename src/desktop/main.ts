@@ -25,6 +25,7 @@ import { discoverBudgetBoards } from "./codex-budget-migration.ts";
 import type { ConfirmedTurnUsage, TurnUsageStatus, UsageWriter } from "./codex-token-usage.ts";
 import { CodexTokenUsage, isTerminalUsageStatus } from "./codex-token-usage.ts";
 import localization from "./localization.cjs";
+import { onCliSnapshotRecovery } from "./cli-snapshot.ts";
 import { recoverProjectChecks } from "./project-check-runner.ts";
 import { managerCheckOrder, retryCheckOrders } from "./check-orders.ts";
 import { projectChecks, readProjectChecks } from "./project-check-settings.ts";
@@ -322,6 +323,11 @@ const customTitleBar = process.platform === "win32";
 const titleBarHeight = 36;
 const windowStates = new Map<number, WindowState>();
 const subscriptions = new Map<string, BoardWatch>();
+onCliSnapshotRecovery(() => {
+  for (const project of subscriptions.keys()) {
+    broadcastBoardChat(project, "orchestrator-review-error", { errorCode: "CLI_SNAPSHOT_RESTORED" });
+  }
+});
 const commands = new Map<string, string[]>([
   ...["experts", "expert-get", "expert-save", "expert-skill", "expert-plan", "expert-inbox"].map(name => [name, [name]] as [string, string[]]),
   ["create", ["create"]],
@@ -4867,7 +4873,7 @@ async function prepareBoardAttachments(files: PastedFile[], scratch: Set<string>
 }
 
 function broadcastBoardChat(project: string, type: string, details: { id?: string; goalId?: string; goal?: BoardGoal | null; goalRunning?: boolean; goalResuming?: boolean; goalResumeWaiting?: boolean; goalRecoveryWaiting?: boolean; goalConflict?: (BoardGoal & { threadId: string; detectedAt: string }) | null; error?: string;
-  question?: ManagerQuestion | null; managerRun?: ManagerRun | null; managerBusy?: boolean;
+  errorCode?: string; question?: ManagerQuestion | null; managerRun?: ManagerRun | null; managerBusy?: boolean;
   managerWork?: ManagerRun | null; items?: RunActivity[] } = {}, except?: Electron.WebContents) {
   for (const { window, tabs } of windowStates.values()) {
     if (!window.isDestroyed() && window.webContents !== except && tabs.some(tab => tab.project === project)) {

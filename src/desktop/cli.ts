@@ -195,7 +195,7 @@ async function callCliOnce<T>(project: string, args: string[], input?: unknown, 
     const check = ensureCliSnapshot();
     if (check) await check;
   } catch (error) {
-    return cliFailure("CLI_UNAVAILABLE", snapshotFailure(error));
+    return cliFailure("CLI_UNAVAILABLE", args[0] + " · " + snapshotFailure(error));
   }
   return new Promise(resolve => {
     let child: ChildProcess;
