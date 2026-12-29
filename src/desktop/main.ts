@@ -341,6 +341,18 @@ const commands = new Map<string, string[]>([
   ["daily-summary", ["daily-summary"]],
   ["timeline", ["timeline"]],
   ["worklog-read", ["worklog-read"]],
+  ["recover-test-data", ["recover-test-data"]],
+  ["worklog-migrate", ["worklog-migrate"]],
+  ["maintain", ["maintain"]],
+  ["maintenance", ["maintenance"]],
+  ["messages", ["messages"]],
+  ["doctor-stage-journal", ["doctor", "stage-journal"]],
+  ["retry-checks", ["retry-checks"]],
+  ["build", ["build"]],
+  ["server-import", ["server-import"]],
+  ["server-import-chat", ["server-import-chat"]],
+  ["server-run", ["server-run"]],
+  ["server-drain", ["server-drain"]],
   ["project-usage", ["project-usage"]],
   ["metrics", ["metrics"]],
   ["check-log", ["check-log"]],
@@ -10446,18 +10458,91 @@ ipcMain.handle("board:command", async (event, command: unknown, id: unknown, inp
   }
   const args = typeof command === "string" ? commands.get(command) : undefined;
   if (!state.project || !args) return cliFailure("INVALID_INPUT", t("errors.38d774058da8c2d9"));
+  if (["recover-test-data", "worklog-migrate", "maintain", "maintenance", "messages", "retry-checks", "build",
+      "doctor", "cleanup", "review-queue", "milestones", "expert-inbox",
+      "server-import", "server-import-chat", "server-run", "server-drain"].includes(args[0])) {
+    const project = state.project;
+    const selection = state.selection;
+    const action = args[0];
+    let targetValid = id === undefined;
+    if (action.startsWith("server-")) {
+      targetValid = typeof id === "string" && /^[a-z0-9_][a-z0-9_-]{0,63}$/i.test(id);
+    } else if (["build", "retry-checks", "messages", "expert-inbox", "cleanup"].includes(action) || args[1] === "stage-journal") {
+      targetValid = typeof id === "string" && taskIdPattern.test(id);
+    }
+    if (expectedProject !== project || !targetValid || !input || typeof input !== "object" || Array.isArray(input)) {
+      return cliFailure("INVALID_INPUT", t("errors.38d774058da8c2d9"));
+    }
+    const payload = input as Record<string, unknown>;
+    const invocation = typeof id === "string" ? [...args, id] : args;
+    if (action === "messages" || action === "expert-inbox") {
+      return callCli(project, invocation, { ...payload, actor: "user" });
+    }
+    if (["maintenance", "review-queue", "milestones"].includes(action)) {
+      if (Object.keys(payload).length) {
+        return cliFailure("INVALID_INPUT", t("errors.38d774058da8c2d9"));
+      }
+      return callCli(project, args);
+    }
+    if (action === "doctor" && payload.apply !== true && payload.repair !== true) {
+      return callCli(project, invocation, payload);
+    }
+    let detail = JSON.stringify(payload);
+    if (action === "recover-test-data") {
+      if (payload.apply !== true) {
+        return callCli(project, args, payload);
+      }
+      const preview = await callCli(project, args, { manifest: payload.manifest });
+      if (!preview.ok) {
+        return preview;
+      }
+      detail = JSON.stringify(preview.data, null, 2);
+    }
+    const current = () => !state.window.isDestroyed() && stateOf(event) === state &&
+      state.project === project && state.selection === selection;
+    const refused = () => cliFailure("INVALID_INPUT", t("errors.38d774058da8c2d9"));
+    const cancelled = () => cliFailure("CANCELLED", t("ui.cancel_4c6dcc32"));
+    if (!current()) {
+      return refused();
+    }
+    if (["build", "server-run", "server-drain"].includes(action)) {
+      // The renderer cannot choose a program on behalf of the operator.
+      const choice = await dialog.showOpenDialog(state.window, { title: action, properties: ["openFile"] });
+      if (choice.canceled) {
+        return cancelled();
+      }
+      if (!current() || !choice.filePaths[0] || choice.filePaths[0] !== payload.executable) {
+        return refused();
+      }
+    }
+    const confirmation = await dialog.showMessageBox(state.window, {
+      type: "warning",
+      buttons: [t("ui.continue_06e52fca"), t("ui.cancel_4c6dcc32")],
+      defaultId: 1,
+      cancelId: 1,
+      message: action === "recover-test-data" ? t("backup.removeTestCards") : invocation.join(" "),
+      detail: project + "\n" + detail,
+    });
+    if (confirmation.response !== 0) {
+      return cancelled();
+    }
+    if (!current()) {
+      return refused();
+    }
+    if (action === "cleanup") {
+      const key = project + "\0" + id;
+      if (launchingTasks.has(key) || runningTasks.has(key) || chatRuns.has(key)) {
+        return cliFailure("CHAT_BUSY", t("errors.3a88847aa64c6f13"));
+      }
+    }
+    return callCli(project, invocation, payload, { retryBusy: false });
+  }
   if (id !== undefined && (typeof id !== "string" || !/^T-\d{4,}$/.test(id))) {
     return cliFailure("INVALID_INPUT", t("errors.348bfdc9c1444510"));
   }
   if (command === "request-changes" && typeof id === "string") {
     if (!input || typeof input !== "object" || Array.isArray(input)) return cliFailure("INVALID_INPUT", t("errors.7eb1d9b31d77bace"));
     return launchTask(state.project, id, { input: { ...input as Record<string, unknown>, actor: "user" } });
-  }
-  if (command === "cleanup" && typeof id === "string") {
-    const key = state.project + "\0" + id;
-    if (launchingTasks.has(key) || runningTasks.has(key) || chatRuns.has(key)) {
-      return cliFailure("CHAT_BUSY", t("errors.3a88847aa64c6f13"));
-    }
   }
   if (command === "return-to-draft" && typeof id === "string") {
     return returnTaskToDraft(state.project, id, (input as { revision?: unknown } | null)?.revision, "user");

@@ -1,4 +1,7 @@
 {
+  "backup.operations": "Операции проекта",
+  "backup.removeTestCards": "Удалить проверенные тестовые карточки",
+  "backup.checkManifest": "Проверить манифест",
   "ui.cli_snapshot_failed": "Не удалось проверить временную копию CLI. Команда не запущена.",
   "statistics.timeline": "Хронология",
   "statistics.worklog": "Журнал работы",

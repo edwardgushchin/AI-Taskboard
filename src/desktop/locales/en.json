@@ -1,4 +1,7 @@
 {
+  "backup.operations": "Project operations",
+  "backup.removeTestCards": "Delete verified test cards",
+  "backup.checkManifest": "Check manifest",
   "ui.cli_snapshot_failed": "Could not verify the temporary CLI copy. The command did not start.",
   "statistics.timeline": "Timeline",
   "statistics.worklog": "Worklog",

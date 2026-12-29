@@ -16,6 +16,7 @@ ai-taskboard --project . --json check-log T-0001 last-error
 | `source draftComposer` | Менеджер → остановка приёмки | `command check-log` | runId, stage, platform, command, outcome, output | Сверить по ID запуска после перезапуска |
 | `source projectStatistics.sheet-section` | Статистика → день | `command daily-summary` | totals, gaps, workCalendar | Сменить дату и проверить пропуски |
 | `source loadDay` | День → карточка | `command daily-summary` | tasks по ID | Сравнить длительности за день |
+| `source projectOperations.sheet-section` | Резервные копии → Операции проекта | `command recover-test-data` | dryRun, cards, pending, nextId | Сверить отчёт до подтверждения и после удаления |
 | `source timeline` | Статистика проекта → хронология | `command timeline` | events, ranges, gaps | Ограничить период и сравнить причину остановки |
 | `source worklog-read` | Статистика проекта → журнал работы | `command worklog-read` | id, day, text | Найти запись по месяцу и ID карточки |
 | `source laneTools.lane-filter` | Колонка → фильтр | `view.state` | lanePreferences | Изменить и сбросить фильтр |
@@ -55,15 +56,32 @@ ai-taskboard --project . --json check-log T-0001 last-error
 | `workflow desktop watch restart` | Окно приложения, пользователь профиля | После открытия или перезапуска проверить проект, вкладки и состояние через bootstrap |
 | `workflow auto-queue start resume unblock pause block progress checklist` | Колонки и карточка, менеджер и исполнитель | По ID сверить status, revision, dependencies, blocked, subtasks и историю после перехода |
 | `workflow chat draft-discussion defer-owner-question draft-dependency draft-release-dependency spawn-child` | Черновик и диалог менеджера | Проверить вопрос, ответ, зависимость и ID дочерней карточки |
-| `workflow message messages manager-inbox manager-ack manager-message sync-notices` | Уведомления и диалог, менеджер и исполнитель | Сверить sequence, текст и отметку о прочтении |
+| `workflow message manager-inbox manager-ack manager-message sync-notices` | Уведомления и диалог, менеджер и исполнитель | Сверить sequence, текст и отметку о прочтении |
 | `workflow expert-context expert-message expert-notify expert-notify-result expert-reassess expert-skills expert-stage findings` | Карточка → команда, назначенные эксперты | Сверить план, сообщения, результаты этапов и выводы |
 | `workflow tool-request tool-grant tool-revoke rules` | Диалог менеджера, владелец и менеджер | Проверить разрешение и его действие после перезапуска, для правил сверить ревизию |
-| `workflow build preview submit project-checks retry-checks` | Проверки проекта и сдача, исполнитель | Сверить снимок, команду и исход по runId, после сдачи проверить коммит |
+| `workflow preview submit project-checks` | Проверки проекта и сдача, исполнитель | Сверить снимок, команду и исход по runId, после сдачи проверить коммит |
 | `workflow retry-review review-approve review-artifact review-note` | Карточка → ревью, ревьюер | Сверить попытку, материалы, решение и замечания |
 | `workflow run-log token-usage manager-usage` | Работа и статистика проекта, приложение | Сверить длительность, команды и расход по запуску |
 | `workflow github-read github-milestone-create github-milestone-delete github-milestone-due github-milestone-update milestone-batch` | Диалог менеджера и вехи, менеджер | Сверить репозиторий, номер, дату и состояние через повторное чтение GitHub |
-| `workflow maintain maintenance recover-test-data worklog-migrate` | Обслуживание проекта, приложение и оператор | Проверить отчёт, предупреждения и доступность восстановленных записей |
-| `workflow server server-drain server-import server-import-chat server-run` | Серверная доска, участник с правами сервера | Проверить ID доски, владельца, переписку и завершение через serverBoards.refresh |
+| `workflow server` | Серверная доска, участник с правами сервера | Проверить ID доски, владельца, переписку и завершение через serverBoards.refresh |
+
+### Операции проекта
+
+Откройте проект и выберите «Резервные копии» → «Операции проекта». Выберите команду из таблицы «Действия доски». Если появится поле ID, укажите карточку или серверную доску. Вставьте объект JSON из ввода CLI. Под формой появятся данные результата или ошибка с кодом. При смене команды старый результат исчезает.
+
+Для обращения через `desktop command` передайте четыре аргумента. Укажите имя операции, ID или `null`, объект параметров (без параметров — `{}`) и абсолютный путь активного проекта. Например, для просмотра очереди обслуживания на Windows замените путь в таком вводе.
+
+```json
+{"args":["maintenance",null,{},"C:\\Projects\\Board"]}
+```
+
+Манифест восстановления содержит `schema: 1`, `targetRoot`, `nextId`, отпечаток `boardIndex` и массивы `cards` и `pending`. В отпечаток входят `path`, `bytes` и `sha256`, а для карточки ещё `identity.id`. Профиль `incident: "T-0082"` принимает только три исходные тестовые карточки с известными контрольными суммами. Без профиля допустимы только отменённые тестовые карточки инцидента T-0068. Активный запуск, оставшиеся вложения или ссылки из других карточек препятствуют удалению.
+
+Для `recover-test-data` вставьте объект с ключом `manifest` и полным манифестом инцидента. Нажмите «Проверить манифест». Даже с `apply: true` первый запрос только проверяет данные. Сверьте корень проекта, список карточек, ожидающие операции и обе контрольные суммы индекса. Правка ввода отменяет проверку. Чтобы применить манифест, нажмите «Удалить проверенные тестовые карточки» и подтвердите повторную проверку в системном диалоге. CLI принимает тот же объект с `apply: true` для применения. Требуется явный канонический путь проекта. При несовпадении отпечатков или блокировке файлов операция завершается ошибкой без удаления. После успеха проверьте `dryRun: false`, сохранённый `nextId` и отсутствие удалённых карточек в списке.
+
+Окно запрашивает подтверждение перед удалением данных, исправлением журналов, обслуживанием, повтором проверок, сборкой и серверными операциями. Для сборки и серверного запуска укажите абсолютный путь `executable` и выберите тот же файл в системном диалоге. Для серверных операций приложение и CLI используют `AI_TASKBOARD_SERVER_URL` и `AI_TASKBOARD_SERVER_KEY` из окружения процесса. Ключ в форму не вводите.
+
+Чтобы отложить вопрос владельцу, в диалоге менеджера укажите ID удерживаемого черновика, ревизию, номер вопроса в истории и причину. Менеджер передаёт `id`, `revision`, `question` и `reason` в `task_defer_owner_question`. В CLI используйте `defer-owner-question TASK-ID --stdin` с полями `actor: "manager"`, `revision`, `question`, `reason`. Проверьте `deferredOwnerQuestions` и причину в истории. Операция не даёт ответа за владельца.
 
 Для длинной команды ревьюера сначала запросите `desktop reviewerChat` с ID карточки. Возьмите `attempts[].id` и `items[].reviewerOutputPosition` из одной попытки. Пример содержимого файла `args.json` для чтения вывода без диалога сохранения приведён ниже. Замените ID и позицию своими значениями.
 
@@ -75,7 +93,7 @@ ai-taskboard --project . --json check-log T-0001 last-error
 ai-taskboard --project . --json desktop reviewerChat --input-file args.json
 ```
 
-Соединяйте строки `output`, каждый раз передавая `nextOffset` как `offset`, пока ответ содержит `nextOffset`. Доска маскирует секреты перед разбиением на страницы. Для экспорта в файл в окне по-прежнему нужно выбрать место сохранения.
+Соединяйте строки `output`, каждый раз передавая `nextOffset` как `offset`, пока ответ содержит `nextOffset`. Доска маскирует секреты в первом ответе, включая короткий вывод и превью, и перед разбиением на страницы. Для экспорта в файл в окне по-прежнему нужно выбрать место сохранения.
 
 ## Журналы проверок
 
@@ -686,13 +704,24 @@ ai-taskboard --json desktop serverBoards.view --input-file args.json
 | `command expert-get` | `expert-get` | Пользователь доски | Ответ, `list` или `show` |
 | `command expert-save` | `expert-save` | Пользователь доски | Ответ, `list` или `show` |
 | `command expert-skill` | `expert-skill` | Пользователь доски | Ответ, `list` или `show` |
-| `command expert-plan` | `expert-plan` | Пользователь доски | Ответ, `list` или `show` |
-| `command expert-inbox` | `expert-inbox` | Пользователь доски | Ответ, `list` или `show` |
+| `command expert-plan` | `expert-plan TASK-ID --stdin` | Владелец → Операции проекта | revision, phase, lead, reason, stages и при необходимости skills и skillChecks. Сверить план этапа |
+| `command expert-inbox` | `expert-inbox TASK-ID --stdin`, actor user и afterSequence | Владелец → Операции проекта | Сообщения владельца после указанного номера |
 | `command create` | `create` | Пользователь доски | Ответ, `list` или `show` |
 | `command manual-move` | `manual-move` | Пользователь доски | Ответ, `list` или `show` |
 | `command manual-columns` | `manual-columns` | Пользователь доски | Ответ, `list` или `show` |
 | `command project-usage` | `project-usage` | Пользователь доски | Ответ, `list` или `show` |
 | `command daily-summary` | `daily-summary --stdin` | Пользователь активной доски, только чтение | [Суточная сводка проекта](#суточная-сводка-проекта) |
+| `command recover-test-data` | `recover-test-data --stdin`, manifest, apply | Оператор проекта с доступом к файлам инцидента | project, dryRun, cards, pending, beforeIndexSha256, afterIndexSha256, nextId, preservedManagerHistory |
+| `command messages` | `messages TASK-ID --stdin`, afterSequence | Читатель карточки | Входящие исполнителя после указанного номера, sequence и текст |
+| `command maintenance` | `maintenance` | Читатель проекта | Очередь обслуживания. Захват и освобождение выполняет рабочий процесс |
+| `command maintain` | `maintain --stdin`, attachmentsOnly | Оператор проекта | Проверить cleaned или attachmentsRemoved |
+| `command worklog-migrate` | `worklog-migrate` | Оператор проекта с каноническим путём | Сверить месяцы, added, verified, sha256 и записи через worklog-read |
+| `command retry-checks` | `retry-checks TASK-ID --stdin`, revision, recovery, при необходимости reason и condition | Оператор после восстановления среды | Сверить статус и ревизию карточки |
+| `command build` | `build TASK-ID --stdin`, executable, args с {output} | Оператор рабочей копии Git | Проверить файлы по возвращённому path |
+| `command server-import` | `server-import BOARD-ID` | Участник с правом импорта | Сравнить board, sha256, cards, attachments |
+| `command server-import-chat` | `server-import-chat BOARD-ID --stdin`, source (UUID), user, client, consent | Участник с правом переноса переписки | Сверить user, client и messages |
+| `command server-run` | `server-run BOARD-ID --stdin`, id, revision, executable, args | Исполнитель сервера | Проверить исход запуска и ревизию в серверной карточке |
+| `command server-drain` | `server-drain BOARD-ID --stdin`, executable, args | Исполнитель сервера при активной очереди | Сверить completed с очередью после обновления |
 | `command timeline` | `timeline [TASK-ID] --stdin`, фильтры attempt (UUID), from и to (UTC) | Пользователь доски, только чтение | События, диапазоны и пробелы в истории |
 | `command worklog-read` | `worklog-read --stdin`, фильтры month (YYYY-MM), taskId и search | Пользователь доски, только чтение | Тексты и даты записей |
 | `command metrics` | `metrics` | Пользователь доски | Ответ, `list` или `show` |
@@ -701,7 +730,7 @@ ai-taskboard --json desktop serverBoards.view --input-file args.json
 | `command check-log` | `check-log TASK-ID` | Пользователь доски | [Журналы проверок](#журналы-проверок) |
 | `command show` | `show` | Пользователь доски | Ответ, `list` или `show` |
 | `command update` | `update` | Пользователь доски | Ответ, `list` или `show` |
-| `command comment` | `comment` | Пользователь доски | Ответ, `list` или `show` |
+| `command comment` | `comment TASK-ID --stdin` | Владелец → Операции проекта | revision и text. Сверить историю |
 | `command git-refs` | `git refs` | Пользователь доски | Ответ, `list` или `show` |
 | `command git-switch` | `git switch` | Пользователь доски | Ответ, `list` или `show` |
 | `command git-create` | `git create` | Пользователь доски | Ответ, `list` или `show` |
@@ -710,26 +739,27 @@ ai-taskboard --json desktop serverBoards.view --input-file args.json
 | `command git-push` | `git push` | Пользователь доски | Ответ, `list` или `show` |
 | `command approve` | `approve` | Пользователь доски | Ответ, `list` или `show` |
 | `command review` | `review` | Пользователь доски | Ответ, `list` или `show` |
-| `command review-queue` | `review-queue` | Пользователь доски | Ответ, `list` или `show` |
+| `command review-queue` | `review-queue` | Операции проекта | Карточки на ревью, Git и время сдачи |
 | `command accept` | `accept`, ID, поля приёмки | Пользователь доски | Для продолжения после сбоя восстановления обновите `view.review`, проверьте canRecheckRepair в `review` и передайте recheckRepair равным true, revision и targetHead из ответа. Проверьте состояние через `show` |
 | `command return-to-draft` | `return-to-draft` | Пользователь доски | Ответ, `list` или `show` |
 | `command restore-changes` | `restore-changes` | Пользователь доски | Ответ, `list` или `show` |
 | `command attachment-cover` | `attachment cover` | Пользователь доски | Ответ, `list` или `show` |
 | `command request-changes` | `request-changes` | Пользователь доски | Ответ, `list` или `show` |
 | `command cancel` | `cancel` | Пользователь доски | Ответ, `list` или `show` |
-| `command cleanup` | `cleanup` | Пользователь доски | Ответ, `list` или `show` |
-| `command cleanup-status` | `cleanup-status` | Пользователь доски | Ответ, `list` или `show` |
+| `command cleanup` | `cleanup TASK-ID --stdin`, artifacts | Операции проекта, свободная рабочая копия | Сверить результат через cleanup-status |
+| `command cleanup-status` | `cleanup-status TASK-ID` | Владелец → Операции проекта | Проверить состояние рабочей копии перед очисткой |
 | `command settings` | `settings` | Пользователь доски | Ответ, `list` или `show` |
 | `command archive` | `archive sweep` | Пользователь доски | Ответ, `list` или `show` |
-| `command doctor` | `doctor` | Пользователь доски | Ответ, `list` или `show` |
+| `command doctor` | `doctor --stdin`, repair | Оператор проекта → Операции проекта | issues, recovered, cleanedArchives |
+| `command doctor-stage-journal` | `doctor stage-journal TASK-ID --stdin`, phase и file | Оператор проекта → Операции проекта | Сверить sha256 перед повтором с apply и sha256 |
 | `command archive-cancelled` | `archive cancelled` | Пользователь доски | Ответ, `list` или `show` |
 | `command tag-color` | `tag set` | Пользователь доски | Ответ, `list` или `show` |
 | `command tag-create` | `tag ensure` | Пользователь доски | Ответ, `list` или `show` |
 | `command tag-merge-preview` | `tag merge-preview` | Пользователь доски | Ответ, `list` или `show` |
 | `command tag-merge` | `tag merge` | Пользователь доски | Ответ, `list` или `show` |
-| `command tag-assign` | `tag assign` | Пользователь доски | Ответ, `list` или `show` |
-| `command milestones` | `milestones` | Пользователь доски | Ответ, `list` или `show` |
-| `command milestone` | `milestone` | Пользователь доски | Ответ, `list` или `show` |
+| `command tag-assign` | `tag assign TASK-ID --stdin` | Владелец → Операции проекта | revision и tags. Проверить метки карточки |
+| `command milestones` | `milestones` | Операции проекта, доступ к GitHub | Репозиторий, номера вех и сроки |
+| `command milestone` | `milestone TASK-ID --stdin` | Владелец → Операции проекта | revision и milestone (repository и number или null). Проверить ссылку карточки |
 | `command application-usage` | `Статистика профиля` | Доска или приветствие | Сводка по проектам |
 | `command auto-queue-pause` | `auto-queue` | Пользователь доски | Ответ, `list` или `show` |
 

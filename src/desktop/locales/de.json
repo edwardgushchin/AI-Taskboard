@@ -1,4 +1,7 @@
 {
+  "backup.operations": "Projektaktionen",
+  "backup.removeTestCards": "Geprüfte Testkarten löschen",
+  "backup.checkManifest": "Manifest prüfen",
   "ui.cli_snapshot_failed": "Die temporäre CLI-Kopie konnte nicht geprüft werden. Der Befehl wurde nicht gestartet.",
   "statistics.timeline": "Zeitverlauf",
   "statistics.worklog": "Arbeitsprotokoll",

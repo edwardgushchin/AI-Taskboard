@@ -1,4 +1,7 @@
 {
+  "backup.operations": "プロジェクト操作",
+  "backup.removeTestCards": "確認済みのテストカードを削除",
+  "backup.checkManifest": "マニフェストを確認",
   "ui.cli_snapshot_failed": "CLI の一時コピーを検証できませんでした。コマンドは開始されませんでした。",
   "statistics.timeline": "タイムライン",
   "statistics.worklog": "作業記録",

@@ -7983,6 +7983,120 @@ function expertTeamMail(task) {
   return log;
 }
 
+function projectOperations(project) {
+  const section = element("details", undefined, "sheet-section");
+  section.append(element("summary", () => t("backup.operations")));
+  const form = element("div", undefined, "form");
+  const select = element("select");
+  select.setAttribute("aria-label", t("backup.operations"));
+  const target = element("input");
+  const targetLabel = element("label", "ID");
+  targetLabel.append(target);
+  const input = element("textarea");
+  input.rows = 5;
+  input.spellcheck = false;
+  const inputLabel = element("label", "JSON");
+  inputLabel.append(input);
+  const output = element("pre", undefined, "task-details-content");
+  output.setAttribute("role", "status");
+  const operations = [
+    ["recover-test-data", "", '{"manifest":{}}'],
+    ["maintenance", "", "{}"],
+    ["messages", "T-0001", '{"afterSequence":0}'],
+    ["expert-inbox", "T-0001", '{"afterSequence":0}'],
+    ["review-queue", "", "{}"],
+    ["milestones", "", "{}"],
+    ["doctor", "", '{"repair":false}'],
+    ["doctor-stage-journal", "T-0001", '{"phase":"work","file":"","apply":false}'],
+    ["cleanup-status", "T-0001", "{}"],
+    ["cleanup", "T-0001", "{}"],
+    ["comment", "T-0001", '{"revision":1,"text":""}'],
+    ["tag-assign", "T-0001", '{"revision":1,"tags":[]}'],
+    ["milestone", "T-0001", '{"revision":1,"milestone":{"repository":"","number":1}}'],
+    ["expert-plan", "T-0001", '{"revision":1,"phase":"work","lead":"","reason":"","stages":[]}'],
+    ["maintain", "", "{}"],
+    ["worklog-migrate", "", "{}"],
+    ["retry-checks", "T-0001", '{"revision":1,"recovery":"windows-wsl"}'],
+    ["build", "T-0001", '{"executable":"","args":["{output}"]}'],
+    ["server-import", "team", "{}"],
+    ["server-import-chat", "team", '{"source":"","user":"","client":""}'],
+    ["server-run", "team", '{"id":"","revision":1,"executable":"","args":[]}'],
+    ["server-drain", "team", '{"executable":"","args":[]}'],
+  ];
+  for (const [action] of operations) {
+    const option = element("option", action);
+    option.value = action;
+    select.append(option);
+  }
+  let preview;
+  const runLabel = () => select.value === "recover-test-data" ? t("backup.checkManifest") : t("ui.continue_06e52fca");
+  const run = button(runLabel, () => execute(false));
+  const apply = button(() => t("backup.removeTestCards"), () => execute(true), "danger");
+  function reset() {
+    preview = undefined;
+    apply.hidden = true;
+    output.textContent = "";
+  }
+  function choose() {
+    reset();
+    const [, example, body] = operations[select.selectedIndex];
+    target.value = "";
+    target.placeholder = example;
+    run.textContent = runLabel();
+    targetLabel.hidden = !example;
+    input.value = body;
+    inputLabel.hidden = ["maintenance", "worklog-migrate", "server-import", "review-queue", "milestones", "cleanup-status"].includes(select.value);
+  }
+  async function execute(commit) {
+    const action = select.value;
+    const recovery = action === "recover-test-data";
+    if (commit && (!recovery || preview !== input.value)) {
+      reset();
+      return;
+    }
+    reset();
+    const controls = [select, target, input, run, apply];
+    for (const control of controls) {
+      control.disabled = true;
+    }
+    try {
+      const payload = JSON.parse(input.value);
+      if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+        throw new Error("INVALID_INPUT · JSON");
+      }
+      if (recovery) {
+        if (typeof payload.apply !== "boolean" && payload.apply !== undefined) {
+          throw new Error("INVALID_INPUT · apply");
+        }
+        payload.apply = commit;
+      }
+      output.textContent = t("ui.loading_2ad65fd8");
+      const reply = await api.command(action, target.value || undefined, payload, project);
+      if (!section.isConnected || frame.project !== project) {
+        return;
+      }
+      output.textContent = JSON.stringify(reply.ok ? reply.data : reply.error, null, 2);
+      if (recovery && reply.ok && reply.data.dryRun === true) {
+        preview = input.value;
+        apply.hidden = false;
+      }
+    } catch (error) {
+      output.textContent = error instanceof SyntaxError ? "INVALID_INPUT · " + error.message : error.message;
+    } finally {
+      for (const control of controls) {
+        control.disabled = false;
+      }
+    }
+  }
+  select.onchange = choose;
+  input.oninput = reset;
+  target.oninput = reset;
+  form.append(select, targetLabel, inputLabel, run, output, apply);
+  section.append(form);
+  choose();
+  return section;
+}
+
 async function backupSettings() {
   openSheet("backups", () => t("backup.title"));
   const content = element("section", undefined, "form backup-form");
@@ -8057,6 +8171,9 @@ async function backupSettings() {
   content.append(path);
   if (project) content.append(automaticLabel, create, lastSuccess);
   content.append(label, restore, error, element("p", () => t("backup.retention"), "muted"));
+  if (project) {
+    content.append(projectOperations(project));
+  }
   body.append(content);
   controls(true);
   await refresh();

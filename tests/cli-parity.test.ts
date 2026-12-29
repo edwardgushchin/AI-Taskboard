@@ -5,7 +5,7 @@ import { logPage, saveCheckLog, readCheckLog } from "../src/cli/check-log.ts";
 import { readReviewerChatPage, readReviewerCommandOutput, withReviewerChat } from "../src/desktop/reviewer-chat.ts";
 import { reports } from "../src/desktop/project-check-runner.ts";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
@@ -16,7 +16,7 @@ import { runInNewContext } from "node:vm";
 import { MessageChannel, type MessagePort } from "node:worker_threads";
 import ts from "typescript";
 import { record, TaskboardError, taskIdPattern, taskReviewMode } from "../src/cli/model.ts";
-import { initializeBoard, onBoard } from "../src/cli/storage.ts";
+import { initializeBoard, onBoard, sha256, writeJson } from "../src/cli/storage.ts";
 import { createTask } from "../src/cli/tasks.ts";
 import { worklogMonth, writeWorklogBlocks } from "../src/cli/worklog-sqlite.ts";
 import { deferExecutor, runtimeEntries, runtimeTransaction } from "../src/desktop/board-runtime.ts";
@@ -140,6 +140,199 @@ test("desktop actions match both preload APIs, registered IPC handlers and the C
   t.diagnostic(`${channels.size} IPC channels, ${documented.length} documented desktop actions`);
 });
 
+function operationsWindow(project: string, invoke: typeof callCli | ((...args: unknown[]) => unknown),
+  code = rendererFunction("projectOperations")) {
+  const state = { project, selection: 1, window: { isDestroyed: () => false } };
+  const dialog = {
+    showMessageBox: () => ({ response: 1 }),
+    showOpenDialog: () => ({ canceled: false, filePaths: [process.execPath] }),
+  };
+  const handlers = new Map<string, Invoke>();
+  const selected = statements.filter(statement => statement.startsWith("const commands =") ||
+    statement.startsWith('ipcMain.handle("board:command"'));
+  runInNewContext(stripTypeScriptTypes(selected.join("\n")), {
+    ipcMain: { handle: (name: string, handle: Invoke) => handlers.set(name, handle) },
+    stateOf: () => state,
+    launchingTasks: new Set(),
+    runningTasks: new Set(),
+    chatRuns: new Set(),
+    dialog,
+    taskIdPattern,
+    cliFailure,
+    callCli: invoke,
+    t: (key: string) => key,
+  });
+  const api = preload("preload.cjs", (channel, ...args) => handlers.get(channel)!("event", ...args));
+  class Control {
+    value = "";
+    children: Control[] = [];
+    selectedIndex = 0;
+    isConnected = true;
+    append(...nodes: Control[]) {
+      this.children.push(...nodes);
+    }
+    setAttribute() {}
+  }
+  const section = runInNewContext(code + "\nprojectOperations(project)", {
+    api, project, frame: { project },
+    t: (key: string) => key,
+    element: () => new Control(),
+    button: (_label: unknown, click: () => void) => ({ click }),
+  });
+  const [select, target, input, run, output, apply] = section.children[1].children;
+  const options = select.children.map((option: Control) => option.value) as string[];
+  function choose(action: string) {
+    select.selectedIndex = options.indexOf(action);
+    assert.notEqual(select.selectedIndex, -1, "Missing UI action " + action);
+    select.value = action;
+    select.onchange();
+  }
+  return { api, state, dialog, choose, options, target: target.children[0], input: input.children[0], run, output, apply };
+}
+
+test("project operations send the selected target and display the actual command result", async () => {
+  const project = "selected project";
+  const trace: unknown[] = [];
+  const invoke = (...args: unknown[]) => {
+    trace.push([args[0], args[1], args[2]]);
+    return { ok: true, data: { result: randomUUID() } };
+  };
+  const taskCommands = ["expert-plan", "comment", "tag-assign", "cleanup-status", "milestone"];
+  const expected = [...taskCommands, "recover-test-data", "maintenance", "messages", "maintain", "worklog-migrate", "retry-checks",
+    "expert-inbox", "review-queue", "milestones", "doctor", "doctor-stage-journal", "cleanup",
+    "build", "server-import", "server-import-chat", "server-run", "server-drain"];
+  const results: unknown[] = [];
+  const ui = operationsWindow(project, (...args: unknown[]) => {
+    const reply = invoke(...args);
+    results.push(reply.data);
+    return reply;
+  });
+  assert.match(rendererFunction("backupSettings"), /content\.append\(projectOperations\(project\)\)/);
+  verifyRoutes(ui.options, expected);
+  for (const action of expected) {
+    assert.ok(rows("command").includes(action));
+    ui.choose(action);
+    assert.equal(ui.output.textContent, "");
+    const target = action.startsWith("server-") ? "team" :
+      [...taskCommands, "messages", "expert-inbox", "build", "retry-checks", "doctor-stage-journal", "cleanup"].includes(action) ? "T-0001" : undefined;
+    ui.target.value = target ?? "";
+    const payload = JSON.parse(ui.input.value);
+    if ("executable" in payload) {
+      payload.executable = process.execPath;
+      ui.input.value = JSON.stringify(payload);
+    }
+    if (action === "recover-test-data") {
+      payload.apply = false;
+    }
+    if ([...taskCommands, "expert-inbox", "messages"].includes(action)) {
+      payload.actor = "user";
+    }
+    const empty = ["maintenance", "review-queue", "milestones"].includes(action);
+    if (!empty && !taskCommands.includes(action) && !["recover-test-data", "messages", "expert-inbox", "doctor", "doctor-stage-journal"].includes(action)) {
+      ui.dialog.showMessageBox = () => ({ response: 1 });
+      await ui.run.click();
+      assert.equal(JSON.parse(ui.output.textContent).code, "CANCELLED");
+      assert.equal(trace.length, 0);
+    }
+    ui.dialog.showMessageBox = () => ({ response: 0 });
+    await ui.run.click();
+    const args = action === "doctor-stage-journal" ? ["doctor", "stage-journal"] : [action];
+    if (action === "tag-assign") {
+      args.splice(0, 1, "tag", "assign");
+    }
+    if (target) {
+      args.push(target);
+    }
+    assert.deepEqual(structuredClone(trace.splice(0)), [[project, args, empty ? undefined : payload]], action);
+    assert.deepEqual(JSON.parse(ui.output.textContent), results.shift());
+  }
+  for (const id of ["--help", "bad.id", "a/b"]) {
+    ui.choose("server-import");
+    ui.target.value = id;
+    await ui.run.click();
+    assert.equal(JSON.parse(ui.output.textContent).code, "INVALID_INPUT");
+  }
+  ui.choose("build");
+  ui.target.value = "T-0001";
+  await ui.run.click();
+  assert.equal(JSON.parse(ui.output.textContent).code, "INVALID_INPUT");
+  assert.equal(trace.length, 0);
+  // Keep the CLI, documentation, IPC map and renderer handler. Remove only the visible choice.
+  const missing = rendererFunction("projectOperations").replace(/^ +\["recover-test-data".*$/m, "");
+  const broken = operationsWindow(project, invoke, missing);
+  assert.throws(() => verifyRoutes(broken.options, expected), /operations differ/);
+  assert.throws(() => broken.choose("recover-test-data"), /Missing UI action/);
+});
+
+test("recovery checks the exact manifest before applying and preserves the project on refusal", async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "recovery-parity-")));
+  t.after(() => {
+    rmSync(root, { recursive: true, force: true });
+    assert.equal(existsSync(root), false);
+  });
+  const initialized = await callCli(root, ["init"], { git: true });
+  assert.ok(initialized.ok, JSON.stringify(initialized));
+  const file = join(root, ".tasks/board.json");
+  const index = JSON.parse(readFileSync(file, "utf8"));
+  function fingerprint(path: string) {
+    const bytes = readFileSync(join(root, path));
+    return { path, bytes: bytes.length, sha256: sha256(bytes) };
+  }
+  const cards = ["T-0014", "T-0015", "T-0016"].map(id => {
+    const path = "tasks/" + id + ".json";
+    index.tasks[id] = path;
+    copyFileSync(new URL("fixtures/T-0084/" + id + ".json", import.meta.url), join(root, ".tasks", path));
+    return { ...fingerprint(".tasks/" + path), identity: { id } };
+  });
+  index.nextId = 17;
+  writeJson(file, index);
+  const manifest = { schema: 1, incident: "T-0082", targetRoot: root, nextId: 17,
+    boardIndex: fingerprint(".tasks/board.json"), cards, pending: [] };
+  const ui = operationsWindow(root, callCli);
+  ui.choose("recover-test-data");
+  ui.input.value = "{";
+  await ui.run.click();
+  assert.match(ui.output.textContent, /INVALID_INPUT/);
+  const invalid = { manifest: { ...manifest, targetRoot: root + "-other" } };
+  ui.input.value = JSON.stringify(invalid);
+  await ui.run.click();
+  const denied = await callCli(root, ["recover-test-data"], invalid);
+  assert.ok(!denied.ok);
+  assert.deepEqual(JSON.parse(ui.output.textContent), denied.error);
+  assert.equal(ui.apply.hidden, true);
+  const preview = await callCli(root, ["recover-test-data"], { manifest });
+  assert.ok(preview.ok, JSON.stringify(preview));
+  ui.input.value = JSON.stringify({ manifest, apply: true });
+  await ui.run.click();
+  assert.deepEqual(JSON.parse(ui.output.textContent), preview.data);
+  assert.equal(ui.apply.hidden, false);
+  ui.input.value += " ";
+  ui.input.oninput();
+  assert.equal(ui.apply.hidden, true);
+  assert.equal(ui.output.textContent, "");
+  await ui.run.click();
+  await ui.apply.click();
+  assert.equal(JSON.parse(ui.output.textContent).code, "CANCELLED");
+  ui.dialog.showMessageBox = () => {
+    ui.state.selection++;
+    return { response: 0 };
+  };
+  await ui.run.click();
+  await ui.apply.click();
+  assert.equal(JSON.parse(ui.output.textContent).code, "INVALID_INPUT");
+  assert.deepEqual(fingerprint(".tasks/board.json"), manifest.boardIndex);
+  ui.dialog.showMessageBox = () => ({ response: 0 });
+  await ui.run.click();
+  await ui.apply.click();
+  const result = JSON.parse(ui.output.textContent);
+  assert.equal(result.afterIndexSha256, sha256(readFileSync(file)));
+  assert.deepEqual(result, { ...(preview.data as object), dryRun: false });
+  for (const card of cards) {
+    assert.equal(existsSync(join(root, card.path)), false);
+  }
+  assert.equal((await callCli(root, ["recover-test-data"], { manifest })).ok, false);
+});
+
 function detailSources(file: string, text: string) {
   const tree = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, false, ts.ScriptKind.JS);
   const names: string[] = [];
@@ -181,15 +374,67 @@ test("dynamic details and event subscriptions have documented data sources", t =
   verifyRoutes(sources, documented);
   const added = detailSources("extra.js", 'function extra() { element("details"); }');
   assert.throws(() => verifyRoutes([...sources, ...added], documented), /operations differ/);
+  const documentedRoutes = new Map<string, string>();
   const routes = new Set([...rows("desktop"), ...rows("command").map(action => "command " + action)]);
   for (const row of source("docs/reference/desktop-cli.md").split(/\r?\n/)) {
     if (!row.startsWith("| `source ")) {
       continue;
     }
-    const [, , path, route, fields, scenario] = row.split("|");
+    const [, label, path, route, fields, scenario] = row.split("|");
+    documentedRoutes.set(label.trim().slice(8, -1), route.trim().slice(1, -1));
     assert.ok(path.trim() && fields.trim() && scenario.trim(), row);
     assert.ok(routes.has(route.trim().slice(1, -1)), row);
   }
+  const scripts = [renderer, source("src/desktop/markdown.js"), source("src/desktop/chat.js"), source("src/desktop/provider-limits.js")].join("\n");
+  const bindings = [
+    ["projectOperations.sheet-section", "command recover-test-data", '["recover-test-data",', "reply.data.dryRun"],
+    ["check-history", "command check-log", 'api.command("check-log"', "result.data.runs"],
+    ["draftComposer", "command check-log", "showCheckLog(details", "check.runId"],
+    ["projectStatistics.sheet-section loadDay", "command daily-summary", 'api.command("daily-summary"', "totals, tasks, gaps, workCalendar"],
+    ["timeline", "command timeline", 'historySection("timeline"', "JSON.stringify(reply.data"],
+    ["worklog-read", "command worklog-read", 'historySection("worklog-read"', "JSON.stringify(reply.data"],
+    ["laneTools.lane-filter", "view.state", "lanePreferences[state] =", "archiveView, lanePreferences"],
+    ["draftComposer.board-goal", "bootstrap", "api.bootstrap(", "editor.updateGoal(data.goal"],
+    ["reviewAttemptsDetails.task-details", "command metrics", 'api.command("metrics"', "round.reviewerAttempts"],
+    ["showTask.task-details", "command show", 'api.command("show"', 'event.action === "manual-move"'],
+    ["task-review-files", "command show", 'api.command("show"', "task.artifacts.map"],
+    ["task-git", "command show", 'api.command("show"', "showTaskGit(task.git"],
+    ["acceptance-wait-diagnostics", "command show", 'api.command("show"', "acceptanceWaitDetails(task.acceptanceWait"],
+    ["expertTeamSection", "command show", 'api.command("show"', "event.expertMessage"],
+    ["packetDetails.chat-report-details", "stageRunHistory", "api.stageRunHistory(", 'element("pre", item.text)'],
+    ["operation.chat-run-item", "taskRunHistory", "api.taskRunHistory(", "item.status"],
+    ["operation.chat-run-original", "taskRunHistory", "api.taskRunHistory(", "item.title"],
+    ["flush.chat-run-group", "taskRunHistory", "api.taskRunHistory(", "turn.items"],
+    ["renderRunActivity.chat-entry", "taskRunHistory", "api.taskRunHistory(", "item.text"],
+    ["foldWork.chat-work", "reviewerChat", "api.reviewerChat(", "result.data.attempts"],
+    ["foldTechnicalDetails.chat-report-details", "boardHistory", "api.boardHistory(", "foldTechnicalDetails("],
+    ["renderCardHistory", "serverBoards.action", 'api.action(currentBoard, "history"', "response.ok ? response.data"],
+    ["renderCard", "serverBoards.refresh", "api.refresh(", "card.revision"],
+    ["subscribe", "bootstrap", "api.subscribe(receive)", "nextFrame.board.tasks"],
+    ["onDesktopView", "view.state", "api.onDesktopView?.(desktopView)", "task: taskInSheet?.id"],
+    ["serverBoards.onDesktopView", "serverBoards.view", "api.onDesktopView?.(", "currentBoard"],
+    ["onNotificationSource", "openNotification", "api.onNotificationSource?.(openNotificationSource)", "api.openNotification(notice.id)"],
+    ["onChatUpdate", "boardHistory", "api.onChatUpdate(updateChat)", "api.boardHistory("],
+    ["onUpdateChanged", "updateState", "api.onUpdateChanged?.(receiveAppUpdate)", "api.updateState"],
+    ["onTheme", "bootstrap", "api.onTheme(", "api.bootstrap("],
+    ["onProviderLimitsChanged", "providerLimits", ".onProviderLimitsChanged(", ".providerLimits()"],
+    ["onBoardBudgetChanged", "bootstrap", ".onBoardBudgetChanged(", "frame.dailyBudget"],
+    ["onCommonBudgetChanged", "bootstrap", ".onCommonBudgetChanged?.(", "frame.commonBudget"],
+  ];
+  function verifyDetails(text: string) {
+    const actual: string[] = [];
+    for (const [names, route, request, result] of bindings) {
+      const js = route.startsWith("serverBoards.") ? serverRenderer : text;
+      assert.ok(js.includes(request) && js.includes(result), names + " needs " + request + " and " + result);
+      for (const name of names.split(" ")) {
+        actual.push(name);
+        assert.equal(documentedRoutes.get(name), route, name);
+      }
+    }
+    verifyRoutes(actual, sources);
+  }
+  verifyDetails(scripts);
+  assert.throws(() => verifyDetails(scripts.replaceAll("result.data.runs", "[]")), /check-history/);
   t.diagnostic(`${sources.length} dynamic sections and subscriptions`);
 });
 
@@ -213,11 +458,95 @@ test("standalone CLI branches belong to a documented board or role workflow", t 
   assert.ok(definition);
   const commands = runInNewContext(stripTypeScriptTypes(definition + "\ncommands")) as Map<string, string[]>;
   const covered = new Set(Array.from(commands.values(), args => args[0]));
-  for (const group of rows("workflow")) {
-    for (const command of group.split(" ")) {
-      covered.add(command);
+  const ui = [renderer, serverRenderer, source("src/desktop/chat.js")].join("\n");
+  // Match each service entry to the renderer that starts the workflow or consumes its result.
+  // Commands derived from the manager tool name have no literal CLI argument.
+  const services = [
+    ["main", "desktop", "api.bootstrap(", "serveDesktopRestart("],
+    ["main", "watch", "api.subscribe(receive)", "boardWatchProcess.subscribe("],
+    ["main", "restart", "api.bootstrap(", "serveDesktopRestart(profile, shutDownDesktop"],
+    ["main", "auto-queue", '"auto-queue-pause"'],
+    ["main", "start resume", "api.taskRunHistory("],
+    ["board-actions", "unblock defer-owner-question", "api.boardRequest(", "task_"],
+    ["executor-results", "pause block progress checklist message submit", "api.taskRunHistory(", "const actions = "],
+    ["executor-results", "preview", "api.taskRunHistory("],
+    ["main", "chat draft-discussion", "api.chatSend("],
+    ["main", "draft-dependency draft-release-dependency", "api.boardRequest("],
+    ["codex-run", "spawn-child tool-request", "api.taskRunHistory("],
+    ["board-actions", "manager-inbox manager-ack manager-message", "api.boardRequest("],
+    ["main", "sync-notices", "api.onNotificationSource"],
+    ["codex-run", "expert-context", "expertTeamSection("],
+    ["expert-tools", "expert-message findings", "expertTeamSection(", "team_"],
+    ["expert-tools", "expert-notify expert-notify-result expert-skills expert-stage", "api.stageRunHistory("],
+    ["board-actions", "expert-reassess", "api.boardRequest(", 'action === "expert_reassess" ? "expert-reassess"'],
+    ["provider-tools", "tool-grant tool-revoke", "api.boardRequest("],
+    ["main", "rules", "api.projectRules(", "writeBoardProjectRules("],
+    ["main", "project-checks", "api.projectChecks(", "await projectChecks("],
+    ["main", "retry-review", "api.retryReview(", "retryReview(store,"],
+    ["main", "review-approve review-note", "api.reviewerChat("],
+    ["board-actions", "review-artifact", "api.reviewerChat("],
+    ["main", "run-log", "api.taskRunHistory("],
+    ["token-usage-queue", "token-usage", '"project-usage"'],
+    ["main", "manager-usage", '"application-usage"'],
+    ["github-read", "github-read", "api.boardRequest("],
+    ["board-actions", "github-milestone-create github-milestone-due github-milestone-update milestone-batch", "api.boardRequest("],
+    ["board-actions", "github-milestone-delete", "api.boardRequest(", "await deleteGitHubMilestone("],
+    ["server-boards", "server", "api.action(", "await post(connection, path, data, signal)"],
+  ];
+  const workflows: string[] = [];
+  for (const [file, names, control, entry] of services) {
+    const service = file === "main" ? desktop : source("src/desktop/" + file + ".ts");
+    assert.ok(ui.includes(control), names + " needs " + control);
+    for (const name of names.split(" ")) {
+      let binding = entry ?? '["' + name + '"';
+      if (entry === "task_") {
+        binding = "task_" + name.replaceAll("-", "_") + ": {";
+        assert.ok(service.includes('action.slice("task_".length).replaceAll("_", "-")'));
+      } else if (entry === "team_") {
+        binding = 'team_' + name.replace("expert-", "") + ': "' + name + '"';
+      } else if (entry === "const actions = ") {
+        assert.ok(service.includes("[action, id,") && service.split(entry)[1].split(";")[0].includes('"' + name + '"'));
+      }
+      assert.ok(service.includes(binding), file + " needs " + binding);
+      workflows.push(name);
+      covered.add(name);
     }
   }
+  verifyRoutes(workflows, rows("workflow").flatMap(group => group.split(" ")));
+  function rendererCommands(text: string) {
+    const actions = new Set(operationsWindow("project", callCli).options);
+    const tree = ts.createSourceFile("renderer.js", text, ts.ScriptTarget.Latest);
+    function visit(node: ts.Node) {
+      if (ts.isCallExpression(node)) {
+        const fn = node.expression.getText(tree);
+        const argument = node.arguments[fn === "noteTask" ? 1 : 0];
+        if (argument && ["api.command", "command", "act", "historySection", "noteTask", "gitCommand"].includes(fn)) {
+          const candidates = ts.isConditionalExpression(argument) ? [argument.whenTrue, argument.whenFalse] : [argument];
+          for (const candidate of candidates) {
+            if (ts.isStringLiteral(candidate)) {
+              actions.add((fn === "gitCommand" ? "git-" : "") + candidate.text);
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, visit);
+    }
+    visit(tree);
+    if (text.includes("api.createBoard(") && desktop.includes('create ? "init" : "list"')) {
+      actions.add("init");
+      actions.add("list");
+    }
+    if (text.includes("gitCommand(mode,") && text.includes('api.command("git-" + action')) {
+      for (const mode of ["switch", "detach"]) {
+        if (text.includes('mode = "' + mode + '"')) {
+          actions.add("git-" + mode);
+        }
+      }
+    }
+    verifyRoutes([...actions], [...commands.keys(), "application-usage", "auto-queue-pause"]);
+  }
+  rendererCommands(renderer);
+  assert.throws(() => rendererCommands(renderer.replace('api.command("metrics"', 'api.command("show"')), /operations differ/);
   function verify(text: string) {
     const found = new Set<string>();
     const tree = ts.createSourceFile("cli.ts", text, ts.ScriptTarget.Latest, true);
@@ -582,6 +911,7 @@ function rendererBindings() {
     ["expertTeamSection", "view.task", "link"],
     ["expertTeamMail", "view.task", "button"],
     ["expertTeamMail", "command expert-inbox", "jump"],
+    ["projectOperations", "command recover-test-data", "run apply"],
     ["backupSettings", "backupCreate", "create"],
     ["backupSettings", "backupRestore", "restore"],
     ["backupSettings", "backupAutomatic", "automatic.change"],
@@ -1330,8 +1660,10 @@ test("reviewer output is readable beyond the preview without opening a save dial
   mkdirSync(join(project, ".tasks"));
   const id = "T-0001";
   const text = "x".repeat(16383) + "🐾\npassword=private\nfailure";
+  const short = { id: "2", type: "commandExecution", title: "short", text: "password=private\nok", status: "completed" };
   await withReviewerChat(project, id, () => {}, async publish => {
-    publish([{ id: "1", type: "commandExecution", title: "test", text, status: "failed", exitCode: 3 }]);
+    publish([{ id: "1", type: "commandExecution", title: "test", text, status: "failed", exitCode: 3 }, short]);
+    assert.doesNotMatch(JSON.stringify(readReviewerChatPage(project, id)), /private/);
   });
   const definition = statements.find(item => item.startsWith('ipcMain.handle("board:reviewerChat"'));
   assert.ok(definition);
@@ -1351,7 +1683,11 @@ test("reviewer output is readable beyond the preview without opening a save dial
     assert.deepEqual(result, await api.reviewerChat(id, query));
     return result as ReturnType<typeof handler>;
   };
-  const [attempt] = (await read()).data.attempts;
+  const initial = await read();
+  assert.doesNotMatch(JSON.stringify(initial), /private/);
+  const [attempt] = initial.data.attempts;
+  assert.match(attempt.items[0].text, /password=\[redacted\]\nfailure$/);
+  assert.equal(attempt.items[1].text, "password=[redacted]\nok");
   const position = attempt.items[0].reviewerOutputPosition;
   assert.equal(position, 0);
   const selector = { attempt: attempt.id, position };
@@ -1365,7 +1701,9 @@ test("reviewer output is readable beyond the preview without opening a save dial
   const saved = readReviewerCommandOutput(project, id, attempt.id, position);
   assert.equal(saved, text);
   assert.equal(first.output + last.output, saved.replace("private", "[redacted]"));
-  assert.equal((await read({ ...selector, position: 1 })).error.code, "REVIEWER_CHAT_FAILED");
+  assert.doesNotMatch(JSON.stringify([first, last]), /private/);
+  assert.equal((await read({ ...selector, position: 1 })).data.output, attempt.items[1].text);
+  assert.equal((await read({ ...selector, position: 2 })).error.code, "REVIEWER_CHAT_FAILED");
 });
 
 test("check-log reads the same failed attempt through the card and offline CLI after restart", async t => {

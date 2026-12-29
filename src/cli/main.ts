@@ -164,6 +164,8 @@ const help = [
   "  ai-taskboard --project . --json timeline T-0001",
   "findings [TASK-ID] --stdin (query or finding with symptom, environment, cause and verification)",
   "recover-test-data --stdin (manifest, optional apply:true); explicit canonical --project required; defaults to dry-run.",
+  "  Check dryRun, cards, pending and index hashes before applying the same manifest. Desktop: Backups > Project operations.",
+  "maintenance (pending work), maintain --stdin (optional attachmentsOnly:true), messages TASK-ID --stdin (afterSequence)",
   "doctor stage-journal TASK-ID --stdin (phase, file; inspect first, then apply:true with the returned sha256).",
   "Pass one UTF-8 JSON object with --stdin or --input-file PATH.",
 ].join("\n");
