@@ -40,13 +40,22 @@ export function compareReadyTasks(a: QueueTask, b: QueueTask, milestoneDates: Re
     compare(date(a.readySince), date(b.readySince)) || a.id.localeCompare(b.id, "en", { numeric: true });
 }
 
+export function launchObstacle(task: QueueTask, now: number, queue: BoardSettings["autoQueue"],
+  release: ReturnType<typeof earliestOpenRelease>) {
+  if (queue?.paused) return "queue-paused";
+  if (queue?.held.includes(task.id)) return "held";
+  if (task.schedule?.paused) return "schedule-paused";
+  if (task.questionAudience) return task.questionAudience;
+  if (task.unfinishedDependencies?.length) return "dependencies";
+  if (task.schedule && !(Date.parse(task.schedule.nextAt) <= now)) return "scheduled";
+  if (releaseWait(task, release)) return "earlier-release";
+}
+
 export function launchableTasks<T extends QueueTask>(tasks: T[], now: number, queue?: BoardSettings["autoQueue"],
   boardTasks: readonly QueueTask[] = tasks) {
   if (queue?.paused) return [];
   const release = earliestOpenRelease(boardTasks);
-  return tasks.filter(task => task.status === "ready" && !task.questionAudience &&
-    !queue?.held.includes(task.id) && !releaseWait(task, release) &&
-    !task.unfinishedDependencies?.length && (!task.schedule || (!task.schedule.paused && Date.parse(task.schedule.nextAt) <= now)));
+  return tasks.filter(task => task.status === "ready" && !launchObstacle(task, now, queue, release));
 }
 
 export function nextReadyTask<T extends QueueTask>(tasks: T[], milestoneDates: ReadonlyMap<number, string | null>, busy: (id: string) => boolean,

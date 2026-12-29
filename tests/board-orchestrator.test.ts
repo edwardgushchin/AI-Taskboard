@@ -68,6 +68,7 @@ import { projectRulesTool, appendRuleTool, goalChatTools, goalWorkTools, manager
 import { russianWriting } from "../src/desktop/russian-writing.ts";
 import { autoQueuePaused, autoQueueSettings, earliestOpenRelease, releaseWait, updateAutoQueue } from "../src/cli/auto-queue.ts";
 import { recordBoardChange } from "../src/cli/timeline.ts";
+import { LaunchWaits } from "../src/desktop/launch-waits.ts";
 import { hasDispatchPlan, launchableTasks, needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
 import { goalDecision, sameGoalDecision, verifyGoalDecision, executorSnapshot, acknowledgeInterval, advanceInterval, goalQueueCondition, intervalDeadline, iterativeEnabled, ownerIterationDirective,
   goalEventConditions, goalReserveTarget, iterationDirectiveAfterEdit, normalizeGoalRules,
@@ -2193,6 +2194,27 @@ describe("acceptance of a converted queue hold dispatches once when a slot opens
   }
 });
 
+test("the card and task sheet show the current dispatch reason and its timestamp", () => {
+  const renderer = source("renderer.js");
+  const status = renderer.slice(renderer.indexOf("function renderAgentRunStatus("), renderer.indexOf("function taskIndicator("));
+  const task = { id: "T-0499", status: "ready" };
+  const wait = { reason: "queue-paused", at: "10:00:00" };
+  const frame = { board: { tasks: [task] }, launchWaits: { [task.id]: wait } };
+  const render = runInNewContext(status + "\nrenderAgentRunStatus", {
+    frame, shortDate: String, t: (key: string) => key,
+  });
+  for (const compactQueue of [true, false]) {
+    const target = { hidden: true, textContent: "" };
+    Object.assign(wait, { reason: "queue-paused", at: "10:00:00" });
+    render(target, task, { compactQueue });
+    assert.equal(target.hidden, false);
+    assert.equal(target.textContent, "autoMode.queuePaused · 10:00:00");
+    Object.assign(wait, { reason: "held", at: "10:01:00" });
+    render(target, task, { compactQueue });
+    assert.equal(target.textContent, "autoMode.held · 10:01:00");
+  }
+});
+
 test("submit handoff isolates two boards and admits each review once without a polling tick", async t => {
   const functions = [
     "subscribe", "scheduleAgentWork", "scheduleAutoReview", "canScheduleAutoReview", "readyReviews",
@@ -2237,6 +2259,7 @@ test("submit handoff isolates two boards and admits each review once without a p
     let releases = 0;
     const errors: unknown[] = [];
     const subscribe = runInNewContext(code + "\nsubscribe", {
+      LaunchWaits,
       subscriptions, setImmediate, schedulingAgentWork: false, restartQuiescing: false, applicationUpdates: {},
       setInterval: (fn: unknown, period: number) => {
         assert.equal(period, 24 * 60 * 60 * 1000);
