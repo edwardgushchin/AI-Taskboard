@@ -1542,6 +1542,8 @@
   "autoMode.waitingOrInterval": "Goel wachten op een evenement of tot {time}",
   "autoMode.event.status": "Status wijziging",
   "autoMode.event.blocked": "geblokkeerd",
+  "autoMode.event.draft": "concept ter goedkeuring",
+  "autoMode.event.question": "vraag in afwachting van antwoord",
   "autoMode.event.submitted": "ingediend of voltooid",
   "autoMode.event.idle": "Geen werkzaamheden voor",
   "autoMode.event.interval": "Interval opgelost",

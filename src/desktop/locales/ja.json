@@ -1542,6 +1542,8 @@
   "autoMode.waitingOrInterval": "目標はイベントを待つか、{time}まで",
   "autoMode.event.status": "状態変更",
   "autoMode.event.blocked": "ブロックされました",
+  "autoMode.event.draft": "承認待ちの下書き",
+  "autoMode.event.question": "回答待ちの質問",
   "autoMode.event.submitted": "提出または完了",
   "autoMode.event.idle": "労働活動なし",
   "autoMode.event.interval": "インターフェイス リリース",

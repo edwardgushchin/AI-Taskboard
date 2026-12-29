@@ -59,7 +59,7 @@ import packageInfo from "../../package.json" with { type: "json" };
 import { grantTaskTool, requestTaskTool } from "./task-tools.ts";
 import { recoverTestData } from "./test-recovery.ts";
 import { assignedExpertSkills, expertContext, expertSkill, expertSkillReadEvent, listExperts, migrateExperts, readExpert, saveExpert } from "./experts.ts";
-import { approvalRequirements, correctedDraftCommand, resumeDraftCommand, finishTeamMailNotification, claimTeamMailNotification, createExpertPlan, expertStagesStatus, missingExpertStages, planNewTask, reassessExpertPlan, requireApprovalPlan, requireCurrentExpertPlan, requireExpertPlan, requireExpertResults, requireIndependentReviewResults, requireReviewSkillActions, reviewDecisionSequence, reviewSkillActionIssue, sendTeamMessage, submissionReviewSkillActionIssue, taskExpertPhase, teamInbox, updateExpertStage } from "./expert-team.ts";
+import { delegatedQuestions, approvalRequirements, correctedDraftCommand, resumeDraftCommand, finishTeamMailNotification, claimTeamMailNotification, createExpertPlan, expertStagesStatus, missingExpertStages, planNewTask, reassessExpertPlan, requireApprovalPlan, requireCurrentExpertPlan, requireExpertPlan, requireExpertResults, requireIndependentReviewResults, requireReviewSkillActions, reviewDecisionSequence, reviewSkillActionIssue, sendTeamMessage, submissionReviewSkillActionIssue, taskExpertPhase, teamInbox, updateExpertStage } from "./expert-team.ts";
 import { syncTaskStatusNotices } from "../desktop/manager-history.ts";
 import { reconcileSettingsDefaults, syncSettingsNotices } from "../desktop/settings-notices.ts";
 import { requireCheckReview } from "./check-review.ts";
@@ -489,6 +489,7 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
     }
     const acceptanceWaits = reviews.waits;
     const inbox: ReturnType<typeof managerInbox> = [];
+    let delegation: ReturnType<typeof readBoardProjectRules> | undefined;
     const tasks = cards.map(({ task, review, target, approval, note, inbox: messages, response, pendingHandoff, remainingAudience }) => {
       let reviewTargetHead: string | null | undefined;
       const mode = taskReviewMode(task, header.settings);
@@ -563,7 +564,15 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
       const repairReviewDiff = diffOnly && review &&
         !(result.reviewArtifacts ?? result.artifactEvidence)?.length && !result.qaArtifacts?.length &&
         !reviewArtifactFiles(store, review).length;
-      return { ...task, reviewTargetHead, reviewPending, reviewStagePause, reviewApprovalTargetHead: approval?.targetHead,
+      let delegated;
+      if (header.settings.autoMode && (task.questionAudience === "owner" || task.deferredOwnerQuestions?.length) &&
+          !autoQueuePaused(header.settings, task.id) && !task.schedule?.paused && !["done", "cancelled"].includes(task.status)) {
+        delegation ??= readBoardProjectRules(header.project);
+        if (delegation.rules.some(rule => rule.enabled && /^(Менеджер решает|Delegate to manager:)/u.test(rule.text))) {
+          delegated = delegatedQuestions(store, store.card(task.id), delegation.rules);
+        }
+      }
+      return { ...task, delegated, reviewTargetHead, reviewPending, reviewStagePause, reviewApprovalTargetHead: approval?.targetHead,
         ...(current?.responsible && !task.reviewApproved ? { reviewHandoff: current } : {}),
         ...(repairReviewDiff ? { repairReviewDiff: true as const } : {}),
         ...(skillActionIssue ? { reviewSkillActionIssue: skillActionIssue } : {}),
@@ -573,7 +582,7 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
         ? { unfinishedDependencies: unfinishedDependencies(task, id => byId.get(id)?.status) } : {}) };
     });
     const cardStamp = header.settings.autoMode ? cardFileStamp(cards.map(({ task, file }) => [task.id, file] as const)) : undefined;
-    return { ...header, tasks, cardStamp, managerInbox: inbox.sort((left, right) => left.at.localeCompare(right.at) ||
+    return { ...header, tasks, cardStamp, delegationRevision: delegation?.revision, managerInbox: inbox.sort((left, right) => left.at.localeCompare(right.at) ||
         left.id.localeCompare(right.id) || left.sequence - right.sequence) };
   }
   const board = store.snapshot("board");
@@ -1301,6 +1310,23 @@ function run(
   if (command === "expert-notify") return claimTeamMailNotification(store, text(id, "task ID", true),
     member(input.actor, ["agent", "reviewer"], "actor"), number(input.afterSequence, "afterSequence", 0), input.includeMailbox === true, input.reserve === true);
   if (command === "defer-owner-question") return deferOwnerQuestion(store, text(id, "task ID", true), input);
+  if (input.goalDecision !== undefined && id && ["approve", "manager-message", "expert-message"].includes(command)) {
+    const current = store.card(id);
+    requireRevision(current, input.revision, true);
+    if (input.goalDecision !== activeManagerGoal(store.location.root) || !store.index.settings.autoMode ||
+        autoQueuePaused(store.index.settings, id) || current.schedule?.paused) {
+      throw new TaskboardError("AUTO_QUEUE_PAUSED", "The automatic queue or task is paused.");
+    }
+    if (command === "approve") {
+      if (!managerCanApproveDraft(current, store.index.settings)) {
+        throw new TaskboardError("REVISION_CONFLICT", "The draft is no longer eligible.");
+      }
+    } else if (input.resolution !== "delegated" && !managerInbox([current]).some(message =>
+        message.kind === "question" && message.sequence === input.replyTo &&
+        (!message.expertMessage || message.expertMessage.to === "manager"))) {
+      throw new TaskboardError("REVISION_CONFLICT", "The question is no longer open.");
+    }
+  }
   if (command === "expert-message") return sendTeamMessage(store, text(id, "task ID", true),
     typeof input.stage === "string" && (input.actor === "agent" && input.stage.startsWith("work:") ||
       ["reviewer", "manager"].includes(String(input.actor)) && input.stage.startsWith("review:")) ? input.stage :

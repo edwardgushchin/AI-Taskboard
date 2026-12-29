@@ -600,7 +600,8 @@ export function boardActions(project: string, attachments: { path: string; name:
       revision: snapshot.revision, source: args.source, sha256: args.sha256, offset: args.offset, format: args.format,
     });
   };
-  const run = async (name: string, args: unknown, toolSignal?: AbortSignal, managerRequestId?: string): Promise<CliReply> => {
+  const run = async (name: string, args: unknown, toolSignal?: AbortSignal, managerRequestId?: string,
+    turn?: { id: string; reasons: import("./iterative-goal.ts").GoalReason[] }): Promise<CliReply> => {
     signal.throwIfAborted();
     if (!Object.hasOwn(actions, name) || !args || typeof args !== "object" || Array.isArray(args)) {
       return cliFailure("INVALID_INPUT", "Unknown board action or invalid arguments.");
@@ -620,10 +621,22 @@ export function boardActions(project: string, attachments: { path: string; name:
     const action = name as keyof typeof actions;
     const goal = activeGoal();
     const { properties, required } = actions[action];
-    const input = args as Record<string, unknown>;
+    const input = { ...args } as Record<string, unknown>;
     if (Object.keys(input).some(key => !Object.hasOwn(properties, key)) ||
         required.some(key => !Object.hasOwn(input, key))) {
       return cliFailure("INVALID_INPUT", "Use the parameters defined for this board action.");
+    }
+    if (turn &&
+        (action === "task_approve" || action === "task_message" || action === "team_message")) {
+      const reason = turn.reasons.find(item => action === "task_approve"
+        ? item.kind === "draft" && item.id === input.id
+        : item.kind === "question" && item.id === input.id && item.sequence === input.replyTo &&
+          item.basis === input.basis && (item.basis ? input.resolution === "delegated" : input.resolution === undefined));
+      if (!reason || !("revision" in reason) || (input.revision !== undefined && input.revision !== reason.revision)) {
+        return cliFailure("REVISION_CONFLICT", "Use the original decision and current revision.");
+      }
+      input.revision = reason.revision;
+      input.goalDecision = turn.id;
     }
     if (action === "expert_reassess" || Object.hasOwn(expertCommands, action)) {
       const { id, ...fields } = input;
@@ -1134,7 +1147,7 @@ export function boardActions(project: string, attachments: { path: string; name:
           ...(action === "task_update" ? { preserveStatus: true } : {}),
           ...((action === "task_unblock" || action === "task_update" || action === "task_comment") && managerRequestId
             ? { managerRequestId } : {}),
-          ...(action === "task_approve" && goal?.id ? { managerGoalId: goal.id } : {}),
+          ...(action === "task_approve" && !turn && goal?.id ? { managerGoalId: goal.id } : {}),
         });
     }
     if (!result.ok) return result;

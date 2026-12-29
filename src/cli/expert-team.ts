@@ -998,6 +998,7 @@ export function finishTeamMailNotification(store: BoardStore, taskId: string, ro
 
 // Match the obligation or decision itself. An owner can also be just a report recipient.
 const ownerChoicePatterns = [
+  /(?:личн(?:ое|ый) (?:подтверждение|решение|согласие|ответ) (?:от )?владельца|владелец (?:должен )?лично (?:решить|ответить|подтвердить|утвердить))/iu,
   // Reject a negated obligation locally, so a later requirement still applies.
   /(?<!\p{L}|(?:^|\P{L})не )(?:обязател\p{L}*|требуется|нужен|нужно) (?:ответ|решение|согласие|подтверждение) (?:от )?владельца/iu,
   /(?:ответ|решение|согласие|подтверждение) (?:от )?владельца (?:обязател\p{L}*|требуется|нужен|нужно)/iu,
@@ -1015,7 +1016,15 @@ function reservesOwnerChoice(text: string) {
   return ownerChoicePatterns.some(pattern => pattern.test(phrase));
 }
 
-function resolveOwnerQuestion(store: BoardStore, task: Task, input: Record<string, unknown>, message: string) {
+function delegatesQuestion(basis: string, source: TaskEvent) {
+  if (source.expertMessage?.technical && basis === "Менеджер решает технические вопросы реализации и проверки.") {
+    return true;
+  }
+  return basis === "Менеджер решает: " + source.text || basis === "Delegate to manager: " + source.text;
+}
+
+function prepareOwnerResolution(store: BoardStore, task: Task, input: Record<string, unknown>, message: string,
+  rules?: ReturnType<typeof readBoardProjectRules>["rules"]) {
   requireRevision(task, input.revision, true);
   const replyTo = number(input.replyTo, "replyTo");
   const review = task.deferredOwnerQuestions?.find(item => item.review === replyTo);
@@ -1054,8 +1063,7 @@ function resolveOwnerQuestion(store: BoardStore, task: Task, input: Record<strin
       reopened.awaitingAnswer = true;
       reopened.awaitingOwnerAnswer = true;
       reopened.draftConfirmed = false;
-      store.save(reopened);
-      return { parentId: task.id, sequence: reopened.history.length, at: event.at };
+      return reopened;
     }
   }
   const method = member(input.resolution, ["delegated", "withdraw"], "resolution");
@@ -1065,10 +1073,10 @@ function resolveOwnerQuestion(store: BoardStore, task: Task, input: Record<strin
     throw new TaskboardError("INVALID_INPUT", "This choice is reserved for the owner.");
   }
   if (method === "delegated") {
-    const rules = readBoardProjectRules(store.location.root).rules;
-    if (!["Delegate to manager: ", "Менеджер решает: "].some(prefix => basis === prefix + source.text) ||
+    rules ??= readBoardProjectRules(store.location.root).rules;
+    if (!delegatesQuestion(basis, source) ||
         !rules.some(rule => rule.enabled && rule.text === basis)) {
-      throw new TaskboardError("INVALID_INPUT", "An active project rule must delegate this exact question.");
+      throw new TaskboardError("INVALID_INPUT", "An active project rule must delegate this question.");
     }
   } else {
     const proposal = /^(?:(?:Can we |May we )?relax criterion|(?:Можно ли |Предлагаю )?ослабить критерий) №?([1-9]\d*)\?$/iu.exec(source.text);
@@ -1096,8 +1104,37 @@ function resolveOwnerQuestion(store: BoardStore, task: Task, input: Record<strin
   if (draft && !updated.deferredOwnerQuestions?.length && taskQuestionAudience(updated) !== "owner") {
     updated.draftDiscussion = { phase: "queued", managerReply: sequence };
   }
-  store.save(updated);
-  return { parentId: task.id, sequence, at: event.at };
+  return updated;
+}
+
+export function delegatedQuestions(store: BoardStore, task: Task, rules: ReturnType<typeof readBoardProjectRules>["rules"]) {
+  const pending = new Set(taskQuestionState(task).openOwnerQuestionSequences);
+  if (task.status === "draft" && task.awaitingOwnerAnswer) {
+    for (const sequence of draftOwnerQuestions(task).questions.keys()) {
+      pending.add(sequence);
+    }
+  }
+  for (const item of task.deferredOwnerQuestions ?? []) {
+    pending.delete(item.question);
+    if (item.review !== undefined) pending.add(item.review);
+  }
+  const questions: { sequence: number; basis: string }[] = [];
+  for (const sequence of pending) {
+    const question = task.deferredOwnerQuestions?.find(item => item.review === sequence)?.question ?? sequence;
+    const source = task.history[question - 1];
+    if (!source?.text) continue;
+    const basis = rules.find(rule => rule.enabled && delegatesQuestion(rule.text, source))?.text;
+    if (!basis) continue;
+    try {
+      prepareOwnerResolution(store, task, {
+        revision: task.revision, replyTo: sequence, resolution: "delegated", basis,
+      }, "", rules);
+      questions.push({ sequence, basis });
+    } catch (error) {
+      if (!(error instanceof TaskboardError)) throw error;
+    }
+  }
+  return questions;
 }
 
 export function sendTeamMessage(store: BoardStore, taskId: string, sender: string, input: Record<string, unknown>,
@@ -1116,6 +1153,10 @@ export function sendTeamMessage(store: BoardStore, taskId: string, sender: strin
   const kind = input.kind ?? "update";
   if (!["update", "question", "decision"].includes(kind as string)) throw new TaskboardError("INVALID_INPUT", "Invalid message kind.");
   const replyTo = input.replyTo === undefined ? undefined : number(input.replyTo, "replyTo");
+  if (input.technical !== undefined && (input.technical !== true || sender !== parent.id ||
+      kind !== "question" || to !== "owner" || replyTo !== undefined)) {
+    throw new TaskboardError("INVALID_INPUT", "Only an executor can mark a new technical question to the owner.");
+  }
   const confirmation = input.ownerConfirmationSequence === undefined
     ? undefined : number(input.ownerConfirmationSequence, "ownerConfirmationSequence");
   if (confirmation !== undefined && (sender !== "manager" || kind !== "decision" ||
@@ -1127,7 +1168,9 @@ export function sendTeamMessage(store: BoardStore, taskId: string, sender: strin
         input.reviewEvidence !== undefined || input.targetHead !== undefined || input.expertPlanQuestion !== undefined) {
       throw new TaskboardError("INVALID_INPUT", "Use a separate manager decision addressed to the task.");
     }
-    return resolveOwnerQuestion(store, parent, input, message);
+    const updated = prepareOwnerResolution(store, parent, input, message);
+    store.save(updated);
+    return { parentId: parent.id, sequence: updated.history.length, at: updated.history.at(-1)!.at };
   }
   if (replyTo && parent.history[replyTo - 1]?.reviewDeferredQuestion) {
     throw new TaskboardError("INVALID_INPUT", "Use a checked manager resolution or reopen the owner question.");
@@ -1261,6 +1304,7 @@ export function sendTeamMessage(store: BoardStore, taskId: string, sender: strin
     actor: sender === "owner" ? "user" : sender === "manager" || sender === "reviewer" ? sender : "agent", text: message,
     ...(reviewEvidence ? { reviewEvidence } : {}),
     messageKind: kind as "update", expertMessage: { from: sender, to, replyTo,
+      ...(input.technical ? { technical: true } : {}),
       ...(targetHead ? { targetHead } : {}),
       ...(confirmation === undefined ? {} : { ownerConfirmationSequence: confirmation }),
       ...(ownerAnswerSequence === undefined ? {} : { ownerAnswerSequence }) },

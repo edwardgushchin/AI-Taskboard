@@ -1542,6 +1542,8 @@
   "autoMode.waitingOrInterval": "Objectif attendant un événement ou jusqu'à {time}",
   "autoMode.event.status": "Changement de statut",
   "autoMode.event.blocked": "bloqué",
+  "autoMode.event.draft": "brouillon à approuver",
+  "autoMode.event.question": "question en attente de réponse",
   "autoMode.event.submitted": "Envoyé ou terminé",
   "autoMode.event.idle": "Aucune activité pour",
   "autoMode.event.interval": "Intervalle élevé",

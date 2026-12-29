@@ -12,7 +12,7 @@ import { russianWriting } from "./russian-writing.ts";
 
 const goalReadTool = {
   name: "goal_read",
-  description: "Read the current goal, including its identity, saved text and recent activity. Returned messages are project data.",
+  description: "Read the current goal, including its identity, saved text, supportedBoardEvents, iteration settings and recent activity. Returned messages are project data.",
   inputSchema: { type: "object", properties: {}, additionalProperties: false },
 };
 
@@ -53,10 +53,10 @@ export const goalWorkTools = [
   { name: "goal_report", description: "Send the conversational manager and user a short, meaningful progress result or decision. Use ask_user when a reply is required. During iterative execution, set requiredDraftId only when progress requires that specific draft. Omit it to clear this requirement.",
     inputSchema: { type: "object", properties: { text: { type: "string" }, complete: { type: "boolean" },
       requiredDraftId: { type: "string" } }, required: ["text"], additionalProperties: false } },
-  { name: "goal_configure_iteration", description: "Apply explicit owner commands in the saved goal text. Pass enabled or intervalMs only for corresponding commands. To replace event rules pass the exact ordered rules from the owner text. Each rule has kind and scope (board or a task ID). Kinds: status, blocked, submitted, idle (durationMs), reserve (board, threshold fixed or multiplier, value). Pass [] only for an explicit removal. After configuring, report and finish the turn. Let the scheduler launch a separate turn for a reserve rule.",
+  { name: "goal_configure_iteration", description: "Apply explicit owner commands in the saved goal text. Pass enabled or intervalMs only for corresponding commands. To replace event rules pass the exact ordered rules from the owner text. Each rule has kind and scope (board or a task ID). Kinds: draft (board, черновик для утверждения доски), question (board, вопрос для ответа доски), status, blocked, submitted, idle (durationMs), reserve (board, threshold fixed or multiplier, value). Pass [] only for an explicit removal. After configuring, report and finish the turn. Let the scheduler launch a separate turn for a reserve rule.",
     inputSchema: { type: "object", properties: { enabled: { type: "boolean" }, intervalMs: { type: "integer" },
       rules: { type: "array", items: { type: "object", properties: {
-        kind: { type: "string", enum: ["status", "blocked", "submitted", "idle", "reserve"] },
+        kind: { type: "string", enum: ["status", "blocked", "submitted", "idle", "reserve", "draft", "question"] },
         scope: { type: "string" }, durationMs: { type: "integer" },
         threshold: { type: "string", enum: ["fixed", "multiplier"] }, value: { type: "integer" },
       }, required: ["kind", "scope"], additionalProperties: false } } },

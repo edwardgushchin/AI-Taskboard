@@ -71,7 +71,7 @@ import { autoQueuePaused, autoQueueSettings, earliestOpenRelease, releaseWait, u
 import { recordBoardChange } from "../src/cli/timeline.ts";
 import { hasDispatchPlan, launchableTasks, needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
 import { goalDecision, sameGoalDecision, verifyGoalDecision, executorSnapshot, acknowledgeInterval, advanceInterval, goalQueueCondition, intervalDeadline, iterativeEnabled, ownerIterationDirective,
-  goalEventConditions, goalReserveTarget, iterationDirectiveAfterEdit, normalizeGoalRules,
+  boardDecisions, goalEventConditions, goalReserveTarget, iterationDirectiveAfterEdit, normalizeGoalRules,
   readIterativeGoal, saveIterativeGoal } from "../src/desktop/iterative-goal.ts";
 import { automationDelivery, pendingReviewApprovals } from "../src/desktop/automation-delivery.ts";
 import { createAgentSlots } from "../src/desktop/agent-limits.ts";
@@ -117,7 +117,7 @@ const dispatcherSource = stripTypeScriptTypes(main.statements.map(node => node.g
   text.startsWith("const projectClosing =") || text.startsWith("let restartQuiescing =") ||
   text.startsWith("function scheduleAutoBoard(")).join("\n"));
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII=", "base64");
-const dispatcherRecovery = { hasDispatchPlan, executorSnapshot, runtimeEntries, onBoard, runtimeLocation, queueMissingExecutorContinuations, taskWriterId, TaskboardError,
+const dispatcherRecovery = { boardDecisions, hasDispatchPlan, executorSnapshot, runtimeEntries, onBoard, runtimeLocation, queueMissingExecutorContinuations, taskWriterId, TaskboardError,
   autoQueuePaused,
   quotaPlanSettings: () => ({ enabled: false }),
   readAutoBoardVersion: async () => undefined,
@@ -357,7 +357,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
     quotaInterruption, refreshQuota: async () => [], quotaPlanSettings,
     currentActiveGoal: activeManagerGoal, currentManagerGoal: managerGoalState, managerGoalBinding,
     acknowledgeInterval, intervalDeadline, iterativeEnabled, ownerIterationDirective, iterationDirectiveAfterEdit,
-    normalizeGoalRules, readIterativeGoal, saveIterativeGoal, goalDecision, sameGoalDecision, verifyGoalDecision, structuredClone,
+    boardDecisions, normalizeGoalRules, readIterativeGoal, saveIterativeGoal, goalDecision, sameGoalDecision, verifyGoalDecision, structuredClone,
     applicationUpdates, applicationUpdateTools, updateOwner: undefined, updateProject: undefined,
     scheduleAutoBoard: () => {}, scheduleDraftDiscussions: () => {}, scheduleLimitChat: () => {},
     scheduleDraftDiscussionChecks: () => {},
@@ -1959,6 +1959,33 @@ test("an explicit disable during a manual goal turn releases the manager afterwa
   assert.ok(!runtimeEntries(f.project).some(entry => entry.task === "manager:context"));
 });
 
+test("goal tools discover, authorize and read back board decisions without a timer", async t => {
+  const f = fixture(t);
+  assert.ok((await f.cli(["init"], { git: false })).ok);
+  const rules = ["draft", "question"].map(kind => ({ kind, scope: "board" }));
+  const objective = [
+    "Включи итеративный режим",
+    "Настрой правило: черновик для утверждения доски",
+    "Настрой правило: вопрос для ответа доски",
+  ].join("\n");
+  const result = await f.run(objective, async (act, _prompt, _images, _id, _context, _waiting, _signal, goal) => {
+    assert.ok(goal);
+    goal.update({ objective, status: "active" });
+    goal.accepted();
+    const read = async () => JSON.parse(JSON.stringify((await act("goal_read", {})).data));
+    assert.deepEqual((await read()).supportedBoardEvents, ["draft", "question"]);
+    const denied = await act("goal_configure_iteration", { rules: rules.slice(1) });
+    assert.equal(denied.error.code, "USER_DIRECTION_REQUIRED");
+    assert.ok((await act("goal_configure_iteration", { enabled: true, rules })).ok);
+    const saved = (await read()).iteration;
+    assert.equal(saved.enabled, true);
+    assert.deepEqual(saved.rules, rules);
+    assert.equal(saved.intervalMs, undefined);
+    return { text: "Configured." };
+  }, [], true);
+  assert.equal(result.data?.answer, "Configured.", JSON.stringify(result));
+});
+
 test("only the current owner objective authorizes the reserve rule", async t => {
   const f = fixture(t);
   assert.equal((await f.cli(["init"], { git: false })).ok, true);
@@ -2760,6 +2787,29 @@ test("a goal iteration resumes once after a stale daily quota recovery", { timeo
   assert.deepEqual(f.reviewNotices, []);
 });
 
+test("a decision turn approves another thread's draft once and releases the writer", async t => {
+  const { f, id, board, step } = await goalIterationFixture(t, false);
+  const snapshot = { ...step.snapshot, rules: [{ kind: "draft", scope: "board" }] as const };
+  const current = { ...snapshot, rules: [...snapshot.rules] };
+  saveIterativeGoal(f.project, current);
+  const events = boardDecisions(current, board, () => false)!;
+  assert.equal(events.reasons.length, 1);
+  const [draft] = board.tasks;
+  const turn = { ...step, snapshot: current, reasons: events.reasons, decisions: events.decisions };
+  const result = await f.iterate(board, turn, async act => {
+    const stale = await act("task_approve", { id: draft.id, revision: draft.revision - 1 });
+    assert.equal(stale.error.code, "REVISION_CONFLICT");
+    const approval = await act("task_approve", { id: draft.id, revision: draft.revision });
+    assert.ok(approval.ok, JSON.stringify(approval));
+    assert.ok((await act("goal_read", {})).ok);
+    return { text: "Approved.", goalStatus: "active" };
+  });
+  assert.ok(result.ok, JSON.stringify(result));
+  assert.deepEqual(readIterativeGoal(f.project, id).decisions, events.decisions);
+  assert.equal((await f.cli(["show", draft.id])).data.status, "ready");
+  assert.equal(runtimeEntries(f.project).some(entry => entry.task === "manager:context"), false);
+});
+
 test("a busy draft approval wakes once after release across restart", async t => {
   const { f, id, board, step } = await goalIterationFixture(t, false);
   const [draft] = board.tasks;
@@ -3106,9 +3156,9 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
       turns.push({ ready, target, freeExecutorSlots });
       turnReasons.push(reasons);
       const receipt = args[12] as Pick<typeof state, "waitFor" | "handled" | "freeExecutorSlots" | "reserveEpoch" |
-        "executorReleaseId" | "questions" | "reserveDrafts"> & { due?: number };
+        "executorReleaseId" | "questions" | "reserveDrafts" | "decisions"> & { due?: number };
       state = {
-        ...state, waitFor: receipt.waitFor, handled: receipt.handled,
+        ...state, waitFor: receipt.waitFor, handled: receipt.handled, decisions: receipt.decisions,
         questions: [...state.questions, ...receipt.questions], reserveDrafts: receipt.reserveDrafts,
         reserveAttempt: preparesReserve ? "started" : state.reserveAttempt,
         freeExecutorSlots: receipt.freeExecutorSlots, reserveEpoch: receipt.reserveEpoch,
@@ -3332,6 +3382,46 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
   await tick();
   assert.equal(turns.length, beforeEvents + 5);
   assert.deepEqual(turnReasons.at(-1), turnReasons.at(-2));
+
+  const count = turns.length;
+  state = { goalId, questions: [], rules: [{ kind: "draft", scope: "board" }, { kind: "question", scope: "board" }] };
+  ownerMessages.length = 0;
+  board.tasks = [];
+  const messages: { kind: string; id: string; sequence: number }[] = [];
+  Object.assign(board, { managerInbox: messages });
+  slots = [];
+  await tick();
+  assert.equal(turns.length, count);
+  const foreign = { ...cards[0], revision: 7, status: "in_progress", managerGoalId: "another" };
+  board.tasks = [foreign];
+  await tick();
+  assert.equal(turns.length, count);
+  board.tasks.push(confirmed);
+  messages.push({ kind: "question", id: foreign.id, sequence: 12 });
+  goalWork.set(project, {});
+  await tick();
+  goalWork.delete(project);
+  board.settings.autoQueue.paused = true;
+  await tick();
+  assert.equal(turns.length, count);
+  board.settings.autoQueue.paused = false;
+  await tick();
+  assert.deepEqual(turnReasons.at(-1), [
+    { kind: "draft", id: confirmed.id, revision: 3 },
+    { kind: "question", id: foreign.id, revision: 7, sequence: 12 },
+  ]);
+  state = structuredClone(state);
+  foreign.revision++;
+  await tick();
+  messages.length = 0;
+  board.tasks = [foreign];
+  await tick();
+  assert.equal(turns.length, count + 1);
+  messages.push({ kind: "question", id: foreign.id, sequence: 14 });
+  await tick();
+  await tick();
+  assert.equal(turns.length, count + 2);
+  assert.deepEqual(turnReasons.at(-1), [{ kind: "question", id: foreign.id, revision: 8, sequence: 14 }]);
 });
 
 async function noChangesReviewFixture(t: TestContext) {

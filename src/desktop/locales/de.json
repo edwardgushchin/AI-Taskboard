@@ -1542,6 +1542,8 @@
   "autoMode.waitingOrInterval": "Ziel wartet auf ein Ereignis oder bis zum {time}",
   "autoMode.event.status": "Statuswechsel",
   "autoMode.event.blocked": "blockiert",
+  "autoMode.event.draft": "Entwurf zur Freigabe",
+  "autoMode.event.question": "offene Frage",
   "autoMode.event.submitted": "eingereicht oder abgeschlossen",
   "autoMode.event.idle": "Keine Arbeitsaktivität für",
   "autoMode.event.interval": "Intervall abgelaufen",
