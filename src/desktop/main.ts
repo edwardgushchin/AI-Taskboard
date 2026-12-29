@@ -3365,8 +3365,10 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
     }
     return result;
   };
-  const failed = (error: string, id?: string) => {
-    broadcastBoardChat(project, "orchestrator-review-error", { error, id });
+  const failed = (error: string, id?: string, questionRetry = false) => {
+    if (!questionRetry) {
+      broadcastBoardChat(project, "orchestrator-review-error", { error, id });
+    }
     boardWorkRequests.get(projectIdentity(project))?.automationEvent?.({ error });
     boardRequests.get(projectIdentity(project))?.automationEvent?.({ error });
   };
@@ -3978,6 +3980,10 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
               id: task.id, status: task.status, revision: task.revision,
               reviewSkillActionIssue: task.reviewSkillActionIssue,
             }))) : "");
+        let retryQuestions = addressed.filter(message => queue.questionTimeouts.has(managerNoticeKey(message)));
+        const requestFailed = (error: string) => {
+          failed(error, undefined, !needsPlan.length && retryQuestions.length === addressed.length);
+        };
         void requestManager(tab.window.webContents, board, prompt, [], false, false, undefined, undefined, undefined, {
           reason: addressed.some(message => message.kind === "question") ? "question" : "automation",
           tasks: [...new Set([...addressed, ...needsPlan].map(task => task.id))],
@@ -3986,18 +3992,19 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
             if (!result.ok && ["BOARD_REQUEST_IN_PROGRESS", "MANAGER_LIMIT", "BOARD_BUSY", "AUTO_MODE_DISABLED", "PROVIDER_QUOTA", "BOARD_CODEX_BUDGET"].includes(result.error.code)) {
               for (const notice of noticeKeys) queue.notices.delete(notice);
             } else if (result.ok && result.data && "questionTimeout" in result.data && result.data.questionTimeout) {
-              deferQuestions(addressed.filter(message => message.kind === "question"));
+              retryQuestions = addressed.filter(message => message.kind === "question");
             } else if (!result.ok) {
-              if (result.error.code !== "EXPERT_PLAN_STALE") failed(result.error.message);
+              if (result.error.code !== "EXPERT_PLAN_STALE") {
+                requestFailed(result.error.message);
+              }
             } else if (result.data?.error) {
-              failed(result.data.error);
-            } else if (queue.questionTimeouts.size) {
-              // A successful turn alone does not confirm a reply. Recheck the inbox on the next pass.
-              deferQuestions(addressed.filter(message => queue.questionTimeouts.has(managerNoticeKey(message))));
+              requestFailed(result.data.error);
             }
           })
-          .catch(error => failed((error as Error).message))
+          .catch(error => requestFailed((error as Error).message))
           .finally(() => {
+            // Only a fresh inbox confirms a reply, even when the retry failed after writing it.
+            deferQuestions(retryQuestions);
             for (const plan of reassessments) {
               if (queue.expertReassessmentRetries.has(plan)) {
                 queue.expertReassessmentRetries.set(plan, { notBefore: Date.now() + expertReassessmentRetryDelay });

@@ -4279,7 +4279,16 @@ test("manager question timeout after provider/retry only retries unanswered mess
         });
         return pending;
       }
+      if (requests.length === 2) {
+        return cliFailure("CODEX_BOARD_REQUEST_FAILED", "Request failed");
+      }
       if (requests.length === 3) {
+        return { ok: true, data: { error: "Turn failed" } };
+      }
+      if (requests.length === 4) {
+        throw new Error("Promise rejected");
+      }
+      if (requests.length === 6) {
         board.managerInbox = [];
       }
       return { ok: true, data: {} };
@@ -4312,13 +4321,18 @@ test("manager question timeout after provider/retry only retries unanswered mess
   await tick(30_000);
   assert.match(requests[1], /T-0005/);
   assert.doesNotMatch(requests[1], /T-0004|T-0006/);
-  await tick(30_001);
-  assert.deepEqual(warnings.at(-1), ["T-0005"]);
-  assert.equal(requests.length, 2);
-  await tick(60_000);
-  await tick(60_001);
-  await tick(90_000);
-  assert.equal(requests.length, 3);
+  for (let attempt = 2; attempt <= 5; attempt++) {
+    await tick(attempt * 30_000 - 1);
+    assert.deepEqual(warnings.at(-1), ["T-0005"]);
+    assert.equal(requests.length, attempt);
+    await tick(attempt * 30_000);
+    assert.equal(requests.length, attempt + 1);
+    assert.match(requests[attempt], /T-0005/);
+    assert.doesNotMatch(requests[attempt], /T-0004|T-0006/);
+  }
+  await tick(150_001);
+  await tick(180_000);
+  assert.equal(requests.length, 6);
   assert.deepEqual(warnings.at(-1), []);
   assert.equal(runtime.autoBoards.get(watch).questionTimeouts.size, 0);
   assert.deepEqual(errors, []);
