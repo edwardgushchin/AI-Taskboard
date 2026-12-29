@@ -400,6 +400,11 @@ export function validateCard(value: unknown, id: string, omitInvalidUsage = fals
         typeof value.milestone.repository !== "string" || !githubRepositoryPattern.test(value.milestone.repository) ||
         !Number.isSafeInteger(value.milestone.number) || Number(value.milestone.number) < 1 ||
         typeof value.milestone.title !== "string" || !value.milestone.title.trim())) ||
+      (value.writePlan !== undefined && (!isRecord(value.writePlan) ||
+        (value.writePlan.target !== undefined && typeof value.writePlan.target !== "string") ||
+        !Array.isArray(value.writePlan.files) || !value.writePlan.files.length ||
+        value.writePlan.files.some(file => !isRecord(file) || typeof file.path !== "string" ||
+          (file.area !== undefined && typeof file.area !== "string")))) ||
       (value.dependencies !== undefined && (!Array.isArray(value.dependencies) ||
         value.dependencies.some(entry => typeof entry !== "string" || !taskIdPattern.test(entry)))) ||
       (value.reviewModeOverride !== undefined && (!isRecord(value.reviewModeOverride) ||

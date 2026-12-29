@@ -1,4 +1,5 @@
 import { recordAcceptancePhase } from "./timeline.ts";
+import { reviewArtifactFiles } from "./artifacts.ts";
 import { lintCandidates, requireOpenReferences } from "./lint-exceptions.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { isDeepStrictEqual } from "node:util";
@@ -28,19 +29,32 @@ const checked = new AsyncLocalStorage<Decision>();
 
 class ChecksNeeded extends Error {
   plan: Plan;
+  reviews = new Map<string, ReturnType<typeof reviewArtifactFiles>[number]>();
 
-  constructor(plan: Plan) {
+  constructor(plan: Plan, store: BoardStore, task: Task) {
     super("Run integration checks outside the board transaction.");
     this.plan = plan;
+    try {
+      const files = reviewArtifactFiles(store, task);
+      for (const check of task.result?.boardChecks ?? []) {
+        const file = files.find(item => item.source === check.source && item.sha256 === check.sha256);
+        if (file && check.outcome === "passed") {
+          this.reviews.set(check.name, file);
+        }
+      }
+    } catch {
+      // Missing review evidence must not prevent the independent merge run.
+    }
   }
 }
 
-async function evaluate(plan: Plan): Promise<Decision> {
+async function evaluate({ plan, reviews }: ChecksNeeded): Promise<Decision> {
   const { project, snapshot, version } = plan;
   const reports: Report[] = [];
   for (const rule of plan.rules) {
     const check = async (tree: string) => {
-      const report = await integrationCheck(checkProfile(), project, { ...snapshot, tree }, rule, version);
+      const review = tree === snapshot.tree ? reviews.get(rule.name) : "independent";
+      const report = await integrationCheck(checkProfile(), project, { ...snapshot, tree }, rule, version, review);
       reports.push(report);
       return report;
     };
@@ -88,7 +102,7 @@ export async function withIntegrationChecks<T>(attempt: () => T): Promise<T> {
     }
     let decision;
     try {
-      decision = await evaluate(plan);
+      decision = await evaluate(error);
     } catch (cause) {
       if (plan.automatic) recordAcceptancePhase(plan.project, task, "checks-failed");
       throw new TaskboardError("CHECKS_REQUIRED", "Cannot verify integration checks.", {
@@ -143,7 +157,9 @@ export function requireIntegrationChecks(store: BoardStore, task: Task, targetHe
     snapshot: { taskId: task.id, stage: "merge", head, targetHead, tree, paths }, rules, automatic,
   };
   if (!decision) {
-    if (rules.length) throw new ChecksNeeded(plan);
+    if (rules.length) {
+      throw new ChecksNeeded(plan, store, task);
+    }
     return { version: settings.version };
   }
   if (!isDeepStrictEqual(plan, decision.plan)) {

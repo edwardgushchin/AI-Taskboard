@@ -2,10 +2,12 @@ import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { integrationCheck } from "../src/desktop/project-check-runner.ts";
+import { readProjectChecks } from "../src/desktop/project-check-settings.ts";
 import { addition, fixture, middle, skip } from "./fixtures/integration.ts";
 
 test("approved merge failure returns once, respects holds, preserves local state and requires new approval", { skip }, async t => {
-  const { setup, project, git, cli, rule, runs, saved, disposed } = fixture(t, true);
+  const { setup, project, env, git, cli, rule, runs, saved, disposed } = fixture(t, true);
   const { id, worktree, submit } = await setup();
   await rule();
   const task = await submit();
@@ -32,7 +34,26 @@ test("approved merge failure returns once, respects holds, preserves local state
   assert.equal(manual.details.tree, tree);
   assert.equal(runs.size, 1);
   assert.equal(saved().length, 0);
+
+  // Warm both parent trees outside the CLI. The fixture counts only CLI analyzer runs.
+  const profile = env.AI_TASKBOARD_CHECK_PROFILE;
+  const { rules, version } = readProjectChecks(profile, project);
+  const cached = new Set<string>();
+  for (const parent of [submitted, targetHead]) {
+    const snapshot = {
+      stage: "merge" as const, taskId: id, head: submitted, targetHead,
+      tree: git("rev-parse", parent + "^{tree}"), paths: ["app.ts"],
+    };
+    const check = () => integrationCheck(profile, project, snapshot, rules[0], version);
+    const first = await check();
+    assert.equal(first.outcome, "passed");
+    assert.equal((await check()).id, first.id);
+    cached.add(first.id);
+  }
+  assert.equal(cached.size, 2);
+  assert.equal(runs.size, 1);
   const returned = await cli(accept, input);
+  assert.equal(runs.size, 4, "retry must run the merge and both cached parents independently");
   assert.equal(returned.status, "in_progress");
   assert.equal(returned.reviewReturn, returned.revision);
   for (const value of [tree, targetHead, submitted, "long-file"]) {
@@ -41,7 +62,9 @@ test("approved merge failure returns once, respects holds, preserves local state
   assert.equal(git("rev-parse", "HEAD"), targetHead);
   assert.equal(git("write-tree"), index);
   assert.equal(readFileSync(join(project, "local"), "utf8"), "edited");
-  assert.deepEqual(saved().map(x => x.item.report.exitCode).sort(), [0, 0]);
+  const diagnostics = saved().map(x => x.item.report);
+  assert.deepEqual(diagnostics.map(report => report.exitCode), [0, 0]);
+  assert.ok(diagnostics.every(report => !cached.has(report.id)));
   for (let i = 0; i < 2; i++) {
     await cli(accept, input, "REVIEW_REQUIRED");
   }

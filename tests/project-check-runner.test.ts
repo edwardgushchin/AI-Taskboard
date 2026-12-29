@@ -11,7 +11,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { projectChecks, checkSettingsKey } from "../src/desktop/project-check-settings.ts";
 import {
-  localDocker, previewChecks, reviewCheck, readProjectCheck, recoverProjectChecks, runProjectCheck,
+  compareCheckSnapshots, localDocker, previewChecks, reviewCheck, readProjectCheck, recoverProjectChecks, runProjectCheck,
 } from "../src/desktop/project-check-runner.ts";
 import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
 
@@ -94,6 +94,21 @@ async function openProjectTab(profile: string, project: string) {
   assert.ok(recovery, "opening the project should trigger recovery");
   await recovery;
 }
+
+test("StellarDown tree prefixes distinguish a mismatch from incomplete evidence", () => {
+  // Synthetic suffixes stand in for the unknown parts of the object IDs.
+  const review = {
+    stage: "review" as const, taskId: "T-0497", token: "preview", tree: "3abddfc1".padEnd(40, "0"),
+    head: "", targetHead: "", paths: [],
+  };
+  const merge = {
+    stage: "merge" as const, taskId: review.taskId, tree: "755f09ca".padEnd(40, "0"),
+    head: "", targetHead: "", paths: [],
+  };
+  assert.equal(compareCheckSnapshots(review, merge), "different-tree");
+  const same = { taskId: "T-0507", tree: "e2781d90".padEnd(40, "0") };
+  assert.equal(compareCheckSnapshots({ ...review, ...same }, { ...merge, ...same }), "incomplete-inputs");
+});
 
 test("board runs immutable preview and merge in a private Linux container", async t => {
   let docker;

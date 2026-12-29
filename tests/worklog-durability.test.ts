@@ -1360,15 +1360,107 @@ const delivery = {
   }] },
 };
 
-test("CLI retries isolate a conflicting fact once and recover the next delivery across restarts", t => {
-  const project = temporaryProject(t);
-  function cli(...args: string[]) {
+for (const background of [false, true]) {
+  test(`pending Worklog conflict preserves both texts and retries only the first (background=${background})`, async t => {
+    const project = fixture(t);
+    const root = join(project, ".tasks", "worklog");
+    const pending = join(project, ".tasks", "pending");
+    const path = worklogStorage(project).pendingPath(delivery);
+    const log = boardWorklog(project, "executor", undefined, background);
+    writeFileSync(root, "unavailable");
+    log.start(delivery.threadId, delivery.turnId);
+    const first = delivery.submission;
+    const second = structuredClone(first);
+    second.entries[0]!.title = "Alternative recovery result";
+    const failed = await log.submit(first);
+    assert.ok(!failed.ok && failed.error.code === "WORKLOG_WRITE_FAILED");
+    const bytes = readFileSync(path, "utf8");
+    assert.equal((await log.submit(first)).ok, false);
+    const conflict = await log.submit(second);
+    assert.ok(!conflict.ok && conflict.error.code === "INVALID_WORKLOG");
+    assert.match(conflict.error.message, /WORKLOG_STAGED_CONFLICT.*retry/i);
+    const files = readdirSync(pending).filter(file => file.endsWith(".json"));
+    assert.equal(files.length, 2);
+    const alternate = files.find(file => file.startsWith("worklog-conflict-"));
+    assert.ok(alternate && conflict.error.message.includes(alternate));
+    const readAlternate = () => JSON.parse(readFileSync(join(pending, alternate), "utf8")).submission;
+    assert.deepEqual(readAlternate(), second);
+    assert.equal(readFileSync(path, "utf8"), bytes);
+    assert.deepEqual(JSON.parse(bytes).submission, first);
+    assert.equal(readFileSync(root, "utf8"), "unavailable");
+    unlinkSync(root);
+    const next = boardWorklog(project, "executor", undefined, background);
+    next.start("next", "independent");
+    assert.ok((await next.submit(first)).ok);
+    next.finish();
+    await next.drain();
+    const rows = readProjectWorklog(project);
+    assert.equal(rows.length, 2);
+    assert.equal(rows.filter(row => row.text.includes("turn:before-crash ")).length, 1);
+    assert.ok(rows.every(row => row.text.includes(first.entries[0]!.title) && !row.text.includes(second.entries[0]!.title)));
+    assert.equal(existsSync(path), false);
+    assert.deepEqual(readAlternate(), second);
+    const receipt = await log.submit(first);
+    assert.ok(receipt.ok);
+    assert.partialDeepStrictEqual(receipt.data, { recorded: true, staged: false });
+    assert.deepEqual(readProjectWorklog(project), rows);
+  });
+}
+
+function journalCli(project: string, preload: string[] = []) {
+  return (...args: string[]) => {
     const result = spawnSync(process.execPath, [
-      "--disable-warning=ExperimentalWarning", "src/cli/main.ts", "--project", project, "--json", ...args,
+      "--disable-warning=ExperimentalWarning", ...preload, "src/cli/main.ts", "--project", project, "--json", ...args,
     ], { encoding: "utf8", windowsHide: true, env: { ...process.env, GIT_CEILING_DIRECTORIES: project } });
     assert.ifError(result.error);
     return { status: result.status, reply: JSON.parse(result.stdout), warnings: result.stderr };
+  };
+}
+
+test("CLI retains the pending operation result when reporting a SQLite failure and retries it on restart", t => {
+  const project = temporaryProject(t);
+  const cli = journalCli(project);
+  assert.equal(cli("init").status, 0);
+  const fault = `
+    import { StatementSync } from "node:sqlite";
+    const run = StatementSync.prototype.run;
+    StatementSync.prototype.run = function (...args) {
+      if (String(args[3]).includes("archive: completed")) {
+        throw new Error("simulated disk failure");
+      }
+      return run.apply(this, args);
+    };
+  `;
+  const blocked = journalCli(project, ["--import", "data:text/javascript," + encodeURIComponent(fault)]);
+  const result = blocked("archive", "sweep");
+  assert.equal(result.status, 1);
+  assert.match(result.reply.error.message, /simulated disk failure/);
+  assert.match(result.warnings, /WORKLOG_STAGED_CONFLICT/);
+  const pending = join(project, ".tasks", "pending");
+  const files = readdirSync(pending).filter(name => name.endsWith(".json"));
+  assert.equal(files.length, 2);
+  const original = files.find(name => /^worklog-[a-f0-9]{24}\.json$/.test(name));
+  const alternate = files.find(name => name.startsWith("worklog-conflict-"));
+  assert.ok(original && alternate);
+  assert.match(readFileSync(join(pending, original), "utf8"), /archive: completed/);
+  const bytes = readFileSync(join(pending, alternate), "utf8");
+  assert.match(bytes, /archive: failed/);
+  assert.doesNotMatch(read(project), /archive: (completed|failed)/);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const retry = cli("submit", "T-9999");
+    assert.equal(retry.warnings, "");
+    assert.equal(existsSync(join(pending, original)), false);
+    assert.equal(readFileSync(join(pending, alternate), "utf8"), bytes);
+    const text = read(project);
+    assert.equal(text.match(/archive: completed/g)?.length, 1);
+    assert.doesNotMatch(text, /archive: failed/);
+    assert.match(text, /submit: started/);
   }
+});
+
+test("CLI retries isolate a conflicting fact once and recover the next delivery across restarts", t => {
+  const project = temporaryProject(t);
+  const cli = journalCli(project);
   assert.equal(cli("init").status, 0);
   const submit = () => cli("submit", "T-9999");
   const baseline = submit();

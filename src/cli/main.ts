@@ -37,7 +37,7 @@ import { autoQueuePaused, requireAutoQueue, requireReleaseTurn, updateAutoQueue 
 import { recordAcceptancePhase, recordBoardChange } from "./timeline.ts";
 import { BoardStore, type BoardLocation } from "./storage.ts";
 import { setTimeout as delay } from "node:timers/promises";
-import { discoverRepository, invokeGit, resolveCommit, scheduleGitMaintenance, useWatchGitInvoker, type GitResult } from "./git.ts";
+import { discoverRepository, invokeGit, localBranch, resolveCommit, scheduleGitMaintenance, useWatchGitInvoker, type GitResult } from "./git.ts";
 import { boardGitInfo, changeRepository, createGitHubMilestone, deleteGitHubMilestone, githubMilestones, githubRepository, inspectRepository, manageRepositoryBranches, publishRepository, pushRepositoryBranch, readGitHub, repositoryRefs, setGitHubMilestoneDueDate, updateGitHubMilestone } from "./repository.ts";
 import { isMergeRepair, lintEnvironments, previewSubmission, previewTask, submitTask } from "./submission.ts";
 import { boardActor, changeTask, createTask, managerTagReviewId, recordRunLog, requireReturnedDraftApproval, requireTaskApproval } from "./tasks.ts";
@@ -134,6 +134,7 @@ const help = [
   "          server-drain BOARD-ID --stdin (local executable and args for pending queue items)",
   "          message TASK-ID --stdin (text, optional kind), messages TASK-ID (optional afterSequence with --stdin), manager-inbox",
   "          create --stdin (tags required for agent (default) and manager, optional for user)",
+  "          create/update: optional writePlan {target?, files: [{path, area?}]}. Clear with null. See show for writeWarnings.",
   "          spawn-child PARENT --stdin (key, basis, existingId or title, description, criteria, tags, expertTeam and optional dependencies)",
   "          tool-request TASK-ID --stdin (server, tool, reason), tool-grant TASK-ID --stdin (revision, server, tool; restart required)",
   "          tool-revoke TASK-ID --stdin (revision, server, tool; restart required)",
@@ -232,7 +233,7 @@ function compactTask(task: Task, settings: BoardSettings) {
     id, title, description: description.slice(0, 512), status, revision, tags, priority, attachments,
     coverAttachment, codexThreadId, codexArchivePending: task.codexArchivePending, createdAt, updatedAt, blocked, subtasks, criteria: task.criteria, goalThreadId, managerGoalId, summary, nextStep,
     codexArchiveRetry: task.codexArchiveRetry, codexArchiveReconciled: task.codexArchiveReconciled,
-    dependencies, milestone, dueDate: task.dueDate, workingDirectory, schedule, origin, launchRequested, discussionReturn: task.discussionReturn,
+    writePlan: task.writePlan, dependencies, milestone, dueDate: task.dueDate, workingDirectory, schedule, origin, launchRequested, discussionReturn: task.discussionReturn,
     awaitingAnswer: task.awaitingAnswer, draftConfirmed: task.draftConfirmed, reviewReturn: task.reviewReturn,
     deferredOwnerQuestions: task.deferredOwnerQuestions,
     draftBriefRevision: task.draftBriefRevision,
@@ -1182,6 +1183,27 @@ function consolidate(store: BoardStore, source: Task, target: Task, input: Recor
   }
 }
 
+function withWriteTarget(location: BoardLocation, input: Record<string, unknown>, task?: Task) {
+  const directory = input.workingDirectory === undefined ? task?.workingDirectory : input.workingDirectory;
+  const restore = input.workingDirectory === null && !task?.writePlan?.target;
+  const value = input.writePlan === undefined && restore ? task?.writePlan : input.writePlan;
+  if (value == null) {
+    return input;
+  }
+  const plan = object(value);
+  if (!location.repository || directory) {
+    if (plan.target !== undefined) {
+      throw new TaskboardError("INVALID_INPUT", "Only Git tasks have a write target.");
+    }
+    return input;
+  }
+  const branch = plan.target === undefined ? undefined : text(plan.target, "writePlan.target", true);
+  if (branch !== plan.target || branch?.includes("\0")) {
+    throw new TaskboardError("INVALID_INPUT", "Use a local branch name without surrounding whitespace or null bytes.");
+  }
+  return { ...input, writePlan: { ...plan, target: localBranch(location.repository, branch) } };
+}
+
 function run(
   store: BoardStore,
   command: string,
@@ -1341,7 +1363,7 @@ function run(
     return createWithAttachments(store, assignTags(store, child), undefined);
   }
   if (command === "create") {
-    const task = createTask(store.allocateId(), input);
+    const task = createTask(store.allocateId(), withWriteTarget(store.location, input));
     if (isManual(store.index.settings)) {
       if (input.initialStatus !== undefined && input.actor !== "user") throw new TaskboardError("MANUAL_BOARD", "Начальную колонку выбирает пользователь.");
       const column = store.index.settings.manualColumns!.find(c => c.id === (input.initialStatus ?? store.index.settings.manualColumns![0].id));
@@ -2075,6 +2097,9 @@ function run(
     const saved = store.save(linked);
     return filters.compact ? { ...taskLaunchState(saved), queued: true } : saved;
   }
+  if (command === "update") {
+    input = withWriteTarget(store.location, input, task);
+  }
   let updated = changeTask(task, command, discussionReturn ? { ...input, actor: "agent" } : input);
   if (consolidationSource) {
     updated.history.at(-1)!.consolidationSource = consolidationSource;
@@ -2095,7 +2120,7 @@ function run(
   if (command === "approve" && !hasDraftConfirmation(task)) {
     throw new TaskboardError("DRAFT_DISCUSSION_REQUIRED", "The agent must confirm the current draft before approval.");
   }
-  const briefFields = ["title", "description", "criteria", "questions", "subtasks", "dependencies"] as const;
+  const briefFields = ["title", "description", "criteria", "questions", "subtasks", "dependencies", "writePlan"] as const;
   if (command === "update" && updated !== task) {
     markOwnerDecision(task, updated);
   }

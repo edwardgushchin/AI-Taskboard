@@ -75,6 +75,34 @@ function fields(task: Task, input: Record<string, unknown>): Task {
     updated.schedule = { ...updated.schedule, paused: input.schedulePaused,
       ...(updated.schedule.paused && !input.schedulePaused ? { nextAt: nextScheduledRun(updated.schedule, new Date()) } : {}) };
   }
+  if (input.writePlan !== undefined) {
+    requireState(task, ["draft", "ready"]);
+    if (input.writePlan === null) {
+      delete updated.writePlan;
+    } else {
+      const plan = object(input.writePlan);
+      if (!Array.isArray(plan.files) || !plan.files.length || Object.keys(plan).some(key => !["target", "files"].includes(key))) {
+        throw new TaskboardError("INVALID_INPUT", "Supply writePlan.files with at least one planned edit.");
+      }
+      const files = plan.files.map(value => {
+        const file = object(value);
+        const path = file.path;
+        if (typeof path !== "string" || path.trim() !== path || /[:\x00-\x1f\x7f]/.test(path) ||
+            path.split(/[\\/]/).some(part => !part || part === "." || part === "..") ||
+            Object.keys(file).some(key => key !== "path" && key !== "area")) {
+          throw new TaskboardError("INVALID_INPUT", "Use a project-relative file path and optional area.");
+        }
+        return {
+          path: path.replaceAll("\\", "/"),
+          ...(file.area === undefined ? {} : { area: text(file.area, "area", true) }),
+        };
+      });
+      updated.writePlan = { files };
+      if (plan.target !== undefined) {
+        updated.writePlan.target = text(plan.target, "writePlan.target", true);
+      }
+    }
+  }
   if (input.dependencies !== undefined) {
     requireState(task, ["draft", "ready"]);
     const dependencies = [...new Set(strings(input.dependencies, "dependencies"))];
@@ -127,6 +155,9 @@ function fields(task: Task, input: Record<string, unknown>): Task {
     }
     if (input.workingDirectory === null) delete updated.workingDirectory;
     else updated.workingDirectory = taskWorkingDirectory(text(input.workingDirectory, "working directory", true));
+  }
+  if (updated.workingDirectory && updated.writePlan?.target) {
+    updated.writePlan = { files: updated.writePlan.files };
   }
   if (input.subtasks !== undefined) {
     if (!Array.isArray(input.subtasks)) throw new TaskboardError("INVALID_INPUT", "subtasks must be an array.");

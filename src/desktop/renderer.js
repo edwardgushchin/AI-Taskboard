@@ -6155,6 +6155,13 @@ function taskBriefSections(task) {
   section(() => t("ui.subtasks_b409bda5"), subtasks);
   const criteria = task.criteria?.map(criterion => chatText(criterion, { taskId: task.id }));
   section(() => t("ui.acceptance_criteria_7e3779c2"), criteria);
+  if (task.writePlan) {
+    const target = task.git?.target ?? task.writePlan.target;
+    const label = () => t("ui.planned_edits") + (target ? " · " + target : "");
+    const entry = file => element("span", [file.id, file.path, file.area].filter(Boolean).join(" · "));
+    section(label, task.writePlan.files.map(entry));
+    section(() => t("ui.shared_edit_paths"), task.writeWarnings?.map(entry));
+  }
 }
 
 function reviewAttemptsDetails(id, open) {
@@ -8177,6 +8184,7 @@ async function openProjectChecks(project, trigger, template) {
         ...["review", "merge"].map(stage => ({
           name: stage, label: () => t("checks." + stage), type: "checkbox", value: stages.includes(stage),
         })),
+        { name: "reuseReview", label: () => t("checks.reuseReview"), type: "checkbox", value: rule?.reuseReview },
         { name: "cwd", label: () => t("ui.working_directory_b37ab351"), value: rule?.cwd ?? "." },
         { name: "program", label: () => t("checks.program"), value: rule?.program },
         { name: "args", label: () => t("checks.args"), value: JSON.stringify(rule?.args ?? []) },
@@ -8195,6 +8203,7 @@ async function openProjectChecks(project, trigger, template) {
         await save({
           name: values.name,
           mode: values.mode,
+          reuseReview: values.reuseReview,
           stages: ["review", "merge"].filter(stage => values[stage]),
           cwd: values.cwd,
           program: values.program,
@@ -8203,6 +8212,15 @@ async function openProjectChecks(project, trigger, template) {
           patterns: values.patterns.split("\n").map(p => p.trim()).filter(Boolean),
         });
       });
+      function updateReuse() {
+        const { mode, review, merge, reuseReview } = editor.elements;
+        reuseReview.disabled = mode.value !== "required" || !review.checked || !merge.checked;
+        if (reuseReview.disabled) {
+          reuseReview.checked = false;
+        }
+      }
+      editor.addEventListener("change", updateReuse);
+      updateReuse();
       const actions = element("div", undefined, "sheet-actions");
       actions.append(editor.lastElementChild, button(() => t("ui.cancel_4c6dcc32"), () => list({ version, rules })));
       if (rule) {

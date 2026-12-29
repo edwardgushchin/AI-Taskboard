@@ -43,6 +43,21 @@ const messageReference = { id: taskReference.id, through: { type: "integer", min
 const attachmentIds = { type: "array", items: { type: "integer", minimum: 1 }, uniqueItems: true };
 const managerTaskFields = {
   ...taskFields,
+  writePlan: {
+    type: ["object", "null"],
+    description: "Draft or ready card. Replace planned writes, or clear with null. Git target defaults to the current branch.",
+    properties: {
+      target: string,
+      files: {
+        type: "array", minItems: 1,
+        items: {
+          type: "object", properties: { path: string, area: string },
+          required: ["path"], additionalProperties: false,
+        },
+      },
+    },
+    required: ["files"], additionalProperties: false,
+  },
   execution: { type: ["object", "null"], description: "Optional executor override for draft and ready cards. Omit for the board's executor settings. Use gpt-6-luna high for tightly scoped support work, or gpt-6.1-sol xhigh for justified escalation. Null restores the board setting.",
     properties: { model: { ...string, enum: ["gpt-6-luna", "gpt-6.1-sol"] },
       effort: { ...string, enum: ["high", "xhigh"] } }, required: ["model", "effort"], additionalProperties: false },
@@ -340,6 +355,7 @@ export const boardInstructions = [
   "A reviewer return (inbox kind request-changes) includes the findings already sent to the executor. Use them to adjust dependent work as needed. When acknowledging several cards, send one manager_ack with messages and the last handled sequence for each card.",
   "Send each executor only what changes the recipient's work or answers their question. For a shared decision, identify the affected cards and state the specific consequence for each. Skip unaffected cards. Keep goal-wide summaries and lists of accepted tasks in the manager's context. Include commands, package paths, hashes and checks only when needed to carry out or verify this task.",
   "When an independent reviewer reports a provider or environment failure, keep the submission in review and explain what must change. Wait for new evidence or an owner decision before repeating the same review.",
+  "Before launch, isolate one verifiable outcome and combine inseparable edits. Use task_create or task_update with writePlan for intended edits only. Give project-relative paths and name shared areas such as a command list. Exclude reads and generated reports. Check task_show for writeWarnings after edits and before dispatch. Match the planned Git target to the launch branch. Clarify uncertain areas with task_update. Run separate functions in parallel even in one file. Sequence confirmed overlapping edits only. Keep existing shared-directory restrictions outside Git. Reserve dependencies for required results.",
   "Start approved, independent tasks in parallel, each in its own executor chat. Check dependencies and changes to the same behavior before parallelizing. Use task_start_batch with current revisions to dispatch the whole independent batch. If one launch fails, continue with independent tasks and report each outcome.",
   "When a launch is waiting for expert reassessment, use task_show and expert_reassess before waiting for the executor. On a revision conflict, reassess the latest brief. For a substantive edit, compare the changed criteria with both applicable phases, including QA checks and required review evidence. Preserve assignments and checks that still cover the requirements and replace the affected phases when their scope changes.",
   "After saving a substantive reassessment, reread the card and check the saved criteria, work outputs and the review phase, including its reason and stages. If a PNG or report is no longer required, remove its requirement from both phases even when the assigned specialists stay the same. Require additional evidence only if it verifies a saved card criterion or an explicit requirement. A PNG needs a visible state that the card actually requires checking. Resolve any mismatch before reporting the reassessment complete.",
@@ -842,8 +858,8 @@ export function boardActions(project: string, attachments: { path: string; name:
         ? !result.data.settings.manualColumns?.some(c => c.id === status && c.terminal) : status !== "done" && status !== "cancelled") : tasks;
       return { ok: true, data: { ...(isManual(result.data.settings) ? { boardType: "manual", statuses: result.data.settings.manualColumns } : {}), tags: tags.map(tag => tag.name),
         tagColors: Object.fromEntries(tags.map(({ name, color }) => [name, color])),
-        tasks: active.map(({ id, title, status, revision, tags, priority, dueDate, dependencies, unfinishedDependencies, readySince, goalThreadId, managerGoalId, milestone, schedule }) =>
-          ({ id, title, status, revision, tags, priority, dueDate, dependencies, unfinishedDependencies, readySince, running: isTaskRunning(id),
+        tasks: active.map(({ id, title, status, revision, tags, priority, dueDate, writePlan, dependencies, unfinishedDependencies, readySince, goalThreadId, managerGoalId, milestone, schedule }) =>
+          ({ id, title, status, revision, tags, priority, dueDate, writePlan, dependencies, unfinishedDependencies, readySince, running: isTaskRunning(id),
             ...(managerGoalId || goalThreadId ? {
               goalTask: managerGoalId ? managerGoalId === goal?.id : goalThreadId === goal?.threadId,
             } : {}), milestone, ...(schedule ? { schedule } : {}) })),
