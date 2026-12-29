@@ -152,6 +152,63 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
     window.pushBoard({ russian: true, restoring: true });
     void 0;
   `);
+  if (process.argv.includes("--integration-check")) {
+    await evaluate(`
+      fixture.board.tasks = [task('T-0533', 'Проверка проекта', { status: 'review', reviewApproved: true })];
+      push();
+      const checkNotice = document.querySelector('.integration-checks');
+      const checkReport = {
+        command: 'cargo test', platform: 'WSL archlinux', outcome: 'timeout', exitCode: null,
+        runId: 'example-run', head: 'a'.repeat(40), targetHead: 'b'.repeat(40), tree: 'c'.repeat(40),
+        output: 'test passed ... ok\\n'.repeat(3000) + 'last line',
+      };
+      const sendCheck = (id, check) => pushChat({
+        project: fixture.project, type: 'orchestrator-integration-check', id, check,
+      });
+      const fits = () => {
+        const input = document.querySelector('.draft-input textarea').getBoundingClientRect();
+        const box = checkNotice.getBoundingClientRect();
+        return input.height > 0 && input.top > innerHeight / 2 && input.bottom <= box.top &&
+          box.bottom <= innerHeight && box.height > 0 && box.height <= innerHeight * 0.22 &&
+          checkNotice.scrollWidth <= checkNotice.clientWidth && lane('review').clientHeight > 0;
+      };
+      settle()
+    `);
+    for (const [width, height] of [[1280, 800], [480, 640]]) {
+      window.setContentSize(width, height);
+      await evaluate("settle()");
+      await evaluate(`
+        sendCheck('T-0533', checkReport);
+        settle()
+      `);
+      await check(`innerWidth === ${width} && fits() && !checkNotice.querySelector('pre') &&
+        /T-0533.*Приёмка.*Перед слиянием.*cargo test.*WSL archlinux.*Истекло время.*журнал/.test(checkNotice.textContent) &&
+        !/exit=|example-run|test passed/.test(checkNotice.textContent)`, "Compact timeout at " + width);
+      if (keepArtifacts) {
+        await capture("timeout-" + width + ".png");
+      }
+      await click(".integration-checks summary");
+      await check(`fits() && [checkReport.runId, checkReport.head, checkReport.targetHead, checkReport.tree, 'last line']
+        .every(value => checkNotice.innerText.includes(value))`, "Log and identifiers at " + width);
+      if (keepArtifacts && width === 1280) {
+        await capture("log.png");
+      }
+      await evaluate(`
+        sendCheck('T-0533', { ...checkReport, outcome: 'failed', exitCode: 101 });
+        sendCheck('T-0534', { ...checkReport, outcome: 'start-error', platform: 'Windows' });
+        settle()
+      `);
+      await check(`fits() && checkNotice.childElementCount === 2 && checkNotice.innerText.includes('код 101') &&
+        checkNotice.innerText.includes('Windows · Не удалось запустить проверку')`, "Exit code and start error");
+      await evaluate("sendCheck('T-0533')");
+      await check(`checkNotice.childElementCount === 1 && checkNotice.innerText.includes('T-0534') &&
+        !checkNotice.textContent.includes('T-0533')`, "Only retried task cleared");
+      await evaluate("sendCheck('T-0534')");
+      await check("checkNotice.hidden && !checkNotice.childElementCount", "No remaining reports");
+    }
+    console.log("Integration checks passed", checks, process.versions.electron);
+    return;
+  }
   if (columnOrderOnly) {
     window.setContentSize(1920, 900);
     await evaluate(`

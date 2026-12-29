@@ -1,3 +1,4 @@
+import { redactSecrets } from "./redact.ts";
 import { recordAcceptancePhase } from "./timeline.ts";
 import { reviewArtifactFiles } from "./artifacts.ts";
 import { lintCandidates, requireOpenReferences } from "./lint-exceptions.ts";
@@ -167,16 +168,21 @@ export function requireIntegrationChecks(store: BoardStore, task: Task, targetHe
   }
   const { failure } = decision;
   if (failure) {
-    const reason = [
-      "Integration check: " + failure.rule.name + " " + failure.outcome + " exit=" + failure.exitCode,
-      "target=" + targetHead, "submitted=" + head, "tree=" + tree,
-      "run=" + failure.id, failure.output.slice(0, 3000),
-    ].join("\n");
     if (decision.mergeOnly && automatic) {
+      const reason = [
+        "Integration check: " + failure.rule.name + " " + failure.outcome + " exit=" + failure.exitCode,
+        "target=" + targetHead, "submitted=" + head, "tree=" + tree,
+        "run=" + failure.id, failure.output.slice(0, 3000),
+      ].join("\n");
       return { version: settings.version, reason };
     }
+    const { rule, environment, outcome, exitCode } = failure;
+    const command = redactSecrets([rule.program, ...rule.args].join(" "));
+    const platform = rule.localPlatform ?? (rule.program === "deslop-please" ? environment.host : "Docker");
+    const reason = "Integration check: " + command + " (" + platform + ") " + outcome +
+      (exitCode === null ? "" : " exit=" + exitCode);
     throw new TaskboardError("INTEGRATION_CHECK_FAILED", reason, {
-      ...plan.snapshot, runId: failure.id, exitCode: failure.exitCode, outcome: failure.outcome,
+      ...plan.snapshot, runId: failure.id, exitCode, outcome, command, platform, output: failure.output,
     });
   }
   return { version: settings.version };

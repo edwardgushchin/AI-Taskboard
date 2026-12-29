@@ -3645,6 +3645,8 @@ test("noChanges diff recovery requires independent evidence and accepts only onc
 
 test("BOARD_BUSY reading or writing auto-acceptance defers only the affected card alongside a queued acceptance conflict", async () => {
   const project = "acceptance-busy";
+  const check = { outcome: "timeout", exitCode: null, output: "ok\n".repeat(3000) };
+  const notices: { id: string; check?: unknown }[] = [];
   const tasks = ["T-0001", "T-0004", "T-0005", "T-0002", "T-0003"].map(id => ({
     id, status: "review", revision: 3, expertReviewPlanned: true, reviewApproved: true,
     reviewApprovalTargetHead: "target", reviewTargetHead: "target",
@@ -3673,7 +3675,13 @@ test("BOARD_BUSY reading or writing auto-acceptance defers only the affected car
     agentSlots: createAgentSlots(), projectIdentity: (key: string) => key,
     currentActiveGoal: () => undefined, executorBusy: () => false,
     boardRequests: new Map(), boardWorkRequests: new Map(),
-    broadcastBoardChat: (_project: string, _event: string, { error }: { error: string }) => errors.push(error),
+    broadcastBoardChat: (_project: string, event: string, data: { id: string; error: string; check?: unknown }) => {
+      if (event === "orchestrator-integration-check") {
+        notices.push(data);
+      } else {
+        errors.push(data.error);
+      }
+    },
     callCli: async (_project: string, [command, id]: string[]) => {
       if (command === "list") return { ok: true, data: board };
       if (command === "review") {
@@ -3685,6 +3693,9 @@ test("BOARD_BUSY reading or writing auto-acceptance defers only the affected car
       }
       assert.equal(command, "accept");
       writes.push(id);
+      if (id === "T-0006" && !notices.length) {
+        return { ok: false, error: { code: "INTEGRATION_CHECK_FAILED", message: "Timeout", details: check } };
+      }
       if (id === "T-0004" && lockHeld) return cliFailure("BOARD_BUSY", "SQLite lock held at accept");
       if (id === "T-0005") {
         const task = tasks.find(task => task.id === id)!;
@@ -3720,6 +3731,23 @@ test("BOARD_BUSY reading or writing auto-acceptance defers only the affected car
   await tick(1_000);
   assert.deepEqual(accepted, ["T-0002", "T-0001", "T-0004"]);
   assert.deepEqual(deferred, [busyRead, busyRead]);
+  const retry = { ...tasks[3], id: "T-0006", status: "review" };
+  tasks.push(retry);
+  await tick();
+  assert.equal(notices[0].id, retry.id);
+  assert.equal(notices[0].check, check);
+  // Retry the same approved snapshot without invalidating its error through a target change.
+  const attempts = runtime.autoBoards.get(watch).integrations;
+  for (const key of attempts.keys()) {
+    if (key.includes(retry.id)) {
+      attempts.delete(key);
+    }
+  }
+  await tick();
+  assert.equal(retry.status, "done");
+  assert.equal(notices.length, 2);
+  assert.equal(notices[1].id, retry.id);
+  assert.equal(notices[1].check, undefined);
   assert.deepEqual(errors, ["review T-0003: Cannot read submitted evidence"]);
 });
 
