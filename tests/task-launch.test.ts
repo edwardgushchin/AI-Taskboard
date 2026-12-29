@@ -570,7 +570,9 @@ function fixture(outcome: "busy" | "missing-rollout" | "failed" | "started" | "r
             assert.ok(markQueuedExecutorManual(location(project), task, pending.id));
           } else {
             deferExecutor(location(project), task.id, {
-              revision: task.revision, manualStart: true, earlyLaunch: task.codexThreadId ? undefined : { cwd },
+              revision: task.revision, manualStart: true,
+              restart: task.codexThreadId ? { cwd, threadId: task.codexThreadId } : undefined,
+              earlyLaunch: task.codexThreadId ? undefined : { cwd },
             });
           }
         }
@@ -1384,12 +1386,15 @@ test("manager task_start waits for the first subscription reading and requeues a
 });
 
 test("manager task_start saves and dispatches one request through an occupied executor slot", async t => {
-  for (const scenario of ["ready", "in_progress", "retry", "blocked", "cancel"] as const) {
+  for (const scenario of ["ready", "in_progress", "late overlap", "retry", "blocked", "cancel"] as const) {
     await t.test(scenario, async () => {
       const project = "project";
       const first = fixture("started", undefined, true);
       const { task } = first;
-      const initialStatus = { ready: "ready", in_progress: "in_progress", retry: "blocked", blocked: "blocked", cancel: "ready" } as const;
+      const initialStatus = {
+        ready: "ready", in_progress: "in_progress", "late overlap": "in_progress",
+        retry: "blocked", blocked: "blocked", cancel: "ready",
+      } as const;
       task.status = initialStatus[scenario];
       if (task.status === "ready") delete task.codexThreadId;
       if (task.status === "blocked") {
@@ -1448,12 +1453,27 @@ test("manager task_start saves and dispatches one request through an occupied ex
         reopened.openBoard(settings);
         reopened.access.full = scenario === "retry";
         assert.deepEqual(pending(reopened), requested);
+        if (scenario === "late overlap") {
+          const writePlan = { target: task.git!.target, files: [{ path: "visual/mod.rs", area: "commands" }] };
+          reopened.subscriptions.get(project).board.tasks.push({ id: "T-0428", status: "review", writePlan });
+          task.writePlan = writePlan;
+          task.revision++;
+        }
         if (scenario === "cancel") {
           assert.equal((await reopened.runtime.stopChat(project, task.id)).ok, true);
           assert.equal(pending(reopened).length, 0);
         }
         occupied();
         assert.equal(reopened.slots.available(project, "executor", { executor: 1 }), 1);
+        if (scenario === "late overlap") {
+          const board = reopened.subscriptions.get(project).board;
+          const next = reopened.runtime.nextDeferredExecutor(board, {}, { executor: 1, reviewer: 1 }, new Map());
+          assert.equal(next.candidate, undefined);
+          assert.equal(next.reserved, 0);
+          assert.deepEqual(pending(reopened), requested);
+          task.writePlan = { files: [{ path: "visual/mod.rs", area: "help" }] };
+          task.revision++;
+        }
         reopened.runtime.scheduleAgentWork();
         if (scenario !== "cancel") {
           await waitFor(() => reopened.launched.length === 1 || reopened.automationErrors.length > 0,

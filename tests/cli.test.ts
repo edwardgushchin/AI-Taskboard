@@ -2602,6 +2602,23 @@ test("planned writes keep the selected target and manual continuation across pla
     assert.equal(resumed.worktree, worktree);
     assert.equal(resumed.task.codexThreadId, thread);
     assert.ok(deferExecutor(root, third, undefined, entry.revision));
+
+    // A slot can be unavailable before either executor declares the overlap.
+    cli(root, ["start", third, "--compact"], {
+      actor: "user", revision: resumed.task.revision, queueExecutor: true, launchDetails: true,
+    });
+    const overlap = cli(root, ["update", third], { writePlan: { files } });
+    const waiting = runtimeEntries(root).find(item => matchesQueuedExecutor(item, overlap));
+    assert.ok(waiting?.manualStart);
+    assert.equal(waiting.restart?.threadId, thread);
+    assert.equal(waiting.restart?.cwd ?? waiting.earlyLaunch?.cwd, worktree);
+    const dispatch = (revision: number) => ({ actor: "agent", revision, queuedExecutor: true, launchDetails: true });
+    cli(root, ["start", third, "--compact"], dispatch(overlap.revision), "WRITE_AREA_BUSY");
+    const cleared = cli(root, ["update", third], { writePlan: null });
+    const continued = cli(root, ["start", third, "--compact"], dispatch(cleared.revision));
+    assert.equal(continued.worktree, worktree);
+    assert.equal(continued.task.codexThreadId, thread);
+    assert.ok(deferExecutor(root, third, undefined, waiting.revision));
   }
 });
 
