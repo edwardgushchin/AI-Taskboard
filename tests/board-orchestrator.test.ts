@@ -2683,7 +2683,7 @@ test("release dispatch rechecks the queue and milestone under the start lock", {
   assert.deepEqual(gitLaunches, [ordinary.id]);
 });
 
-async function goalIterationFixture(t: TestContext) {
+async function goalIterationFixture(t: TestContext, approve = true) {
   const f = fixture(t);
   await f.cli(["init"], { git: false });
   await f.cli(["settings"], { autoMode: true, reviewMode: "human", taskLimits: { executor: 1 } });
@@ -2691,7 +2691,11 @@ async function goalIterationFixture(t: TestContext) {
   const id = randomUUID();
   writeJson(f.binding, { provider: "codex", id: f.threadId, goalId: id, goal: { status: "active", objective } });
   const draft = (await f.cli(["create"], plannedDraft({ title: "First slice" }))).data;
-  await f.cli(["approve", draft.id]);
+  if (approve) {
+    await f.cli(["approve", draft.id]);
+  } else {
+    confirmFixtureDraft(f.project, draft.id);
+  }
   const snapshot = { goalId: id, questions: [], enabled: true, step: "Waiting for: obsolete T-0001" };
   saveIterativeGoal(f.project, snapshot);
   const board = (await f.cli(["list", "--compact"])).data;
@@ -2742,6 +2746,67 @@ test("a goal iteration resumes once after a stale daily quota recovery", { timeo
   await settle();
   assert.equal(starts, 1);
   assert.deepEqual(f.reviewNotices, []);
+});
+
+test("a busy draft approval wakes once after release across restart", async t => {
+  const { f, id, board, step } = await goalIterationFixture(t, false);
+  const [draft] = board.tasks;
+  const approval = { id: draft.id, revision: draft.revision };
+  const queue = (busy: boolean, task = draft, target = 2) =>
+    goalQueueCondition([task], [task], new Set(), 1, Date.now(), undefined, target, {
+      state: readIterativeGoal(f.project, id), project: f.project, busy: () => busy,
+    });
+  const turn = () => {
+    const reserve = queue(false);
+    assert.deepEqual(reserve.confirmedDrafts, [draft.id]);
+    return {
+      ...step, snapshot: readIterativeGoal(f.project, id), ...reserve,
+      reasons: [{ kind: "reserve", ready: 0, target: 2, freeExecutorSlots: 1, confirmedDrafts: [draft.id] }],
+    };
+  };
+  assert.deepEqual(queue(true).confirmedDrafts, []);
+  const first = await f.iterate(board, turn(), async act => {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const release = registerRuntime(f.project, { kind: "task", task: draft.id });
+      assert.ok(release);
+      try {
+        const result = await act("task_approve", approval);
+        assert.equal(result.error?.code, "CHAT_BUSY", JSON.stringify(result));
+      } finally {
+        release();
+      }
+      assert.ok(!runtimeEntries(f.project).some(entry => entry.task === draft.id));
+    }
+    const report = await act("goal_report", { text: "Waiting for the draft chat", requiredDraftId: draft.id });
+    assert.ok(report.ok, JSON.stringify(report));
+    return { text: "Waiting", goalStatus: "active" };
+  });
+  assert.ok(first.ok, JSON.stringify(first));
+  f.restartReviewRuntime();
+  assert.deepEqual(queue(true).confirmedDrafts, []);
+  assert.deepEqual(queue(false, { ...draft, revision: draft.revision + 1 }).confirmedDrafts, []);
+  assert.deepEqual(queue(false, { ...draft, managerCanApproveDraft: undefined }).confirmedDrafts, []);
+  assert.equal(queue(false, draft, 0).confirmedDrafts, undefined);
+  const second = await f.iterate(board, turn(), async act => {
+    assert.deepEqual(queue(false).confirmedDrafts, []);
+    // The observer missed the release. Approval must consult the current registry.
+    f.agentSlots.busy = (_project, task) => task === draft.id;
+    const result = await act("task_approve", approval);
+    assert.equal(result.data?.status, "ready", JSON.stringify(result));
+    assert.ok((await act("goal_read", {})).ok);
+    assert.ok((await act("goal_report", { text: "Approved" })).ok);
+    return { text: "Approved", goalStatus: "active" };
+  });
+  assert.ok(second.ok, JSON.stringify(second));
+  const ready = (await f.cli(["show", draft.id])).data;
+  assert.equal(ready.status, "ready");
+  assert.deepEqual(queue(false, ready).confirmedDrafts, []);
+  const selected = nextReadyTask([ready], new Map(), () => false);
+  assert.equal(selected?.id, draft.id);
+  const started = await f.cli(["start", ready.id], { revision: ready.revision });
+  assert.equal(started.data?.task.status, "in_progress", JSON.stringify(started));
+  assert.equal(nextReadyTask([started.data.task], new Map(), () => false), undefined);
+  assert.equal(f.activeOperations(), 0);
 });
 
 test("a reserve report waits on the queue at report time across restart", async t => {
@@ -2946,6 +3011,8 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
   let invalidateObservation = false;
   let observations = 0;
   let staleDispatch = false;
+  let busyDraft: string | undefined;
+  let budgetExhausted = false;
   const other = {
     ...watch,
     board: {
@@ -2960,7 +3027,8 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
   const goalWork = new Map();
   const runtime = runInNewContext(dispatcherSource + "\n({ scheduleAutoBoard, autoBoards })", {
     ...dispatcherRecovery,
-    applicationUpdates: { installing: false }, quotaWait: undefined, quotaPlanPaused: () => false, boardBudgetFailure: () => undefined, closingProjects: new Set(),
+    applicationUpdates: { installing: false }, quotaWait: undefined, quotaPlanPaused: () => false,
+    boardBudgetFailure: () => budgetExhausted, closingProjects: new Set(),
     subscriptions: new Map<string, unknown>([[project, watch], [other.board.project, other]]),
     publishReviewActivity(root: string) {
       reviewActivity.push(root);
@@ -2990,7 +3058,8 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
     goalMessages: () => ownerMessages, goalQueueCondition, goalEventConditions, goalReserveTarget, iterativeEnabled, intervalDeadline,
     readIterativeGoal: () => state, saveIterativeGoal: (_project: string, next: typeof state) => { state = next; },
     boardWorkRequests: goalWork, boardRequests: new Map(), backgroundManagerRequests: new Map(),
-    boardGoalResumes: new Map(), boardGoalClears: new Map(), chatRuns: new Set(), executorBusy: () => false,
+    boardGoalResumes: new Map(), boardGoalClears: new Map(), chatRuns: new Set(),
+    executorBusy: (_project: string, id: string) => busyDraft === id,
     broadcastBoardChat: (root: string, event: string, { error }: { error: string }) => {
       if (root === other.board.project) {
         reviewErrors.push(event + ": " + error);
@@ -3223,7 +3292,7 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
   await tick();
   assert.equal(turns.length, beforeEvents + 3);
   assert.deepEqual(turns.at(-1), { ready: 3, target: 4, freeExecutorSlots: 0 });
-  const confirmed = { ...cards[2], status: "draft", managerCanApproveDraft: true };
+  const confirmed = { ...cards[2], status: "draft", revision: 3, managerCanApproveDraft: true };
   board.tasks.push(confirmed);
   await tick();
   await tick();
@@ -3231,6 +3300,26 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
   assert.deepEqual(turnReasons.at(-1), [
     { kind: "reserve", ready: 3, target: 4, freeExecutorSlots: 0, confirmedDrafts: [cards[2].id] },
   ]);
+
+  state.requiredDraftId = confirmed.id;
+  state.reserveDrafts = [{ id: confirmed.id, briefRevision: 0, busyRevision: confirmed.revision }];
+  busyDraft = confirmed.id;
+  await tick();
+  busyDraft = undefined;
+  board.settings.autoQueue.paused = true;
+  await tick();
+  board.settings.autoQueue.paused = false;
+  state.enabled = false;
+  await tick();
+  state.enabled = true;
+  budgetExhausted = true;
+  await tick();
+  budgetExhausted = false;
+  assert.equal(turns.length, beforeEvents + 4);
+  await tick();
+  await tick();
+  assert.equal(turns.length, beforeEvents + 5);
+  assert.deepEqual(turnReasons.at(-1), turnReasons.at(-2));
 });
 
 async function noChangesReviewFixture(t: TestContext) {
