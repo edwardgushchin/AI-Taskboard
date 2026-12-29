@@ -42,9 +42,14 @@ export function fixture(t: TestContext, automatic = false) {
     ...process.env, TMP: root, TEMP: root, TMPDIR: root,
     AI_TASKBOARD_CHECK_PROFILE: profile, NODE_COMPILE_CACHE: join(root, "cache"),
   };
+  let executable = process.execPath;
+  function useRuntime(path: string) {
+    executable = path;
+    Object.assign(env, { ELECTRON_RUN_AS_NODE: "1" });
+  }
   function invoke(args: string[], input: unknown = {}) {
     return new Promise<any>((resolve, reject) => {
-      const child = execFile(process.execPath, [entry, "--project", project, "--json", ...args, "--stdin"], {
+      const child = execFile(executable, [entry, "--project", project, "--json", ...args, "--stdin"], {
         ...options, env,
       }, (error, stdout, stderr) => {
         if (!stdout) {
@@ -122,5 +127,5 @@ export function fixture(t: TestContext, automatic = false) {
     assert.ok(!readdirSync(root).some(name => name.startsWith("taskboard-refs-")));
     t.diagnostic("Analyzer runs=" + runs.size + " remaining=0");
   }
-  return { setup, project, env, git, cli, invoke, rule, runs, saved, started, disposed };
+  return { setup, project, env, git, cli, invoke, rule, runs, saved, started, disposed, useRuntime };
 }

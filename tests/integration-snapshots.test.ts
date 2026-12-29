@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createRequire } from "node:module";
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createHash, createHmac, randomUUID } from "node:crypto";
@@ -9,6 +11,42 @@ import { projectChecks } from "../src/desktop/project-check-settings.ts";
 import { recordExecutorResult } from "../src/desktop/executor-results.ts";
 
 suite("integration snapshots", { concurrency: 2 }, () => {
+  for (const fromElectron of [false, true]) {
+    for (const advance of [false, true]) {
+      const direction = fromElectron ? "Electron to CLI" : "CLI to Electron";
+      test(direction + (advance ? " after target change" : " on same tree"), { skip }, async t => {
+        const { setup, project, env, git, cli, rule, disposed, useRuntime } = fixture(t);
+        const { id, submit } = await setup();
+        const electron: string = createRequire(import.meta.url)("electron");
+        useRuntime(electron);
+        const node = execFileSync(electron, ["-p", "process.version"], { env, windowsHide: true, encoding: "utf8" }).trim();
+        useRuntime(fromElectron ? electron : process.execPath);
+        await rule(30, ["review", "merge"], [], true);
+        await rule(30, ["review", "merge"], [], false, 1);
+        await cli(["preview", id, "--compact"], { runChecks: true });
+        const task = await submit();
+        if (advance) {
+          writeFileSync(join(project, "local"), "updated");
+          git("commit", "-am", "advance target");
+        }
+        useRuntime(fromElectron ? process.execPath : electron);
+        const targetHead = git("rev-parse", "HEAD");
+        await cli(["accept", id], { revision: task.revision, targetHead });
+        const { events } = await cli(["timeline", id]);
+        const results = events.filter((row: { event: string }) => row.event === "review-merge")
+          .map((row: { result: string }) => row.result).sort();
+        t.diagnostic(JSON.stringify({ cli: process.version, electronNode: node, results }));
+        if (node !== process.version) {
+          const reason = advance ? "different-environment-and-tree" : "different-environment";
+          assert.deepEqual(results, [reason, reason]);
+        } else {
+          assert.deepEqual(results, advance ? ["different-tree", "different-tree"] : ["credited", "match"]);
+        }
+        disposed(node === process.version && !advance ? 3 : 4);
+      });
+    }
+  }
+
   test("signed submission matches merge inputs without skipping either run", { skip }, async t => {
     const { setup, project, env, git, cli, rule, disposed } = fixture(t);
     const { id, submit } = await setup();
@@ -61,12 +99,20 @@ suite("integration snapshots", { concurrency: 2 }, () => {
     const original = join(dir, run.id + ".json");
     writeFileSync(latest, JSON.stringify({ ...pointer, signature: "bad" }));
     assert.equal(compare(), "invalid-signature");
+    writeFileSync(latest, JSON.stringify(pointer));
+    writeFileSync(original, JSON.stringify({ ...run, runtime: { ...run.runtime, node: "v0.0.0" } }));
+    assert.equal(compare(), "invalid-signature");
     const sign = (fields: object) => {
       const report = { ...run, ...fields };
       const signature = createHmac("sha256", secret).update(JSON.stringify([pointer.key, report])).digest("hex");
       writeFileSync(original, JSON.stringify(report));
       writeFileSync(latest, JSON.stringify({ ...pointer, signature }));
     };
+    sign({ runtime: undefined });
+    assert.equal(compare(), "match");
+    const legacy = JSON.parse(readFileSync(latest, "utf8"));
+    writeFileSync(latest, JSON.stringify({ ...legacy, key: "0".repeat(64) }));
+    assert.equal(compare(), "unverified-legacy-report");
     for (const fields of [{ pending: true }, { truncated: true }, { exitCode: 1 }, { outcome: "failed" }]) {
       sign(fields);
       assert.equal(compare(), "unsuccessful");
