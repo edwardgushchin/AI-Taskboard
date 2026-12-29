@@ -1,3 +1,4 @@
+import { writeBlocker } from "../src/cli/write-plan.ts";
 import { activeManagerGoal, managerGoalState } from "../src/cli/manager-goal.ts";
 import localization from "../src/desktop/localization.cjs";
 import { activeRunSummary } from "../src/desktop/active-runs.ts";
@@ -143,7 +144,7 @@ function fixture(options: {
     noteSchedule: () => scheduled.push(true), setImmediate: (callback: () => void) => callback(), reserveAgent: slots.acquire,
     scheduleAutoReview: () => {}, scheduleDraftDiscussions: () => {}, scheduleDraftDiscussionChecks: () => {},
     CodexModelUnavailable,
-    launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
+    writeBlocker, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
     boardGoalResumes: new Map(),
     broadcastBoardChat: (_project: string, _type: string, { error }: { error: string }) => assert.fail(error),
     executorBusy: (project: string, id: string) => runtime.chatRuns.has(project + "\0" + id),

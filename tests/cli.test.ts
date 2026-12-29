@@ -2529,6 +2529,95 @@ test("write plans warn across active Git tasks without blocking separate functio
   assert.equal(show().writeWarnings, undefined);
 });
 
+test("planned writes serialize racing starts and leave a manual request ready until cancellation", async t => {
+  const root = fixture(t, true);
+  cli(root, ["init"]);
+  const files = [{ path: "visual/mod.rs", area: "commands" }];
+  const ids = ["First", "Second"].map(title => {
+    const { id } = cli(root, ["create"], { title, criteria: ["Verified"], writePlan: { files } });
+    approveFixture(root, ["approve", id]);
+    return id;
+  });
+  const results = await Promise.all(ids.map(async id => {
+    const processHandle = spawn(process.execPath, commandArgs(root, ["start", id]), { env, windowsHide: true });
+    let output = "";
+    processHandle.stdout.on("data", data => {
+      output += data;
+    });
+    await once(processHandle, "close");
+    return JSON.parse(output);
+  }));
+  assert.equal(results.filter(result => result.ok).length, 1, JSON.stringify(results));
+  const winner = results.find(result => result.ok).data.task;
+  const loser = ids.find(id => id !== winner.id);
+  assert.ok(loser);
+  assert.equal(results.find(result => !result.ok).error.code, "WRITE_AREA_BUSY");
+  const pending = cli(root, ["start", loser, "--compact"], { actor: "manager", launchDetails: true, queueExecutor: true });
+  assert.equal(pending.queued, true);
+  assert.equal(pending.task.status, "ready");
+  const waiting = cli(root, ["show", loser]);
+  assert.equal(waiting.git, undefined);
+  assert.equal(waiting.launchRequested, true);
+  assert.deepEqual(runtimeEntries(root), []);
+  cli(root, ["cancel", winner.id], { actor: "user", revision: winner.revision, reason: "Withdrawn" });
+  const released = cli(root, ["start", loser]).task;
+  assert.equal(released.status, "in_progress");
+  assert.equal(released.launchRequested, undefined);
+});
+
+test("planned writes keep dirty work through late overlap, review return and integration", t => {
+  const root = fixture(t, true);
+  cli(root, ["init"]);
+  cli(root, ["settings"], { reviewMode: "human" });
+  const files = ["visual/mod.rs", "visual/render.rs"].map(path => ({ path, area: "commands" }));
+  const start = (title: string, area: string) => {
+    const writePlan = { files: files.map(file => ({ ...file, area })) };
+    const { id } = cli(root, ["create"], { title, criteria: ["Verified"], writePlan });
+    approveFixture(root, ["approve", id]);
+    return cli(root, ["start", id]);
+  };
+  const first = start("First", "commands");
+  const second = start("Second", "help");
+  const id = first.task.id;
+  const other = second.task.id;
+  const original = git(second.worktree, "rev-parse", "HEAD");
+  for (const { worktree } of [first, second]) {
+    mkdirSync(join(worktree, "visual"));
+    writeFileSync(join(worktree, files[0].path), worktree === first.worktree ? "accepted" : "local");
+  }
+  cli(root, ["update", other], { writePlan: { files }, priority: "urgent" });
+  assert.deepEqual(cli(root, ["show", other]).writeWarnings, files.map(file => ({ id, ...file })));
+  const wait = () => cli(root, ["start", other], undefined, "WRITE_AREA_BUSY");
+  wait();
+  assert.equal(cli(root, ["start", id]).worktree, first.worktree);
+  const submit = () => {
+    const { token } = cli(first.worktree, ["preview", id]);
+    return cli(first.worktree, ["submit", id], { token, message: "feat: register commands",
+      summary: "Registered", checks: ["Verified"] });
+  };
+  submit();
+  wait();
+  const review = () => cli(root, ["review", id]);
+  cli(root, ["request-changes", id], { revision: review().revision, reason: "Complete commands", actor: "user" });
+  wait();
+  cli(root, ["start", id]);
+  writeFileSync(join(first.worktree, files[1].path), "registered");
+  submit();
+  const { revision, targetHead, message } = review();
+  cli(root, ["accept", id], { revision, targetHead, message });
+  const accepted = git(root, "rev-parse", "HEAD");
+  git(root, "branch", "-m", "temporarily-renamed");
+  cli(root, ["start", other], undefined, "GIT_FAILED");
+  assert.equal(readFileSync(join(second.worktree, files[0].path), "utf8"), "local");
+  git(root, "branch", "-m", "main");
+  const resumed = cli(root, ["start", other, "--compact"], { launchDetails: true });
+  assert.equal(resumed.worktree, second.worktree);
+  assert.ok(resumed.task.feedback.includes(accepted));
+  assert.ok(resumed.task.feedback.includes("visual/render.rs"));
+  assert.equal(git(second.worktree, "rev-parse", "HEAD"), original);
+  assert.equal(readFileSync(join(second.worktree, files[0].path), "utf8"), "local");
+});
+
 test("dependencies prevent worktree creation until every dependency is completed", t => {
   const root = fixture(t, true);
   cli(root, ["init"]);

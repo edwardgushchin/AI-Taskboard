@@ -2,7 +2,9 @@ import { priorities, taskReviewMode } from "../cli/model.ts";
 import type { BoardSettings, Task } from "../cli/model.ts";
 import { earliestOpenRelease, releaseWait } from "../cli/auto-queue.ts";
 
-export type QueueTask = Pick<Task, "id" | "status" | "priority" | "dueDate" | "milestone" | "schedule" | "launchRequested"> & {
+import { writeBlocker, type PlannedTask } from "../cli/write-plan.ts";
+
+export type QueueTask = PlannedTask & Pick<Task, "id" | "status" | "priority" | "dueDate" | "milestone" | "schedule" | "launchRequested"> & {
   questionAudience?: "owner" | "manager";
   readySince?: string; unfinishedDependencies?: string[]; mergeRepair?: boolean;
 };
@@ -46,7 +48,7 @@ export function launchableTasks<T extends QueueTask>(tasks: T[], now: number, qu
   const release = earliestOpenRelease(boardTasks);
   return tasks.filter(task => task.status === "ready" && !task.questionAudience &&
     !queue?.held.includes(task.id) && !releaseWait(task, release) &&
-    !task.unfinishedDependencies?.length && (!task.schedule || (!task.schedule.paused && Date.parse(task.schedule.nextAt) <= now)));
+    !task.unfinishedDependencies?.length && !writeBlocker(task, boardTasks) && (!task.schedule || (!task.schedule.paused && Date.parse(task.schedule.nextAt) <= now)));
 }
 
 export function nextReadyTask<T extends QueueTask>(tasks: T[], milestoneDates: ReadonlyMap<number, string | null>, busy: (id: string) => boolean,

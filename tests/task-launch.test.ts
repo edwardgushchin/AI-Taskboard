@@ -1,3 +1,4 @@
+import { writeBlocker } from "../src/cli/write-plan.ts";
 import { plannedDraft } from "./fixtures/planned-draft.ts";
 import localization from "../src/desktop/localization.cjs";
 import { waitingForKimi } from "../src/desktop/kimi-limits.ts";
@@ -410,7 +411,7 @@ function fixture(outcome: "busy" | "missing-rollout" | "failed" | "started" | "r
     scheduleMaintenance: async () => {}, scheduleAutoReview: () => {}, scheduleDraftDiscussions: () => {},
     scheduleDraftDiscussionChecks: () => {},
     scheduleLimitChat: () => {},
-    autoQueuePaused, hasDispatchPlan, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
+    autoQueuePaused, hasDispatchPlan, writeBlocker, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
     advancedRepairFailure, reviewsAcceptanceRepair, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer,
     taskAgentSettings, currentActiveGoal: () => undefined, backgroundManagerRequests: new Map(),
     boardGoalResumes: new Map(), replyingTasks: new Set(), rememberTaskCodexThread: () => {},
