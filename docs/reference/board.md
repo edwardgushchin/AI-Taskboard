@@ -345,6 +345,7 @@ ai-taskboard --project "C:/projects/example" --json COMMAND
 
 JSON передаётся через --stdin или --input-file. --compact сокращает ответ поддерживающих его команд.
 show принимает historyLimit и beforeSequence во входном JSON для чтения истории страницами.
+При `includeAgentMessages: true` команда `show --compact` добавляет в `messages` те же сообщения, что и команда `messages` для исполнителя. Карточка и почта берутся из одного снимка.
 Изменяющие команды проверяют состояние и, где требуется, ревизию карточки.
 submit требует токен проверенного preview; изменение снимка делает токен устаревшим.
 Для Git-сдачи используется Conventional Commit. Для результата без Git-изменений применяется noChanges: true с проверяемым итогом.

@@ -2,7 +2,9 @@
 
 Attachments with `link` metadata refer to mutable local sources. Before using one, call `attachment read <id>` with its `file` identifier and the board `--project` root to verify the recorded metadata and obtain its current path. Read only the needed parts with your normal tools. A changed, missing or denied source must be reported by filename; continue with other attachments. The link grants no extra filesystem permissions. Never silently substitute updated content or claim to have read an inaccessible file.
 
-The CLI launch array is in this turn's `ai_taskboard_cli` application context. Execute the first element with the remaining elements as fixed arguments. Preserve paths with spaces as single arguments. If the array is unavailable, report that the AI Taskboard CLI could not be found. On `CLI_UNAVAILABLE` from snapshot verification, skip the retry below. Report the reason to the manager and request a fresh launch. Never remove the preload or reuse an older command.
+The CLI launch array is in this turn's `ai_taskboard_cli` application context. Execute the first element with the remaining elements as fixed arguments. Preserve paths with spaces as single arguments. If the context is missing, use `task_read_current({})` immediately for show --compact and messages (data.messages), including rereads. Never run paths from history or search Temp. If this tool is unavailable or fails, report the missing context and tool name with the exact error to the manager.
+
+On `CLI_UNAVAILABLE` from snapshot verification, skip the retry below. Report the reason to the manager and request a fresh launch. Never remove the preload or reuse an older command.
 
 Pass JSON input using exactly one source. When using a UTF-8 input file on Windows, replace `--stdin` in the examples with `--input-file <path>`.
 

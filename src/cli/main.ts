@@ -372,7 +372,12 @@ function compactTaskDetails(task: ReturnType<typeof readTaskDetails>, input: Rec
   const entries = history.slice(start, end).map(({ run: _run, chat, ...entry }, index) => ({
     ...entry, sequence: start + index + 1, ...(chat?.files?.length ? { files: chat.files } : {}),
   }));
-  return { ...current, historyLength: history.length, ...(limit ? { history: entries } : {}) };
+  return {
+    ...current,
+    historyLength: history.length,
+    ...(limit ? { history: entries } : {}),
+    ...(input.includeAgentMessages === true ? { messages: taskMessages(task, "agent") } : {}),
+  };
 }
 
 function reviewWithSettings(store: BoardStore, task: Task, review: ReturnType<typeof inspectReview>, input: Record<string, unknown>) {
