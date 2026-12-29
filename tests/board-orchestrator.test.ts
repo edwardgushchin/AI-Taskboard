@@ -185,6 +185,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
   let clock: number | undefined;
   const milestoneDeletion = { run: undefined as ((input: Record<string, unknown>, signal: AbortSignal) => unknown) | undefined };
   let beforeReviewRead: (() => void) | undefined;
+  let afterList: (() => Promise<void>) | undefined;
   let snapshot: typeof import("../src/desktop/cli-snapshot.ts") | undefined;
   let beforeReviewDecision: ((input: unknown) => ReturnType<typeof cliFailure> | undefined) | undefined;
   const repairFeedback: string[] = [];
@@ -226,7 +227,13 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
       return reply;
     };
     if (args[0] === "review" && args.length === 2 && withReviewRead) return withReviewRead(execute, input);
-    return execute();
+    const result = execute();
+    if (args[0] === "list" && afterList) {
+      const change = afterList;
+      afterList = undefined;
+      await change();
+    }
+    return result;
   };
   const { autoReviewInstructions, autoReviewReadTools, autoReviewTaskTools, deliveryKey, boardActions, boardInstructions, boardMcpTools, boardTools,
     manualReviewInstructions, reviewerTools, reviewReportProblem } = runInNewContext(
@@ -722,6 +729,9 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
     interceptReviewRead: (intercept: typeof withReviewRead) => { withReviewRead = intercept; },
     setClock: (time: number) => { clock = time; },
     beforeReviewRead: (change: () => void) => { beforeReviewRead = change; },
+    afterList(change: () => Promise<void>) {
+      afterList = change;
+    },
     beforeReviewDecision: (change: typeof beforeReviewDecision) => { beforeReviewDecision = change; },
     waitForPlan: (waiting: boolean) => {
       planWaiting = waiting;
@@ -2978,6 +2988,82 @@ test("a busy draft approval wakes once after release across restart", async t =>
   assert.equal(started.data?.task.status, "in_progress", JSON.stringify(started));
   assert.equal(nextReadyTask([started.data.task], new Map(), () => false), undefined);
   assert.equal(f.activeOperations(), 0);
+});
+
+test("a reserve wait survives executor turn registration and log writes after launch", async t => {
+  const { f, id, draft, board, step } = await goalIterationFixture(t);
+  const reason = { kind: "reserve", ready: 1, target: 2, freeExecutorSlots: 1 };
+  const text = "Waiting for: submission of T-0001";
+  let release: ReturnType<typeof registerRuntime>;
+  const result = await f.iterate(board, { ...step, reasons: [reason] }, async act => {
+    const initial = await act("goal_read", {});
+    assert.deepEqual(initial.data.observation.ready, [draft.id]);
+    const started = await f.cli(["start", draft.id]);
+    assert.ok(started.ok, JSON.stringify(started));
+    const slot = registerRuntime(f.project, { kind: "slot", role: "executor", task: draft.id });
+    assert.ok(slot);
+    release = slot;
+    const stale = await act("goal_report", { text });
+    assert.equal(stale.error?.code, "REVISION_CONFLICT");
+    const current = await act("goal_read", {});
+    assert.equal(current.data.observation.freeExecutorSlots, 0);
+    assert.equal(current.data.observation.cards[0].status, "in_progress");
+    slot.run(() => rememberExecutorTurn(f.project, draft.id, {
+      threadId: f.threadId, clientId: "request", turnId: "turn"
+    }));
+    const registered = await act("goal_report", { text });
+    const fresh = await act("goal_read", {});
+    const logged = await f.cli(["run-log", draft.id, "--compact"], {
+      entries: [{ id: "item", type: "agentMessage", title: "", text: "Started", status: "completed" }]
+    });
+    assert.ok(logged.ok, JSON.stringify(logged));
+    assert.equal(logged.data.revision, started.data.task.revision);
+    const saved = await act("goal_report", { text });
+    assert.deepEqual(fresh.data.observation, current.data.observation);
+    assert.ok(registered.ok, JSON.stringify(registered));
+    assert.ok(saved.ok, JSON.stringify(saved));
+    return { text, goalStatus: "active" };
+  }).finally(() => release?.());
+  assert.ok(result.ok, JSON.stringify(result));
+  assert.equal(runtimeEntries(f.project).some(entry => entry.task === draft.id), false);
+  f.restartReviewRuntime();
+  const state = readIterativeGoal(f.project, id);
+  assert.equal(state.step, text);
+  assert.equal(state.observation?.goalId, id);
+  assert.equal(state.waitFor, JSON.stringify([2, [], []]));
+  assert.equal(state.reserveTurn?.waiting, true);
+});
+
+test("a goal report rechecks owner edits and a card event during the write", async t => {
+  const { f, id, draft, board, step } = await goalIterationFixture(t);
+  const text = "Waiting for: submission of T-0001";
+  const result = await f.iterate(board, step, async act => {
+    assert.ok((await act("goal_read", {})).ok);
+    const goal = { status: "active", objective: "Reconsider the queue" };
+    writeJson(f.binding, { provider: "codex", id: f.threadId, goalId: id, goal });
+    const edited = await act("goal_report", { text });
+    assert.equal(edited.error?.code, "REVISION_CONFLICT");
+    assert.equal((await act("goal_read", {})).data.goal.objective, goal.objective);
+    f.afterList(async () => {
+      const blocked = await f.cli(["block", draft.id], {
+        allowUnstarted: true, reason: "Missing permission", condition: "Ask owner"
+      });
+      assert.ok(blocked.ok, JSON.stringify(blocked));
+    });
+    const stale = await act("goal_report", { text });
+    assert.equal(stale.error?.code, "REVISION_CONFLICT");
+    assert.notEqual(readIterativeGoal(f.project, id).step, text);
+    const fresh = await act("goal_read", {});
+    assert.equal(fresh.data.observation.cards[0].reason, "Missing permission");
+    const paused = { ...readIterativeGoal(f.project, id), enabled: false };
+    saveIterativeGoal(f.project, paused);
+    const stopped = await act("goal_report", { text: "Waiting for: owner on T-0001" });
+    assert.equal(stopped.error?.code, "REVISION_CONFLICT");
+    assert.deepEqual(readIterativeGoal(f.project, id), paused);
+    return { text: "", goalStatus: "active" };
+  });
+  assert.ok(result.ok, JSON.stringify(result));
+  assert.equal(readIterativeGoal(f.project, id).enabled, false);
 });
 
 for (const independent of [true, false]) {
