@@ -417,6 +417,7 @@
   "ui.review_access_request_f6325f6e": "Examiner la demande d'accès",
   "ui.answer_the_manager_be5b6afe": "Répondez au gérant",
   "ui.view_7aa05de3": "Voir ",
+  "ui.manager_question_timeout": "Le délai de réponse du gestionnaire pour {id} a expiré. Le tableau réessaiera si la question reste ouverte.",
   "ui.automatic_review_was_interrupted_2fded29c": "L'examen automatique a été interrompu.",
   "ui.thinking_14a886f3": "Penser…",
   "ui.waiting_for_the_codex_chat_to_become_available_ddb2e85f": "En attendant que le chat Codex soit disponible…",

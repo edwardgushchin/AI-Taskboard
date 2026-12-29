@@ -417,6 +417,7 @@
   "ui.review_access_request_f6325f6e": "アクセス要求の確認",
   "ui.answer_the_manager_be5b6afe": "マネージャーに答えてください",
   "ui.view_7aa05de3": "見る ",
+  "ui.manager_question_timeout": "タスク {id} へのマネージャーの回答がタイムアウトしました。質問が未解決の場合、ボードは再試行します。",
   "ui.automatic_review_was_interrupted_2fded29c": "自動レビューが中断されました。",
   "ui.thinking_14a886f3": "考え中…",
   "ui.waiting_for_the_codex_chat_to_become_available_ddb2e85f": "Codex チャットが利用可能になるのを待っています…",

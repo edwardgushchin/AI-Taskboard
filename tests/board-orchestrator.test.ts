@@ -691,6 +691,11 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
       return runtime.runBoardRequest(sender, board, "Advance the goal", [], "iterate", false, undefined,
         undefined, undefined, false, undefined, undefined, step);
     },
+    questionNotice: (board: unknown, prompt: string, notice: unknown, reply: Reply) => {
+      respond = reply;
+      return runtime.runBoardRequest(sender, board, prompt, [], false, false,
+        undefined, undefined, undefined, notice);
+    },
     automaticNotice: (board: unknown) =>
       runtime.runBoardRequest(sender, board, "AI Taskboard queue: test notice", [], false, false, undefined, undefined, undefined, true),
     draftNotice: (board: { managerInbox: unknown[] }, reply?: Reply) => {
@@ -4239,6 +4244,115 @@ function attemptWhileBoardLocked<T>(project: string, attempt: () => T): T {
     return result;
   }, 0);
 }
+
+test("manager question timeout after provider/retry only retries unanswered messages", async t => {
+  const f = fixture(t);
+  await f.cli(["init"], { git: false });
+  await f.cli(["settings"], { autoMode: true });
+  const { data: board } = await f.cli(["list", "--compact"]);
+  board.managerInbox = ["T-0004", "T-0005", "T-0006"].map(id => ({ id, kind: "question", sequence: 7 }));
+  const watch = {
+    board, tabs: new Set([{ window: { isDestroyed: () => false, webContents: {} } }]),
+    reviewerRuns: new Map(),
+  };
+  let pending: Promise<unknown> | undefined;
+  const requests: string[] = [];
+  const warnings: string[][] = [];
+  const errors: string[] = [];
+  const runtime = runInNewContext(dispatcherSource + "\n({ scheduleAutoBoard, autoBoards })", {
+    ...dispatcherRecovery, subscriptions: new Map([[f.project, watch]]), closingProjects: new Set(),
+    applicationUpdates: { installing: false }, quotaWait: undefined, quotaPlanPaused: () => false,
+    boardBudgetFailure: () => undefined, isManual, taskReviewMode, usesIndependentReviewer, writeBlocker,
+    launchableTasks, nextReadyTask, pendingReviewApprovals, boardGoalResumes: new Map(),
+    agentSlots: { entries: () => [], available: () => 1 }, projectIdentity: (key: string) => key,
+    currentActiveGoal: () => undefined, boardWorkRequests: new Map(), backgroundManagerRequests: new Map(),
+    boardRequests: new Map(), chatRuns: new Map(), executorBusy: () => false,
+    callCli: () => ({ ok: true, data: board }),
+    runBoardRequest: async (_sender: unknown, current: unknown, prompt: string, ...options: unknown[]) => {
+      requests.push(prompt);
+      if (requests.length === 1) {
+        pending = f.questionNotice(current, prompt, options[6], async () => {
+          board.managerInbox.shift();
+          throw new CodexResponseTimeout({
+            stage: "notification", idleMs: 180983, process: "running", lastEvent: "provider/retry",
+          });
+        });
+        return pending;
+      }
+      if (requests.length === 3) {
+        board.managerInbox = [];
+      }
+      return { ok: true, data: {} };
+    },
+    broadcastBoardChat: (_project: string, type: string, data: { timedOutTasks: string[]; error: string }) => {
+      if (type === "orchestrator-question-timeouts") {
+        warnings.push([...data.timedOutTasks]);
+      } else {
+        errors.push(data.error);
+      }
+    },
+  });
+  const start = Date.now() + 60_000;
+  const tick = async (elapsed: number) => {
+    runtime.scheduleAutoBoard(watch, start + elapsed);
+    while (runtime.autoBoards.get(watch)?.running) {
+      await wait(1);
+    }
+  };
+  await tick(0);
+  await pending;
+  await wait(1);
+  await tick(1);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(warnings.at(-1), ["T-0005", "T-0006"]);
+  board.managerInbox.pop();
+  await tick(29_999);
+  assert.deepEqual(warnings.at(-1), ["T-0005"]);
+  assert.equal(requests.length, 1);
+  await tick(30_000);
+  assert.match(requests[1], /T-0005/);
+  assert.doesNotMatch(requests[1], /T-0004|T-0006/);
+  await tick(30_001);
+  assert.deepEqual(warnings.at(-1), ["T-0005"]);
+  assert.equal(requests.length, 2);
+  await tick(60_000);
+  await tick(60_001);
+  await tick(90_000);
+  assert.equal(requests.length, 3);
+  assert.deepEqual(warnings.at(-1), []);
+  assert.equal(runtime.autoBoards.get(watch).questionTimeouts.size, 0);
+  assert.deepEqual(errors, []);
+});
+
+test("manager timeouts and review failures for the same task clear independently", () => {
+  const renderer = source("renderer.js");
+  const start = renderer.indexOf("const questionWarning =");
+  const warning = { hidden: true, textContent: "", setAttribute() {} };
+  const progress = { hidden: true, textContent: "", before() {} };
+  const editor = runInNewContext(renderer.slice(start, renderer.indexOf("const busy = value", start)) + "\neditor", {
+    editor: {}, progress, element: () => warning,
+    t: (key: string, args = {}) => localization.text(key, args, "ru"),
+  });
+  const chat = source("chat.js");
+  const handler = chat.slice(chat.indexOf("function updateChat("), chat.indexOf("function legacyTokenUsageFailure("));
+  const update = runInNewContext(handler + "\nupdateChat", {
+    byId: () => ({ firstChild: editor }), frame: { project: "board" },
+  });
+  const show = (timedOutTasks: string[]) => update({
+    project: "board", type: "orchestrator-question-timeouts", timedOutTasks,
+  });
+  for (let cycle = 0; cycle < 3; cycle++) {
+    show(["T-0005"]);
+    assert.equal(warning.hidden, false);
+    assert.match(warning.textContent, /Менеджер.*T-0005.*Время ожидания истекло.*повторит/);
+    assert.equal(progress.hidden, true);
+    editor.reviewError("Rejected", "T-0005");
+    show([]);
+    assert.equal(warning.hidden, true);
+    assert.match(progress.textContent, /Авторевью прервалось\.\nRejected/);
+    editor.reviewError("", "T-0005");
+  }
+});
 
 test("BOARD_BUSY delays only the affected board and rebuilds manager notices after auto mode resumes", async () => {
   const createWatch = (project: string) => ({

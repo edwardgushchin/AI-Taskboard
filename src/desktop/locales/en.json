@@ -599,6 +599,7 @@
   "ui.review_access_request_f6325f6e": "Review access request",
   "ui.answer_the_manager_be5b6afe": "Answer the manager",
   "ui.view_7aa05de3": "View ",
+  "ui.manager_question_timeout": "The manager’s reply for {id} timed out. The board will retry if the question is still open.",
   "ui.automatic_review_was_interrupted_2fded29c": "Automatic review was interrupted.",
   "ui.thinking_14a886f3": "Thinking…",
   "ui.waiting_for_the_codex_chat_to_become_available_ddb2e85f": "Waiting for the Codex chat to become available…",

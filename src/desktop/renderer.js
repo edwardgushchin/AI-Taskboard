@@ -4396,6 +4396,14 @@ function draftComposer() {
     if (insert) log.append(entry);
     return entry;
   };
+  const questionWarning = element("p", undefined, "draft-progress muted");
+  questionWarning.hidden = true;
+  questionWarning.setAttribute("role", "status");
+  progress.before(questionWarning);
+  editor.questionTimeouts = ids => {
+    questionWarning.textContent = ids.map(id => t("ui.manager_question_timeout", { id })).join("\n");
+    questionWarning.hidden = !ids.length;
+  };
   let reviewErrorTask;
   let snapshotWarning = false;
   const message = text => {

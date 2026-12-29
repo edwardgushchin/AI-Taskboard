@@ -417,6 +417,7 @@
   "ui.review_access_request_f6325f6e": "Überprüfen Sie die Zugriffsanfrage",
   "ui.answer_the_manager_be5b6afe": "Antworten Sie dem Manager",
   "ui.view_7aa05de3": "Ansicht ",
+  "ui.manager_question_timeout": "Die Wartezeit auf die Antwort des Managers zu {id} ist abgelaufen. Das Board versucht es erneut, wenn die Frage noch offen ist.",
   "ui.automatic_review_was_interrupted_2fded29c": "Die automatische Überprüfung wurde unterbrochen.",
   "ui.thinking_14a886f3": "Denken…",
   "ui.waiting_for_the_codex_chat_to_become_available_ddb2e85f": "Ich warte darauf, dass der Codex-Chat verfügbar wird …",
