@@ -21,6 +21,9 @@ export const wslSnapshot = String.raw`
 import os, signal, subprocess, sys, tempfile
 control = os.getcwd()
 with tempfile.TemporaryDirectory(prefix="taskboard-rust-", dir="/var/tmp") as work:
+    scratch = os.path.join(work, "tmp")
+    os.mkdir(scratch)
+    os.environ.update(TMPDIR=scratch, TMP=scratch, TEMP=scratch)
     worker = subprocess.Popen([sys.executable, "-I", "-X", "utf8", "-c", *sys.argv[1:]],
                               cwd=work, start_new_session=True)
     os.close(0)
@@ -54,7 +57,12 @@ system = {
 for key in list(os.environ):
     if key not in system and not key.startswith(("CARGO_", "RUST", "CLIPPY_", "CC_", "CXX_", "AR_")):
         del os.environ[key]
-build_environment = hashlib.sha256(json.dumps(dict(os.environ), sort_keys=True).encode()).hexdigest()
+# The WSL supervisor owns these paths. The launcher itself is part of the cache key.
+identity = dict(os.environ)
+if os.name == "posix":
+    for key in ("TMPDIR", "TMP", "TEMP"):
+        identity.pop(key, None)
+build_environment = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 def versions():
     tools = ["rustc", "cargo", "rustfmt", "clippy-driver"]
     result = {tool: subprocess.check_output([tool, "-V"], text=True).strip() for tool in tools}
