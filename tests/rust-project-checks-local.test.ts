@@ -5,8 +5,8 @@ import { join } from "node:path";
 import { before, test } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { fixture } from "./fixtures/integration.ts";
-import { cliProjectChecks, projectChecks, readProjectChecks } from "../src/desktop/project-check-settings.ts";
-import { reviewCheck } from "../src/desktop/project-check-runner.ts";
+import { cliProjectChecks, executionSettings, projectChecks, readProjectChecks } from "../src/desktop/project-check-settings.ts";
+import { integrationCheck, reviewCheck } from "../src/desktop/project-check-runner.ts";
 import { rustLint } from "../src/desktop/rust-lint.ts";
 import { rustEnvironment, wslSnapshot } from "../src/desktop/local-rust.ts";
 
@@ -318,6 +318,48 @@ with tempfile.TemporaryDirectory(dir="/var/tmp") as root:
 }
 
 if (process.platform === "win32") {
+  test("WSL exit during snapshot validation releases the cache for the same request", { timeout: 60000 }, async t => {
+    const { project, env, git, cli } = fixture(t);
+    git("init", "-b", "main");
+    writeFileSync(join(project, "main.rs"), "fn snapshot() {}");
+    git("add", "main.rs");
+    git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "initial");
+    await cli(["init"]);
+    const profile = env.AI_TASKBOARD_CHECK_PROFILE;
+    const mock = new URL("./fixtures/local-rust.mjs?early", import.meta.url);
+    const { restore, earlyExit } = await import(mock.href);
+    t.after(restore);
+    const rule = {
+      name: "tests", program: "cargo", args: ["test"], cwd: ".", patterns: [],
+      stages: ["merge"], mode: "required", seconds: 5,
+    };
+    await projectChecks(profile, () => project, project, { version: 0, index: 0, rule }, async () => true);
+    const edit = { version: 1, trustedRustWsl: "Arch" };
+    const plan = await cliProjectChecks(profile, project, "preview", edit, async () => assert.fail());
+    assert.ok(plan && "token" in plan);
+    await cliProjectChecks(profile, project, "apply", { ...edit, token: plan.token }, async () => true);
+    const settings = executionSettings(readProjectChecks(profile, project));
+    const head = git("rev-parse", "HEAD");
+    const snapshot = {
+      taskId: "T-0001", stage: "merge" as const, head, targetHead: head,
+      tree: git("rev-parse", "HEAD^{tree}"), paths: ["main.rs"],
+    };
+    let validations = 0;
+    const check = () => integrationCheck(profile, project, snapshot, settings.rules[1], settings.version,
+      "independent", async () => {
+        validations++;
+        if (validations === 2) {
+          assert.equal(await earlyExit.promise, 1);
+        }
+      });
+    const failed = await check();
+    assert.equal(validations, 2);
+    assert.equal(failed.outcome, "start-error");
+    assert.match(failed.output, /cannot create WSL scratch directory/);
+    const retry = await check();
+    assert.equal(retry.outcome, "passed", retry.output);
+  });
+
   test("WSL probe retries only transient faults and releases each process and timer", async t => {
     const mock = new URL("./fixtures/local-rust.mjs?probe", import.meta.url);
     const { restore, probes } = await import(mock.href);

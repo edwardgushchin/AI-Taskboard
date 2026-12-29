@@ -7,6 +7,9 @@ import { tmpdir } from "node:os";
 // Intercept both spawn and execFile, including calls made by the CLI subprocess.
 const original = ChildProcess.prototype.spawn;
 export const probes = [];
+const simulateExit = new URL(import.meta.url).search === "?early";
+export const earlyExit = simulateExit ? Promise.withResolvers() : undefined;
+let failAfterWait = simulateExit;
 export function restore() {
   ChildProcess.prototype.spawn = original;
 }
@@ -83,6 +86,16 @@ raise SystemExit(1)
       }
     }
     options.args = [options.file, "-I", "-X", "utf8", "-c", probe];
+  } else if (linux && failAfterWait) {
+    failAfterWait = false;
+    this.once("close", earlyExit.resolve);
+    options.file = process.execPath;
+    options.args = [process.execPath, "-e", `
+      const fs = require("node:fs");
+      fs.writeSync(1, "W");
+      fs.writeSync(2, "cannot create WSL scratch directory");
+      process.exit(1);
+    `];
   } else if (args.includes("clippy")) {
     const platform = linux ? "WSL" : "Windows";
     appendFileSync(join(tmpdir(), "clippy-runs"), platform + "\n");
@@ -104,7 +117,9 @@ raise SystemExit(1)
     options.args = [process.execPath, "-e", script];
   } else {
     assert.deepEqual(args.slice(-3), [".", "cargo", "test"]);
-    appendFileSync(join(tmpdir(), "runs"), cwd + "\n");
+    if (!simulateExit) {
+      appendFileSync(join(tmpdir(), "runs"), cwd + "\n");
+    }
     const script = `
       ${snapshotInput(linux)}
       require("node:assert")(input.includes("fn snapshot") && input.includes("toolchain changed"));

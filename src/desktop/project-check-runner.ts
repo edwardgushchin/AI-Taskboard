@@ -427,12 +427,13 @@ async function run(project: string, file: string, report: Result, rustImage: Rus
         void stop();
       };
       controller.signal.addEventListener("abort", abort, { once: true });
-      const exit = once(child, "close").catch(() => []);
+      // The supervisor can close while we revalidate the snapshot after waiting.
+      const exit = closed(child);
       child.stderr.on("data", collect);
       try {
         if (wslCargo(rule)) {
           const start = Date.now();
-          const [ready] = await Promise.race([once(child.stdout, "data"), exit]);
+          const ready = await Promise.race([once(child.stdout, "data").then(([data]) => data), exit]);
           report.wslWaitMs = Date.now() - start;
           controller.signal.throwIfAborted();
           if (!Buffer.isBuffer(ready) || !/^[+W]$/.test(ready.toString())) {
@@ -443,7 +444,11 @@ async function run(project: string, file: string, report: Result, rustImage: Rus
             controller.signal.throwIfAborted();
           }
         }
-        const code = await transferSnapshot(child, records, script);
+        if (child.exitCode !== null || child.signalCode !== null) {
+          await exit;
+          return;
+        }
+        const code = await transferSnapshot(child, records, script, exit);
         if (code !== null && code !== 127) {
           report.exitCode = code;
           report.outcome = code === 0 ? "passed" : "failed";
@@ -502,8 +507,15 @@ async function run(project: string, file: string, report: Result, rustImage: Rus
     }
   }
 
+  function closed(child: ReturnType<typeof startRustPython>) {
+    return new Promise<number | null>(resolve => {
+      child.on("error", error => collect(Buffer.from(error.message)));
+      child.once("close", resolve);
+    });
+  }
+
   async function transferSnapshot(child: ReturnType<typeof startRustPython>,
-    records: readonly (readonly (string | number)[])[], script?: Buffer) {
+    records: readonly (readonly (string | number)[])[], script?: Buffer, exit = closed(child)) {
     const blobs = spawn("git", ["--no-replace-objects", "cat-file", "--batch"], {
       cwd: project, windowsHide: true, signal: controller.signal,
     });
@@ -516,10 +528,6 @@ async function run(project: string, file: string, report: Result, rustImage: Rus
       stopped ??= "timeout";
       controller.abort();
     }, rule.seconds * 1000);
-    const closed = (process: typeof child) => new Promise<number | null>(resolve => {
-      process.on("error", error => collect(Buffer.from(error.message)));
-      process.once("close", resolve);
-    });
     child.stdin.on("error", () => blobs.kill());
     if (script) {
       child.stdin.write(script);
@@ -536,7 +544,7 @@ async function run(project: string, file: string, report: Result, rustImage: Rus
     }).catch(() => false);
     blobs.stdin.on("error", () => blobs.kill());
     blobs.stdin.end(records.map(([, hash]) => hash + "\n").join(""));
-    const [code, gitCode, transfer] = await Promise.all([closed(child), closed(blobs), sent]);
+    const [code, gitCode, transfer] = await Promise.all([exit, closed(blobs), sent]);
     clearTimeout(timer);
     return !stopped && gitCode === 0 && transfer !== false ? code : null;
   }
