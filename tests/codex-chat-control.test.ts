@@ -16,7 +16,7 @@ import { test } from "node:test";
 import { runInNewContext, Script } from "node:vm";
 import { boardProjectRulesPrompt, readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-agents.ts";
 import { readProjectWorklog } from "../src/cli/worklog-migration.ts";
-import { withBoardMcp } from "../src/desktop/board-mcp.ts";
+import { boardToolContent, withBoardMcp } from "../src/desktop/board-mcp.ts";
 import { executorExpertTools, expertCommands } from "../src/desktop/expert-tools.ts";
 import { goalTaskWaitSeconds } from "../src/desktop/board-actions.ts";
 import { discardGoalObjective, finishGoalChange, fullGoalObjective, goalChangeCommitted, prepareGoalObjective,
@@ -569,7 +569,20 @@ test("board chat keeps a goal streaming across turns and times out only after in
         }
         send({ id, result: { goal } });
         send({ method: "thread/goal/updated", params: { threadId, goal } });
-        if (args[0] === "native-resume" && params.status === "active") {
+        if (args[0] === "tool-resume" && params.status === "active") {
+          for (const [tool, namespace] of [["board_list", null], ["task_show", null], ["board_list", "foreign"]]) {
+            const callId = tool + namespace;
+            const reply = new Promise(resolve => approvalReplies.set(callId, resolve));
+            send({ id: callId, method: "item/tool/call", params: { threadId, callId, tool, namespace, arguments: {} } });
+            const received = await reply;
+            if (namespace) {
+              assert.equal(received.code, -32601);
+            } else {
+              assert.equal(received.success, true);
+            }
+          }
+        }
+        if (["native-resume", "tool-resume"].includes(args[0]) && params.status === "active") {
           send({ method: "turn/started", params: { threadId, turn: { id: "native", status: "inProgress" } } });
           send({ method: "item/completed", params: { threadId, elapsed: 240_000, item: { id: "native", type: "agentMessage", phase: "final_answer", text: "Resumed the goal" } } });
           send({ method: "thread/goal/updated", params: { threadId, goal: { ...goal, status: "complete" } } });
@@ -753,7 +766,7 @@ test("board chat keeps a goal streaming across turns and times out only after in
     boardProjectRulesPrompt,
     discardGoalObjective, finishGoalChange, fullGoalObjective, goalChangeCommitted, readGoalChange, stageGoalChange,
     spawn: spawnProvider, dailyBudgetInterruption, DesktopRestartInterruption, ProjectClosed, stopCodexProcess, turnControl, CodexTokenUsage, codexThreadPattern, threadAgentProvider, withUniversalHistory,
-    AbortSignal, AbortController, Error, process, performance: { now: () => elapsed }, codexOverload, withBoardMcp, goalTaskWaitSeconds,
+    AbortSignal, AbortController, Error, process, performance: { now: () => elapsed }, codexOverload, boardToolContent, withBoardMcp, goalTaskWaitSeconds,
     openComputerUse: async () => undefined,
     managerCliContext, probeManagerCli: async () => providerMode === "cli-ready"
       ? { gitOptions: ["--no-optional-locks", "-c", "core.fsmonitor=false"] } : {},
@@ -1014,6 +1027,14 @@ test("board chat keeps a goal streaming across turns and times out only after in
     { method: "thread/goal/set", params: { threadId, status: "active", origin: "user" } },
     { method: "thread/unsubscribe", params: { threadId } },
   ]);
+  providerMode = "tool-resume";
+  const reads: string[] = [];
+  await runtime("profile", directory, "", [], async (name: string) => {
+    reads.push(name);
+    return { ok: true, data: {} };
+  }, [], "", controller.signal, { ...session, goal: undefined, resumeGoal: true });
+  assert.deepEqual(reads, ["board_list", "task_show"]);
+  assert.equal(openProviders.size, 0);
   const starts: string[] = [];
   const iterativeCallbacks = {
     onTurnStarting: () => starts.push("send"),

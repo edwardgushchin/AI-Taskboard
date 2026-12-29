@@ -2220,7 +2220,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
           params.availableDecisions.includes("cancel") ? "cancel" : "decline",
       };
     }
-    if (message.method !== "item/tool/call" || params.namespace ||
+    if (message.method !== "item/tool/call" || params.namespace != null ||
         typeof params.callId !== "string" || typeof params.tool !== "string") return undefined;
     let pending = calls.get(params.callId);
     if (!pending) {

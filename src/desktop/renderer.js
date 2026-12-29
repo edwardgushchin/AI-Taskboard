@@ -3092,6 +3092,8 @@ function draftComposer() {
   goalHeading.append(icon("target"), goalStatus, goalTitle);
   goalSummary.append(goalHeading);
   const goalBody = element("div", undefined, "board-goal-body");
+  const accessNotice = element("div", undefined, "board-goal-error");
+  accessNotice.setAttribute("role", "alert");
   const goalConflictNotice = element("div", undefined, "board-goal-error board-goal-conflict");
   goalConflictNotice.setAttribute("role", "alert");
   goalConflictNotice.hidden = true;
@@ -3129,7 +3131,7 @@ function draftComposer() {
   goalActions.append(saveGoal, pauseGoal, resumeGoal, clearGoal);
   const clearDialogueGoal = button("", () => changeGoal("clearDialogue", goalConflict), "quiet danger");
   clearDialogueGoal.hidden = true;
-  goalBody.append(goalConflictNotice, clearDialogueGoal, goalText, goalActions, goalPending, goalError);
+  goalBody.append(accessNotice, goalConflictNotice, clearDialogueGoal, goalText, goalActions, goalPending, goalError);
   goalPanel.append(goalSummary, goalBody);
   const goalLabels = {
     active: ["ui.active_goal_4b86aa5f"], paused: ["ui.goal_paused_9030eeb9"],
@@ -3214,6 +3216,10 @@ function draftComposer() {
       else if (!currentGoal) goalPanel.open = false;
     }
     if (resuming === true) goalError.textContent = "";
+    if (metadata.goalAccess !== undefined || (goal !== undefined && goal?.status !== "blocked")) {
+      accessNotice.textContent = metadata.goalAccess?.message ?? "";
+      if (accessNotice.textContent) goalPanel.open = true;
+    }
     if (metadata.goalResumeError) goalError.textContent = metadata.goalResumeError;
     if (metadata.goalLogAvailable !== undefined) {
       goalAvailabilityRevision++;

@@ -1,3 +1,4 @@
+import { dispatchDesktopAction } from "../src/desktop/desktop-actions.ts";
 import { writeBlocker } from "../src/cli/write-plan.ts";
 import { incompleteDraftReply } from "../src/cli/legacy-draft-discussion.ts";
 import { rpcWatchdogFixture, watchdogTransportSource } from "./fixtures/codex-rpc-watchdog.ts";
@@ -149,7 +150,7 @@ const handlerSource = stripTypeScriptTypes(main.statements.map(node => node.getT
   text.startsWith("function managerRecoveryStoppedReason(") ||
   text.startsWith('ipcMain.handle("board:retryReview",') ||
   text.startsWith("function interruptedForLimit(") || text.startsWith("function dailyBudgetFailure(") ||
-  /^(?:(?:async )?function (?:frame|boardUnread|publishManagerUnread|managerQuestion|publishReviewActivity|isPastedFile|readBoardThread|saveBoardGoal|recordDialogueGoalConflict|parseOwnerGoalEdit|addToGoalPoint|goalDirectionTerms|goalDirectionClauses|goalDirectionSubject|namesGoalDirection|contextualGoalEdit|objectiveForGoalDirection|goalIterationAuthority|changeBoardGoal|resumeBoardGoal|boardThreadPath|broadcastBoardChat|prepareBoardAttachments|runBoardRequest|executorBusy|canScheduleAutoReview|reviewQuotaProvider|dailyShareReview|reviewTaskPaused|autoReviewTab|availableReviewSlots|reviewAttempt|readyReviews|scheduleAutoReview|reviewSubmission|saveTaskTokenUsage|reserveAgent|scheduleReleaseMaintenance|scheduleAgentWork|continueAcceptance|returnTaskToDraft|scheduleMaintenance|scheduleRecurringTasks|taskRunLimit|readQueuedMessage|queuedFiles|listQueuedMessages)\(|const (?:imageExtensions|imageTypes|boardRequests|boardGoalClears|boardGoalResumes|boardWorkRequests|backgroundManagerRequests|maintenanceRequests|goalReadTool|goalChatTools|goalWorkTools|deferredExecutors|acceptanceWork|maintenanceWork|releaseMaintenance|returningDrafts|reviewOperations|managerReviewOperations|taskOperations|steeringOperations) =|let schedulingAgentWork =|imageTypes\.set\(|ipcMain\.handle\("board:(?:queue|request|stopOrchestrator|answerQuestion|goal|history|readManagerMessages)",)/.test(text)).join("\n"));
+  /^(?:(?:async )?function (?:frame|boardUnread|publishManagerUnread|managerQuestion|publishReviewActivity|isPastedFile|readBoardThread|saveBoardGoal|goalAccess|syncBoardGoal|recordDialogueGoalConflict|parseOwnerGoalEdit|addToGoalPoint|goalDirectionTerms|goalDirectionClauses|goalDirectionSubject|namesGoalDirection|contextualGoalEdit|objectiveForGoalDirection|goalIterationAuthority|changeBoardGoal|resumeBoardGoal|boardThreadPath|broadcastBoardChat|prepareBoardAttachments|runBoardRequest|executorBusy|canScheduleAutoReview|reviewQuotaProvider|dailyShareReview|reviewTaskPaused|autoReviewTab|availableReviewSlots|reviewAttempt|readyReviews|scheduleAutoReview|reviewSubmission|saveTaskTokenUsage|reserveAgent|scheduleReleaseMaintenance|scheduleAgentWork|continueAcceptance|returnTaskToDraft|scheduleMaintenance|scheduleRecurringTasks|taskRunLimit|readQueuedMessage|queuedFiles|listQueuedMessages)\(|const (?:imageExtensions|imageTypes|boardRequests|boardGoalClears|boardGoalResumes|boardWorkRequests|backgroundManagerRequests|maintenanceRequests|goalReadTool|goalChatTools|goalWorkTools|deferredExecutors|acceptanceWork|maintenanceWork|releaseMaintenance|returningDrafts|reviewOperations|managerReviewOperations|taskOperations|steeringOperations) =|let schedulingAgentWork =|imageTypes\.set\(|ipcMain\.handle\("board:(?:queue|request|stopOrchestrator|answerQuestion|goal|history|readManagerMessages)",)/.test(text)).join("\n"));
 const cliSource = fileURLToPath(new URL("../src/cli/main.ts", import.meta.url));
 let cliDirectory: string | undefined;
 let cliEntry: Promise<string> | undefined;
@@ -267,6 +268,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
   const binding = join(project, ".tasks", "manager-dialog.json");
   const chatBinding = join(project, ".tasks", "manager-conversation.json");
   const dialogue = {
+    remote: undefined as BoardGoal | undefined,
     goal: null as BoardGoal | null,
     offline: false,
     ignoreClear: false,
@@ -401,6 +403,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
     }),
     readDialogueGoal: async (_profile: string, cwd: string, id: string, clearIf?: (goal: BoardGoal) => boolean) => {
       assert.equal(cwd, project);
+      if (id === threadId) return dialogue.remote;
       assert.equal(id, dialogueId);
       if (dialogue.offline) throw new Error("Codex offline");
       if (dialogue.goal && clearIf?.(dialogue.goal)) {
@@ -12008,6 +12011,104 @@ test("dialogue creates one board goal after completion and preserves its ID acro
   });
   assert.equal(read.ok, true, JSON.stringify(read));
 });
+
+function goalPanelFixture(project: string) {
+  const renderer = source("renderer.js");
+  const chat = source("chat.js");
+  const editor = {};
+  const element = () => ({ dataset: {}, value: "", append() {}, setAttribute() {} });
+  const controls = renderer.slice(renderer.indexOf("  let currentGoal;"), renderer.indexOf('  goalText.addEventListener("input"'));
+  const update = chat.slice(chat.indexOf("function updateChat("), chat.indexOf("function legacyTokenUsageFailure("));
+  return runInNewContext(controls + update +
+    "\n({ historyGoalUpdater, updateChat, goalPanel, accessNotice, resumeGoal })", {
+    project, frame: { project }, editor, element, button: element, icon: element,
+    byId: () => ({ firstChild: editor }),
+    goalReviewStops: () => "", syncViews() {}, syncPrompt() {},
+    bindLocalized(node: Record<string, string>, property: string, render: () => string) {
+      node[property] = render();
+    },
+    t: (key: string) => localization.text(key, {}, "en"),
+  });
+}
+
+for (const client of ["UI", "CLI"]) {
+  test("goal tool recovery via " + client, async t => {
+    const f = fixture(t);
+    await f.cli(["init"]);
+    const { data: card } = await f.cli(["create"], plannedDraft({ title: "Recover board tools" }));
+    const objective = "Read the board";
+    const goalId = randomUUID();
+    const active = { objective, status: "active" as const };
+    const binding = { provider: "codex", id: f.threadId, goalId, history: "local", goal: active,
+      ownerObjective: objective, ownerIteration: { enabled: true }, lastToolAccess: new Date().toISOString() };
+    writeJson(f.binding, binding);
+    const history = async () => {
+      if (client === "UI") return f.history();
+      return dispatchDesktopAction("boardHistory", [f.project, null, "work"], (channel, project, cursor, view) => {
+        assert.equal(channel, "board:history");
+        assert.equal(project, f.project);
+        return f.history(cursor as undefined, view as string);
+      });
+    };
+    const external = (id: string, tool: string, namespace: null) => {
+      assert.equal(id, f.threadId);
+      assert.ok(["board_list", "task_show"].includes(tool));
+      f.dialogue.remote = { objective, status: "blocked" };
+      throw new Error("Unsupported dynamic tool namespace: " + namespace);
+    };
+    for (const tool of ["board_list", "task_show"]) {
+      assert.throws(() => external(f.threadId, tool, null), /Unsupported dynamic tool namespace: null/);
+    }
+    assert.equal(managerGoalState(f.project)?.status, "active");
+    const first = (await history()).data;
+    assert.equal(first.goal.status, "blocked");
+    assert.equal(first.goalAccess.reason, "blocked");
+    assert.equal(first.goalAccess.lastSuccess, binding.lastToolAccess);
+    assert.match(first.goalAccess.message, /cause is unknown.*resume the goal/);
+    assert.equal(first.turns.length, 0);
+    const panel = goalPanelFixture(f.project);
+    panel.historyGoalUpdater()(first);
+    assert.equal(panel.goalPanel.hidden, false);
+    assert.equal(panel.goalPanel.open, true);
+    assert.equal(panel.accessNotice.textContent, first.goalAccess.message);
+    assert.equal(panel.resumeGoal.hidden, false);
+    let turns = 0;
+    for (let cycle = 0; cycle < 3; cycle++) {
+      const result = await f.resume(objective, async (act, prompt, _images, id, _context, _waiting, _signal, session) => {
+        turns++;
+        assert.equal(id, f.threadId);
+        assert.equal(prompt, "");
+        assert.ok(session?.resume);
+        session.update(active);
+        session.accepted();
+        assert.equal((await act("board_list", {})).ok, true);
+        assert.equal((await act("task_show", { id: card.id })).data.title, card.title);
+        if (cycle < 2) {
+          throw Object.assign(new Error("The Codex process closed."), { code: "CODEX_PROCESS_CLOSED" });
+        }
+        session.update({ objective, status: "paused" });
+        return { text: "Paused" };
+      });
+      assert.equal(result.ok, cycle === 2, JSON.stringify(result));
+      assert.equal(turns, cycle + 1);
+      assert.ok(!runtimeEntries(f.project).some(entry => entry.task === "manager:context"));
+      const after = (await history()).data;
+      assert.equal(after.goalId, goalId);
+      panel.updateChat({ ...after, type: "orchestrator-goal", project: f.project });
+      assert.equal(panel.accessNotice.textContent, after.goalAccess?.message ?? "");
+      assert.equal(after.goal.status, cycle === 2 ? "paused" : "blocked");
+      const saved = readJson(f.binding) as typeof binding;
+      assert.deepEqual(saved.ownerIteration, binding.ownerIteration);
+      assert.equal(saved.id, f.threadId);
+      if (cycle < 2) {
+        assert.equal(after.goalAccess.reason, "disconnected");
+        assert.ok(Date.parse(after.goalAccess.lastSuccess) > Date.parse(binding.lastToolAccess));
+      } else {
+        assert.equal(after.goalAccess, null);
+      }
+    }
+  });
+}
 
 test("an existing independent Codex goal remains visible as a conflict without changing its data", async t => {
   const f = fixture(t);

@@ -5530,7 +5530,8 @@ function readBoardThread(path: string) {
   const stored = readJson(path) as { provider?: unknown; id?: unknown; history?: "local";
     goal?: BoardGoal | null; goalId?: string; ownerObjective?: string; ownerIteration?: IterationDirective;
     dialogueEditFingerprint?: string; goalChangeId?: string; dailySharePaused?: boolean; budgetDeferred?: boolean; budgetCompletedTurnId?: string;
-    interruptedTurnId?: string; resumeRunId?: string; goalChecked?: boolean; goalConflict?: { goal: BoardGoal; detectedAt: string } } | null;
+    interruptedTurnId?: string; resumeRunId?: string; lastToolAccess?: string; goalLoss?: "blocked" | "disconnected";
+    goalChecked?: boolean; goalConflict?: { goal: BoardGoal; detectedAt: string } } | null;
   if (!isAgentProvider(stored?.provider) || typeof stored.id !== "string" || threadAgentProvider(stored.id) !== stored.provider) {
     throw new Error(t("ui.invalid_saved_orchestrator_chat_ea530ebe"));
   }
@@ -5543,6 +5544,7 @@ function readBoardThread(path: string) {
       ? stored.budgetCompletedTurnId || undefined : undefined,
     interruptedTurnId: typeof stored.interruptedTurnId === "string" && stored.interruptedTurnId
       ? stored.interruptedTurnId : undefined,
+    lastToolAccess: stored.lastToolAccess, goalLoss: stored.goalLoss,
     goalChecked: stored.goalChecked === true || undefined,
     goalConflict: stored.goalConflict && typeof stored.goalConflict.detectedAt === "string" &&
       typeof stored.goalConflict.goal?.objective === "string" ? stored.goalConflict : undefined };
@@ -5554,7 +5556,8 @@ function goalIterationAuthority(thread: NonNullable<ReturnType<typeof readBoardT
 }
 
 function saveBoardGoal(path: string, goal: BoardGoal | null, required = false,
-  edit?: { iteration?: IterationDirective; fingerprint?: string; changeId?: string }) {
+  edit?: { iteration?: IterationDirective; fingerprint?: string; changeId?: string },
+  goalLoss?: "blocked" | "disconnected") {
   try {
     const thread = readBoardThread(path);
     const snapshot = goal && { objective: goal.objective, status: goal.status };
@@ -5565,7 +5568,7 @@ function saveBoardGoal(path: string, goal: BoardGoal | null, required = false,
     const source = goal ? (edit ? goal.objective : thread.ownerObjective) : undefined;
     const authority = goal ? (edit ? edit.iteration : thread.ownerIteration) : undefined;
     const fingerprint = goal ? (edit ? edit.fingerprint : thread.dialogueEditFingerprint) : undefined;
-    if (JSON.stringify(thread.goal) !== JSON.stringify(snapshot) || thread.ownerObjective !== source ||
+    if (thread.goalLoss !== goalLoss || JSON.stringify(thread.goal) !== JSON.stringify(snapshot) || thread.ownerObjective !== source ||
         JSON.stringify(thread.ownerIteration) !== JSON.stringify(authority) || thread.dialogueEditFingerprint !== fingerprint ||
         (edit?.changeId !== undefined && edit.changeId !== thread.goalChangeId)) {
       if (thread.goal?.status === "paused" && snapshot?.status === "active") {
@@ -5579,7 +5582,7 @@ function saveBoardGoal(path: string, goal: BoardGoal | null, required = false,
           });
         }
       }
-      writeJson(path, { ...thread, goal: snapshot, ownerObjective: source, ownerIteration: authority,
+      writeJson(path, { ...thread, goal: snapshot, goalLoss, ownerObjective: source, ownerIteration: authority,
         dialogueEditFingerprint: fingerprint, goalChangeId: edit?.changeId ?? thread.goalChangeId,
         dailySharePaused: snapshot?.status === "active" && snapshot.objective === thread.goal?.objective && !edit
           ? thread.dailySharePaused : undefined,
@@ -5593,6 +5596,36 @@ function saveBoardGoal(path: string, goal: BoardGoal | null, required = false,
   } catch (error) {
     if (required) throw error;
     console.warn("Could not save the manager goal locally.", (error as Error).message);
+  }
+}
+
+function goalAccess(thread: NonNullable<ReturnType<typeof readBoardThread>>) {
+  const reason = thread.goalLoss;
+  if (!reason) return null;
+  const lastSuccess = thread.lastToolAccess ?? null;
+  const message = [
+    t(reason === "blocked" ? "goalAccess.blocked" : "goalAccess.disconnected"),
+    lastSuccess ? t("goalAccess.last", { time: lastSuccess }) : t("goalAccess.unknown"),
+    t("goalAccess.resume"),
+  ].join(" ");
+  return { reason, lastSuccess, message, recovery: "boardGoal", action: "resume" };
+}
+
+async function syncBoardGoal(project: string, profile: string, saved: NonNullable<ReturnType<typeof readBoardThread>>) {
+  const binding = boardThreadPath(project);
+  const remote = await readDialogueGoal(profile, project, saved.id).catch(() => undefined);
+  if (remote?.status !== "blocked" || remote.objective !== saved.goal?.objective) return readBoardThread(binding);
+  const release = agentSlots.claim(project, "manager:context");
+  if (!release) return readBoardThread(binding);
+  try {
+    const current = readBoardThread(binding);
+    if (current?.id !== saved.id || current.goalId !== saved.goalId || current.goalChangeId !== saved.goalChangeId ||
+        current.resumeRunId !== saved.resumeRunId || current.goal?.status !== "active" ||
+        current.goal.objective !== remote.objective || current.lastToolAccess !== saved.lastToolAccess) return current;
+    saveBoardGoal(binding, remote, true, undefined, "blocked");
+    return readBoardThread(binding);
+  } finally {
+    release();
   }
 }
 
@@ -5638,8 +5671,12 @@ ipcMain.handle("board:history", async (event, project?: string, cursor: unknown 
       reviewers: Object.fromEntries([...(subscriptions.get(project)?.reviewerRuns.keys() ?? [])].map(id =>
         [id, reviewerActivity(board.project, id)])),
     } };
-    const saved = readBoardThread(boardThreadPath(project));
+    let saved = readBoardThread(boardThreadPath(project));
     const profile = app.getPath("userData");
+    if (cursor === null && saved?.provider === "codex" && saved.goal?.status === "active" &&
+        !boardWorkRequests.has(key) && !boardGoalResumes.has(key) && !entries.some(entry => entry.task === "manager:context")) {
+      saved = await syncBoardGoal(project, profile, saved);
+    }
     const dialogue = readBoardThread(boardThreadPath(project, true));
     if (view === "chat" && cursor === null && dialogue?.provider === "codex" &&
         dialogue.id !== saved?.id && (dialogue.goalConflict || !dialogue.goalChecked)) {
@@ -5650,8 +5687,9 @@ ipcMain.handle("board:history", async (event, project?: string, cursor: unknown 
         }
       }).catch(error => console.warn("Could not check the saved dialogue goal.", error.message));
     }
-    const readLegacy = saved?.provider === "codex" && saved.history !== "local"
-      ? (next: string | null) => readBoardHistory(profile, project, saved.id, next) : undefined;
+    const legacyThread = saved;
+    const readLegacy = legacyThread?.provider === "codex" && legacyThread.history !== "local"
+      ? (next: string | null) => readBoardHistory(profile, project, legacyThread.id, next) : undefined;
     const history = view === "chat"
       ? await backgroundDialogueHistory(project, cursor, Boolean(readLegacy))
       : await backgroundGoalHistory(project, cursor, Boolean(readLegacy));
@@ -5674,7 +5712,7 @@ ipcMain.handle("board:history", async (event, project?: string, cursor: unknown 
     return { ok: true, data: { turns: [], nextCursor: null, ...data,
       goal: saved?.goal !== undefined ? saved.goal : (data && "goal" in data ? data.goal : undefined),
       model: data?.model ?? board.settings.manager?.model, goalId: saved?.goalId ?? saved?.id,
-      goalConflict: conflict,
+      goalConflict: conflict, goalAccess: saved ? goalAccess(saved) : null,
       goalDeferred: saved?.goal?.status === "active" && Boolean(saved.budgetDeferred ||
         (saved.interruptedTurnId && board.settings.autoMode)),
       goalLogAvailable, goalRunning, goalResuming: Boolean(resume),
@@ -6881,7 +6919,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     if (lane === "work" && type !== "orchestrator-goal") return;
     if (!sender.isDestroyed()) sender.send("chat:update", { project: board.project, type, ...details });
   };
-  function publishGoal(details: { goal?: BoardGoal | null; goalRunning: boolean }) {
+  function publishGoal(details: { goal?: BoardGoal | null; goalRunning: boolean; goalAccess?: ReturnType<typeof goalAccess> }) {
     notify("orchestrator-goal", { ...details, goalId });
     broadcastMaintenanceSafe(project, "orchestrator-goal", { ...details, goalId }, sender);
   }
@@ -8040,6 +8078,12 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
           });
           if (!independent && !outOfQueue) pendingAction = pending;
           return pending.then(reply => {
+            if (goal && reply.ok && (name === "board_list" || name === "task_show")) {
+              const current = readBoardThread(binding);
+              if (current && current.id === threadId && (current.goalId ?? current.id) === goalId) {
+                writeJson(binding, { ...current, lastToolAccess: new Date().toISOString() });
+              }
+            }
             const automationErrors = takeAutomationErrors();
             const result = { ...reply, ...(automationErrors.length ? { automationErrors } : {}) };
             if (reviewIds || cleanupJob || approvalNotices) return result;
@@ -8195,7 +8239,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
           const saved = readBoardThread(binding);
           if (!saved || saved.id !== threadId) throw new Error("The goal binding disappeared before saving.");
           const snapshot = { objective: confirmed.objective, status: confirmed.status };
-          writeJson(binding, { ...saved, goal: snapshot, goalId, goalChangeId: changeId, ownerObjective: requestText,
+          writeJson(binding, { ...saved, goal: snapshot, goalLoss: undefined, lastToolAccess: undefined, goalId, goalChangeId: changeId, ownerObjective: requestText,
             ownerIteration: undefined, dialogueEditFingerprint: undefined, dailySharePaused: undefined, budgetDeferred: undefined,
             budgetCompletedTurnId: undefined, interruptedTurnId: undefined, resumeRunId: undefined });
           recordBoardChange(project, "goal");
@@ -8692,6 +8736,15 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     const temporaryTimeout = !signal.aborted && (error instanceof CodexResponseTimeout ||
       reason === CodexResponseTimeout.reason);
     const transportClosed = !signal.aborted && isCodexTransportClosed(error);
+    if (goal && transportClosed && threadId) {
+      const binding = boardThreadPath(project);
+      const current = readBoardThread(binding);
+      if (current?.id === threadId && current.goal?.status === "active" && (current.goalId ?? current.id) === goalId) {
+        const stopped = { ...current.goal, status: "blocked" as const };
+        saveBoardGoal(binding, stopped, true, undefined, "disconnected");
+        publishGoal({ goal: stopped, goalRunning: false, goalAccess: goalAccess({ ...current, goalLoss: "disconnected" }) });
+      }
+    }
     const providerDisconnected = temporaryTimeout || transportClosed;
     if (temporaryTimeout && (draftNotice || automation?.reason === "question" || correction)) {
       return { ok: true as const, data: { answer: "", changes, error: message, questionTimeout: true } };
