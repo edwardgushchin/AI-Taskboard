@@ -500,7 +500,8 @@ export async function reviewWithCodex(profile: string, project: string, settings
 
 type GoalStatus = "active" | "paused" | "blocked" | "usageLimited" | "budgetLimited" | "complete";
 export type BoardGoal = { objective: string; status: GoalStatus };
-export type BoardGoalAction = { kind: "pause" | "resume" | "clear" | "complete" } |
+export type BoardGoalAction = { kind: "pause" | "clear" | "complete" } |
+  { kind: "resume"; expectedObjective: string } |
   { kind: "edit"; objective: string; expectedObjective?: string; commit?: GoalCommit };
 type GoalCommit = (goal: BoardGoal, changeId: string) => void;
 type Request = <R>(method: string, params: object, listener?: Notification) => Promise<R>;
@@ -591,7 +592,9 @@ async function changeGoal(request: Request, project: string, threadId: string, a
     finishGoalChange(project, threadId, change, true);
     return updated;
   }
-  if (action.kind === "resume") displayGoal(project, threadId, goal, true);
+  if (action.kind === "resume" && displayGoal(project, threadId, goal, true).objective !== action.expectedObjective) {
+    throw new Error("The goal text changed. Read the current goal before resuming.");
+  }
   const { goal: updated } = await request<{ goal: BoardGoal }>("thread/goal/set", {
     threadId, origin: "user",
     status: action.kind === "pause" ? "paused" : action.kind === "complete" ? "complete" : "active",
@@ -1081,6 +1084,7 @@ export interface BoardSession {
   goal?: string;
   resumeGoal?: boolean;
   resumeExpectedObjective?: string;
+  automaticResume?: boolean;
   iterativeGoal?: boolean;
   disableGoalCreation?: boolean;
   finishGoalTurn?: () => boolean;
@@ -1867,12 +1871,13 @@ function reply(profile: string, project: string, prompt: string, images: string[
       }
       if (session?.resumeGoal) {
         const saved = await readGoal(request, thread.id, notify);
-        if (session.resumeExpectedObjective !== undefined && (!saved || saved.status !== "active" ||
-            displayGoal(project, thread.id, saved).objective !== session.resumeExpectedObjective)) {
+        if (session.resumeExpectedObjective === undefined || (session.automaticResume && saved?.status !== "active")) {
           throw new Error("The interrupted goal has changed.");
         }
         signal?.throwIfAborted();
-        const goal = await changeGoal(request, project, thread.id, { kind: "resume" }, saved, notify);
+        const goal = await changeGoal(request, project, thread.id, {
+          kind: "resume", expectedObjective: session.resumeExpectedObjective,
+        }, saved, notify);
         if (goal) updateGoal(goal);
         session.onGoalSet?.();
       } else if (session?.goal) {
@@ -2027,6 +2032,8 @@ function reply(profile: string, project: string, prompt: string, images: string[
         try {
           if (pending) {
             await recoverGoalChange(request, project, thread.id, notify);
+          }
+          if (pending || action.kind === "resume") {
             currentGoal = await readGoal(request, thread.id, notify);
           }
           updated = await changeGoal(request, project, thread.id, action, currentGoal, notify);
@@ -2220,7 +2227,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
           params.availableDecisions.includes("cancel") ? "cancel" : "decline",
       };
     }
-    if (message.method !== "item/tool/call" || params.namespace ||
+    if (message.method !== "item/tool/call" || params.namespace != null ||
         typeof params.callId !== "string" || typeof params.tool !== "string") return undefined;
     let pending = calls.get(params.callId);
     if (!pending) {

@@ -16,7 +16,7 @@ import { test } from "node:test";
 import { runInNewContext, Script } from "node:vm";
 import { boardProjectRulesPrompt, readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-agents.ts";
 import { readProjectWorklog } from "../src/cli/worklog-migration.ts";
-import { withBoardMcp } from "../src/desktop/board-mcp.ts";
+import { boardToolContent, withBoardMcp } from "../src/desktop/board-mcp.ts";
 import { executorExpertTools, expertCommands } from "../src/desktop/expert-tools.ts";
 import { goalTaskWaitSeconds } from "../src/desktop/board-actions.ts";
 import { discardGoalObjective, finishGoalChange, fullGoalObjective, goalChangeCommitted, prepareGoalObjective,
@@ -569,7 +569,20 @@ test("board chat keeps a goal streaming across turns and times out only after in
         }
         send({ id, result: { goal } });
         send({ method: "thread/goal/updated", params: { threadId, goal } });
-        if (args[0] === "native-resume" && params.status === "active") {
+        if (args[0] === "tool-resume" && params.status === "active") {
+          for (const [tool, namespace] of [["board_list", null], ["task_show", null], ["board_list", "foreign"]]) {
+            const callId = tool + namespace;
+            const reply = new Promise(resolve => approvalReplies.set(callId, resolve));
+            send({ id: callId, method: "item/tool/call", params: { threadId, callId, tool, namespace, arguments: {} } });
+            const received = await reply;
+            if (namespace) {
+              assert.equal(received.code, -32601);
+            } else {
+              assert.equal(received.success, true);
+            }
+          }
+        }
+        if (["native-resume", "tool-resume"].includes(args[0]) && params.status === "active") {
           send({ method: "turn/started", params: { threadId, turn: { id: "native", status: "inProgress" } } });
           send({ method: "item/completed", params: { threadId, elapsed: 240_000, item: { id: "native", type: "agentMessage", phase: "final_answer", text: "Resumed the goal" } } });
           send({ method: "thread/goal/updated", params: { threadId, goal: { ...goal, status: "complete" } } });
@@ -753,7 +766,7 @@ test("board chat keeps a goal streaming across turns and times out only after in
     boardProjectRulesPrompt,
     discardGoalObjective, finishGoalChange, fullGoalObjective, goalChangeCommitted, readGoalChange, stageGoalChange,
     spawn: spawnProvider, dailyBudgetInterruption, DesktopRestartInterruption, ProjectClosed, stopCodexProcess, turnControl, CodexTokenUsage, codexThreadPattern, threadAgentProvider, withUniversalHistory,
-    AbortSignal, AbortController, Error, process, performance: { now: () => elapsed }, codexOverload, withBoardMcp, goalTaskWaitSeconds,
+    AbortSignal, AbortController, Error, process, performance: { now: () => elapsed }, codexOverload, boardToolContent, withBoardMcp, goalTaskWaitSeconds,
     openComputerUse: async () => undefined,
     managerCliContext, probeManagerCli: async () => providerMode === "cli-ready"
       ? { gitOptions: ["--no-optional-locks", "-c", "core.fsmonitor=false"] } : {},
@@ -994,7 +1007,7 @@ test("board chat keeps a goal streaming across turns and times out only after in
   providerMode = "native-resume";
   const statuses: string[] = [];
   const continued = await runtime("profile", directory, "", [], () => ({ ok: true }), [], "", controller.signal, {
-    ...session, goal: undefined, resumeGoal: true,
+    ...session, goal: undefined, resumeGoal: true, resumeExpectedObjective: session.goal,
     onGoal: (goal: { status: string }) => statuses.push(goal.status),
   });
   assert.equal(continued.text, "Resumed the goal");
@@ -1014,6 +1027,14 @@ test("board chat keeps a goal streaming across turns and times out only after in
     { method: "thread/goal/set", params: { threadId, status: "active", origin: "user" } },
     { method: "thread/unsubscribe", params: { threadId } },
   ]);
+  providerMode = "tool-resume";
+  const reads: string[] = [];
+  await runtime("profile", directory, "", [], async (name: string) => {
+    reads.push(name);
+    return { ok: true, data: {} };
+  }, [], "", controller.signal, { ...session, goal: undefined, resumeGoal: true, resumeExpectedObjective: session.goal });
+  assert.deepEqual(reads, ["board_list", "task_show"]);
+  assert.equal(openProviders.size, 0);
   const starts: string[] = [];
   const iterativeCallbacks = {
     onTurnStarting: () => starts.push("send"),
@@ -1075,6 +1096,7 @@ test("board chat keeps a goal streaming across turns and times out only after in
   const change = await goalControls.promise;
   await working.promise;
   assert.deepEqual(await change({ kind: "edit", objective: "New objective" }), { objective: "New objective", status: "active" });
+  await assert.rejects(change({ kind: "resume", expectedObjective: session.goal }), /goal text changed/);
   assert.deepEqual(await change({ kind: "pause" }), { objective: "New objective", status: "paused" });
   assert.equal((await managing).goalStatus, "paused");
   const idleEdit = await updateBoardGoal("profile", directory, threadId, { kind: "edit", objective: "Edited while idle" });
@@ -1225,6 +1247,35 @@ test("board chat keeps a goal streaming across turns and times out only after in
     });
   const requestLog = (): typeof newRequests => JSON.parse(readFileSync(captured, "utf8"));
   const providerState = join(directory, "fixture-goal.json");
+  providerMode = "";
+  const replacement = { objective: "Replacement in the same thread", status: "blocked" };
+  writeFileSync(providerState, JSON.stringify(replacement));
+  const resume = (expected: string, automaticResume = false) =>
+    runtime("profile", directory, "", [], () => assert.fail("Unexpected tool call"), [], "", controller.signal, {
+      ...session, goal: undefined, resumeGoal: true, resumeExpectedObjective: expected, automaticResume,
+    });
+  for (const attempt of [
+    () => resume(session.goal),
+    () => updateBoardGoal("profile", directory, threadId, { kind: "resume", expectedObjective: session.goal }),
+    () => resume(replacement.objective, true),
+  ]) {
+    await assert.rejects(attempt(), /goal (text changed|has changed)/);
+    const methods = requestLog().map(item => item.method);
+    assert.ok(methods.includes("thread/goal/get"));
+    assert.ok(!methods.includes("thread/goal/set"));
+    assert.ok(!methods.includes("turn/start"));
+    assert.deepEqual(JSON.parse(readFileSync(providerState, "utf8")), replacement);
+    assert.equal(openProviders.size, 0);
+  }
+  const resumedReplacement = await updateBoardGoal("profile", directory, threadId, {
+    kind: "resume", expectedObjective: replacement.objective,
+  });
+  assert.equal(resumedReplacement?.status, "active");
+  assert.equal(requestLog().filter(item => item.method === "thread/goal/set").length, 1);
+  writeFileSync(providerState, JSON.stringify({ ...replacement, status: "paused" }));
+  await assert.rejects(resume(replacement.objective, true), /interrupted goal has changed/);
+  assert.ok(!requestLog().some(item => item.method === "thread/goal/set" || item.method === "turn/start"));
+  assert.equal(openProviders.size, 0);
   writeFileSync(providerState, "null");
   providerMode = "reject-start";
   await assert.rejects(launch(boundary), /Provider rejected the turn/);
@@ -1318,7 +1369,8 @@ test("board chat keeps a goal streaming across turns and times out only after in
   rmSync(goalFile(edited));
   providerMode = "native-resume";
   await runtime("profile", directory, "", [], () => ({ ok: true }), [], "", controller.signal, {
-    ...session, goal: undefined, resumeGoal: true, onGoal: (goal: BoardGoal) => observed.push(goal),
+    ...session, goal: undefined, resumeGoal: true, resumeExpectedObjective: edited,
+    onGoal: (goal: BoardGoal) => observed.push(goal),
   });
   assert.equal(readFileSync(goalFile(edited), "utf8"), edited);
   assert.equal(observed.at(-1)?.objective, edited);
@@ -1330,7 +1382,9 @@ test("board chat keeps a goal streaming across turns and times out only after in
   assert.equal(readFileSync(goalFile(edited), "utf8"), edited);
   writeFileSync(goalFile(edited), "unexpected content");
   assert.equal(fullGoalObjective(directory, threadId, editedRemote), edited);
-  await assert.rejects(updateBoardGoal("profile", directory, threadId, { kind: "resume" }), /does not match this goal version/);
+  await assert.rejects(updateBoardGoal("profile", directory, threadId, {
+    kind: "resume", expectedObjective: edited,
+  }), /does not match this goal version/);
   writeFileSync(goalFile(edited), edited);
   const other = join(directory, "other board");
   mkdirSync(join(other, ".tasks"), { recursive: true });
