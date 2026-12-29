@@ -67,7 +67,7 @@ import { incompleteDraftReply, recoveringLegacyDraftTurn } from "../cli/legacy-d
 import type { BoardActivity, BoardGoal, BoardGoalAction, ReviewTurn } from "./codex-chat.ts";
 import { boardReviewModeTool, reviewModeConfirmation, reviewModeQuestion, reviewModeReceipt,
   reviewModeReply, setReviewModeFromChat, taskChatActions } from "./chat-actions.ts";
-import { autoReviewReadTools, boardActions, reviewerTools, reviewReportProblem } from "./board-actions.ts";
+import { autoReviewReadTools, boardActions, deliveryKey, reviewerTools, reviewReportProblem } from "./board-actions.ts";
 import { notifyTeamMail, phaseStageReporter } from "./expert-tools.ts";
 import type { BoardChange, PendingReviewDecision, ReviewedSubmission, ReviewReport } from "./board-actions.ts";
 import type { AgentControl } from "./codex-rpc.ts";
@@ -3192,6 +3192,7 @@ const agentSlots = createAgentSlots(true, project => subscriptions.get(project)?
 type ExecutorContinuation = { afterDisconnect?: boolean; afterMalformedMessage?: boolean; withoutProgress?: boolean };
 type ManagerInbox = NonNullable<Board["managerInbox"]>;
 const managerNoticeKey = (message: ManagerInbox[number]) => message.id + ":" + message.sequence +
+  (message.dependencyState ? ":" + message.dependencyState : "") +
   (message.targetChanged && message.targetHead ? ":" + message.targetHead + ":" + (message.previousTargetResponse ?? 0) : "");
 const planNoticeKey = (task: Pick<Task, "id" | "revision">) => "expert-plan:" + task.id + ":" + task.revision;
 const expertReassessmentRetryDelay = 15_000;
@@ -3709,6 +3710,13 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
                 for (const message of questions) queue.draftQuestionRetries.delete(managerNoticeKey(message));
               } else if (!result.ok) failed(result.error.message);
               else if (result.data?.error) failed(result.data.error);
+              else {
+                for (const message of questions) {
+                  if (message.dependencyState) {
+                    queue.draftQuestionRetries.set(managerNoticeKey(message), Infinity);
+                  }
+                }
+              }
             })
             .catch(error => failed((error as Error).message));
           return;
@@ -7713,7 +7721,8 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
           if (draftNotice) {
             const fields = args as Record<string, unknown> | null;
             if (name === "manager_inbox") return { ok: true, data: draftQuestions };
-            if (name === "task_show" && draftQuestions.some(message => message.id === fields?.id)) {
+            if (name === "task_show" && draftQuestions.some(message => message.id === fields?.id ||
+                message.draftDependencies?.some(card => card.id === fields?.id))) {
               return run(name, args, toolSignal);
             }
             if (draftDependencySearches.size && ["expert_list", "expert_context", "expert_skill"].includes(name)) {
@@ -7892,8 +7901,8 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
             if (name === "manager_inbox" || name === "task_wait" || name === "manager_ack") return result;
             const unread = !goal && boardWorkRequests.get(projectKey)?.goalRunning ? [] :
               (subscriptions.get(board.project)?.board ?? board).managerInbox ?? [];
-            const attention = unread.filter(({ id, sequence, kind }) =>
-              needsManagerAttention(kind) && !deliveredMessages.has(id + "\0" + sequence));
+            const attention = unread.filter(message =>
+              needsManagerAttention(message.kind) && !deliveredMessages.has(deliveryKey(message)));
             return attention.length ? { ...result, unreadBoardAttention: {
               count: attention.length,
               messages: attention.slice(0, 5).map(({ id, sequence, kind }) => ({ id, sequence, kind })),

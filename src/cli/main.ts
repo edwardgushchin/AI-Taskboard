@@ -421,6 +421,7 @@ type CachedCard = {
   note?: ReturnType<typeof currentReviewNote>;
   target?: string;
   inbox: ReturnType<typeof managerInbox>;
+  acceptedSummary?: string;
   response?: ReturnType<typeof latestTargetResponse>;
   pendingHandoff?: { targetHead: string; previous?: number };
   remainingAudience?: ReturnType<typeof taskQuestionAudience>;
@@ -471,6 +472,7 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
         note: currentReviewNote(task),
         target: task.status === "review" && !task.result?.noChanges ? task.git?.target : undefined,
         inbox: managerInbox([task]),
+        acceptedSummary: task.status === "done" ? task.result?.summary : undefined,
       };
       if (review || saved?.review) {
         reviews.reset();
@@ -478,7 +480,13 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
       cache.set(id, card);
       cards.push(card);
     }
-    const statuses = new Map([...cards.map(card => card.task), ...archived].map(task => [task.id, task.status]));
+    const byId = new Map<string, { status: Task["status"]; acceptedSummary?: string }>();
+    for (const card of cards) {
+      byId.set(card.task.id, { status: card.task.status, acceptedSummary: card.acceptedSummary });
+    }
+    for (const card of archived) {
+      byId.set(card.id, card);
+    }
     const acceptanceWaits = reviews.waits;
     const inbox: ReturnType<typeof managerInbox> = [];
     const tasks = cards.map(({ task, review, target, approval, note, inbox: messages, response, pendingHandoff, remainingAudience }) => {
@@ -520,6 +528,18 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
         task = { ...task, questionAudience: remainingAudience };
       }
       for (const message of messages) {
+        if (message.draftQuestion && task.dependencies?.length && !message.draftCommandSkill &&
+            !message.releaseTarget && !message.draftDependencyPending) {
+          const draftDependencies = task.dependencies.map(id => {
+            const card = byId.get(id);
+            const status = card?.status ?? "missing";
+            const summary = card?.acceptedSummary;
+            return { id, status, summary };
+          });
+          const dependencyState = draftDependencies.map(item => item.id + ":" + item.status).join(",");
+          inbox.push({ ...message, draftDependencies, dependencyState });
+          continue;
+        }
         if (message.targetChanged) {
           if (!current) {
             // Sending mail must not wake the manager again for the same target.
@@ -550,7 +570,7 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
         acceptanceWaitUnchanged: waitUnchanged,
         ...(ownerAcceptanceReady ? { ownerAcceptanceReady: true as const } : {}),
         ...(reviewNoted ? { reviewNoted: true, reviewStop: currentNote.stop } : {}), ...(task.dependencies?.length
-        ? { unfinishedDependencies: unfinishedDependencies(task, id => statuses.get(id)) } : {}) };
+        ? { unfinishedDependencies: unfinishedDependencies(task, id => byId.get(id)?.status) } : {}) };
     });
     const cardStamp = header.settings.autoMode ? cardFileStamp(cards.map(({ task, file }) => [task.id, file] as const)) : undefined;
     return { ...header, tasks, cardStamp, managerInbox: inbox.sort((left, right) => left.at.localeCompare(right.at) ||
@@ -1380,8 +1400,10 @@ function run(
     return createWithAttachments(store, task.tags.length ? assignTags(store, task, input) : task, input.attachmentSources);
   }
   if (command === "manager-inbox") {
-    const notices = managerInbox(store.snapshot().tasks);
-    if (!notices.some(message => message.reviewStop || message.targetChanged)) {
+    const tasks = store.snapshot().tasks;
+    const notices = managerInbox(tasks);
+    if (!notices.some(message => message.reviewStop || message.targetChanged ||
+        message.draftQuestion && tasks.some(task => task.id === message.id && task.dependencies?.length))) {
       return notices;
     }
     const board = snapshotBoard(store, true);
