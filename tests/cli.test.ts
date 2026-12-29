@@ -1114,6 +1114,37 @@ test("a draft reply survives a brief change and a manager decision preserves the
   cli(root, ["approve", id], { revision: outcome.revision }, "TASK_AWAITING_ANSWER");
 });
 
+test("an open manager question prevents premature draft confirmation", t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const draft = cli(root, ["create"], { title: "Use existing method" });
+  const id = draft.id;
+  cli(root, ["draft-discussion", id], { phase: "running", revision: draft.revision });
+  const question = cli(root, ["expert-message", id], {
+    actor: "agent", to: "manager", kind: "question", text: "Is the prerequisite done?",
+  });
+  const result = {
+    actor: "agent", model: "fixture", effort: "low", draftDiscussion: true,
+    awaitingAnswer: false, awaitingOwnerAnswer: false, dialogueAudience: "owner",
+  };
+  const waiting: Task = cli(root, ["chat", id], {
+    ...result, revision: cli(root, ["show", id]).revision, text: "Ready for approval.",
+  });
+  assert.equal(waiting.draftConfirmed, false);
+  assert.equal(waiting.awaitingAnswer, true);
+  assert.equal(waiting.history.some(event => event.text === "Ready for approval."), false);
+  cli(root, ["approve", id], { revision: waiting.revision }, "TASK_AWAITING_ANSWER");
+  const decision = cli(root, ["expert-message", id], {
+    actor: "manager", to: id, kind: "update", replyTo: question.sequence, text: "Method added.",
+  });
+  const run = cli(root, ["draft-discussion", id], { phase: "running", revision: cli(root, ["show", id]).revision });
+  const ready = cli(root, ["chat", id], {
+    ...result, revision: run.revision, managerReply: decision.sequence, text: "Method available.",
+  });
+  assert.equal(ready.draftConfirmed, true);
+  assert.equal(cli(root, ["approve", id], { revision: ready.revision }).status, "ready");
+});
+
 test("a manager decision arriving during initial draft review is explained before readiness", t => {
   const root = fixture(t);
   cli(root, ["init"]);

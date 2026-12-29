@@ -226,9 +226,9 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
     if (args[0] === "review" && args.length === 2 && withReviewRead) return withReviewRead(execute, input);
     return execute();
   };
-  const { autoReviewInstructions, autoReviewReadTools, autoReviewTaskTools, boardActions, boardInstructions, boardMcpTools, boardTools,
+  const { autoReviewInstructions, autoReviewReadTools, autoReviewTaskTools, deliveryKey, boardActions, boardInstructions, boardMcpTools, boardTools,
     manualReviewInstructions, reviewerTools, reviewReportProblem } = runInNewContext(
-    boardSource + "\n({ autoReviewInstructions, autoReviewReadTools, autoReviewTaskTools, boardActions, boardInstructions, boardMcpTools, boardTools, manualReviewInstructions, reviewerTools, reviewReportProblem })",
+    boardSource + "\n({ autoReviewInstructions, autoReviewReadTools, autoReviewTaskTools, deliveryKey, boardActions, boardInstructions, boardMcpTools, boardTools, manualReviewInstructions, reviewerTools, reviewReportProblem })",
     { AbortSignal, CodexRoutingRetry, beginCheckReview, deslopChecks, expertActions, expertCommands, leadInstructions, autoQueueSettings, earliestOpenRelease, releaseWait, isManual, manualContext, locateBoard, readBoardSettings, boardReviewMode, usesIndependentReviewer, callCli, cliFailure, commitFileHashes, defaultBoardAgents, hexTagColor, inspectProjectPath, managerInbox, needsManagerAttention, projectSha256, reviewVerifier, russianWriting, TaskboardError, taskAgentSettings, taskIdPattern,
       DOMException, deleteGitHubMilestone: (_location: unknown, input: Record<string, unknown>, signal: AbortSignal) => milestoneDeletion.run!(input, signal),
       taskFields: { title: {}, description: {}, criteria: {}, tags: {} },
@@ -367,7 +367,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
     captureFileLink, isFileLink, verifyFileLink, AbortSignal, AbortController, ArrayBuffer, Buffer, Error, basename, dirname, extname, join, writeFile, maxAttachmentBytes, boardActions, boardInstructions, boardTools, callCli,
     githubReadTool, readBoardGitHub: (cwd: string, args: unknown) => callCli(cwd, ["github-read"], args),
     executorFullAccess, managerAccess, setTaskExecutorAccess, phaseStageReporter,
-    autoReviewInstructions, autoReviewReadTools, autoReviewTaskTools, manualReviewInstructions, boardReviewMode, taskReviewMode, taskReviewModeVersion,
+    autoReviewInstructions, autoReviewReadTools, autoReviewTaskTools, deliveryKey, manualReviewInstructions, boardReviewMode, taskReviewMode, taskReviewModeVersion,
     boardReviewModeTool, reviewModeConfirmation, reviewModeQuestion, reviewModeReceipt,
     reviewModeReply, setReviewModeFromChat,
     advancedRepairFailure, reviewsAcceptanceRepair, usesIndependentReviewer, defaultBoardAgents, reviewVerifier, reviewReportProblem, reviewSkillActionIssue,
@@ -525,17 +525,22 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
         onActivity: BoardSession["onActivity"];
         onGoalControl: (control: GoalControl) => void; onGoal: (goal: BoardGoal | null) => void; settings?: ChatSettings | null }) => {
       assert.equal(cwd, project);
-      assert.ok(instructions.includes(russianWriting));
-      assert.match(instructions, /link cards on this board as #T-0013/);
-      assert.match(instructions, /#Board name\/T-0013, with the actual board name/);
-      assert.match(instructions, /inline code when the board name starts with a task ID/);
-      assert.ok(instructions.includes("`#T-0001 Свод/T-0002`"));
+      const draftTurn = prompt.startsWith("AI Taskboard queue: answer these draft questions");
+      if (draftTurn) {
+        assert.match(instructions, /draftDependencies.*task_show/);
+      } else {
+        assert.ok(instructions.includes(russianWriting));
+        assert.match(instructions, /link cards on this board as #T-0013/);
+        assert.match(instructions, /#Board name\/T-0013, with the actual board name/);
+        assert.match(instructions, /inline code when the board name starts with a task ID/);
+        assert.ok(instructions.includes("`#T-0001 Свод/T-0002`"));
+      }
       const manualTurn = instructions.includes("Обычная доска личных дел");
       const reviewTurn = Boolean(session.readOnly || session.separateTurn);
       const cleanupTurn = instructions.includes("private maintenance run");
       assert.equal(Boolean(session.maintenance), cleanupTurn);
       if (manualTurn) assert.match(instructions, /Пользователь сам меняет статусы/);
-      else {
+      else if (!draftTurn) {
         assert.match(instructions, /Before accepting, check whether the project or task needs any evidence after acceptance/);
         assert.match(instructions, /verify the paths and checksums/);
       }
@@ -569,7 +574,13 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
         "task_set_milestone", "tag_set_color", "github_read",
       ];
       const mode = boardReviewMode((await callCli(project, ["settings"], undefined, false)).data);
-      if (session.recovery) {
+      if (draftTurn) {
+        assert.equal(session.readOnly, true);
+        assert.equal(session.separateTurn, true);
+        assert.deepEqual(Array.from(session.mcpTools, tool => tool.name).sort(), [
+          "draft_dependency", "expert_context", "expert_list", "expert_skill", "manager_inbox", "task_show", "team_message",
+        ]);
+      } else if (session.recovery) {
         assert.equal(session.readOnly, true);
         assert.equal(session.separateTurn, true);
         assert.deepEqual(Array.from(_tools as { name: string }[], tool => tool.name).sort(), ["board_list", "task_show"]);
@@ -594,7 +605,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
         ...(!manualTurn && !reviewTurn && ownerDialogueUnblocks(prompt).length ? ["task_unblock"] : []),
         ...(reviewTurn && mode === "reviewer" ? ["manager_ack", "task_cancel", "task_start"] : [])].sort());
       }
-      if (reviewTurn && !session.recovery) {
+      if (reviewTurn && !session.recovery && !draftTurn) {
         assert.doesNotMatch(instructions, /manager_inbox|task_cleanup_status/);
         assert.equal(session.attachmentContext, undefined);
         assert.equal(session.separateTurn, true);
@@ -9021,6 +9032,83 @@ test("manager can create and dispatch a task in an existing working directory", 
     return { text: "Запущено." };
   });
   assert.equal(result.ok, true, JSON.stringify(result.error));
+});
+
+test("active goal revisits a saved draft dependency during deferred acceptance", { timeout: 180_000 }, async t => {
+  const f = fixture(t);
+  const cli = async (args: string[], input?: unknown) => {
+    const result = await f.cli(args, input);
+    assert.equal(result.ok, true, JSON.stringify(result));
+    return result.data;
+  };
+  await cli(["init"], { git: false });
+  await cli(["settings"], { autoMode: true });
+  const create = (title: string) => cli(["create"], plannedDraft({ title, workingDirectory: f.project }));
+  const held = await create("Deferred acceptance");
+  const prerequisite = await create("Add method");
+  const draft = await create("Use method");
+  const local = join(f.project, "source.txt");
+  await writeFile(local, "local edits");
+  onBoard(locateBoard(f.project), store => {
+    store.save({ ...held, status: "review", acceptanceWait: {
+      fingerprint: "unchanged", paths: ["source.txt"],
+      error: { code: "LOCAL_CHANGES_CONFLICT", message: "Local edits" },
+    } });
+    store.save({ ...prerequisite, status: "in_progress" });
+    store.save({ ...draft, dependencies: [prerequisite.id] });
+  });
+  const question = await cli(["expert-message", draft.id], {
+    actor: "agent", to: "manager", kind: "question", text: "Is the method available?",
+  });
+  const board = await cli(["list", "--compact"]);
+  const result = await f.draftNotice(board, async act => {
+    const [notice] = (await act("manager_inbox", {})).data;
+    assert.equal(notice.draftDependencies[0].status, "in_progress");
+    assert.equal((await act("task_show", { id: held.id })).ok, false);
+    assert.equal((await act("task_show", { id: prerequisite.id })).data.status, "in_progress");
+    return { text: "Pending" };
+  });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.data.error, undefined);
+  f.setRunning(held.id, true);
+  const objective = "Use method";
+  const handled = await f.run(objective, async (act, _prompt, _images, _id, _context, _waiting, _signal, goal) => {
+    assert.ok(goal);
+    goal.update({ objective, status: "active" });
+    goal.accepted();
+    const [initial] = (await act("manager_inbox", {})).data;
+    assert.equal(initial.sequence, question.sequence);
+    const wait = () => act("task_wait", { ids: [held.id] });
+    assert.equal((await wait()).data.pendingDraftQuestions.length, 1);
+    const pending = wait();
+    await f.pushBoard();
+    assert.equal(f.boardListeners.size, 1);
+    onBoard(locateBoard(f.project), store => {
+      const task = store.card(prerequisite.id);
+      store.save({
+        ...task, revision: task.revision + 1, status: "done", summary: "Still working",
+        result: { summary: "Method added", checks: ["Method exists"], limitations: [] },
+      });
+    });
+    await f.pushBoard();
+    const [fresh] = (await pending).data.inbox;
+    assert.equal(fresh.sequence, question.sequence);
+    assert.equal(fresh.draftDependencies[0].status, "done");
+    assert.equal(fresh.draftDependencies[0].summary, "Method added");
+    assert.equal((await act("manager_inbox", {})).data.length, 0);
+    const reply = await act("team_message", {
+      id: draft.id, to: draft.id, kind: "update", text: "Method added", replyTo: fresh.sequence,
+    });
+    assert.equal(reply.ok, true, JSON.stringify(reply));
+    assert.equal((await cli(["show", draft.id])).draftDiscussion.managerReply, reply.data.sequence);
+    goal.update({ objective, status: "complete" });
+    return { text: "Resolved" };
+  }, [], true);
+  assert.equal(handled.ok, true, JSON.stringify(handled));
+  assert.equal(handled.data.error, undefined);
+  assert.equal((await cli(["show", held.id])).acceptanceWait.error.code, "LOCAL_CHANGES_CONFLICT");
+  assert.equal(readFileSync(local, "utf8"), "local edits");
+  assert.equal((await cli(["manager-inbox"])).length, 0);
 });
 
 test("background task_wait handles other drafts during and between waits", { timeout: 90_000 }, async t => {
