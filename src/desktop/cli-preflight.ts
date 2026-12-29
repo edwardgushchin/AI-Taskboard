@@ -21,22 +21,58 @@ export async function checkRunningSnapshot(endpoint: string) {
   }
 }
 
-async function preflight(endpoint: string) {
+type Channel = { requests: string; replies: string };
+
+async function checkExecutorSnapshot({ requests, replies }: Channel) {
+  const { randomUUID } = await import("node:crypto");
+  const { existsSync, readFileSync, rmSync, writeFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { setTimeout: wait } = await import("node:timers/promises");
+  const id = randomUUID();
+  const request = join(requests, id);
+  const reply = join(replies, id);
+  const deadline = performance.now() + 30_000;
+  if (!existsSync(replies)) {
+    throw new Error("CLI snapshot owner is unavailable.");
+  }
+  writeFileSync(request, "", { flag: "wx" });
   try {
-    await checkRunningSnapshot(endpoint);
+    while (!existsSync(reply)) {
+      if (!existsSync(replies) || performance.now() >= deadline) {
+        throw new Error("No response from the CLI snapshot owner.");
+      }
+      await wait(25);
+    }
+    const result = readFileSync(reply, "utf8");
+    if (result !== "OK") {
+      throw new Error(result || "Empty CLI snapshot response.");
+    }
+  } finally {
+    rmSync(request, { force: true });
+  }
+}
+
+async function preflight(endpoint: string | Channel) {
+  try {
+    if (typeof endpoint === "string") {
+      await checkRunningSnapshot(endpoint);
+    } else {
+      await checkExecutorSnapshot(endpoint);
+    }
   } catch (cause) {
-    const message = cause instanceof Error ? cause.message : String(cause);
+    const reason = cause instanceof Error ? cause.message : String(cause);
+    const message = reason + " Stop retrying this command. Ask the manager to check AI Taskboard and resume with a fresh CLI launch.";
     const error = { code: "CLI_UNAVAILABLE", message };
     console.log(JSON.stringify({ ok: false, error }));
     process.exit(1);
   }
 }
 
-export function executorPreload(endpoint: string) {
+export function executorPreload(endpoint: string | Channel) {
   // Use the functions already loaded by Electron. Never reopen the file
   // being checked to construct or execute a previously issued command.
   const source = [
-    checkRunningSnapshot.toString(),
+    typeof endpoint === "string" ? checkRunningSnapshot.toString() : checkExecutorSnapshot.toString(),
     preflight.toString(),
     "await preflight(" + JSON.stringify(endpoint) + ");",
   ].join("\n");

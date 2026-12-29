@@ -25,6 +25,7 @@ import { executorToolConfig, verifyExecutorTools } from "./provider-tools.ts";
 import { callCli } from "./cli.ts";
 import { executorResultTool, recordExecutorResult } from "./executor-results.ts";
 import { bundled, entry } from "./cli.ts";
+import { openExecutorChannel, snapshotEndpoint } from "./cli-snapshot.ts";
 import { taskboardCliLaunch } from "./codex.ts";
 import type { configuredCodex } from "./codex.ts";
 import { requestExecutorAccess } from "./codex-chat.ts";
@@ -276,10 +277,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   }
   const boardData = realpathSync(join(project, ".tasks"));
   const paths = [...new Set([runDirectory, boardData, ...(task.git ? gitAccessPaths(cwd, task.git.branch) : [])])];
-  const cliLaunch = taskboardCliLaunch(bundled, entry);
-  if (!cliLaunch.length) {
-    throw new TaskboardError("CLI_UNAVAILABLE", "Не удалось найти CLI AI Taskboard для исполнителя. Проверьте установку приложения или наличие Node.js и src/cli/main.ts.");
-  }
+  let cliLaunch: string[];
   const settings = await callCli<BoardSettings>(project, ["settings"], undefined, { retryBusy: false });
   if (!settings.ok) throw new TaskboardError(settings.error.code, settings.error.message, settings.error.details);
   const plan = task.expertTeam?.work;
@@ -405,7 +403,9 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   };
   let child: ChildProcessWithoutNullStreams;
   let runTemp: Awaited<ReturnType<typeof createExecutorTemp>> | undefined;
+  let channel: ReturnType<typeof openExecutorChannel> | undefined;
   const removeRunTemp = async () => {
+    channel?.close();
     await runTemp?.cleanup().catch(error => console.warn("Could not remove the executor's temporary directory.", runTemp?.path, error.message));
   };
   try {
@@ -415,7 +415,14 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     if (process.platform === "win32") {
       runTemp = await createExecutorTemp();
       paths.push(runTemp.path);
+      if (!fullAccess && snapshotEndpoint && !existsSync(bundled)) {
+        channel = openExecutorChannel(runTemp.path);
+      }
       env.ELECTRON_LOG_FILE ??= join(runTemp.path, "electron_debug.log");
+    }
+    cliLaunch = taskboardCliLaunch(bundled, entry, channel);
+    if (!cliLaunch.length) {
+      throw new TaskboardError("CLI_UNAVAILABLE", "Не удалось найти CLI AI Taskboard для исполнителя. Проверьте установку приложения или наличие Node.js и src/cli/main.ts.");
     }
     const filesystem = [
       '":root" = "read"',
