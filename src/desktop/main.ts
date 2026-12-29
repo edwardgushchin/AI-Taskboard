@@ -3211,6 +3211,8 @@ const autoBoards = new WeakMap<BoardWatch, {
   pausedReviews: Map<string, string>;
   approvalRetries: Map<string, number>;
   draftQuestionRetries: Map<string, number>;
+  questionTimeouts: Map<string, { id: string; retryAt: number }>;
+  warnedTasks?: string[];
   managerBusyUntil?: number;
   expertReassessmentRetries: Map<string, ExpertReassessmentRetry>;
 }>();
@@ -3220,7 +3222,8 @@ function autoBoardState(watch: BoardWatch) {
   let state = autoBoards.get(watch);
   if (!state) {
     state = { running: false, milestonesAt: 0, dates: new Map(), launches: new Map(), integrations: new Map(),
-      notices: new Set(), pausedReviews: new Map(), approvalRetries: new Map(), draftQuestionRetries: new Map(), expertReassessmentRetries: new Map() };
+      notices: new Set(), pausedReviews: new Map(), approvalRetries: new Map(), draftQuestionRetries: new Map(),
+      questionTimeouts: new Map(), expertReassessmentRetries: new Map() };
     autoBoards.set(watch, state);
   }
   return state;
@@ -3335,7 +3338,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
         !agentSlots.entries(project).some(entry => entry.kind === "queue") &&
         !pendingReviewApprovals(watch.board).length &&
         !watch.board.managerInbox?.some(message => message.draftQuestion));
-  const needsCleanup = (queue.launches.size > 0 || queue.integrations.size > 0) &&
+  const needsCleanup = (queue.launches.size > 0 || queue.integrations.size > 0 || queue.questionTimeouts.size > 0) &&
     queue.cleanupSnapshot !== watch.snapshotRevision;
   if (inactive && !needsCleanup) return;
   const hardPauseAtStart = Boolean(turnsPaused(watch.board.settings));
@@ -3364,10 +3367,26 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
     }
     return result;
   };
-  const failed = (error: string, id?: string) => {
-    broadcastBoardChat(project, "orchestrator-review-error", { error, id });
+  const failed = (error: string, id?: string, questionRetry = false) => {
+    if (!questionRetry) {
+      broadcastBoardChat(project, "orchestrator-review-error", { error, id });
+    }
     boardWorkRequests.get(projectIdentity(project))?.automationEvent?.({ error });
     boardRequests.get(projectIdentity(project))?.automationEvent?.({ error });
+  };
+  const deferQuestions = (questions: ManagerInbox) => {
+    if (!questions.length) return;
+    queue.cleanupSnapshot = -1;
+    const retryAt = Math.max(now, Date.now()) + 30_000;
+    for (const question of questions) {
+      const key = managerNoticeKey(question);
+      if (question.draftQuestion) {
+        queue.draftQuestionRetries.set(key, retryAt);
+      } else {
+        queue.notices.delete(key);
+      }
+      queue.questionTimeouts.set(key, { id: question.id, retryAt });
+    }
   };
   const snapshotRevision = watch.snapshotRevision;
   const pass = (async () => {
@@ -3392,6 +3411,21 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
         return;
       }
       const board = current.data;
+      if (queue.questionTimeouts.size) {
+        const open = new Set(board.managerInbox?.map(managerNoticeKey));
+        // A turn may have written some replies before timing out. Only warn for open mail.
+        for (const key of queue.questionTimeouts.keys()) {
+          if (!open.has(key)) {
+            queue.questionTimeouts.delete(key);
+            queue.notices.delete(key);
+          }
+        }
+        const ids = [...new Set([...queue.questionTimeouts.values()].map(entry => entry.id))];
+        if (ids.length !== (queue.warnedTasks?.length ?? 0) || ids.some((id, i) => id !== queue.warnedTasks?.[i])) {
+          queue.warnedTasks = ids;
+          broadcastBoardChat(project, "orchestrator-question-timeouts", { timedOutTasks: ids });
+        }
+      }
       const controlsForCheck = board.settings.autoQueue;
       if (!controlsForCheck?.conditions?.some(item => item.publication)) {
         queue.publicationCheck = undefined;
@@ -3686,7 +3720,8 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
       const inbox = (board.managerInbox ?? []).filter(message => !decisions?.routed.has(message.id + ":" + message.sequence));
       const notices = inbox.filter(message => !message.draftQuestion &&
         (message.postMerge || ["question", "decision", "block"].includes(message.kind)) &&
-        !queue.notices.has(managerNoticeKey(message)));
+        !queue.notices.has(managerNoticeKey(message)) &&
+        (queue.questionTimeouts.get(managerNoticeKey(message))?.retryAt ?? 0) <= now);
       // Rebuild the request from the next board snapshot after contention.
       const tab = now < (queue.managerBusyUntil ?? 0) ? undefined :
         [...watch.tabs].find(tab => !tab.window.isDestroyed());
@@ -3714,6 +3749,8 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
             .then(result => {
               if (!result.ok && ["BOARD_REQUEST_IN_PROGRESS", "MANAGER_LIMIT", "BOARD_BUSY", "PROVIDER_QUOTA", "BOARD_CODEX_BUDGET"].includes(result.error.code)) {
                 for (const message of questions) queue.draftQuestionRetries.delete(managerNoticeKey(message));
+              } else if (result.ok && result.data && "questionTimeout" in result.data && result.data.questionTimeout) {
+                deferQuestions(questions);
               } else if (!result.ok) failed(result.error.message);
               else if (result.data?.error) failed(result.data.error);
               else {
@@ -3952,6 +3989,10 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
               id: task.id, status: task.status, revision: task.revision,
               reviewSkillActionIssue: task.reviewSkillActionIssue,
             }))) : "");
+        let retryQuestions = addressed.filter(message => queue.questionTimeouts.has(managerNoticeKey(message)));
+        const requestFailed = (error: string) => {
+          failed(error, undefined, !needsPlan.length && retryQuestions.length === addressed.length);
+        };
         void requestManager(tab.window.webContents, board, prompt, [], false, false, undefined, undefined, undefined, {
           reason: addressed.some(message => message.kind === "question") ? "question" : "automation",
           tasks: [...new Set([...addressed, ...needsPlan].map(task => task.id))],
@@ -3959,12 +4000,20 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           .then(result => {
             if (!result.ok && ["BOARD_REQUEST_IN_PROGRESS", "MANAGER_LIMIT", "BOARD_BUSY", "AUTO_MODE_DISABLED", "PROVIDER_QUOTA", "BOARD_CODEX_BUDGET"].includes(result.error.code)) {
               for (const notice of noticeKeys) queue.notices.delete(notice);
+            } else if (result.ok && result.data && "questionTimeout" in result.data && result.data.questionTimeout) {
+              retryQuestions = addressed.filter(message => message.kind === "question");
             } else if (!result.ok) {
-              if (result.error.code !== "EXPERT_PLAN_STALE") failed(result.error.message);
-            } else if (result.data?.error) failed(result.data.error);
+              if (result.error.code !== "EXPERT_PLAN_STALE") {
+                requestFailed(result.error.message);
+              }
+            } else if (result.data?.error) {
+              requestFailed(result.data.error);
+            }
           })
-          .catch(error => failed((error as Error).message))
+          .catch(error => requestFailed((error as Error).message))
           .finally(() => {
+            // Only a fresh inbox confirms a reply, even when the retry failed after writing it.
+            deferQuestions(retryQuestions);
             for (const plan of reassessments) {
               if (queue.expertReassessmentRetries.has(plan)) {
                 queue.expertReassessmentRetries.set(plan, { notBefore: Date.now() + expertReassessmentRetryDelay });
@@ -4900,7 +4949,7 @@ async function prepareBoardAttachments(files: PastedFile[], scratch: Set<string>
 }
 
 function broadcastBoardChat(project: string, type: string, details: { id?: string; goalId?: string; goal?: BoardGoal | null; goalRunning?: boolean; goalResuming?: boolean; goalResumeWaiting?: boolean; goalRecoveryWaiting?: boolean; goalConflict?: (BoardGoal & { threadId: string; detectedAt: string }) | null; error?: string;
-  errorCode?: string; question?: ManagerQuestion | null; managerRun?: ManagerRun | null; managerBusy?: boolean;
+  timedOutTasks?: string[]; errorCode?: string; question?: ManagerQuestion | null; managerRun?: ManagerRun | null; managerBusy?: boolean;
   managerWork?: ManagerRun | null; items?: RunActivity[] } = {}, except?: Electron.WebContents) {
   for (const { window, tabs } of windowStates.values()) {
     if (!window.isDestroyed() && window.webContents !== except && tabs.some(tab => tab.project === project)) {
@@ -8581,6 +8630,9 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       reason === CodexResponseTimeout.reason);
     const transportClosed = !signal.aborted && isCodexTransportClosed(error);
     const providerDisconnected = temporaryTimeout || transportClosed;
+    if (temporaryTimeout && (draftNotice || automation?.reason === "question" || correction)) {
+      return { ok: true as const, data: { answer: "", changes, error: message, questionTimeout: true } };
+    }
     if (automaticManagerReview && (overload || temporaryTimeout || (transportClosed && providerTurn))) {
       keepReviewThread = Boolean(providerTurn);
       return { ok: true as const, data: { answer: "", changes, error: undefined, reviewDeferred: {

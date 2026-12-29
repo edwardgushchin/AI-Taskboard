@@ -417,6 +417,7 @@
   "ui.review_access_request_f6325f6e": "Toegangsverzoek beoordelen",
   "ui.answer_the_manager_be5b6afe": "Antwoord de beheerder",
   "ui.view_7aa05de3": "Bekijk ",
+  "ui.manager_question_timeout": "De wachttijd voor het antwoord van de manager op {id} is verstreken. Het bord probeert het opnieuw als de vraag nog openstaat.",
   "ui.automatic_review_was_interrupted_2fded29c": "Automatische beoordeling is onderbroken.",
   "ui.thinking_14a886f3": "Denken…",
   "ui.waiting_for_the_codex_chat_to_become_available_ddb2e85f": "Wachten tot de Codex-chat beschikbaar komt...",

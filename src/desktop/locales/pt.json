@@ -417,6 +417,7 @@
   "ui.review_access_request_f6325f6e": "Analisar solicitação de acesso",
   "ui.answer_the_manager_be5b6afe": "Responda ao gerente",
   "ui.view_7aa05de3": "Ver ",
+  "ui.manager_question_timeout": "O tempo de espera pela resposta do gerente para {id} expirou. O quadro tentará novamente se a pergunta continuar em aberto.",
   "ui.automatic_review_was_interrupted_2fded29c": "A revisão automática foi interrompida.",
   "ui.thinking_14a886f3": "Pensando…",
   "ui.waiting_for_the_codex_chat_to_become_available_ddb2e85f": "Aguardando o bate-papo do Codex ficar disponível…",

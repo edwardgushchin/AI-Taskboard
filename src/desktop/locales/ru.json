@@ -601,6 +601,7 @@
   "ui.review_access_request_f6325f6e": "Рассмотреть запрос доступа",
   "ui.answer_the_manager_be5b6afe": "Ответить менеджеру",
   "ui.view_7aa05de3": "Просмотреть ",
+  "ui.manager_question_timeout": "Менеджер не успел ответить на вопрос по задаче {id}. Время ожидания истекло. Доска повторит запрос, если вопрос ещё открыт.",
   "ui.automatic_review_was_interrupted_2fded29c": "Авторевью прервалось.",
   "ui.thinking_14a886f3": "Думаю…",
   "ui.waiting_for_the_codex_chat_to_become_available_ddb2e85f": "Жду освобождения чата Codex…",
