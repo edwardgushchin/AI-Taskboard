@@ -165,6 +165,21 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
       const sendCheck = (id, check) => pushChat({
         project: fixture.project, type: 'orchestrator-integration-check', id, check,
       });
+      window.taskboard.command = async (action, id, input, project) => {
+        if (action === 'show') return { ok: true, data: structuredClone(fixture.board.tasks[0]) };
+        if (action !== 'check-log' || id !== 'T-0533' || project !== fixture.project) {
+          throw new Error('Unexpected check request');
+        }
+        const { output, head, ...info } = checkReport;
+        const run = { ...info, name: 'Cargo', submitted: head, stage: 'merge', started: 1798491600000,
+          durationMs: 1000, reason: 'timeout', truncated: false };
+        if (!input.runId && !input.lastError) return { ok: true, data: { runs: [run] } };
+        if (!input.lastError && input.runId !== run.runId) throw new Error('Wrong run');
+        const offset = input.offset ?? 0;
+        const end = offset + 100;
+        return { ok: true, data: { ...run, offset, output: output.slice(offset, offset ? undefined : end),
+          nextOffset: offset ? undefined : end } };
+      };
       const fits = () => {
         const input = document.querySelector('.draft-input textarea').getBoundingClientRect();
         const box = checkNotice.getBoundingClientRect();
@@ -188,6 +203,9 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
         await capture("timeout-" + width + ".png");
       }
       await click(".integration-checks summary");
+      await check("checkNotice.querySelector('pre').innerText.includes('timeout') && !checkNotice.innerText.includes('last line')",
+        "First page only");
+      await evaluate("checkNotice.querySelector('button').click(); settle()");
       await check(`fits() && [checkReport.runId, checkReport.head, checkReport.targetHead, checkReport.tree, 'last line']
         .every(value => checkNotice.innerText.includes(value))`, "Log and identifiers at " + width);
       if (keepArtifacts && width === 1280) {
@@ -206,6 +224,17 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
       await evaluate("sendCheck('T-0534')");
       await check("checkNotice.hidden && !checkNotice.childElementCount", "No remaining reports");
     }
+    window.setContentSize(1280, 800);
+    await evaluate("findCard('T-0533').click(); settle()");
+    await evaluate("document.querySelector('#check-history summary').click(); settle()");
+    await check("document.querySelector('#check-history select').value === checkReport.runId", "Attempt selector");
+    for (const index of [0, 1]) {
+      await evaluate(`document.querySelectorAll('#check-history button')[${index}].click(); settle()`);
+      await check("document.querySelector('#check-history pre').textContent.includes(checkReport.runId)", "Selected or last error");
+      await evaluate("document.querySelector('#check-history button:last-child').click(); settle()");
+      await check("document.querySelector('#check-history pre').textContent.endsWith(checkReport.output)", "Complete card log");
+    }
+    if (keepArtifacts) await capture("history.png");
     console.log("Integration checks passed", checks, process.versions.electron);
     return;
   }

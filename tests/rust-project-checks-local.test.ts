@@ -501,12 +501,17 @@ if (process.platform === "win32") {
     const stale = await preview();
     assert.equal(stale.checks[1].data.outcome, "start-error");
     assert.match(stale.checks[1].data.output, /preview changed while waiting/);
+    const last = await cli(["check-log", id, "last-error"]);
+    assert.equal(last.stage, "review");
+    assert.equal(last.runId, stale.checks[1].data.runId);
+    assert.equal(last.output, stale.checks[1].data.output);
     await submit(stale.token, "STALE_SNAPSHOT");
     writeFileSync(join(worktree, "main.rs"), "fn snapshot() {}");
     Object.assign(env, { TEST_CHANGE_WHILE_WAITING: "" });
     Object.assign(env, { TEST_WSL_EXIT: "0", TEST_WSL_VERSION: "1.93" });
     const ready = await preview();
     const [windows, arch] = ready.checks;
+    assert.deepEqual(await cli(["check-log", id, last.runId]), last);
     assert.equal(windows.data.runId, failed.checks[0].data.runId);
     assert.equal(arch.data.environment.versions.rustc, "1.93");
     assert.equal(arch.data.revision.tree, ready.tree);

@@ -340,6 +340,7 @@ const commands = new Map<string, string[]>([
   ["daily-summary", ["daily-summary"]],
   ["project-usage", ["project-usage"]],
   ["metrics", ["metrics"]],
+  ["check-log", ["check-log"]],
   ["init", ["init", "--compact"]], ["list", ["list", "--compact"]], ["show", ["show"]], ["update", ["update"]],
   ["comment", ["comment"]],
   ["git-refs", ["git", "refs"]], ["git-switch", ["git", "switch"]],

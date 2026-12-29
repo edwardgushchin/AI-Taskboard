@@ -28,6 +28,8 @@
   "checks.failed": "Error de comprobación, código {code}",
   "checks.startError": "No se pudo iniciar la comprobación",
   "checks.interrupted": "Comprobación interrumpida",
+  "checks.more": "Leer más",
+  "checks.lastError": "Último error",
   "checks.log": "Ver registro",
   "checks.timeout": "Tiempo agotado",
   "checks.no-match": "No hay archivos coincidentes",

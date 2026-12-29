@@ -28,6 +28,8 @@
   "checks.failed": "Check failed with exit code {code}",
   "checks.startError": "Could not start the check",
   "checks.interrupted": "Check interrupted",
+  "checks.more": "Read more",
+  "checks.lastError": "Last failure",
   "checks.log": "View log",
   "checks.timeout": "Timed out",
   "checks.no-match": "No matching files",

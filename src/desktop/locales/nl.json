@@ -28,6 +28,8 @@
   "checks.failed": "Controle mislukt, afsluitcode {code}",
   "checks.startError": "Kan de controle niet starten",
   "checks.interrupted": "Controle onderbroken",
+  "checks.more": "Verder lezen",
+  "checks.lastError": "Laatste fout",
   "checks.log": "Logboek bekijken",
   "checks.timeout": "Time-out",
   "checks.no-match": "Geen overeenkomende bestanden",

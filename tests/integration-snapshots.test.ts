@@ -9,6 +9,7 @@ import { addition, fixture, middle, skip } from "./fixtures/integration.ts";
 import { compareReview, integrationCheck, readProjectCheck, reports, reviewCheck, previewChecks, runProjectCheck } from "../src/desktop/project-check-runner.ts";
 import { projectChecks } from "../src/desktop/project-check-settings.ts";
 import { recordExecutorResult } from "../src/desktop/executor-results.ts";
+import { readCheckLog } from "../src/cli/check-log.ts";
 
 suite("integration snapshots", { concurrency: 2 }, () => {
   for (const fromElectron of [false, true]) {
@@ -283,6 +284,30 @@ suite("integration snapshots", { concurrency: 2 }, () => {
     writeFileSync(cache, JSON.stringify(entries));
     assert.equal((await cli(accept, input)).status, "done");
     disposed(4);
+  });
+
+  test("concurrent submission and review log separate attempts for one execution", { skip }, async t => {
+    const { setup, project, env, cli, rule } = fixture(t);
+    const { id } = await setup();
+    await rule(30, ["review"]);
+    const profile = env.AI_TASKBOARD_CHECK_PROFILE;
+    const { head, tree, targetHead, token, paths } = await cli(["preview", id, "--compact"]);
+    const snapshot = { stage: "review" as const, taskId: id, head, tree, targetHead, token, paths };
+    const run = (submission: boolean) =>
+      runProjectCheck(profile, project, snapshot, "Compatibility", undefined, false, undefined, submission);
+    for (const first of [true, false]) {
+      const [a, b] = await Promise.all([run(first), run(!first)]);
+      assert.equal(a.id, b.id);
+      const { runs } = readCheckLog(profile, project, id, {});
+      assert.equal(runs.length, first ? 2 : 4);
+      const [joined, original] = runs;
+      assert.deepEqual([original.stage, joined.stage], first ? ["submit", "review"] : ["review", "submit"]);
+      assert.notEqual(joined.runId, original.runId);
+      assert.equal(joined.sourceRunId, a.id);
+      for (const { runId } of [original, joined]) {
+        assert.equal(readCheckLog(profile, project, id, { runId, limit: 65536 }).output, a.output);
+      }
+    }
   });
 
   test("parallel previews share success, force and integration run independently", { skip }, async t => {

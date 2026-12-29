@@ -28,6 +28,8 @@
   "checks.failed": "Проверка не прошла, код {code}",
   "checks.startError": "Не удалось запустить проверку",
   "checks.interrupted": "Проверка прервана",
+  "checks.more": "Читать дальше",
+  "checks.lastError": "Последняя ошибка",
   "checks.log": "Открыть журнал",
   "checks.timeout": "Истекло время ожидания",
   "checks.no-match": "Нет подходящих файлов",

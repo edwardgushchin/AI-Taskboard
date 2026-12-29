@@ -28,6 +28,8 @@
   "checks.failed": "Prüfung fehlgeschlagen, Exitcode {code}",
   "checks.startError": "Prüfung konnte nicht gestartet werden",
   "checks.interrupted": "Prüfung unterbrochen",
+  "checks.more": "Weiterlesen",
+  "checks.lastError": "Letzter Fehler",
   "checks.log": "Protokoll anzeigen",
   "checks.timeout": "Zeitlimit überschritten",
   "checks.no-match": "Keine passenden Dateien",

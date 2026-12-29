@@ -16,6 +16,7 @@ import { pipeline } from "node:stream/promises";
 import { isDeepStrictEqual, promisify, stripVTControlCharacters } from "node:util";
 import { setTimeout as wait } from "node:timers/promises";
 import { TaskboardError } from "../cli/model.ts";
+import { saveCheckLog } from "../cli/check-log.ts";
 import { recordCheck } from "../cli/timeline.ts";
 import { readSavedText } from "../cli/artifacts.ts";
 import { redactSecrets } from "../cli/redact.ts";
@@ -829,7 +830,8 @@ function pruneReports(dir: string, current: string) {
   }
 }
 
-function trackCheck(project: string, request: Result, result: Result, force = false, comparison?: string) {
+function trackCheck(dir: string, project: string, request: Result, result: Result, force = false,
+  comparison?: string, submission = false) {
   const { snapshot, rule, version } = request;
   const { taskId, tree, stage, paths, head, targetHead, base } = snapshot;
   const inputs = { version, rule, paths, head, targetHead, base, token: stage === "review" ? snapshot.token : undefined };
@@ -837,6 +839,23 @@ function trackCheck(project: string, request: Result, result: Result, force = fa
   const reused = request.id !== result.id || result.reuse !== undefined;
   const kind = reused ? "reused" : force || stage === "merge" ? "independent" : "ran";
   const origin = comparison ? { stage: result.snapshot.stage, id: result.id, started: result.started } : undefined;
+  const passed = passedCheck(result);
+  const { outcome, exitCode, resourceHint } = result;
+  const reason = resourceHint ?? (passed ? null : outcome === "passed"
+    ? (result.truncated ? "Incomplete output" : "Check policy failed")
+    : outcome + (exitCode === null ? "" : " exit=" + exitCode));
+  saveCheckLog(dir, taskId, {
+    runId: request.id,
+    ...(reused && { sourceRunId: result.id }),
+    stage: submission ? "submit" : stage,
+    started: request.started,
+    durationMs: reused ? 0 : result.durationMs,
+    name: redactSecrets(rule.name),
+    command: redactSecrets([rule.program, ...rule.args].join(" ")),
+    platform: rule.localPlatform ?? (rule.program === "deslop-please" ? environment.host : "Docker"),
+    environment,
+    outcome, passed, exitCode, reason, targetHead, submitted: head, tree, truncated: result.truncated,
+  }, result.output);
   recordCheck(project, taskId, kind, tree, rule.name, inputs, environment, reused ? 0 : result.durationMs, comparison, origin);
   return result;
 }
@@ -1039,15 +1058,15 @@ export async function integrationCheck(profile: string, project: string, snapsho
         review = "unverified-environment";
       }
       if (typeof review !== "string") {
-        return trackCheck(project, report, review, false, "credited");
+        return trackCheck(dir, project, report, review, false, "credited");
       }
       // An uncertain submission requires a real run, even with a warm merge cache.
       const result = await sharedCheck(dir, project, report, settings.rustImage, undefined, true, ensureCurrent);
-      return trackCheck(project, report, result, true, review);
+      return trackCheck(dir, project, report, result, true, review);
     }
     const result = await sharedCheck(dir, project, report, settings.rustImage, undefined, independent, ensureCurrent);
     const comparison = compareReview(profile, project, evidence, snapshot, rule, version, result.environment);
-    return trackCheck(project, report, result, independent, comparison);
+    return trackCheck(dir, project, report, result, independent, comparison);
   } finally {
     running.delete(report.id);
     removeFile(resultFile(dir, report.id));
@@ -1055,7 +1074,7 @@ export async function integrationCheck(profile: string, project: string, snapsho
 }
 
 export async function runProjectCheck(profile: string, project: string, source: Snapshot, name: string,
-  signal?: AbortSignal, force = false, refreshPreview?: () => string) {
+  signal?: AbortSignal, force = false, refreshPreview?: () => string, submission = false) {
   const snapshot = structuredClone(source);
   const settings = executionSettings(readProjectChecks(profile, project));
   const { rustImage } = settings;
@@ -1067,12 +1086,13 @@ export async function runProjectCheck(profile: string, project: string, source: 
   }
   const dir = reports(profile, project);
   const key = force ? randomUUID() : digest(JSON.stringify([dir, snapshot, settings.version, rule]));
-  const current = active.get(key);
-  if (current) {
-    return current;
-  }
   const report = newReport(snapshot, rule, settings.version);
   report.forced = force;
+  const current = active.get(key);
+  if (current) {
+    // Share the execution and its signed evidence, but keep each caller's stage and attempt ID.
+    return trackCheck(dir, project, report, await current, force, undefined, submission);
+  }
   const { id } = report;
   const latest = latestFile(dir, snapshot, name);
   withLock(dir, () => writeJson(latest, { id }));
@@ -1099,7 +1119,7 @@ export async function runProjectCheck(profile: string, project: string, source: 
   const check = snapshot.stage === "review"
     ? sharedCheck(dir, project, report, rustImage, signal, force, wslCargo(rule) ? verifyPreview : undefined)
     : run(project, resultFile(dir, id), report, rustImage, signal);
-  const result = check.then(value => trackCheck(project, report, value, force)).finally(() => {
+  const result = check.then(value => trackCheck(dir, project, report, value, force, undefined, submission)).finally(() => {
     running.delete(id);
     active.delete(key);
   });
@@ -1108,14 +1128,14 @@ export async function runProjectCheck(profile: string, project: string, source: 
 }
 
 export async function runPreviewChecks(profile: string, project: string, snapshot: Snapshot, signal?: AbortSignal,
-  force = false, refreshPreview?: () => string) {
+  force = false, refreshPreview?: () => string, submission = false) {
   const { rules } = executionSettings(readProjectChecks(profile, project));
   const plan = planProjectChecks(rules, snapshot.paths.map(path => ({ path })));
   const results = [];
   for (const rule of plan.applicable) {
     if (!rule.stages.includes("review")) continue;
     signal?.throwIfAborted();
-    const result = await runProjectCheck(profile, project, snapshot, rule.name, signal, force, refreshPreview);
+    const result = await runProjectCheck(profile, project, snapshot, rule.name, signal, force, refreshPreview, submission);
     results.push(reviewCheck(profile, project, snapshot.taskId, { runId: result.id }));
   }
   return results;

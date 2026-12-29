@@ -28,6 +28,8 @@
   "checks.failed": "チェック失敗、終了コード {code}",
   "checks.startError": "チェックを開始できませんでした",
   "checks.interrupted": "チェックが中断されました",
+  "checks.more": "続きを読む",
+  "checks.lastError": "直近の失敗",
   "checks.log": "ログを表示",
   "checks.timeout": "タイムアウト",
   "checks.no-match": "一致するファイルがありません",

@@ -28,6 +28,8 @@
   "checks.failed": "Kontrola nie powiodła się, kod {code}",
   "checks.startError": "Nie udało się uruchomić kontroli",
   "checks.interrupted": "Kontrola przerwana",
+  "checks.more": "Czytaj dalej",
+  "checks.lastError": "Ostatni błąd",
   "checks.log": "Pokaż dziennik",
   "checks.timeout": "Przekroczono limit czasu",
   "checks.no-match": "Brak pasujących plików",
