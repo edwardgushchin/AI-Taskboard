@@ -1,3 +1,5 @@
+import { readBoardProjectRules } from "../cli/board-agents.ts";
+import { autoQueuePaused } from "../cli/auto-queue.ts";
 import { recordBoardChange } from "../cli/timeline.ts";
 import { createRequire } from "node:module";
 import { basename, join } from "node:path";
@@ -19,11 +21,14 @@ const createMarkdown = createRequire(import.meta.url)("markdown-it") as
 const markdown = createMarkdown({ html: false });
 
 export type GoalRule =
+  | { kind: "draft" | "question"; scope: "board" }
   | { kind: "status" | "blocked" | "submitted"; scope: string }
   | { kind: "idle"; scope: string; durationMs: number }
   | { kind: "reserve"; scope: "board"; threshold: "fixed" | "multiplier"; value: number };
 
 export type GoalReason =
+  | { kind: "draft"; id: string; revision: number }
+  | { kind: "question"; id: string; revision: number; sequence: number; basis?: string }
   | { kind: "interval" | "instructions" }
   | { kind: "reserve"; ready: number; target: number; freeExecutorSlots: number; confirmedDrafts?: string[] }
   | { kind: "status" | "blocked" | "submitted" | "idle"; scope: string };
@@ -49,6 +54,7 @@ export type IterativeGoalState = {
   // Applies to waitFor. A started attempt also covers an unconfirmed provider response.
   reserveTurn?: { file: string; waiting?: boolean; completed?: boolean };
   reserveAttempt?: "started" | "retry-pending" | "retry-used";
+  decisions?: string[];
   lastRun?: GoalReason[];
 };
 
@@ -88,6 +94,8 @@ export function normalizeGoalRules(input: unknown): GoalRule[] | undefined {
     } else if (kind === "reserve" && scope === "board" && length === 4 &&
         (threshold === "fixed" || threshold === "multiplier") && Number.isSafeInteger(value) && value > 0 && value <= 999999) {
       rules.push({ kind, scope, threshold, value });
+    } else if (length === 2 && scope === "board" && (kind === "draft" || kind === "question")) {
+      rules.push({ kind, scope });
     } else if (length === 2 && (kind === "status" || kind === "blocked" || kind === "submitted")) {
       rules.push({ kind, scope });
     } else {
@@ -186,6 +194,11 @@ export function ownerIterationDirective(objective: string) {
     const mode = /^(включи|выключи|отключи) итеративный режим[.!]?$/iu.exec(command);
     const interval = /^(?:(включи) итеративный режим и )?(?:настрой (?:проверку [^"'«»“”`<>]+? каждые|интервал(?: на)?)|измени интервал(?: на)?) ([1-9]\d{0,5}) (секунд[уы]?|минут[уы]?|час(?:а|ов)?)[.!]?$/iu.exec(command);
     const reserve = /^(?:(включи) итеративный режим и )?(?:настрой|измени) правило: если число карточек, доступных к запуску, меньше (?:общего лимита исполнителей, умноженного на ([1-9]\d{0,5})|([1-9]\d{0,5}))(?=[.!]?$|, \S)[^\r\n]*$/iu.exec(command);
+    const decision = /^(?:настрой|измени) правило: (черновик для утверждения|вопрос для ответа) доски[.!]?$/iu.exec(command);
+    if (decision) {
+      const kind = decision[1].toLowerCase().startsWith("черновик") ? "draft" : "question";
+      (rules ??= []).push({ kind, scope: "board" });
+    }
     const cardEvent = /^(?:настрой|измени) правило: (смена статуса|блокировка|сдача или завершение) (T-\d{4,}|доски)[.!]?$/iu.exec(command);
     const idle = /^(?:настрой|измени) правило: нет рабочих изменений (T-\d{4,}|доски) ([1-9]\d{0,5}) (секунд[уы]?|минут[уы]?|час(?:а|ов)?)[.!]?$/iu.exec(command);
     if (/^удали событийные правила[.!]?$/iu.test(command)) {
@@ -251,13 +264,14 @@ export function saveIterativeGoal(project: string, state: IterativeGoalState) {
 }
 
 type ReserveTask = QueueTask & {
+  revision?: number;
   managerCanApproveDraft?: true;
   draftBriefRevision?: number;
   managerGoalId?: string;
   goalThreadId?: string;
 };
 
-type ReserveDraftReceipt = { id: string; briefRevision: number };
+type ReserveDraftReceipt = { id: string; briefRevision: number; busyRevision?: number };
 
 function namedGoalCards(project: string, state: IterativeGoalState) {
   const projectName = basename(project).toLowerCase();
@@ -272,22 +286,22 @@ function namedGoalCards(project: string, state: IterativeGoalState) {
 
 export function goalQueueCondition(tasks: ReserveTask[], planned: ReserveTask[], occupied: ReadonlySet<string>,
   limit: number, now: number, controls?: BoardSettings["autoQueue"], target = 2 * (limit || 1),
-  goal?: { state: IterativeGoalState; threadId?: string; project: string }) {
+  goal?: { state: IterativeGoalState; threadId?: string; project: string; busy?: (id: string) => boolean }) {
   const ready = launchableTasks(planned.filter(task => !task.schedule), now, controls, tasks)
     .filter(task => !occupied.has(task.id));
   if (controls?.paused || ready.length >= target) return { ready: ready.length, target };
-  const priorDrafts = new Map<string, number>();
+  const priorDrafts = new Map<string, ReserveDraftReceipt>();
   for (const receipt of goal?.state.reserveDrafts ?? []) {
     if (typeof receipt === "string") {
       // Older receipts represent the original brief, before any version was recorded.
-      priorDrafts.set(receipt, 0);
+      priorDrafts.set(receipt, { id: receipt, briefRevision: 0 });
     } else {
-      priorDrafts.set(receipt.id, receipt.briefRevision);
+      priorDrafts.set(receipt.id, { ...receipt });
     }
   }
-  const acknowledged = (task: ReserveTask) => priorDrafts.get(task.id) === (task.draftBriefRevision ?? 0);
+  const acknowledged = (task: ReserveTask) => priorDrafts.get(task.id)?.briefRevision === (task.draftBriefRevision ?? 0);
   const reserveDrafts = tasks.filter(task => (task.status === "draft" || task.status === "ready") && acknowledged(task))
-    .map(task => ({ id: task.id, briefRevision: task.draftBriefRevision ?? 0 }));
+    .map(task => priorDrafts.get(task.id)!);
   const confirmedDrafts: string[] = [];
   if (goal) {
     const { state, threadId } = goal;
@@ -296,9 +310,15 @@ export function goalQueueCondition(tasks: ReserveTask[], planned: ReserveTask[],
       (state.requiredDraftId ? task.id === state.requiredDraftId :
         named.has(task.id) || (task.managerGoalId ? task.managerGoalId === state.goalId : Boolean(threadId && task.goalThreadId === threadId))));
     for (const task of launchableTasks(candidates.map(task => ({ ...task, status: "ready" as const })), now, controls, tasks)) {
+      if (goal.busy?.(task.id)) continue;
+      const receipt = priorDrafts.get(task.id);
       if (!acknowledged(task)) {
         confirmedDrafts.push(task.id);
         reserveDrafts.push({ id: task.id, briefRevision: task.draftBriefRevision ?? 0 });
+      } else if (receipt?.busyRevision !== undefined && receipt.busyRevision === task.revision) {
+        // Consume the retry only in the next dispatched snapshot.
+        delete receipt.busyRevision;
+        confirmedDrafts.push(task.id);
       }
     }
     confirmedDrafts.sort();
@@ -322,6 +342,57 @@ export function goalReserveTarget(rule: Extract<GoalRule, { kind: "reserve" }>, 
   return rule.threshold === "multiplier" ? rule.value * limit : rule.value;
 }
 
+export function boardDecisions(state: IterativeGoalState, board: {
+  settings: BoardSettings;
+  tasks: (Pick<Task, "id" | "status" | "revision" | "draftBriefRevision" | "schedule"> & {
+    managerCanApproveDraft?: true;
+    delegated?: { sequence: number; basis: string }[];
+  })[];
+  managerInbox?: ReturnType<typeof import("../cli/task-messages.ts").managerInbox>;
+}, busy: (id: string) => boolean) {
+  const drafts = state.rules?.some(rule => rule.kind === "draft");
+  const questions = state.rules?.some(rule => rule.kind === "question");
+  if (!drafts && !questions) return;
+  const handled = new Set(state.decisions);
+  const decisions: string[] = [];
+  const reasons: GoalReason[] = [];
+  const routed = new Set<string>();
+  const tasks = new Map(board.tasks.map(task => [task.id, task]));
+  function consider(key: string, reason: GoalReason, waiting = false) {
+    if (waiting && !handled.has(key)) return;
+    decisions.push(key);
+    if (!handled.has(key)) reasons.push(reason);
+  }
+  for (const task of board.tasks) {
+    const { id, revision } = task;
+    const paused = autoQueuePaused(board.settings, id) || task.schedule?.paused;
+    if (drafts && task.status === "draft" && task.managerCanApproveDraft) {
+      consider("draft:" + id + ":" + (task.draftBriefRevision ?? 0), { kind: "draft", id, revision }, paused || busy(id));
+    }
+    if (questions) {
+      for (const { sequence, basis } of task.delegated ?? []) {
+        routed.add(id + ":" + sequence);
+        consider("owner:" + id + ":" + sequence, { kind: "question", id, revision, sequence, basis }, paused);
+      }
+    }
+  }
+  if (questions) {
+    for (const message of board.managerInbox ?? []) {
+      const { id, sequence, expertMessage } = message;
+      const task = tasks.get(id);
+      if (!task || task.status === "done" || task.status === "cancelled" || message.kind !== "question" ||
+          (expertMessage && expertMessage.to !== "manager") || message.draftCommandSkill || message.releaseTarget ||
+          message.draftDependencyPending || message.draftDependencies || message.targetChanged ||
+          (task.status === "draft" && !message.draftQuestion)) continue;
+      const key = id + ":" + sequence;
+      routed.add(key);
+      consider("manager:" + key, { kind: "question", id, revision: task.revision, sequence },
+        autoQueuePaused(board.settings, id) || task.schedule?.paused);
+    }
+  }
+  return { decisions, reasons, routed };
+}
+
 export function goalEventConditions(state: IterativeGoalState, tasks: {
   id: string; activity?: ReturnType<typeof taskActivity>;
 }[], since: number, now: number) {
@@ -329,7 +400,7 @@ export function goalEventConditions(state: IterativeGoalState, tasks: {
   const reasons: GoalReason[] = [];
   const floor = Math.max(since, state.observingSince ?? 0);
   for (const rule of state.rules ?? []) {
-    if (rule.kind === "reserve") continue;
+    if (rule.kind === "reserve" || rule.kind === "draft" || rule.kind === "question") continue;
     const { kind, scope } = rule;
     const key = kind + ":" + scope;
     let marker = { at: floor, task: "", sequence: 0 };
@@ -362,6 +433,7 @@ type GoalBoard = {
   project: string;
   settings: BoardSettings;
   cardStamp?: string;
+  delegationRevision?: string;
   tasks: (DispatchTask & Pick<Task, "revision" | "blocked" | "nextStep" | "managerGoalId" | "goalThreadId">)[];
 };
 
@@ -401,13 +473,13 @@ export function goalDecision(board: GoalBoard, state: IterativeGoalState, thread
       goalQueueCondition(tasks, planned, occupied, limit, now, settings.autoQueue, reserveTarget, { state, threadId, project }).waitFor,
     facts: { project, goalId: state.goalId, checks, cards, ready, queue: settings.autoQueue,
       freeExecutorSlots: Math.max(0, limit - slots.length) },
-    executors: executorSnapshot(entries), limit, profile, settings, cardStamp: board.cardStamp, threadId,
+    executors: executorSnapshot(entries), limit, profile, settings, cardStamp: board.cardStamp, delegationRevision: board.delegationRevision, threadId,
   };
 }
 
 export function sameGoalDecision(left: ReturnType<typeof goalDecision>, right: ReturnType<typeof goalDecision>) {
   return left.facts.project === right.facts.project && left.facts.goalId === right.facts.goalId &&
-    left.threadId === right.threadId && left.cardStamp === right.cardStamp && left.executors === right.executors &&
+    left.threadId === right.threadId && left.cardStamp === right.cardStamp && left.delegationRevision === right.delegationRevision && left.executors === right.executors &&
     left.limit === right.limit && JSON.stringify(left.settings) === JSON.stringify(right.settings) &&
     JSON.stringify(left.facts.checks) === JSON.stringify(right.facts.checks);
 }
@@ -425,6 +497,7 @@ export function verifyGoalDecision(store: BoardStore, decision: ReturnType<typeo
       JSON.stringify(readIterativeGoal(project, before.goalId)) !== JSON.stringify(before) ||
       limit !== decision.limit || executorSnapshot(entries) !== decision.executors ||
       JSON.stringify(goalChecks(decision.profile, project)) !== JSON.stringify(decision.facts.checks) ||
+      (decision.delegationRevision !== undefined && readBoardProjectRules(project).revision !== decision.delegationRevision) ||
       cardFileStamp(store.indexedCards()) !== decision.cardStamp) {
     throw new TaskboardError("REVISION_CONFLICT", "The goal, board, check profile or executor availability changed. Recheck on the next event.");
   }

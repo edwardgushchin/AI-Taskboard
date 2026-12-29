@@ -3,11 +3,14 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { locateBoard, onBoard } from "../src/cli/storage.ts";
+import { managerGoalBinding } from "../src/cli/manager-goal.ts";
+import { randomUUID } from "node:crypto";
+import { locateBoard, onBoard, writeJson } from "../src/cli/storage.ts";
 import { projectChecks } from "../src/desktop/project-check-settings.ts";
 import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
 import test from "node:test";
-import { goalDecision, sameGoalDecision, verifyGoalDecision, readIterativeGoal, saveIterativeGoal, acknowledgeInterval, advanceInterval, goalEventConditions, goalQueueCondition, goalReserveTarget, intervalDeadline,
+import { readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-agents.ts";
+import { boardDecisions, goalDecision, sameGoalDecision, verifyGoalDecision, readIterativeGoal, saveIterativeGoal, acknowledgeInterval, advanceInterval, goalEventConditions, goalQueueCondition, goalReserveTarget, intervalDeadline,
   normalizeGoalRules, ownerIterationDirective, type IterativeGoalState } from "../src/desktop/iterative-goal.ts";
 import { taskActivity } from "../src/cli/task-activity.ts";
 import type { TaskEvent } from "../src/cli/model.ts";
@@ -153,6 +156,109 @@ test("late launches keep their phase, resume starts a full interval and missed d
   assert.equal(advanceInterval(noon, intervalMs, noon + 37000), noon + 40000);
   assert.equal(intervalDeadline(state, noon + 37000), noon + 47000);
   assert.equal(intervalDeadline({ ...state, intervalMs: undefined }, 0), undefined);
+});
+
+test("board decisions follow current recipients and project delegation on an isolated board", t => {
+  const project = mkdtempSync(join(tmpdir(), "board-decisions-"));
+  t.after(() => {
+    rmSync(project, { recursive: true, force: true });
+    assert.equal(existsSync(project), false);
+  });
+  const cli = (args: string[], input = {}) => JSON.parse(execFileSync(process.execPath,
+    ["src/cli/main.ts", "--project", project, "--json", ...args, "--stdin"],
+    { input: JSON.stringify(input), encoding: "utf8", windowsHide: true })).data;
+  cli(["init"]);
+  cli(["settings"], { autoMode: true, reviewMode: "human" });
+  const draft = cli(["create"], plannedDraft({ title: "Another thread" }));
+  const goalId = randomUUID();
+  const binding = managerGoalBinding(project);
+  const setStatus = (status: string) => writeJson(binding, { provider: "codex", id: goalId, goal: { status } });
+  setStatus("active");
+  const state: IterativeGoalState = { enabled: true, goalId, questions: [],
+    rules: [{ kind: "draft", scope: "board" }] };
+  const read = () => boardDecisions(state, cli(["list", "--compact"]), () => false)!;
+  assert.deepEqual(read().reasons, []);
+  confirmFixtureDraft(project, draft.id);
+  assert.deepEqual(read().reasons, [{ kind: "draft", id: draft.id, revision: draft.revision }]);
+  const approval = { actor: "manager", goalDecision: goalId, revision: draft.revision };
+  setStatus("paused");
+  assert.throws(() => cli(["approve", draft.id], approval),
+    (error: { stdout: string }) => JSON.parse(error.stdout).error.code === "AUTO_QUEUE_PAUSED");
+  setStatus("active");
+  cli(["approve", draft.id], approval);
+  assert.deepEqual(read().reasons, []);
+  const text = "Когда запускать проверку?";
+  const ask = (to: string) => cli(["expert-message", draft.id], { to, kind: "question", text }).sequence;
+  const owner = ask("owner");
+  const manager = ask("manager");
+  assert.deepEqual(read().reasons, []);
+  state.rules = [{ kind: "question", scope: "board" }];
+  const revision = cli(["show", draft.id]).revision;
+  assert.deepEqual(read().reasons, [{ kind: "question", id: draft.id, revision, sequence: manager }]);
+  state.decisions = read().decisions;
+  assert.deepEqual(read().reasons, []);
+  const basis = "Менеджер решает: " + text;
+  writeBoardProjectRules(project, { revision: readBoardProjectRules(project).revision, text: basis });
+  assert.deepEqual(read().reasons, [{ kind: "question", id: draft.id, revision, sequence: owner, basis }]);
+  const answer = { actor: "manager", to: draft.id, kind: "decision", goalDecision: goalId, revision, text: "Сейчас" };
+  cli(["expert-message", draft.id], { ...answer, replyTo: owner, resolution: "delegated", basis });
+  const event = cli(["show", draft.id]).history.at(-1);
+  assert.equal(event.actor, "manager");
+  assert.deepEqual(event.managerResolution, { question: owner, method: "delegated", basis });
+  cli(["expert-message", draft.id], { ...answer, replyTo: manager });
+  assert.deepEqual(read().reasons, []);
+  assert.throws(() => cli(["expert-message", draft.id], { ...answer, replyTo: manager }),
+    (error: { stdout: string }) => JSON.parse(error.stdout).error.code === "REVISION_CONFLICT");
+  const technical = "Менеджер решает технические вопросы реализации и проверки.";
+  const question = { kind: "question", to: "owner", technical: true, text: "Какие примеры проверить при обновлении пакета?" };
+  const sequence = cli(["expert-message", draft.id], question).sequence;
+  assert.deepEqual(read().reasons, []);
+  writeBoardProjectRules(project, { revision: readBoardProjectRules(project).revision, text: technical });
+  cli(["expert-message", draft.id], { ...question, text: "Требуется личное подтверждение владельца. Начинаем?" });
+  cli(["expert-message", draft.id], { ...question, technical: undefined, text: technical });
+  assert.deepEqual(read().reasons, [{ kind: "question", id: draft.id, revision, sequence, basis: technical }]);
+  cli(["expert-message", draft.id], { ...answer, replyTo: sequence, resolution: "delegated", basis: technical });
+  assert.deepEqual(read().reasons, []);
+  for (const proposal of [
+    "Владелец должен лично одобрить переход. Обновляем версию?",
+    "Можно ли убрать обязательную поддержку Linux?",
+    "Какие тесты запустить? Откажемся от Linux?",
+    "Which tests should we run without Linux?",
+    "Можно ли ослабить критерий 1?",
+    "May we relax criterion 1?",
+    "Заменим требование к версии?",
+  ]) {
+    const replyTo = cli(["expert-message", draft.id], { ...question, text: proposal }).sequence;
+    assert.deepEqual(read().reasons, [], proposal);
+    assert.throws(() => cli(["expert-message", draft.id], {
+      ...answer, replyTo, resolution: "delegated", basis: technical,
+    }), (error: { stdout: string }) => JSON.parse(error.stdout).error.code === "INVALID_INPUT");
+    assert.ok(cli(["show", draft.id]).openOwnerQuestionSequences.includes(replyTo));
+  }
+  for (const text of [
+    "Какой алгоритм выбрать?",
+    "Какие тесты запустить?",
+    "Which examples should we check when updating the package?",
+    "Which tests should we run?",
+    "Which algorithm should we choose?",
+  ]) {
+    const replyTo = cli(["expert-message", draft.id], { ...question, text }).sequence;
+    assert.deepEqual(read().reasons, [
+      { kind: "question", id: draft.id, revision, sequence: replyTo, basis: technical },
+    ]);
+    cli(["expert-message", draft.id], { ...answer, replyTo, resolution: "delegated", basis: technical });
+    assert.deepEqual(read().reasons, []);
+  }
+  const personal = "Владелец должен лично одобрить переход. Обновляем версию?";
+  const personalRule = "Менеджер решает: " + personal;
+  writeBoardProjectRules(project, { revision: readBoardProjectRules(project).revision, text: personalRule });
+  const personalSequence = cli(["expert-message", draft.id], { ...question, text: personal }).sequence;
+  assert.deepEqual(read().reasons, []);
+  assert.throws(() => cli(["expert-message", draft.id], {
+    ...answer, replyTo: personalSequence, resolution: "delegated", basis: personalRule,
+  }), (error: { stdout: string }) => JSON.parse(error.stdout).error.code === "INVALID_INPUT");
+  const repeat = ask("manager");
+  assert.deepEqual(read().reasons, [{ kind: "question", id: draft.id, revision, sequence: repeat }]);
 });
 
 test("a goal rechecks CLI cards, profile and capacity before recording a wait or resuming", async t => {

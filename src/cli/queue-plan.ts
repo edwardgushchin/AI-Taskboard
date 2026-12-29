@@ -1,3 +1,4 @@
+import { writeBlocker } from "./write-plan.ts";
 import { inspectReviewQueue } from "./acceptance.ts";
 import { autoQueuePaused, earliestOpenRelease, releaseWait } from "./auto-queue.ts";
 import { unfinishedDependencies } from "./dependencies.ts";
@@ -96,6 +97,9 @@ export function planQueue(store: BoardStore, tasks: Task[], entries: RuntimeEntr
     }
     if (task.expertPlanReview) {
       return wait("expert-plan");
+    }
+    if ((status === "ready" || status === "in_progress") && !busy.has(id) && writeBlocker(task, active)) {
+      return wait("write-area");
     }
     if (status === "in_progress") {
       const pendingReturn = entries.find(entry => entry.reviewReturn && matchesQueuedExecutor(entry, task));

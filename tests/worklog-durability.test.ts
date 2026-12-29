@@ -845,7 +845,7 @@ function oldSessionTurn(id: string, title: string, stamp = "19:48") {
   return `### ${stamp} — ${title}\n\nFixture text\n\n<!-- codex-worklog-turn:${id} -->\n`;
 }
 
-test("board snapshots keep cards and verified history while a named session awaits correction", async t => {
+function watchFixture(t: TestContext) {
   const project = temporaryProject(t);
   const args = ["src/cli/main.ts", "--project", project, "--json"];
   const env = { ...process.env, GIT_CEILING_DIRECTORIES: project };
@@ -856,17 +856,6 @@ test("board snapshots keep cards and verified history while a named session awai
   }
   cli("init", { boardType: "manual" });
   const card = cli("create", { actor: "user", title: "Existing card" });
-  const previous = { id: "1".repeat(16), day: "2026-09-01", text: "Verified history" };
-  const journal = join(project, ".tasks", "worklog");
-  mkdirSync(journal, { recursive: true });
-  writeWorklogBlocks(journal, [previous]);
-  const month = join(project, ".dev-diary", "2026", "09");
-  mkdirSync(month, { recursive: true });
-  const name = "2026-09-06--110100--sdl3cs-milestone-2.md";
-  const source = join(month, name);
-  const id = "2".repeat(16);
-  const text = "# Codex Worklog\n\n- Начат: 2026-09-06T11:01:00+03:00\n\n## Хронология\n\n" +
-    oldSessionTurn(id, "Пример", "11:01");
 
   async function openBoard() {
     const child = spawn(process.execPath, [...args, "watch", "--compact"], { env, windowsHide: true });
@@ -884,6 +873,72 @@ test("board snapshots keep cards and verified history while a named session awai
     }
   }
 
+  return { project, openBoard, cli };
+}
+
+test("reopening a daily conflict preserves both versions and lets the manager record a new turn", async t => {
+  const { project, openBoard, cli } = watchFixture(t);
+  const stored = historicalEntry("same-turn", 0);
+  const neighbor = historicalEntry("same-turn", 1);
+  const alternate = stored.text.replace("19:48", "19:51").replace("Body", "Updated body");
+  const journal = join(project, ".tasks", "worklog");
+  mkdirSync(journal, { recursive: true });
+  writeWorklogBlocks(journal, [stored]);
+  const month = join(project, ".dev-diary", "2026", "11");
+  const source = join(month, mixedDay + ".md");
+  mkdirSync(month, { recursive: true });
+  const conflict = mixedHeader + alternate + "\n" + neighbor.text;
+  writeFileSync(source, conflict);
+  const history = () => cli("worklog-read", { month: "2026-11" })
+    .filter((block: { id: string }) => block.id === stored.id || block.id === neighbor.id);
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const issue = await openBoard();
+    assert.equal(issue.reason, "conflict");
+    assert.equal(issue.id, stored.id);
+    assert.equal(readFileSync(source, "utf8"), conflict);
+    assert.deepEqual(history(), [stored]);
+  }
+
+  const manager = boardWorklog(project, "manager", undefined, true);
+  manager.start("thread", "new-turn");
+  try {
+    assert.equal((await manager.submit(delivery.submission)).ok, true);
+  } finally {
+    manager.finish("completed");
+    await manager.drain();
+  }
+  assert.match(read(project), /ai-taskboard-role:manager/);
+
+  // Keep the alternate outside migration roots and retry with the accepted block.
+  const saved = join(project, "original.md");
+  writeFileSync(saved, readFileSync(source));
+  const resolved = mixedHeader + stored.text + "\n" + neighbor.text;
+  for (const copy of [resolved, resolved, resolved.replaceAll("\n", "\r\n")]) {
+    mkdirSync(month, { recursive: true });
+    writeFileSync(source, copy);
+    assert.equal(await openBoard(), undefined);
+    assert.equal(existsSync(source), false);
+    assert.deepEqual(history(), [stored, neighbor]);
+    assert.equal(readFileSync(saved, "utf8"), conflict);
+    assert.match(read(project), /ai-taskboard-role:manager/);
+  }
+});
+
+test("board snapshots keep cards and verified history while a named session awaits correction", async t => {
+  const { project, openBoard } = watchFixture(t);
+  const previous = { id: "1".repeat(16), day: "2026-09-01", text: "Verified history" };
+  const journal = join(project, ".tasks", "worklog");
+  mkdirSync(journal, { recursive: true });
+  writeWorklogBlocks(journal, [previous]);
+  const month = join(project, ".dev-diary", "2026", "09");
+  mkdirSync(month, { recursive: true });
+  const name = "2026-09-06--110100--sdl3cs-milestone-2.md";
+  const source = join(month, name);
+  const id = "sdl3-cs-milestone-2-20260906-110100";
+  const text = "# Codex Worklog\n\n- Начат: 2026-09-06T11:01:00+03:00\n\n## Хронология\n\n" +
+    oldSessionTurn(id, "Пример", "11:01");
+
   writeFileSync(source, text.replace("11:01:00", "11:01:01"));
   const issue = await openBoard();
   assert.equal(issue.source, join(".dev-diary", "2026", "09", name));
@@ -893,6 +948,8 @@ test("board snapshots keep cards and verified history while a named session awai
   assert.equal(await openBoard(), undefined);
   assert.equal(existsSync(source), false);
   const expected = [previous, { id, day: "2026-09-06", text }];
+  assert.deepEqual(readProjectWorklog(project), expected);
+  assert.equal(await openBoard(), undefined);
   assert.deepEqual(readProjectWorklog(project), expected);
 
   // Recreate the files left by a stop after SQLite commit but before cleanup.
@@ -915,6 +972,37 @@ test("board snapshots keep cards and verified history while a named session awai
   assert.equal((await openBoard()).reason, "conflict");
   assert.equal(readFileSync(source, "utf8"), text.replace("Пример", "Конфликт"));
   assert.deepEqual(readProjectWorklog(project), expected);
+});
+
+test("legacy turns require one intact marker per heading before importing the session", t => {
+  const project = fixture(t);
+  const month = join(project, ".dev-diary", "2026", "11");
+  mkdirSync(month, { recursive: true });
+  const source = join(month, oldSessionName);
+  const first = oldSessionTurn("1234567890abcdef", "First");
+  const id = "sample-20261112-194800";
+  const second = oldSessionTurn(id, "Second");
+  for (const damaged of [
+    second.replace("codex-worklog-turn", "note"),
+    second.replace(id, "some-comment"),
+    second.replace(id, "sample-20261131-194800"),
+    second.replace(id, "sample-20261112-19480a"),
+    second.replace(" -->", ""),
+    second + "<!-- codex-worklog-turn:broken\n",
+    second + "<!-- codex-worklog-turn:1234567890abcdef -->\n",
+  ]) {
+    const contents = oldSessionHeader + first + damaged;
+    writeFileSync(source, contents);
+    assert.equal(migrateWorklog(project).issues[0]?.reason, "format");
+    assert.equal(readFileSync(source, "utf8"), contents);
+    assert.deepEqual(readProjectWorklog(project), []);
+  }
+  writeFileSync(source, oldSessionHeader + first + second);
+  assert.equal(migrateWorklog(project).complete, true);
+  assert.deepEqual(readProjectWorklog(project), [
+    { id: "1234567890abcdef", day: "2026-11-12", text: oldSessionHeader + first },
+    { id, day: "2026-11-12", text: second },
+  ]);
 });
 
 test("named sessions reject invalid filenames and headers before importing any turns", t => {

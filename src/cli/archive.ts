@@ -532,7 +532,14 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
         current.draftDiscussion = undefined;
       }
     }
-    if (preserveOwnerQuestion && managerReply === undefined && awaitingAnswer === false) {
+    const pendingQuestion = current.draftConfirmed && draftReply && !staleDraftReply && awaitingAnswer === false
+      ? taskQuestionState(current).questionAudience : undefined;
+    if (pendingQuestion) {
+      current.draftConfirmed = false;
+      current.awaitingAnswer = true;
+      current.awaitingOwnerAnswer = pendingQuestion === "owner";
+    }
+    if (pendingQuestion || (preserveOwnerQuestion && managerReply === undefined && awaitingAnswer === false)) {
       const settled = record(current, "draft-discussion-settled", actor);
       if (resolution?.answers.length) settled.history.at(-1)!.draftOwnerAnswers = resolution.answers;
       return store.save(settled);

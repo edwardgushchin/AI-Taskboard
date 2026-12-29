@@ -17,7 +17,9 @@ const dailyMarker = /^<!-- codex-worklog-entry:([0-9a-f]{24}) -->\r?$/gm;
 const dailySessionMarker = /^<!-- codex-worklog-session:[^\s<>]+ turn:[^\s<>]+ -->\r?$/gm;
 const recoverySession = /^<!-- codex-worklog-session:([^\s<>]+) turn:([^\s<>]+) -->\r?$/gm;
 const boardEntryHeader = /^## [^\r\n]+\r?\n\r?\n<!-- codex-worklog-session:[^\r\n]+ -->\r?\n<!-- ai-taskboard-role:(?:manager|executor|reviewer)(?: T-\d+)? -->\r?\n/;
-const turnMarker = /^<!-- codex-worklog-turn:([0-9a-f]{16}) -->\r?$/gm;
+// Count broken marker lines too, so a second, intact marker cannot hide them.
+const turnMarker = /^<!-- codex-worklog-turn:(?:([a-z0-9-]+) -->|[^\r\n]*)\r?$/gm;
+const namedTurnId = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*-(\d{4})(\d{2})(\d{2})-(?:[01]\d|2[0-3])[0-5]\d[0-5]\d$/;
 const snapshotName = "2026-11-17.before-cleanup.md.gz";
 const backupName = /^([0-9a-f]{64})\.md(?:\.gz)?$/;
 const temporaryBackupName = /^\.([0-9a-f]{64}\.md(?:\.gz)?)\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.tmp$/;
@@ -266,6 +268,15 @@ export function parseDiary(bytes: Buffer, diary: Diary): ParsedDiary {
     return stamp[1] ?? day;
   }, diary.path);
   if (blocks.length) {
+    for (const { id } of blocks) {
+      if (/^[0-9a-f]{16}$/.test(id)) {
+        continue;
+      }
+      const stamp = namedTurnId.exec(id);
+      if (!stamp || !validDay(`${stamp[1]}-${stamp[2]}-${stamp[3]}`)) {
+        throw new Error("Invalid Worklog turn identifier");
+      }
+    }
     const first = blocks[0]!;
     first.text = text.slice(0, text.indexOf(first.text, end)) + first.text;
   } else {
@@ -297,10 +308,10 @@ function parseBlocks(text: string, headerEnd: number, heading: RegExp, marker: R
     const block = stripBlockSeparator(text.slice(start, current?.index ?? text.length));
     const identities = [...block.matchAll(marker)];
     const day = dateOf(block, matchedHeading);
-    if (identities.length !== 1 || !validDay(day)) {
+    if (identities.length !== 1 || !identities[0]?.[1] || !validDay(day)) {
       throw new Error("Unrecognized Worklog block in " + basename(path));
     }
-    blocks.push({ id: identities[0]![1]!, day, text: block });
+    blocks.push({ id: identities[0][1], day, text: block });
   }
   return blocks;
 }

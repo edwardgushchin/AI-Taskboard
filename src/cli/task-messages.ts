@@ -1033,7 +1033,12 @@ export function needsManagerAttention(kind: string) {
     kind === "review-approve" || kind === "request-changes";
 }
 
-export function managerInbox(tasks: Task[]) {
+type ManagerNotice = ReturnType<typeof taskMessages>[number] & {
+  dependencyState?: string;
+  draftDependencies?: { id: string; status: string; summary?: string }[];
+};
+
+export function managerInbox(tasks: Task[]): ManagerNotice[] {
   return tasks.flatMap(task => {
     const targetQuestion = targetChangeQuestion(task);
     const active = ["ready", "in_progress", "blocked", "review"].includes(task.status);

@@ -1,3 +1,4 @@
+import { writeBlocker } from "../src/cli/write-plan.ts";
 import { incompleteDraftReply } from "../src/cli/legacy-draft-discussion.ts";
 import { rpcWatchdogFixture, watchdogTransportSource } from "./fixtures/codex-rpc-watchdog.ts";
 import { activeManagerGoal, managerGoalBinding, managerGoalState } from "../src/cli/manager-goal.ts";
@@ -71,7 +72,7 @@ import { recordBoardChange } from "../src/cli/timeline.ts";
 import { LaunchWaits } from "../src/desktop/launch-waits.ts";
 import { hasDispatchPlan, launchableTasks, needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
 import { goalDecision, sameGoalDecision, verifyGoalDecision, executorSnapshot, acknowledgeInterval, advanceInterval, goalQueueCondition, intervalDeadline, iterativeEnabled, ownerIterationDirective,
-  goalEventConditions, goalReserveTarget, iterationDirectiveAfterEdit, normalizeGoalRules,
+  boardDecisions, goalEventConditions, goalReserveTarget, iterationDirectiveAfterEdit, normalizeGoalRules,
   readIterativeGoal, saveIterativeGoal } from "../src/desktop/iterative-goal.ts";
 import { automationDelivery, pendingReviewApprovals } from "../src/desktop/automation-delivery.ts";
 import { createAgentSlots } from "../src/desktop/agent-limits.ts";
@@ -117,7 +118,7 @@ const dispatcherSource = stripTypeScriptTypes(main.statements.map(node => node.g
   text.startsWith("const projectClosing =") || text.startsWith("let restartQuiescing =") ||
   text.startsWith("function scheduleAutoBoard(")).join("\n"));
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII=", "base64");
-const dispatcherRecovery = { hasDispatchPlan, executorSnapshot, runtimeEntries, onBoard, runtimeLocation, queueMissingExecutorContinuations, taskWriterId, TaskboardError,
+const dispatcherRecovery = { boardDecisions, hasDispatchPlan, executorSnapshot, runtimeEntries, onBoard, runtimeLocation, queueMissingExecutorContinuations, taskWriterId, TaskboardError,
   autoQueuePaused,
   quotaPlanSettings: () => ({ enabled: false }),
   readAutoBoardVersion: async () => undefined,
@@ -227,9 +228,9 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
     if (args[0] === "review" && args.length === 2 && withReviewRead) return withReviewRead(execute, input);
     return execute();
   };
-  const { autoReviewInstructions, autoReviewReadTools, autoReviewTaskTools, boardActions, boardInstructions, boardMcpTools, boardTools,
+  const { autoReviewInstructions, autoReviewReadTools, autoReviewTaskTools, deliveryKey, boardActions, boardInstructions, boardMcpTools, boardTools,
     manualReviewInstructions, reviewerTools, reviewReportProblem } = runInNewContext(
-    boardSource + "\n({ autoReviewInstructions, autoReviewReadTools, autoReviewTaskTools, boardActions, boardInstructions, boardMcpTools, boardTools, manualReviewInstructions, reviewerTools, reviewReportProblem })",
+    boardSource + "\n({ autoReviewInstructions, autoReviewReadTools, autoReviewTaskTools, deliveryKey, boardActions, boardInstructions, boardMcpTools, boardTools, manualReviewInstructions, reviewerTools, reviewReportProblem })",
     { AbortSignal, CodexRoutingRetry, beginCheckReview, deslopChecks, expertActions, expertCommands, leadInstructions, autoQueueSettings, earliestOpenRelease, releaseWait, isManual, manualContext, locateBoard, readBoardSettings, boardReviewMode, usesIndependentReviewer, callCli, cliFailure, commitFileHashes, defaultBoardAgents, hexTagColor, inspectProjectPath, managerInbox, needsManagerAttention, projectSha256, reviewVerifier, russianWriting, TaskboardError, taskAgentSettings, taskIdPattern,
       DOMException, deleteGitHubMilestone: (_location: unknown, input: Record<string, unknown>, signal: AbortSignal) => milestoneDeletion.run!(input, signal),
       taskFields: { title: {}, description: {}, criteria: {}, tags: {} },
@@ -357,7 +358,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
     quotaInterruption, refreshQuota: async () => [], quotaPlanSettings,
     currentActiveGoal: activeManagerGoal, currentManagerGoal: managerGoalState, managerGoalBinding,
     acknowledgeInterval, intervalDeadline, iterativeEnabled, ownerIterationDirective, iterationDirectiveAfterEdit,
-    normalizeGoalRules, readIterativeGoal, saveIterativeGoal, goalDecision, sameGoalDecision, verifyGoalDecision, structuredClone,
+    boardDecisions, normalizeGoalRules, readIterativeGoal, saveIterativeGoal, goalDecision, sameGoalDecision, verifyGoalDecision, structuredClone,
     applicationUpdates, applicationUpdateTools, updateOwner: undefined, updateProject: undefined,
     scheduleAutoBoard: () => {}, scheduleDraftDiscussions: () => {}, scheduleLimitChat: () => {},
     scheduleDraftDiscussionChecks: () => {},
@@ -368,7 +369,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
     captureFileLink, isFileLink, verifyFileLink, AbortSignal, AbortController, ArrayBuffer, Buffer, Error, basename, dirname, extname, join, writeFile, maxAttachmentBytes, boardActions, boardInstructions, boardTools, callCli,
     githubReadTool, readBoardGitHub: (cwd: string, args: unknown) => callCli(cwd, ["github-read"], args),
     executorFullAccess, managerAccess, setTaskExecutorAccess, phaseStageReporter,
-    autoReviewInstructions, autoReviewReadTools, autoReviewTaskTools, manualReviewInstructions, boardReviewMode, taskReviewMode, taskReviewModeVersion,
+    autoReviewInstructions, autoReviewReadTools, autoReviewTaskTools, deliveryKey, manualReviewInstructions, boardReviewMode, taskReviewMode, taskReviewModeVersion,
     boardReviewModeTool, reviewModeConfirmation, reviewModeQuestion, reviewModeReceipt,
     reviewModeReply, setReviewModeFromChat,
     advancedRepairFailure, reviewsAcceptanceRepair, usesIndependentReviewer, defaultBoardAgents, reviewVerifier, reviewReportProblem, reviewSkillActionIssue,
@@ -526,17 +527,22 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
         onActivity: BoardSession["onActivity"];
         onGoalControl: (control: GoalControl) => void; onGoal: (goal: BoardGoal | null) => void; settings?: ChatSettings | null }) => {
       assert.equal(cwd, project);
-      assert.ok(instructions.includes(russianWriting));
-      assert.match(instructions, /link cards on this board as #T-0013/);
-      assert.match(instructions, /#Board name\/T-0013, with the actual board name/);
-      assert.match(instructions, /inline code when the board name starts with a task ID/);
-      assert.ok(instructions.includes("`#T-0001 Свод/T-0002`"));
+      const draftTurn = prompt.startsWith("AI Taskboard queue: answer these draft questions");
+      if (draftTurn) {
+        assert.match(instructions, /draftDependencies.*task_show/);
+      } else {
+        assert.ok(instructions.includes(russianWriting));
+        assert.match(instructions, /link cards on this board as #T-0013/);
+        assert.match(instructions, /#Board name\/T-0013, with the actual board name/);
+        assert.match(instructions, /inline code when the board name starts with a task ID/);
+        assert.ok(instructions.includes("`#T-0001 Свод/T-0002`"));
+      }
       const manualTurn = instructions.includes("Обычная доска личных дел");
       const reviewTurn = Boolean(session.readOnly || session.separateTurn);
       const cleanupTurn = instructions.includes("private maintenance run");
       assert.equal(Boolean(session.maintenance), cleanupTurn);
       if (manualTurn) assert.match(instructions, /Пользователь сам меняет статусы/);
-      else {
+      else if (!draftTurn) {
         assert.match(instructions, /Before accepting, check whether the project or task needs any evidence after acceptance/);
         assert.match(instructions, /verify the paths and checksums/);
       }
@@ -570,7 +576,13 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
         "task_set_milestone", "tag_set_color", "github_read",
       ];
       const mode = boardReviewMode((await callCli(project, ["settings"], undefined, false)).data);
-      if (session.recovery) {
+      if (draftTurn) {
+        assert.equal(session.readOnly, true);
+        assert.equal(session.separateTurn, true);
+        assert.deepEqual(Array.from(session.mcpTools, tool => tool.name).sort(), [
+          "draft_dependency", "expert_context", "expert_list", "expert_skill", "manager_inbox", "task_show", "team_message",
+        ]);
+      } else if (session.recovery) {
         assert.equal(session.readOnly, true);
         assert.equal(session.separateTurn, true);
         assert.deepEqual(Array.from(_tools as { name: string }[], tool => tool.name).sort(), ["board_list", "task_show"]);
@@ -595,7 +607,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
         ...(!manualTurn && !reviewTurn && ownerDialogueUnblocks(prompt).length ? ["task_unblock"] : []),
         ...(reviewTurn && mode === "reviewer" ? ["manager_ack", "task_cancel", "task_start"] : [])].sort());
       }
-      if (reviewTurn && !session.recovery) {
+      if (reviewTurn && !session.recovery && !draftTurn) {
         assert.doesNotMatch(instructions, /manager_inbox|task_cleanup_status/);
         assert.equal(session.attachmentContext, undefined);
         assert.equal(session.separateTurn, true);
@@ -679,6 +691,11 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
       beforeIterationStart = beforeStart;
       return runtime.runBoardRequest(sender, board, "Advance the goal", [], "iterate", false, undefined,
         undefined, undefined, false, undefined, undefined, step);
+    },
+    questionNotice: (board: unknown, prompt: string, notice: unknown, reply: Reply) => {
+      respond = reply;
+      return runtime.runBoardRequest(sender, board, prompt, [], false, false,
+        undefined, undefined, undefined, notice);
     },
     automaticNotice: (board: unknown) =>
       runtime.runBoardRequest(sender, board, "AI Taskboard queue: test notice", [], false, false, undefined, undefined, undefined, true),
@@ -1948,6 +1965,33 @@ test("an explicit disable during a manual goal turn releases the manager afterwa
   assert.ok(!runtimeEntries(f.project).some(entry => entry.task === "manager:context"));
 });
 
+test("goal tools discover, authorize and read back board decisions without a timer", async t => {
+  const f = fixture(t);
+  assert.ok((await f.cli(["init"], { git: false })).ok);
+  const rules = ["draft", "question"].map(kind => ({ kind, scope: "board" }));
+  const objective = [
+    "Включи итеративный режим",
+    "Настрой правило: черновик для утверждения доски",
+    "Настрой правило: вопрос для ответа доски",
+  ].join("\n");
+  const result = await f.run(objective, async (act, _prompt, _images, _id, _context, _waiting, _signal, goal) => {
+    assert.ok(goal);
+    goal.update({ objective, status: "active" });
+    goal.accepted();
+    const read = async () => JSON.parse(JSON.stringify((await act("goal_read", {})).data));
+    assert.deepEqual((await read()).supportedBoardEvents, ["draft", "question"]);
+    const denied = await act("goal_configure_iteration", { rules: rules.slice(1) });
+    assert.equal(denied.error.code, "USER_DIRECTION_REQUIRED");
+    assert.ok((await act("goal_configure_iteration", { enabled: true, rules })).ok);
+    const saved = (await read()).iteration;
+    assert.equal(saved.enabled, true);
+    assert.deepEqual(saved.rules, rules);
+    assert.equal(saved.intervalMs, undefined);
+    return { text: "Configured." };
+  }, [], true);
+  assert.equal(result.data?.answer, "Configured.", JSON.stringify(result));
+});
+
 test("only the current owner objective authorizes the reserve rule", async t => {
   const f = fixture(t);
   assert.equal((await f.cli(["init"], { git: false })).ok, true);
@@ -2131,7 +2175,7 @@ describe("acceptance of a converted queue hold dispatches once when a slot opens
           ...dispatcherRecovery,
           quotaWait: undefined, quotaPlanPaused: () => false, boardBudgetFailure: () => undefined, applicationUpdates: { installing: false }, closingProjects: new Set(),
           subscriptions: new Map([[f.project, watch]]), isManual, taskReviewMode, usesIndependentReviewer, reviewSkillActionIssue,
-          launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals, matchesQueuedExecutor,
+          writeBlocker, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals, matchesQueuedExecutor,
           agentSlots: slots, projectIdentity: (project: string) => project,
           currentActiveGoal: activeManagerGoal, readBoardThread: () => goalId ? { id: goalId } : undefined,
           boardThreadPath: managerGoalBinding, goalMessages, goalQueueCondition, readIterativeGoal, intervalDeadline, iterativeEnabled,
@@ -2475,7 +2519,7 @@ test("executor release dispatch latency", { timeout: 60_000 }, async t => {
         applicationUpdates: { installing: false }, closingProjects: new Set(), subscriptions,
         quotaWait: undefined, quotaPlanPaused: () => scenario === "quota", boardBudgetFailure: () => undefined,
         isManual, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer, matchesQueuedExecutor,
-        isManualExecutorRequest, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
+        isManualExecutorRequest, writeBlocker, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
         agentSlots: { ...slots, entries: () => queue }, projectIdentity: (key: string) => key,
         currentActiveGoal: () => undefined, executorBusy: () => false, runtimeLocation: () => project,
         readBoardSettings: () => settings,
@@ -2611,7 +2655,7 @@ test("release dispatch rechecks the queue and milestone under the start lock", {
     ...dispatcherRecovery,
     quotaWait: undefined, quotaPlanPaused: () => false, boardBudgetFailure: () => undefined, applicationUpdates: { installing: false }, closingProjects: new Set(),
     subscriptions: new Map([[f.project, watch]]), isManual, taskReviewMode, usesIndependentReviewer, reviewSkillActionIssue,
-    launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals, matchesQueuedExecutor,
+    writeBlocker, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals, matchesQueuedExecutor,
     agentSlots: slots, projectIdentity: (project: string) => project,
     chatRuns: new Set(),
     currentActiveGoal: () => undefined,
@@ -2706,7 +2750,7 @@ test("release dispatch rechecks the queue and milestone under the start lock", {
   assert.deepEqual(gitLaunches, [ordinary.id]);
 });
 
-async function goalIterationFixture(t: TestContext) {
+async function goalIterationFixture(t: TestContext, approve = true) {
   const f = fixture(t);
   await f.cli(["init"], { git: false });
   await f.cli(["settings"], { autoMode: true, reviewMode: "human", taskLimits: { executor: 1 } });
@@ -2714,7 +2758,11 @@ async function goalIterationFixture(t: TestContext) {
   const id = randomUUID();
   writeJson(f.binding, { provider: "codex", id: f.threadId, goalId: id, goal: { status: "active", objective } });
   const draft = (await f.cli(["create"], plannedDraft({ title: "First slice" }))).data;
-  await f.cli(["approve", draft.id]);
+  if (approve) {
+    await f.cli(["approve", draft.id]);
+  } else {
+    confirmFixtureDraft(f.project, draft.id);
+  }
   const snapshot = { goalId: id, questions: [], enabled: true, step: "Waiting for: obsolete T-0001" };
   saveIterativeGoal(f.project, snapshot);
   const board = (await f.cli(["list", "--compact"])).data;
@@ -2765,6 +2813,168 @@ test("a goal iteration resumes once after a stale daily quota recovery", { timeo
   await settle();
   assert.equal(starts, 1);
   assert.deepEqual(f.reviewNotices, []);
+});
+
+test("a decision turn approves another thread's draft once and releases the writer", async t => {
+  const { f, id, board, step } = await goalIterationFixture(t, false);
+  const snapshot = { ...step.snapshot, rules: [{ kind: "draft", scope: "board" }] as const };
+  const current = { ...snapshot, rules: [...snapshot.rules] };
+  saveIterativeGoal(f.project, current);
+  const events = boardDecisions(current, board, () => false)!;
+  assert.equal(events.reasons.length, 1);
+  const [draft] = board.tasks;
+  const turn = { ...step, snapshot: current, reasons: events.reasons, decisions: events.decisions };
+  const result = await f.iterate(board, turn, async act => {
+    const stale = await act("task_approve", { id: draft.id, revision: draft.revision - 1 });
+    assert.equal(stale.error.code, "REVISION_CONFLICT");
+    const approval = await act("task_approve", { id: draft.id, revision: draft.revision });
+    assert.ok(approval.ok, JSON.stringify(approval));
+    assert.ok((await act("goal_read", {})).ok);
+    return { text: "Approved.", goalStatus: "active" };
+  });
+  assert.ok(result.ok, JSON.stringify(result));
+  assert.deepEqual(readIterativeGoal(f.project, id).decisions, events.decisions);
+  assert.equal((await f.cli(["show", draft.id])).data.status, "ready");
+  assert.equal(runtimeEntries(f.project).some(entry => entry.task === "manager:context"), false);
+});
+
+test("paused decisions retry only rejected writes after a disk reload", async t => {
+  const { f, id, board, step } = await goalIterationFixture(t, false);
+  const [draft] = board.tasks;
+  const cli = async (args: string[], input = {}) => {
+    const result = await f.cli(args, input);
+    assert.ok(result.ok, JSON.stringify(result));
+    return result.data;
+  };
+  const task = await cli(["create"], plannedDraft({ title: "Questions" }));
+  await cli(["approve", task.id]);
+  await cli(["start", task.id]);
+  const ask = async (to: string, text: string) => (await cli(["expert-message", task.id], {
+    actor: "agent", to, kind: "question", text,
+  })).sequence;
+  const direct = await cli(["message", task.id], { kind: "question", text: "Branch?" });
+  const directAnswer = { id: task.id, replyTo: direct.sequence, kind: "decision", text: "main" };
+  const first = await ask("manager", "Version?");
+  const pending = await ask("manager", "Platform?");
+  const owner = await ask("owner", "When?");
+  const uncertain = await ask("manager", "Other options?");
+  const basis = "Delegate to manager: When?";
+  writeBoardProjectRules(f.project, { revision: readBoardProjectRules(f.project).revision, text: basis });
+  saveIterativeGoal(f.project, {
+    ...step.snapshot, rules: [{ kind: "draft", scope: "board" }, { kind: "question", scope: "board" }],
+  });
+  const loadTurn = async () => {
+    const current = await cli(["list", "--compact"]);
+    const snapshot = readIterativeGoal(f.project, id);
+    const { reasons, decisions } = boardDecisions(snapshot, current, () => false)!;
+    return { current, turn: { ...step, snapshot, reasons, decisions } };
+  };
+  const approval = { id: draft.id, revision: draft.revision };
+  const answer = { id: task.id, to: task.id, kind: "decision", text: "Windows", replyTo: pending };
+  const delegated = { ...answer, text: "Now", replyTo: owner, resolution: "delegated", basis };
+  const initial = await loadTurn();
+  assert.equal(initial.turn.reasons.length, 6);
+  const binding = readJson(f.binding) as { goal: BoardGoal };
+  const paused = await f.iterate(initial.current, initial.turn, async act => {
+    assert.ok((await act("team_message", { ...answer, replyTo: first, text: "1.0" })).ok);
+    f.busyDecisions.set("manager-message " + task.id, 1);
+    assert.equal((await act("task_message", directAnswer)).error?.code, "BOARD_BUSY");
+    await cli(["auto-queue"], { paused: true, revision: 0 });
+    assert.equal((await act("team_message", answer)).error?.code, "AUTO_QUEUE_PAUSED");
+    assert.equal((await act("team_message", delegated)).error?.code, "AUTO_QUEUE_PAUSED");
+    writeJson(f.binding, { ...binding, goal: { ...binding.goal, status: "paused" } });
+    assert.equal((await act("task_approve", approval)).error?.code, "AUTO_QUEUE_PAUSED");
+    return { text: "Paused", goalStatus: "paused" };
+  });
+  assert.ok(paused.ok, JSON.stringify(paused));
+  f.restartReviewRuntime();
+  assert.deepEqual((await loadTurn()).turn.reasons, []);
+  writeJson(f.binding, binding);
+  await cli(["auto-queue"], { paused: false, revision: 1 });
+  const retry = await loadTurn();
+  assert.equal(retry.turn.reasons.length, 4);
+  assert.deepEqual(retry.turn.reasons.flatMap(reason => reason.kind === "question" ? [reason.sequence] : []),
+    [owner, direct.sequence, pending]);
+  const resumed = await f.iterate(retry.current, retry.turn, async act => {
+    assert.deepEqual((await loadTurn()).turn.reasons, []);
+    assert.ok((await act("task_approve", approval)).ok);
+    assert.ok((await act("task_message", directAnswer)).ok);
+    assert.ok((await act("team_message", answer)).ok);
+    assert.ok((await act("team_message", delegated)).ok);
+    return { text: "Done", goalStatus: "active" };
+  });
+  assert.ok(resumed.ok, JSON.stringify(resumed));
+  f.restartReviewRuntime();
+  assert.deepEqual((await loadTurn()).turn.reasons, []);
+  assert.equal((await cli(["show", draft.id])).status, "ready");
+  const saved: Task = await cli(["show", task.id]);
+  assert.equal(saved.history.filter(event => event.replyToMessage === direct.sequence).length, 1);
+  assert.deepEqual(managerInbox([saved]).filter(message => message.kind === "question" &&
+    message.expertMessage?.to === "manager").map(message => message.sequence), [uncertain]);
+  assert.deepEqual(saved.history.filter(event => event.actor === "manager" && event.expertMessage)
+    .map(event => event.expertMessage?.replyTo), [first, pending, owner]);
+  assert.equal(runtimeEntries(f.project).some(entry => entry.task === "manager:context"), false);
+});
+
+test("a busy draft approval wakes once after release across restart", async t => {
+  const { f, id, board, step } = await goalIterationFixture(t, false);
+  const [draft] = board.tasks;
+  const approval = { id: draft.id, revision: draft.revision };
+  const queue = (busy: boolean, task = draft, target = 2) =>
+    goalQueueCondition([task], [task], new Set(), 1, Date.now(), undefined, target, {
+      state: readIterativeGoal(f.project, id), project: f.project, busy: () => busy,
+    });
+  const turn = () => {
+    const reserve = queue(false);
+    assert.deepEqual(reserve.confirmedDrafts, [draft.id]);
+    return {
+      ...step, snapshot: readIterativeGoal(f.project, id), ...reserve,
+      reasons: [{ kind: "reserve", ready: 0, target: 2, freeExecutorSlots: 1, confirmedDrafts: [draft.id] }],
+    };
+  };
+  assert.deepEqual(queue(true).confirmedDrafts, []);
+  const first = await f.iterate(board, turn(), async act => {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const release = registerRuntime(f.project, { kind: "task", task: draft.id });
+      assert.ok(release);
+      try {
+        const result = await act("task_approve", approval);
+        assert.equal(result.error?.code, "CHAT_BUSY", JSON.stringify(result));
+      } finally {
+        release();
+      }
+      assert.ok(!runtimeEntries(f.project).some(entry => entry.task === draft.id));
+    }
+    const report = await act("goal_report", { text: "Waiting for the draft chat", requiredDraftId: draft.id });
+    assert.ok(report.ok, JSON.stringify(report));
+    return { text: "Waiting", goalStatus: "active" };
+  });
+  assert.ok(first.ok, JSON.stringify(first));
+  f.restartReviewRuntime();
+  assert.deepEqual(queue(true).confirmedDrafts, []);
+  assert.deepEqual(queue(false, { ...draft, revision: draft.revision + 1 }).confirmedDrafts, []);
+  assert.deepEqual(queue(false, { ...draft, managerCanApproveDraft: undefined }).confirmedDrafts, []);
+  assert.equal(queue(false, draft, 0).confirmedDrafts, undefined);
+  const second = await f.iterate(board, turn(), async act => {
+    assert.deepEqual(queue(false).confirmedDrafts, []);
+    // The observer missed the release. Approval must consult the current registry.
+    f.agentSlots.busy = (_project, task) => task === draft.id;
+    const result = await act("task_approve", approval);
+    assert.equal(result.data?.status, "ready", JSON.stringify(result));
+    assert.ok((await act("goal_read", {})).ok);
+    assert.ok((await act("goal_report", { text: "Approved" })).ok);
+    return { text: "Approved", goalStatus: "active" };
+  });
+  assert.ok(second.ok, JSON.stringify(second));
+  const ready = (await f.cli(["show", draft.id])).data;
+  assert.equal(ready.status, "ready");
+  assert.deepEqual(queue(false, ready).confirmedDrafts, []);
+  const selected = nextReadyTask([ready], new Map(), () => false);
+  assert.equal(selected?.id, draft.id);
+  const started = await f.cli(["start", ready.id], { revision: ready.revision });
+  assert.equal(started.data?.task.status, "in_progress", JSON.stringify(started));
+  assert.equal(nextReadyTask([started.data.task], new Map(), () => false), undefined);
+  assert.equal(f.activeOperations(), 0);
 });
 
 test("a reserve report waits on the queue at report time across restart", async t => {
@@ -2969,6 +3179,8 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
   let invalidateObservation = false;
   let observations = 0;
   let staleDispatch = false;
+  let busyDraft: string | undefined;
+  let budgetExhausted = false;
   const other = {
     ...watch,
     board: {
@@ -2983,13 +3195,14 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
   const goalWork = new Map();
   const runtime = runInNewContext(dispatcherSource + "\n({ scheduleAutoBoard, autoBoards })", {
     ...dispatcherRecovery,
-    applicationUpdates: { installing: false }, quotaWait: undefined, quotaPlanPaused: () => false, boardBudgetFailure: () => undefined, closingProjects: new Set(),
+    applicationUpdates: { installing: false }, quotaWait: undefined, quotaPlanPaused: () => false,
+    boardBudgetFailure: () => budgetExhausted, closingProjects: new Set(),
     subscriptions: new Map<string, unknown>([[project, watch], [other.board.project, other]]),
     publishReviewActivity(root: string) {
       reviewActivity.push(root);
     },
     isManual, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer, reviewSkillActionIssue,
-    launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals, matchesQueuedExecutor,
+    writeBlocker, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals, matchesQueuedExecutor,
     projectIdentity: (key: string) => key,
     runtimeLocation: () => project,
     runtimeEntries: () => watch.runtime ?? [],
@@ -3013,7 +3226,8 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
     goalMessages: () => ownerMessages, goalQueueCondition, goalEventConditions, goalReserveTarget, iterativeEnabled, intervalDeadline,
     readIterativeGoal: () => state, saveIterativeGoal: (_project: string, next: typeof state) => { state = next; },
     boardWorkRequests: goalWork, boardRequests: new Map(), backgroundManagerRequests: new Map(),
-    boardGoalResumes: new Map(), boardGoalClears: new Map(), chatRuns: new Set(), executorBusy: () => false,
+    boardGoalResumes: new Map(), boardGoalClears: new Map(), chatRuns: new Set(),
+    executorBusy: (_project: string, id: string) => busyDraft === id,
     broadcastBoardChat: (root: string, event: string, { error }: { error: string }) => {
       if (root === other.board.project) {
         reviewErrors.push(event + ": " + error);
@@ -3048,9 +3262,9 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
       turns.push({ ready, target, freeExecutorSlots });
       turnReasons.push(reasons);
       const receipt = args[12] as Pick<typeof state, "waitFor" | "handled" | "freeExecutorSlots" | "reserveEpoch" |
-        "executorReleaseId" | "questions" | "reserveDrafts"> & { due?: number };
+        "executorReleaseId" | "questions" | "reserveDrafts" | "decisions"> & { due?: number };
       state = {
-        ...state, waitFor: receipt.waitFor, handled: receipt.handled,
+        ...state, waitFor: receipt.waitFor, handled: receipt.handled, decisions: receipt.decisions,
         questions: [...state.questions, ...receipt.questions], reserveDrafts: receipt.reserveDrafts,
         reserveAttempt: preparesReserve ? "started" : state.reserveAttempt,
         freeExecutorSlots: receipt.freeExecutorSlots, reserveEpoch: receipt.reserveEpoch,
@@ -3246,7 +3460,7 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
   await tick();
   assert.equal(turns.length, beforeEvents + 3);
   assert.deepEqual(turns.at(-1), { ready: 3, target: 4, freeExecutorSlots: 0 });
-  const confirmed = { ...cards[2], status: "draft", managerCanApproveDraft: true };
+  const confirmed = { ...cards[2], status: "draft", revision: 3, managerCanApproveDraft: true };
   board.tasks.push(confirmed);
   await tick();
   await tick();
@@ -3254,6 +3468,66 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
   assert.deepEqual(turnReasons.at(-1), [
     { kind: "reserve", ready: 3, target: 4, freeExecutorSlots: 0, confirmedDrafts: [cards[2].id] },
   ]);
+
+  state.requiredDraftId = confirmed.id;
+  state.reserveDrafts = [{ id: confirmed.id, briefRevision: 0, busyRevision: confirmed.revision }];
+  busyDraft = confirmed.id;
+  await tick();
+  busyDraft = undefined;
+  board.settings.autoQueue.paused = true;
+  await tick();
+  board.settings.autoQueue.paused = false;
+  state.enabled = false;
+  await tick();
+  state.enabled = true;
+  budgetExhausted = true;
+  await tick();
+  budgetExhausted = false;
+  assert.equal(turns.length, beforeEvents + 4);
+  await tick();
+  await tick();
+  assert.equal(turns.length, beforeEvents + 5);
+  assert.deepEqual(turnReasons.at(-1), turnReasons.at(-2));
+
+  const count = turns.length;
+  state = { goalId, questions: [], rules: [{ kind: "draft", scope: "board" }, { kind: "question", scope: "board" }] };
+  ownerMessages.length = 0;
+  board.tasks = [];
+  const messages: { kind: string; id: string; sequence: number }[] = [];
+  Object.assign(board, { managerInbox: messages });
+  slots = [];
+  await tick();
+  assert.equal(turns.length, count);
+  const foreign = { ...cards[0], revision: 7, status: "in_progress", managerGoalId: "another" };
+  board.tasks = [foreign];
+  await tick();
+  assert.equal(turns.length, count);
+  board.tasks.push(confirmed);
+  messages.push({ kind: "question", id: foreign.id, sequence: 12 });
+  goalWork.set(project, {});
+  await tick();
+  goalWork.delete(project);
+  board.settings.autoQueue.paused = true;
+  await tick();
+  assert.equal(turns.length, count);
+  board.settings.autoQueue.paused = false;
+  await tick();
+  assert.deepEqual(turnReasons.at(-1), [
+    { kind: "draft", id: confirmed.id, revision: 3 },
+    { kind: "question", id: foreign.id, revision: 7, sequence: 12 },
+  ]);
+  state = structuredClone(state);
+  foreign.revision++;
+  await tick();
+  messages.length = 0;
+  board.tasks = [foreign];
+  await tick();
+  assert.equal(turns.length, count + 1);
+  messages.push({ kind: "question", id: foreign.id, sequence: 14 });
+  await tick();
+  await tick();
+  assert.equal(turns.length, count + 2);
+  assert.deepEqual(turnReasons.at(-1), [{ kind: "question", id: foreign.id, revision: 8, sequence: 14 }]);
 });
 
 async function noChangesReviewFixture(t: TestContext) {
@@ -3284,7 +3558,7 @@ async function noChangesReviewFixture(t: TestContext) {
     boardBudgetFailure: () => undefined, chatRuns: new Set(),
     closingProjects: new Set(), subscriptions: new Map([[project, watch]]),
     isManual, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer, reviewsAcceptanceRepair,
-    launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
+    writeBlocker, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
     agentSlots: f.agentSlots, projectIdentity: (key: string) => key,
     currentActiveGoal: () => undefined, executorBusy: () => false,
     launchTask: (_project: string, id: string) => f.cli(["start", id]),
@@ -3395,7 +3669,7 @@ test("BOARD_BUSY reading or writing auto-acceptance defers only the affected car
     boardBudgetFailure: () => undefined,
     closingProjects: new Set(), subscriptions: new Map([[project, watch]]),
     isManual, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer, reviewSkillActionIssue,
-    launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
+    writeBlocker, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
     agentSlots: createAgentSlots(), projectIdentity: (key: string) => key,
     currentActiveGoal: () => undefined, executorBusy: () => false,
     boardRequests: new Map(), boardWorkRequests: new Map(),
@@ -3478,7 +3752,7 @@ for (const modeChange of [false, true]) {
       boardBudgetFailure: () => undefined,
       closingProjects: new Set(), subscriptions: new Map([[project, watch]]),
       isManual, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer, reviewSkillActionIssue,
-      launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
+      writeBlocker, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
       agentSlots: createAgentSlots(), projectIdentity: (key: string) => key,
       currentActiveGoal: () => undefined, executorBusy: () => false,
       boardRequests: new Map(), boardWorkRequests: new Map(),
@@ -3594,7 +3868,7 @@ test("the queue requests one repair and waits for a compatible independent revie
     quotaWait: undefined, quotaPlanPaused: () => false, applicationUpdates: { installing: false }, boardBudgetFailure: () => undefined,
     closingProjects: new Set(), subscriptions: new Map([[project, watch]]),
     isManual, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer, reviewSkillActionIssue, reviewsAcceptanceRepair,
-    launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
+    writeBlocker, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
     autoReviewTab: () => [...watch.tabs][0], currentActiveGoal: () => undefined,
     agentSlots: { entries: () => [], available: () => 1 }, projectIdentity: (key: string) => key,
     boardRequests: new Map(), boardWorkRequests: new Map(), backgroundManagerRequests: new Map(), chatRuns: new Map(),
@@ -3856,6 +4130,7 @@ test("executor access requeue exposes the committed restart and admits it once a
   const slots = createAgentSlots(true, () => snapshot);
   let paused = true;
   const runtime = runInNewContext(dispatcherSource + "\nnextDeferredExecutor", {
+    writeBlocker,
     ...dispatcherRecovery, agentSlots: slots, matchesQueuedExecutor, isManualExecutorRequest,
     quotaWait: undefined, quotaPlanPaused: () => paused, executorBusy: () => false,
   });
@@ -4161,6 +4436,129 @@ function attemptWhileBoardLocked<T>(project: string, attempt: () => T): T {
   }, 0);
 }
 
+test("manager question timeout after provider/retry only retries unanswered messages", async t => {
+  const f = fixture(t);
+  await f.cli(["init"], { git: false });
+  await f.cli(["settings"], { autoMode: true });
+  const { data: board } = await f.cli(["list", "--compact"]);
+  board.managerInbox = ["T-0004", "T-0005", "T-0006"].map(id => ({ id, kind: "question", sequence: 7 }));
+  const watch = {
+    board, tabs: new Set([{ window: { isDestroyed: () => false, webContents: {} } }]),
+    reviewerRuns: new Map(),
+  };
+  let pending: Promise<unknown> | undefined;
+  const requests: string[] = [];
+  const warnings: string[][] = [];
+  const errors: string[] = [];
+  const runtime = runInNewContext(dispatcherSource + "\n({ scheduleAutoBoard, autoBoards })", {
+    ...dispatcherRecovery, subscriptions: new Map([[f.project, watch]]), closingProjects: new Set(),
+    applicationUpdates: { installing: false }, quotaWait: undefined, quotaPlanPaused: () => false,
+    boardBudgetFailure: () => undefined, isManual, taskReviewMode, usesIndependentReviewer, writeBlocker,
+    launchableTasks, nextReadyTask, pendingReviewApprovals, boardGoalResumes: new Map(),
+    agentSlots: { entries: () => [], available: () => 1 }, projectIdentity: (key: string) => key,
+    currentActiveGoal: () => undefined, boardWorkRequests: new Map(), backgroundManagerRequests: new Map(),
+    boardRequests: new Map(), chatRuns: new Map(), executorBusy: () => false,
+    callCli: () => ({ ok: true, data: board }),
+    runBoardRequest: async (_sender: unknown, current: unknown, prompt: string, ...options: unknown[]) => {
+      requests.push(prompt);
+      if (requests.length === 1) {
+        pending = f.questionNotice(current, prompt, options[6], async () => {
+          board.managerInbox.shift();
+          throw new CodexResponseTimeout({
+            stage: "notification", idleMs: 180983, process: "running", lastEvent: "provider/retry",
+          });
+        });
+        return pending;
+      }
+      if (requests.length === 2) {
+        return cliFailure("CODEX_BOARD_REQUEST_FAILED", "Request failed");
+      }
+      if (requests.length === 3) {
+        return { ok: true, data: { error: "Turn failed" } };
+      }
+      if (requests.length === 4) {
+        throw new Error("Promise rejected");
+      }
+      if (requests.length === 6) {
+        board.managerInbox = [];
+      }
+      return { ok: true, data: {} };
+    },
+    broadcastBoardChat: (_project: string, type: string, data: { timedOutTasks: string[]; error: string }) => {
+      if (type === "orchestrator-question-timeouts") {
+        warnings.push([...data.timedOutTasks]);
+      } else {
+        errors.push(data.error);
+      }
+    },
+  });
+  const start = Date.now() + 60_000;
+  const tick = async (elapsed: number) => {
+    runtime.scheduleAutoBoard(watch, start + elapsed);
+    while (runtime.autoBoards.get(watch)?.running) {
+      await wait(1);
+    }
+  };
+  await tick(0);
+  await pending;
+  await wait(1);
+  await tick(1);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(warnings.at(-1), ["T-0005", "T-0006"]);
+  board.managerInbox.pop();
+  await tick(29_999);
+  assert.deepEqual(warnings.at(-1), ["T-0005"]);
+  assert.equal(requests.length, 1);
+  await tick(30_000);
+  assert.match(requests[1], /T-0005/);
+  assert.doesNotMatch(requests[1], /T-0004|T-0006/);
+  for (let attempt = 2; attempt <= 5; attempt++) {
+    await tick(attempt * 30_000 - 1);
+    assert.deepEqual(warnings.at(-1), ["T-0005"]);
+    assert.equal(requests.length, attempt);
+    await tick(attempt * 30_000);
+    assert.equal(requests.length, attempt + 1);
+    assert.match(requests[attempt], /T-0005/);
+    assert.doesNotMatch(requests[attempt], /T-0004|T-0006/);
+  }
+  await tick(150_001);
+  await tick(180_000);
+  assert.equal(requests.length, 6);
+  assert.deepEqual(warnings.at(-1), []);
+  assert.equal(runtime.autoBoards.get(watch).questionTimeouts.size, 0);
+  assert.deepEqual(errors, []);
+});
+
+test("manager timeouts and review failures for the same task clear independently", () => {
+  const renderer = source("renderer.js");
+  const start = renderer.indexOf("const questionWarning =");
+  const warning = { hidden: true, textContent: "", setAttribute() {} };
+  const progress = { hidden: true, textContent: "", before() {} };
+  const editor = runInNewContext(renderer.slice(start, renderer.indexOf("const busy = value", start)) + "\neditor", {
+    editor: {}, progress, element: () => warning,
+    t: (key: string, args = {}) => localization.text(key, args, "ru"),
+  });
+  const chat = source("chat.js");
+  const handler = chat.slice(chat.indexOf("function updateChat("), chat.indexOf("function legacyTokenUsageFailure("));
+  const update = runInNewContext(handler + "\nupdateChat", {
+    byId: () => ({ firstChild: editor }), frame: { project: "board" },
+  });
+  const show = (timedOutTasks: string[]) => update({
+    project: "board", type: "orchestrator-question-timeouts", timedOutTasks,
+  });
+  for (let cycle = 0; cycle < 3; cycle++) {
+    show(["T-0005"]);
+    assert.equal(warning.hidden, false);
+    assert.match(warning.textContent, /Менеджер.*T-0005.*Время ожидания истекло.*повторит/);
+    assert.equal(progress.hidden, true);
+    editor.reviewError("Rejected", "T-0005");
+    show([]);
+    assert.equal(warning.hidden, true);
+    assert.match(progress.textContent, /Авторевью прервалось\.\nRejected/);
+    editor.reviewError("", "T-0005");
+  }
+});
+
 test("BOARD_BUSY delays only the affected board and rebuilds manager notices after auto mode resumes", async () => {
   const createWatch = (project: string) => ({
     board: {
@@ -4178,7 +4576,7 @@ test("BOARD_BUSY delays only the affected board and rebuilds manager notices aft
   const runtime = runInNewContext(dispatcherSource + "\n({ scheduleAutoBoard, autoBoards })", {
     ...dispatcherRecovery, subscriptions, closingProjects: new Set(), applicationUpdates: { installing: false },
     quotaWait: undefined, quotaPlanPaused: () => false, boardBudgetFailure: () => undefined,
-    isManual, taskReviewMode, usesIndependentReviewer, launchableTasks, nextReadyTask, pendingReviewApprovals,
+    isManual, taskReviewMode, usesIndependentReviewer, writeBlocker, launchableTasks, nextReadyTask, pendingReviewApprovals,
     agentSlots: { entries: () => [], available: () => 1 }, projectIdentity: (key: string) => key,
     currentActiveGoal: () => undefined, boardWorkRequests: new Map(), backgroundManagerRequests: new Map(),
     boardRequests: new Map(), chatRuns: new Map(), executorBusy: () => false,
@@ -4488,8 +4886,8 @@ test("CLI expert directory recovery", async t => {
   const { data: board } = await f.cli(["list", "--compact"]);
 
   const root = join(f.folder, "snapshot");
-  const parent = join(root, "src", "experts", "library", "plugins");
-  const child = join(parent, "design");
+  const parent = join(root, "src", "experts", "builtin", "cro-specialist");
+  const child = join(parent, "skills");
   const file = join(child, "SKILL.md");
   const modulePath = join(root, "src", "desktop", "cli-snapshot.ts");
   const outside = join(f.folder, "outside");
@@ -4502,18 +4900,21 @@ test("CLI expert directory recovery", async t => {
   cpSync(new URL("../src/desktop/agent-instructions", import.meta.url),
     join(dirname(modulePath), "agent-instructions"), { recursive: true });
   cpSync(new URL("../src/desktop/cli-snapshot.ts", import.meta.url), modulePath);
+  const clientPath = join(dirname(modulePath), "cli.ts");
+  cpSync(new URL("../src/desktop/cli.ts", import.meta.url), clientPath);
+  const client: typeof import("../src/desktop/cli.ts") = await import(pathToFileURL(clientPath).href);
   const guard: typeof import("../src/desktop/cli-snapshot.ts") = await import(pathToFileURL(modulePath).href);
   const close = await guard.captureCliSnapshot();
   const mkdir = fs.mkdir;
   let attempts = 0;
-  let fault: "once" | "persistent" | "link" = "once";
+  let fault: "twice" | "persistent" | "link" = "twice";
   let queued: Promise<void> | undefined;
   const mock = t.mock.method(fs, "mkdir", async (path: string, options?: import("node:fs").MakeDirectoryOptions) => {
     if (path === child) {
       attempts++;
-      if (fault !== "once" || attempts === 1) {
+      if (fault !== "twice" || attempts <= 2) {
         await rm(parent, { recursive: true });
-        if (fault === "once") {
+        if (fault === "twice" && attempts === 1) {
           queued = guard.ensureCliSnapshot();
         }
         try {
@@ -4545,23 +4946,57 @@ test("CLI expert directory recovery", async t => {
     await queued;
     assert.deepEqual(f.reviewNotices.filter(notice => notice.error), []);
     assert.equal(reviews, 1);
-    assert.equal(attempts, 2);
+    assert.equal(attempts, 3);
     assert.deepEqual(readdirSync(child), ["SKILL.md"]);
     assert.equal((await f.cli(["show", task.id])).data.history.at(-1).action, "review-approve");
 
     fault = "persistent";
     attempts = 0;
     await rm(child, { recursive: true });
+    const renderer = source("renderer.js");
+    const start = renderer.indexOf("let reviewErrorTask;");
+    const progress = { textContent: "", hidden: true };
+    const editor = runInNewContext(renderer.slice(start, renderer.indexOf("const busy = value", start)) + "\neditor", {
+      editor: {}, progress, t: (key: string) => localization.text(key, {}, "ru"),
+    });
+    let recoveries = 0;
+    guard.onCliSnapshotRecovery(() => {
+      recoveries++;
+      editor.reviewError(undefined, undefined, "CLI_SNAPSHOT_RESTORED");
+    });
     const check = guard.ensureCliSnapshot()!;
     assert.equal(guard.ensureCliSnapshot(), check);
+    const list = client.callCli(f.project, ["list", "--compact"]);
     await assert.rejects(check, { code: "ENOENT" });
-    assert.equal(attempts, 2);
+    const reply = await list;
+    assert.equal(reply.ok, false);
+    assert.equal(reply.error.code, "CLI_UNAVAILABLE");
+    editor.reviewError(reply.error.message);
+    editor.clearTransientReviewNotice();
+    assert.match(progress.textContent, /Не удалось проверить временную копию CLI.*\nlist · ENOENT.*cro-specialist/);
+    assert.doesNotMatch(progress.textContent, /Авторевью/);
+    assert.equal(attempts, 3);
+    assert.equal(recoveries, 0);
+
+    fault = "twice";
+    await guard.ensureCliSnapshot();
+    await guard.ensureCliSnapshot();
+    assert.equal(recoveries, 1);
+    assert.equal(progress.hidden, true);
+    assert.deepEqual(readdirSync(child), ["SKILL.md"]);
+    editor.reviewError("Rejected", task.id);
 
     fault = "link";
     attempts = 0;
+    await rm(child, { recursive: true });
     await assert.rejects(guard.ensureCliSnapshot()!, /Invalid CLI source directory/);
     assert.equal(attempts, 1);
     assert.deepEqual(readdirSync(outside), []);
+    await fs.unlink(parent);
+    fault = "twice";
+    await guard.ensureCliSnapshot();
+    assert.equal(recoveries, 2);
+    assert.match(progress.textContent, /Rejected/);
   } finally {
     mock.mock.restore();
     syncBuiltinESMExports();
@@ -8863,6 +9298,7 @@ test("resume owner question links only the selected answer and dispatches the sa
     const board = await cli(["list", "--compact"]);
     const agentSlots = createAgentSlots(true);
     const runtime = runInNewContext(dispatcherSource + "\n({ nextDeferredExecutor, launchDeferredExecutor })", {
+      writeBlocker,
       ...dispatcherRecovery, agentSlots, matchesQueuedExecutor, isManualExecutorRequest,
       quotaWait: paused, quotaPlanPaused: () => false, executorBusy: () => false,
       launchTask: async (project: string, key: string) => {
@@ -8955,6 +9391,83 @@ test("manager can create and dispatch a task in an existing working directory", 
     return { text: "Запущено." };
   });
   assert.equal(result.ok, true, JSON.stringify(result.error));
+});
+
+test("active goal revisits a saved draft dependency during deferred acceptance", { timeout: 180_000 }, async t => {
+  const f = fixture(t);
+  const cli = async (args: string[], input?: unknown) => {
+    const result = await f.cli(args, input);
+    assert.equal(result.ok, true, JSON.stringify(result));
+    return result.data;
+  };
+  await cli(["init"], { git: false });
+  await cli(["settings"], { autoMode: true });
+  const create = (title: string) => cli(["create"], plannedDraft({ title, workingDirectory: f.project }));
+  const held = await create("Deferred acceptance");
+  const prerequisite = await create("Add method");
+  const draft = await create("Use method");
+  const local = join(f.project, "source.txt");
+  await writeFile(local, "local edits");
+  onBoard(locateBoard(f.project), store => {
+    store.save({ ...held, status: "review", acceptanceWait: {
+      fingerprint: "unchanged", paths: ["source.txt"],
+      error: { code: "LOCAL_CHANGES_CONFLICT", message: "Local edits" },
+    } });
+    store.save({ ...prerequisite, status: "in_progress" });
+    store.save({ ...draft, dependencies: [prerequisite.id] });
+  });
+  const question = await cli(["expert-message", draft.id], {
+    actor: "agent", to: "manager", kind: "question", text: "Is the method available?",
+  });
+  const board = await cli(["list", "--compact"]);
+  const result = await f.draftNotice(board, async act => {
+    const [notice] = (await act("manager_inbox", {})).data;
+    assert.equal(notice.draftDependencies[0].status, "in_progress");
+    assert.equal((await act("task_show", { id: held.id })).ok, false);
+    assert.equal((await act("task_show", { id: prerequisite.id })).data.status, "in_progress");
+    return { text: "Pending" };
+  });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.data.error, undefined);
+  f.setRunning(held.id, true);
+  const objective = "Use method";
+  const handled = await f.run(objective, async (act, _prompt, _images, _id, _context, _waiting, _signal, goal) => {
+    assert.ok(goal);
+    goal.update({ objective, status: "active" });
+    goal.accepted();
+    const [initial] = (await act("manager_inbox", {})).data;
+    assert.equal(initial.sequence, question.sequence);
+    const wait = () => act("task_wait", { ids: [held.id] });
+    assert.equal((await wait()).data.pendingDraftQuestions.length, 1);
+    const pending = wait();
+    await f.pushBoard();
+    assert.equal(f.boardListeners.size, 1);
+    onBoard(locateBoard(f.project), store => {
+      const task = store.card(prerequisite.id);
+      store.save({
+        ...task, revision: task.revision + 1, status: "done", summary: "Still working",
+        result: { summary: "Method added", checks: ["Method exists"], limitations: [] },
+      });
+    });
+    await f.pushBoard();
+    const [fresh] = (await pending).data.inbox;
+    assert.equal(fresh.sequence, question.sequence);
+    assert.equal(fresh.draftDependencies[0].status, "done");
+    assert.equal(fresh.draftDependencies[0].summary, "Method added");
+    assert.equal((await act("manager_inbox", {})).data.length, 0);
+    const reply = await act("team_message", {
+      id: draft.id, to: draft.id, kind: "update", text: "Method added", replyTo: fresh.sequence,
+    });
+    assert.equal(reply.ok, true, JSON.stringify(reply));
+    assert.equal((await cli(["show", draft.id])).draftDiscussion.managerReply, reply.data.sequence);
+    goal.update({ objective, status: "complete" });
+    return { text: "Resolved" };
+  }, [], true);
+  assert.equal(handled.ok, true, JSON.stringify(handled));
+  assert.equal(handled.data.error, undefined);
+  assert.equal((await cli(["show", held.id])).acceptanceWait.error.code, "LOCAL_CHANGES_CONFLICT");
+  assert.equal(readFileSync(local, "utf8"), "local edits");
+  assert.equal((await cli(["manager-inbox"])).length, 0);
 });
 
 test("background task_wait handles other drafts during and between waits", { timeout: 90_000 }, async t => {

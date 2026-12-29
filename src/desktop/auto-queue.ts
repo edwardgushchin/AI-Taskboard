@@ -2,7 +2,9 @@ import { priorities, taskReviewMode } from "../cli/model.ts";
 import type { BoardSettings, Task } from "../cli/model.ts";
 import { earliestOpenRelease, releaseWait } from "../cli/auto-queue.ts";
 
-export type QueueTask = Pick<Task, "id" | "status" | "priority" | "dueDate" | "milestone" | "schedule" | "launchRequested"> & {
+import { writeBlocker, type PlannedTask } from "../cli/write-plan.ts";
+
+export type QueueTask = PlannedTask & Pick<Task, "id" | "status" | "priority" | "dueDate" | "milestone" | "schedule" | "launchRequested"> & {
   questionAudience?: "owner" | "manager";
   readySince?: string; unfinishedDependencies?: string[]; mergeRepair?: boolean;
 };
@@ -41,12 +43,13 @@ export function compareReadyTasks(a: QueueTask, b: QueueTask, milestoneDates: Re
 }
 
 export function launchObstacle(task: QueueTask, now: number, queue: BoardSettings["autoQueue"],
-  release: ReturnType<typeof earliestOpenRelease>) {
+  release: ReturnType<typeof earliestOpenRelease>, tasks: readonly QueueTask[]) {
   if (queue?.paused) return "queue-paused";
   if (queue?.held.includes(task.id)) return "held";
   if (task.schedule?.paused) return "schedule-paused";
   if (task.questionAudience) return task.questionAudience;
   if (task.unfinishedDependencies?.length) return "dependencies";
+  if (writeBlocker(task, tasks)) return "write-blocked";
   if (task.schedule && !(Date.parse(task.schedule.nextAt) <= now)) return "scheduled";
   if (releaseWait(task, release)) return "earlier-release";
 }
@@ -55,7 +58,7 @@ export function launchableTasks<T extends QueueTask>(tasks: T[], now: number, qu
   boardTasks: readonly QueueTask[] = tasks) {
   if (queue?.paused) return [];
   const release = earliestOpenRelease(boardTasks);
-  return tasks.filter(task => task.status === "ready" && !launchObstacle(task, now, queue, release));
+  return tasks.filter(task => task.status === "ready" && !launchObstacle(task, now, queue, release, boardTasks));
 }
 
 export function nextReadyTask<T extends QueueTask>(tasks: T[], milestoneDates: ReadonlyMap<number, string | null>, busy: (id: string) => boolean,

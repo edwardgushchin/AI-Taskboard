@@ -39,7 +39,7 @@ export class LaunchWaits {
           dependencies.set(id, remaining);
         }
       }
-      const reason = launchObstacle(task, now, queue, release) ??
+      const reason = launchObstacle(task, now, queue, release, tasks) ??
         (hasDispatchPlan(task, settings) ? resourceWait(task) : "expert-plan");
       const previous = this.current.get(id);
       if (previous && previous.reason === reason) {

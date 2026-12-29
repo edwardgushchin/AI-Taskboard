@@ -1525,6 +1525,7 @@ function renderAgentRunStatus(target, task, { compactQueue = false, meta } = {})
   if (boardTask.status === "ready" && wait?.reason && !frame.startingTasks?.includes(task.id)) {
     const labels = {
       "queue-paused": "autoMode.queuePaused",
+      "write-blocked": "autoMode.writeBlocked",
       held: "autoMode.held",
       "schedule-paused": "ui.schedule_paused",
       scheduled: "ui.next_run_c1b8ce6d",
@@ -4423,8 +4424,18 @@ function draftComposer() {
     if (insert) log.append(entry);
     return entry;
   };
+  const questionWarning = element("p", undefined, "draft-progress muted");
+  questionWarning.hidden = true;
+  questionWarning.setAttribute("role", "status");
+  progress.before(questionWarning);
+  editor.questionTimeouts = ids => {
+    questionWarning.textContent = ids.map(id => t("ui.manager_question_timeout", { id })).join("\n");
+    questionWarning.hidden = !ids.length;
+  };
   let reviewErrorTask;
+  let snapshotWarning = false;
   const message = text => {
+    snapshotWarning = false;
     reviewErrorTask = undefined;
     progress.textContent = text;
     progress.hidden = !text;
@@ -4444,12 +4455,24 @@ function draftComposer() {
     }
   };
   editor.reviewError = (error, id, code) => {
+    if (code === "CLI_SNAPSHOT_RESTORED") {
+      if (snapshotWarning) {
+        message("");
+      }
+      return;
+    }
     if (code === "BOARD_BUSY" || (!code && isBusyNotice(error)) || isReassessmentNotice(error, code)) {
       editor.clearTransientReviewNotice();
       return;
     }
     if (error) {
-      message(t("ui.automatic_review_was_interrupted_2fded29c") + "\n" + error);
+      const snapshot = "Cannot verify the running CLI version. ";
+      if (error.includes(snapshot)) {
+        message(t("ui.cli_snapshot_failed") + "\n" + error.replace(snapshot, ""));
+        snapshotWarning = true;
+      } else {
+        message(t("ui.automatic_review_was_interrupted_2fded29c") + "\n" + error);
+      }
       reviewErrorTask = id;
     } else if (id && id === reviewErrorTask) message("");
   };

@@ -1,3 +1,4 @@
+import { writeBlocker } from "../src/cli/write-plan.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
@@ -6,6 +7,42 @@ import { earliestOpenRelease, releaseWait } from "../src/cli/auto-queue.ts";
 import { goalQueueCondition } from "../src/desktop/iterative-goal.ts";
 
 const task = (id: string, extra: Partial<QueueTask> = {}): QueueTask => ({ id, status: "ready", priority: "normal", ...extra });
+test("review repair precedes a restart and two repairs cannot wait for each other", () => {
+  const writePlan = { target: "refs/heads/main", files: [{ path: "visual/mod.rs", area: "commands" }] };
+  const restart = task("T-0428", { status: "in_progress", writePlan, writeSince: "2026-12-01" });
+  const repair = task("T-0431", { status: "review", writePlan, writeSince: "2026-12-02" });
+  assert.equal(writeBlocker(restart, [repair])?.id, repair.id);
+  assert.equal(writeBlocker(repair, [restart]), undefined);
+  restart.status = "review";
+  assert.equal(writeBlocker(restart, [repair]), undefined);
+  assert.equal(writeBlocker(repair, [restart])?.id, restart.id);
+});
+
+test("StellarDown keeps the command list through review and skips it without spending a slot", () => {
+  const files = ["visual/mod.rs", "visual/render.rs"].map(path => ({ path, area: "commands" }));
+  const writePlan = { target: "refs/heads/main", files };
+  const first = task("T-0428", { status: "in_progress", writePlan });
+  const second = task("T-0431", { priority: "urgent", writePlan });
+  const independent = task("T-0432", { writePlan: { ...writePlan, files: [{ path: files[0].path }] } });
+  const next = () => nextReadyTask([second, independent], new Map(), () => false, Date.now(), undefined,
+    [first, second, independent]);
+  for (const status of ["in_progress", "review", "in_progress"] as const) {
+    first.status = status;
+    assert.equal(next(), independent);
+  }
+  first.priority = "low";
+  assert.equal(next(), independent);
+  first.writePlan = { ...writePlan, target: "refs/heads/next" };
+  assert.equal(next(), second);
+  first.writePlan = { ...writePlan, files: [{ path: files[0].path, area: "help" }] };
+  assert.equal(next(), second);
+  first.writePlan = writePlan;
+  for (const status of ["done", "cancelled"] as const) {
+    first.status = status;
+    assert.equal(next(), second);
+  }
+});
+
 const milestone = (number: number) => ({ repository: "owner/repo", number, title: "Release" });
 
 test("an empty reserve can use an independent goal draft once while another card waits", () => {
