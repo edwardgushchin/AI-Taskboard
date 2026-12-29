@@ -1086,12 +1086,13 @@ export async function runProjectCheck(profile: string, project: string, source: 
   }
   const dir = reports(profile, project);
   const key = force ? randomUUID() : digest(JSON.stringify([dir, snapshot, settings.version, rule]));
-  const current = active.get(key);
-  if (current) {
-    return current;
-  }
   const report = newReport(snapshot, rule, settings.version);
   report.forced = force;
+  const current = active.get(key);
+  if (current) {
+    // Share the execution and its signed evidence, but keep each caller's stage and attempt ID.
+    return trackCheck(dir, project, report, await current, force, undefined, submission);
+  }
   const { id } = report;
   const latest = latestFile(dir, snapshot, name);
   withLock(dir, () => writeJson(latest, { id }));

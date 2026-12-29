@@ -82,7 +82,8 @@ export function readCheckLog(profile: string, project: string, task: string, inp
     if (row.output === null) {
       throw new TaskboardError("CHECK_LOG_EXPIRED", "Check log exceeded the retention window.");
     }
-    const text = String(row.output);
+    // Apply current masking rules before pagination, including for older reports.
+    const text = redactSecrets(String(row.output));
     if (offset > text.length || /[\uDC00-\uDFFF]/.test(text.charAt(offset))) {
       throw new TaskboardError("INVALID_INPUT", "Use the returned nextOffset.");
     }

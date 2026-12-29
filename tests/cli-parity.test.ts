@@ -1234,6 +1234,7 @@ test("check-log reads the same failed attempt through the card and offline CLI a
     const result = spawnSync(process.execPath, [cli, "--project", root, "--profile", profile,
       ...(json ? ["--json"] : []), ...args, "--stdin"], {
       encoding: "utf8", input: JSON.stringify(input), windowsHide: true,
+      env: { ...process.env, NODE_COMPILE_CACHE: join(profile, "cache") },
     });
     assert.ok(result.stdout, result.stderr);
     return json ? JSON.parse(result.stdout) : result.stdout;
@@ -1250,8 +1251,18 @@ test("check-log reads the same failed attempt through the card and offline CLI a
     assert.equal(last.data.outcome, outcome);
     assert.deepEqual(await ui({ lastError: true }), last);
   }
-  const output = "x".repeat(16383) + "🐾\nStorageFull\npassword=sensitive";
+  const prefix = "x".repeat(16383) + "🐾\nStorageFull\n";
+  const output = prefix + 'password=sensitive\n{"password":"sensitive","nested":{"access_token":"one\\" two"},"code":101}';
+  const masked = prefix + 'password=[redacted]\n{"password":"[redacted]","nested":{"access_token":"[redacted]"},"code":101}';
   saveCheckLog(dir, id, failure, output);
+  const history = new DatabaseSync(join(dir, "history.sqlite"), { readOnly: true });
+  try {
+    const saved = history.prepare("SELECT metadata, output FROM runs WHERE id=?").get(runId);
+    assert.equal(saved?.output, masked);
+    assert.doesNotMatch(String(saved?.metadata), /sensitive/);
+  } finally {
+    history.close();
+  }
   saveCheckLog(dir, id, { ...failure, runId: randomUUID(), passed: true, outcome: "passed",
     exitCode: 0, reason: null, truncated: false, tree: "d".repeat(40) }, "OK");
   const list = invoke(project, args, {});
@@ -1265,8 +1276,10 @@ test("check-log reads the same failed attempt through the card and offline CLI a
   assert.equal(first.data.truncated, true);
   const page = { runId, offset: first.data.nextOffset };
   const second = invoke(project, args, page);
-  assert.deepEqual(await ui(page), second);
-  assert.equal(first.data.output + second.data.output, output.replace("sensitive", "[redacted]"));
+  const rendered = await ui(page);
+  assert.deepEqual(rendered, second);
+  assert.doesNotMatch(JSON.stringify(rendered), /sensitive|two/);
+  assert.equal(first.data.output + second.data.output, masked);
   assert.match(invoke(project, [...args, "last-error"], {}, false), /StorageFull/);
   const foreign = invoke(other, args, { runId });
   assert.equal(foreign.error.code, "CHECK_LOG_NOT_FOUND");
@@ -1276,6 +1289,16 @@ test("check-log reads the same failed attempt through the card and offline CLI a
   saveCheckLog(otherDir, id, failure, "other board");
   assert.equal(invoke(other, args, { runId }).data.output, "other board");
   assert.deepEqual(await ui({ runId }), first);
+  // An older build could persist raw JSON. Reading must mask it before slicing pages.
+  const legacy = new DatabaseSync(join(dir, "history.sqlite"));
+  try {
+    legacy.prepare("UPDATE runs SET output=? WHERE id=?").run(output, runId);
+    assert.deepEqual(await ui(page), second);
+    assert.deepEqual(invoke(project, args, page), second);
+    assert.equal(legacy.prepare("SELECT output FROM runs WHERE id=?").get(runId)?.output, output);
+  } finally {
+    legacy.close();
+  }
   for (const offset of ["1a", "1e2", -1, 16384]) {
     assert.throws(() => readCheckLog(profile, project, id, { runId, offset }), { code: "INVALID_INPUT" });
   }
