@@ -15,6 +15,30 @@ export function startRustPython(platform: string, cwd: string, args: string[]) {
     "--exec", "python3", ...python], options);
 }
 
+// Keep the supervisor outside the worker's session. Killing wsl.exe alone
+// does not reliably stop Cargo or release its Linux working directory.
+export const wslSnapshot = String.raw`
+import os, signal, subprocess, sys, tempfile
+control = os.getcwd()
+with tempfile.TemporaryDirectory(prefix="taskboard-rust-", dir="/var/tmp") as work:
+    worker = subprocess.Popen([sys.executable, "-I", "-X", "utf8", "-c", *sys.argv[1:]],
+                              cwd=work, start_new_session=True)
+    os.close(0)
+    try:
+        while os.path.isdir(control) and not os.path.exists("cancel"):
+            try:
+                sys.exit(worker.wait(timeout=0.2))
+            except subprocess.TimeoutExpired:
+                pass
+        sys.exit(127)
+    finally:
+        try:
+            os.killpg(worker.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        worker.wait()
+`;
+
 export const rustTools = String.raw`
 import hashlib, json, os, pathlib, subprocess, sys, tomllib
 if os.name == "posix":

@@ -3,11 +3,11 @@ import { compareLint } from "./lint-comparison.ts";
 import { rustLint } from "./rust-lint.ts";
 import { execFile, spawn } from "node:child_process";
 import { createHash, createHmac, randomUUID } from "node:crypto";
-import { existsSync, createReadStream, readdirSync, statSync } from "node:fs";
+import { existsSync, createReadStream, readdirSync, statSync, writeFileSync } from "node:fs";
 import { defaultRustImage, localDocker, localImageId, type RustImage } from "./local-docker.ts";
 export { localDocker };
 import { tmpdir } from "node:os";
-import { probeRust, rustEnvironment, rustTools, startRustPython } from "./local-rust.ts";
+import { probeRust, rustEnvironment, rustTools, startRustPython, wslSnapshot } from "./local-rust.ts";
 import { stopChildProcess } from "./stop-child-process.ts";
 import { mkdtemp, rm, readdir } from "node:fs/promises";
 import { join } from "node:path";
@@ -379,12 +379,24 @@ async function run(project: string, file: string, report: Result, rustImage: Rus
       scratch = await mkdtemp(join(tmpdir(), "taskboard-rust-"));
       const script = Buffer.from(containerScript(rule));
       // Clippy's audit exceeds the Windows command-line limit. Frame it before the manifest.
+      const wsl = rule.localPlatform !== "Windows";
+      const cancelFile = join(scratch, "cancel");
       const child = startRustPython(rule.localPlatform, scratch, [
-        "-c", "import sys; exec(sys.stdin.buffer.read(" + script.length + "))",
+        "-c", ...(wsl ? [wslSnapshot] : []), "import sys; exec(sys.stdin.buffer.read(" + script.length + "))",
         rule.cwd, rule.program, ...rule.args,
       ]);
       const stop = stopChildProcess(child);
+      let fallback: NodeJS.Timeout | undefined;
       const abort = () => {
+        if (wsl) {
+          try {
+            writeFileSync(cancelFile, "");
+            fallback = setTimeout(stop, 30_000);
+            return;
+          } catch {
+            // The control directory is no longer writable.
+          }
+        }
         void stop();
       };
       controller.signal.addEventListener("abort", abort, { once: true });
@@ -396,6 +408,7 @@ async function run(project: string, file: string, report: Result, rustImage: Rus
         }
       } finally {
         controller.signal.removeEventListener("abort", abort);
+        clearTimeout(fallback);
         await stop();
       }
       return;
@@ -648,6 +661,7 @@ function cacheBucket(dir: string, snapshot: Snapshot, rule: Rule, version: numbe
     snapshot.stage === "review" ? [snapshot.taskId, snapshot.head, snapshot.targetHead, snapshot.base,
       snapshot.token, snapshot.paths] : null,
     runsAffectedTests(rule) ? snapshot.paths : null,
+    ...(rule.localPlatform?.startsWith("WSL ") ? [wslSnapshot] : []),
   ]));
   const folder = join(dir, "merge-" + key[0]);
   directory(folder, true);
@@ -752,7 +766,7 @@ function trackCheck(project: string, request: Result, result: Result, force = fa
 }
 
 async function sharedCheck(dir: string, project: string, report: Result, rustImage: RustImage | undefined,
-  signal?: AbortSignal, force = false) {
+  signal?: AbortSignal, force = false, ensureCurrent?: () => void) {
   const { id, snapshot, version, rule } = report;
   const file = resultFile(dir, id);
   const cache = cacheBucket(dir, snapshot, rule, version);
@@ -794,6 +808,8 @@ async function sharedCheck(dir: string, project: string, report: Result, rustIma
           };
           return publish({ ...prior, reuse });
         }
+        // Another acceptance may have advanced the target while we waited for this bucket.
+        ensureCurrent?.();
         cache.save();
         const result = await run(project, file, report, rustImage, signal);
         cache.save(result);
@@ -920,7 +936,7 @@ export function compareReview(...args: Parameters<typeof verifiedReview>) {
 }
 
 export async function integrationCheck(profile: string, project: string, snapshot: Snapshot, rule: Rule, version: number,
-  evidence?: ReviewEvidence) {
+  evidence?: ReviewEvidence, ensureCurrent?: () => void) {
   const dir = reports(profile, project);
   const settings = executionSettings(readProjectChecks(profile, project));
   if ((rule.reuseReview || rule.localPlatform || settings.trustedRustWsl) &&
@@ -943,10 +959,10 @@ export async function integrationCheck(profile: string, project: string, snapsho
         return trackCheck(project, report, review, false, "credited");
       }
       // An uncertain submission requires a real run, even with a warm merge cache.
-      const result = await sharedCheck(dir, project, report, settings.rustImage, undefined, true);
+      const result = await sharedCheck(dir, project, report, settings.rustImage, undefined, true, ensureCurrent);
       return trackCheck(project, report, result, true, review);
     }
-    const result = await sharedCheck(dir, project, report, settings.rustImage, undefined, independent);
+    const result = await sharedCheck(dir, project, report, settings.rustImage, undefined, independent, ensureCurrent);
     const comparison = compareReview(profile, project, evidence, snapshot, rule, version, result.environment);
     return trackCheck(project, report, result, independent, comparison);
   } finally {

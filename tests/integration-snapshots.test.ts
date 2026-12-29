@@ -190,6 +190,23 @@ suite("integration snapshots", { concurrency: 2 }, () => {
     disposed(1);
   });
 
+  test("an advancing target stops the next merge rule until a fresh acceptance", { skip }, async t => {
+    const { setup, git, cli, rule, started, disposed } = fixture(t);
+    const { id, submit } = await setup();
+    await rule();
+    await rule(31, ["merge"], [], false, 1);
+    const task = await submit();
+    const input = { revision: task.revision, targetHead: git("rev-parse", "HEAD") };
+    const moving = cli(["accept", id], input, "TARGET_CHANGED");
+    await started(1);
+    git("commit", "--allow-empty", "-m", "advance target");
+    await moving;
+    disposed(1);
+    input.targetHead = git("rev-parse", "HEAD");
+    assert.equal((await cli(["accept", id], input)).status, "done");
+    disposed(3);
+  });
+
   test("stale target, changed rules and edited submission stop acceptance outside the lock", { skip }, async t => {
     const { setup, git, cli, rule, started, saved, disposed } = fixture(t);
     const { id, worktree, submit } = await setup();
