@@ -535,7 +535,75 @@ async function projectStatistics() {
       clearDay();
     }
   };
-  body.append(scopeButtons, name, help, daily, status, content, retry);
+  function historySection(action, titleKey, filters) {
+    const section = element("details", undefined, "sheet-section");
+    section.id = action;
+    section.append(element("summary", () => t(titleKey)));
+    const result = element("pre", undefined, "task-details-content");
+    result.setAttribute("aria-live", "polite");
+    const fields = new Map();
+    let sequence = 0;
+    function clear() {
+      sequence++;
+      result.textContent = "";
+      read.disabled = false;
+    }
+    for (const [key, example] of filters) {
+      const label = element("label", key);
+      const input = element("input");
+      input.placeholder = example;
+      input.oninput = clear;
+      fields.set(key, input);
+      label.append(input);
+      section.append(label);
+    }
+    const read = button(() => t(titleKey), async () => {
+      const query = {};
+      for (const [key, input] of fields) {
+        if (input.value !== "") {
+          query[key] = input.value;
+        }
+      }
+      let id;
+      if (action === "timeline") {
+        id = query.taskId;
+        delete query.taskId;
+      }
+      const token = ++sequence;
+      read.disabled = true;
+      result.textContent = t("ui.loading_2ad65fd8");
+      try {
+        const reply = await api.command(action, id, query, frame.project);
+        if (token === sequence && current() && section.open) {
+          result.textContent = reply.ok ? JSON.stringify(reply.data, null, 2)
+            : reply.error.code + " · " + reply.error.message;
+        }
+      } catch (error) {
+        if (token === sequence && current() && section.open) {
+          result.textContent = error.message;
+        }
+      } finally {
+        if (token === sequence) {
+          read.disabled = false;
+        }
+      }
+    });
+    read.id = action + "-read";
+    section.ontoggle = () => {
+      if (!section.open) {
+        clear();
+      }
+    };
+    section.append(read, result);
+    return section;
+  }
+  const timeline = historySection("timeline", "statistics.timeline", [
+    ["taskId", "T-0001"], ["attempt", "UUID"], ["from", "2026-01-01T00:00:00Z"], ["to", "2026-01-02T00:00:00Z"],
+  ]);
+  const worklog = historySection("worklog-read", "statistics.worklog", [
+    ["taskId", "T-0001"], ["month", "YYYY-MM"], ["search", ""],
+  ]);
+  body.append(scopeButtons, name, help, daily, timeline, worklog, status, content, retry);
   function clearContent() {
     releaseLocalizedTree(content);
     content.replaceChildren();
@@ -548,6 +616,10 @@ async function projectStatistics() {
     application.setAttribute("aria-pressed", String(scope === "application"));
     name.hidden = scope !== "project";
     daily.hidden = name.hidden;
+    for (const section of [timeline, worklog]) {
+      section.hidden = name.hidden;
+      section.open = false;
+    }
     daily.open = false;
     clearDay();
     bindLocalized(byId("sheet-title"), "textContent", title);
@@ -828,12 +900,14 @@ async function desktopView(project, action, ...args) {
         .some(text => text.toLocaleLowerCase().includes(query)))
         .map(({ id, title, status }) => ({ id, title, status }));
     }
-    case "updateDetails":
+    case "updateDetails": {
       if (!appUpdate?.candidate) {
         throw new Error("No update available.");
       }
       openUpdateDialog();
-      return { project, updateOpen: updateDialog.open, version: appUpdate.candidate.version };
+      const { version, notes, url } = appUpdate.candidate;
+      return { project, updateOpen: updateDialog.open, version, notes: notes || t("updates.no_notes"), url };
+    }
     case "updateLater":
       closeUpdateDialog();
       return { project, updateOpen: updateDialog.open };

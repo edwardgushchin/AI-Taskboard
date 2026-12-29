@@ -12,7 +12,7 @@
     "postinstall": "node scripts/prepare-nsis.mjs",
     "taskboard": "node src/cli/main.ts",
     "test": "node scripts/run-tests.mjs",
-    "check": "tsc --noEmit",
+    "check": "tsc --noEmit && node --test tests/cli-parity.test.ts",
     "start": "electron .",
     "build:cli": "node scripts/build-cli.mjs",
     "package": "npm run build:cli && node scripts/package.mjs",

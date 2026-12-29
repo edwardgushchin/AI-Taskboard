@@ -1,5 +1,82 @@
 # Действия приложения из терминала
 
+## Данные раскрываемых разделов и событий
+
+В таблице указано, где прочитать данные после действия. Используйте тот же профиль, проект и роль. Для сервера нужны права текущего подключения. Вызовите `desktop` с именем из столбца «Метод» и параметрами из таблиц действий ниже. Для `command` передайте имя команды первым аргументом. События проверяйте повторным чтением состояния. Сравнивайте ID, ревизию и содержимое, а при отказе — код ошибки. Открытие панели само по себе не подтверждает результат.
+
+Например, для карточки T-0001 сравните попытку в разделе проверок и ответ на такой запрос.
+
+```sh
+ai-taskboard --project . --json check-log T-0001 last-error
+```
+
+| Источник | Путь в окне | Метод | Данные | Как проверить |
+| --- | --- | --- | --- | --- |
+| `source check-history` | Карточка → проверки | `command check-log` | runs, runId, name, reason, exitCode, output, nextOffset | Выбрать сбой перед успешной попыткой и дочитать вывод |
+| `source draftComposer` | Менеджер → остановка приёмки | `command check-log` | runId, stage, platform, command, outcome, output | Сверить по ID запуска после перезапуска |
+| `source projectStatistics.sheet-section` | Статистика → день | `command daily-summary` | totals, gaps, workCalendar | Сменить дату и проверить пропуски |
+| `source loadDay` | День → карточка | `command daily-summary` | tasks по ID | Сравнить длительности за день |
+| `source timeline` | Статистика проекта → хронология | `command timeline` | events, ranges, gaps | Ограничить период и сравнить причину остановки |
+| `source worklog-read` | Статистика проекта → журнал работы | `command worklog-read` | id, day, text | Найти запись по месяцу и ID карточки |
+| `source laneTools.lane-filter` | Колонка → фильтр | `view.state` | lanePreferences | Изменить и сбросить фильтр |
+| `source draftComposer.board-goal` | Менеджер → цель | `bootstrap` | Цель и её состояние | Сверить после паузы |
+| `source reviewAttemptsDetails.task-details` | Карточка → попытки ревью | `command metrics` | reviews, reviewerAttempts, durationMs, tokens | Сравнить две попытки |
+| `source showTask.task-details` | Ручная доска → история перемещений | `command show` | history, action, at, text | Переместить дело и найти manual-move |
+| `source task-review-files` | Карточка → материалы ревью | `command show` | artifacts | Сверить список сдачи |
+| `source task-git` | Карточка → Git | `command show` | git, branch, target, base | Сверить с рабочей копией |
+| `source acceptance-wait-diagnostics` | Приёмка → ожидание | `command show` | acceptanceWait, paths, error | Сверить пути и причину |
+| `source expertTeamSection` | Команда → переписка | `command show` | history, expertMessage | Сверить адресата и ответ |
+| `source packetDetails.chat-report-details` | Чат → исходный ответ этапа | `stageRunHistory` | Сообщения и результаты этапа | Найти попытку по ID |
+| `source operation.chat-run-item` | Работа → команда | `taskRunHistory` | Статус и вывод | Проверить завершившуюся команду |
+| `source operation.chat-run-original` | Работа → исходная команда | `taskRunHistory` | Полная команда | Сверить длинный аргумент |
+| `source flush.chat-run-group` | Работа → группа | `taskRunHistory` | Элементы запуска | Сравнить порядок операций |
+| `source renderRunActivity.chat-entry` | Чат → задание | `taskRunHistory` | Текст задания | Сверить начало и конец текста |
+| `source foldWork.chat-work` | Ревью → работа | `reviewerChat` | Попытки и сообщения | Загрузить предыдущую страницу |
+| `source foldTechnicalDetails.chat-report-details` | Диалог → технические детали | `boardHistory` | Текст сообщения | Сверить блок под заголовком |
+| `source renderCardHistory` | Сервер → история карточки | `serverBoards.action` | history с id, after, latest | Сравнить время, действие и ревизию, импортированную историю взять из refresh |
+| `source renderCard` | Сервер → правка карточки | `serverBoards.refresh` | Карточки и права | Сравнить ревизию до и после edit |
+| `source subscribe` | Доска → карточки | `bootstrap` | board, tasks, archived | Архивировать и перечитать |
+| `source onDesktopView` | Окно → представление | `view.state` | project, sheet, task | Открыть и закрыть карточку |
+| `source serverBoards.onDesktopView` | Сервер → представление | `serverBoards.view` | board, visible, ready | Вызвать state после фильтра |
+| `source onNotificationSource` | Уведомления → источник | `openNotification` | ID уведомления | Сверить проект и карточку через view.state |
+| `source onChatUpdate` | Менеджер → работа | `boardHistory` | Сообщения и операции | Дождаться окончания и сверить ответ |
+| `source onUpdateChanged` | Настройки → обновления | `updateState` | candidate, phase, progress, error | Сверить этап и результат загрузки |
+| `source onTheme` | Настройки → оформление | `bootstrap` | theme | Сменить тему и вернуть исходную |
+| `source onProviderLimitsChanged` | Панель лимитов | `providerLimits` | Лимиты провайдера | Повторить чтение после обновления |
+| `source onBoardBudgetChanged` | Проект → бюджет | `bootstrap` | dailyBudget | Сверить остаток выбранного проекта |
+| `source onCommonBudgetChanged` | Профиль → бюджет | `bootstrap` | commonBudget | Сравнить состояние после расхода |
+
+## Сценарии отдельных команд
+
+Прямые вызовы из окна перечислены в таблице «Действия доски». Здесь сгруппированы также служебные операции. Их выполняет приложение или агент с указанной ролью. Права на чтение результата в карточке сами по себе не дают права действовать от имени исполнителя или ревьюера. Параметры и ограничения приведены в [справочнике доски](board.md) и [руководстве для агентов](agents.md).
+
+| Команды | Окно и участник | Что сверять |
+| --- | --- | --- |
+| `workflow desktop watch restart` | Окно приложения, пользователь профиля | После открытия или перезапуска проверить проект, вкладки и состояние через bootstrap |
+| `workflow auto-queue start resume unblock pause block progress checklist` | Колонки и карточка, менеджер и исполнитель | По ID сверить status, revision, dependencies, blocked, subtasks и историю после перехода |
+| `workflow chat draft-discussion defer-owner-question draft-dependency draft-release-dependency spawn-child` | Черновик и диалог менеджера | Проверить вопрос, ответ, зависимость и ID дочерней карточки |
+| `workflow message messages manager-inbox manager-ack manager-message sync-notices` | Уведомления и диалог, менеджер и исполнитель | Сверить sequence, текст и отметку о прочтении |
+| `workflow expert-context expert-message expert-notify expert-notify-result expert-reassess expert-skills expert-stage findings` | Карточка → команда, назначенные эксперты | Сверить план, сообщения, результаты этапов и выводы |
+| `workflow tool-request tool-grant tool-revoke rules` | Диалог менеджера, владелец и менеджер | Проверить разрешение и его действие после перезапуска, для правил сверить ревизию |
+| `workflow build preview submit project-checks retry-checks` | Проверки проекта и сдача, исполнитель | Сверить снимок, команду и исход по runId, после сдачи проверить коммит |
+| `workflow retry-review review-approve review-artifact review-note` | Карточка → ревью, ревьюер | Сверить попытку, материалы, решение и замечания |
+| `workflow run-log token-usage manager-usage` | Работа и статистика проекта, приложение | Сверить длительность, команды и расход по запуску |
+| `workflow github-read github-milestone-create github-milestone-delete github-milestone-due github-milestone-update milestone-batch` | Диалог менеджера и вехи, менеджер | Сверить репозиторий, номер, дату и состояние через повторное чтение GitHub |
+| `workflow maintain maintenance recover-test-data worklog-migrate` | Обслуживание проекта, приложение и оператор | Проверить отчёт, предупреждения и доступность восстановленных записей |
+| `workflow server server-drain server-import server-import-chat server-run` | Серверная доска, участник с правами сервера | Проверить ID доски, владельца, переписку и завершение через serverBoards.refresh |
+
+Для длинной команды ревьюера сначала запросите `desktop reviewerChat` с ID карточки. Возьмите `attempts[].id` и `items[].reviewerOutputPosition` из одной попытки. Пример содержимого файла `args.json` для чтения вывода без диалога сохранения приведён ниже. Замените ID и позицию своими значениями.
+
+```json
+{"args":["T-0001",{"attempt":"00000000-0000-0000-0000-000000000001","position":0,"offset":0}]}
+```
+
+```sh
+ai-taskboard --project . --json desktop reviewerChat --input-file args.json
+```
+
+Соединяйте строки `output`, каждый раз передавая `nextOffset` как `offset`, пока ответ содержит `nextOffset`. Доска маскирует секреты перед разбиением на страницы. Для экспорта в файл в окне по-прежнему нужно выбрать место сохранения.
+
 ## Журналы проверок
 
 В карточке раскройте «Проверки проекта». Выберите запуск и нажмите «Открыть журнал» или сразу нажмите «Последняя ошибка». После успешной приёмки предупреждение исчезает, а история остаётся. Кнопка «Читать дальше» добавляет следующую часть вывода.
@@ -349,7 +426,7 @@ ai-taskboard --json desktop view.updateLater
 | `desktop openNotification` | id | Переход к источнику уведомления | Доска или приветствие | `Ответ notifications:open` |
 | `desktop taskRunHistory` | id | История запусков | Профиль и проект | `Ответ board:taskRunHistory` |
 | `desktop stageRunHistory` | id | История этапов | Профиль и проект | `Ответ board:stageRunHistory` |
-| `desktop reviewerChat` | id, before | Чат ревьюера | Профиль и проект | `Ответ board:reviewerChat` |
+| `desktop reviewerChat` | id, before или объект с attempt, position и необязательным offset | Чат ревьюера → вывод команды | Профиль и проект | attempts или output, offset и nextOffset |
 | `desktop saveReviewerCommandOutput` | id, attempt, position | Сохранение вывода проверки | Профиль и проект | `Ответ board:saveReviewerCommandOutput` |
 | `desktop boardQueue` | project, action, id, draft, goal, files, reviewModeQuestionId, quotedReferences | Изменение очереди сообщений | Профиль и проект | `Ответ board:queue` |
 | `desktop boardGoal` | kind, objective | Изменение цели | Профиль и проект | `Ответ board:goal` |
@@ -438,7 +515,7 @@ ai-taskboard --json desktop view.updateLater
 | `desktop view.dismiss` | — | Закрытие уведомления | Доска или приветствие | Уведомление скрыто |
 | `desktop view.panel` | name, open для всплывающей панели | Открытие раздела или управление панелью | См. таблицу панелей | sheet или panel и open |
 | `desktop view.template` | rust, stellar, taskboard или cancel | Открыть шаблон Rust, Rust · StellarDown или Node.js · AI Taskboard, отменить редактирование | Доска, для отмены нужен открытый редактор шаблона | Форма или список проверок в project-checks |
-| `desktop view.updateDetails` | — | Показать описание версии без загрузки | Доска или приветствие, есть обновление | updateOpen равно true и указан номер version |
+| `desktop view.updateDetails` | — | Показать описание версии без загрузки | Доска или приветствие, есть обновление | updateOpen, version, notes и url релиза |
 | `desktop view.updateLater` | — | Отложить обновление, закрыв его диалог | Доска или приветствие | updateOpen равно false |
 | `desktop view.menu` | action | Пункт меню | Окно, для archive-view и board-settings нужна доска | Ответ, `view.state` |
 | `desktop view.filter` | column, options | Фильтр и сворачивание | Активная доска | Ответ, `view.state` |
@@ -616,6 +693,8 @@ ai-taskboard --json desktop serverBoards.view --input-file args.json
 | `command manual-columns` | `manual-columns` | Пользователь доски | Ответ, `list` или `show` |
 | `command project-usage` | `project-usage` | Пользователь доски | Ответ, `list` или `show` |
 | `command daily-summary` | `daily-summary --stdin` | Пользователь активной доски, только чтение | [Суточная сводка проекта](#суточная-сводка-проекта) |
+| `command timeline` | `timeline [TASK-ID] --stdin`, фильтры attempt (UUID), from и to (UTC) | Пользователь доски, только чтение | События, диапазоны и пробелы в истории |
+| `command worklog-read` | `worklog-read --stdin`, фильтры month (YYYY-MM), taskId и search | Пользователь доски, только чтение | Тексты и даты записей |
 | `command metrics` | `metrics` | Пользователь доски | Ответ, `list` или `show` |
 | `command init` | `init --compact` | Пользователь доски | Ответ, `list` или `show` |
 | `command list` | `list --compact` | Пользователь доски | Ответ, `list` или `show` |

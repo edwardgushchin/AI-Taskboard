@@ -1,5 +1,7 @@
 {
   "ui.cli_snapshot_failed": "Impossible de vérifier la copie temporaire de la CLI. La commande n’a pas démarré.",
+  "statistics.timeline": "Chronologie",
+  "statistics.worklog": "Journal de travail",
   "daily.title": "Bilan quotidien",
   "daily.date": "Date",
   "daily.zone": "Fuseau horaire IANA",

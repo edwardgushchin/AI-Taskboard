@@ -1,5 +1,7 @@
 {
   "ui.cli_snapshot_failed": "Could not verify the temporary CLI copy. The command did not start.",
+  "statistics.timeline": "Timeline",
+  "statistics.worklog": "Worklog",
   "daily.title": "Daily summary",
   "daily.date": "Date",
   "daily.zone": "IANA time zone",

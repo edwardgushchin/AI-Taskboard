@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { execFile, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { saveCheckLog, readCheckLog } from "../src/cli/check-log.ts";
+import { logPage, saveCheckLog, readCheckLog } from "../src/cli/check-log.ts";
+import { readReviewerChatPage, readReviewerCommandOutput, withReviewerChat } from "../src/desktop/reviewer-chat.ts";
 import { reports } from "../src/desktop/project-check-runner.ts";
 import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
@@ -17,6 +18,7 @@ import ts from "typescript";
 import { record, TaskboardError, taskIdPattern, taskReviewMode } from "../src/cli/model.ts";
 import { initializeBoard, onBoard } from "../src/cli/storage.ts";
 import { createTask } from "../src/cli/tasks.ts";
+import { worklogMonth, writeWorklogBlocks } from "../src/cli/worklog-sqlite.ts";
 import { deferExecutor, runtimeEntries, runtimeTransaction } from "../src/desktop/board-runtime.ts";
 import { callCli, cliFailure } from "../src/desktop/cli.ts";
 import { desktopActions, dispatchDesktopAction } from "../src/desktop/desktop-actions.ts";
@@ -76,6 +78,10 @@ function preload(path: string, invoke: Invoke): Api {
   return api;
 }
 
+function verifyRoutes(ui: string[], cli: Iterable<string>) {
+  assert.deepEqual(ui.toSorted(), [...cli].sort(), "UI and CLI operations differ");
+}
+
 test("desktop actions match both preload APIs, registered IPC handlers and the CLI reference", async t => {
   const channels = new Set<string>();
   const names: string[] = [];
@@ -119,14 +125,72 @@ test("desktop actions match both preload APIs, registered IPC handlers and the C
     assert.deepEqual(await dispatchDesktopAction(name, [], echo), echo(channel));
   }
   const documented = rows("desktop");
-  assert.deepEqual([...desktopActions.keys()].sort(), documented);
-  names.push("serverBoards.view");
-  assert.deepEqual(names.sort(), documented.filter(name => !name.startsWith("view.")));
+  const views = rendererFunction("desktopView").matchAll(/case "([^"]+)":/g);
+  const ui = [...names, "serverBoards.view", ...Array.from(views, match => "view." + match[1])];
+  verifyRoutes(ui, desktopActions.keys());
+  verifyRoutes(ui, documented);
+  const missing = new Map(desktopActions);
+  missing.delete("taskRunHistory");
+  assert.throws(() => verifyRoutes(ui, missing.keys()), /operations differ/);
+  assert.throws(() => verifyRoutes(ui, [...desktopActions.keys(), "cliOnly"]), /operations differ/);
   for (const name of documented.filter(name => name.startsWith("view."))) {
     const args = [{ id: "T-0352" }];
     assert.deepEqual(await dispatchDesktopAction(name, args, echo), echo("view:action", name.slice(5), ...args), name);
   }
   t.diagnostic(`${channels.size} IPC channels, ${documented.length} documented desktop actions`);
+});
+
+function detailSources(file: string, text: string) {
+  const tree = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, false, ts.ScriptKind.JS);
+  const names: string[] = [];
+  function visit(node: ts.Node, owner: string) {
+    if (ts.isFunctionDeclaration(node) && node.name) {
+      owner = node.name.text;
+    }
+    if (ts.isCallExpression(node)) {
+      const method = node.expression.getText(tree);
+      const [tag, , style] = node.arguments;
+      if (method === "taskDetails" || method === "historySection") {
+        assert.ok(ts.isStringLiteral(tag));
+        names.push(tag.text);
+      } else if (tag && ts.isStringLiteral(tag) && tag.text === "details" &&
+          (method === "element" || method.endsWith(".createElement")) && !["taskDetails", "historySection"].includes(owner)) {
+        const kind = style && ts.isStringLiteral(style) ? style.text.split(" ")[0] : "";
+        names.push(kind ? owner + "." + kind : owner);
+      }
+    }
+    ts.forEachChild(node, child => visit(child, owner));
+  }
+  visit(tree, file);
+  return names;
+}
+
+test("dynamic details and event subscriptions have documented data sources", t => {
+  const root = new URL("../src/desktop/", import.meta.url);
+  const sources = readdirSync(root).filter(file => file.endsWith(".js")).flatMap(file =>
+    detailSources(file, readFileSync(new URL(file, root), "utf8")));
+  for (const [path, prefix] of [["preload.cjs", ""], ["server-boards-preload.cjs", "serverBoards."]]) {
+    const api = preload(path, () => assert.fail("Unexpected IPC"));
+    for (const key of Object.keys(api)) {
+      if (key.startsWith("on") || key === "subscribe") {
+        sources.push(prefix + key);
+      }
+    }
+  }
+  const documented = rows("source");
+  verifyRoutes(sources, documented);
+  const added = detailSources("extra.js", 'function extra() { element("details"); }');
+  assert.throws(() => verifyRoutes([...sources, ...added], documented), /operations differ/);
+  const routes = new Set([...rows("desktop"), ...rows("command").map(action => "command " + action)]);
+  for (const row of source("docs/reference/desktop-cli.md").split(/\r?\n/)) {
+    if (!row.startsWith("| `source ")) {
+      continue;
+    }
+    const [, , path, route, fields, scenario] = row.split("|");
+    assert.ok(path.trim() && fields.trim() && scenario.trim(), row);
+    assert.ok(routes.has(route.trim().slice(1, -1)), row);
+  }
+  t.diagnostic(`${sources.length} dynamic sections and subscriptions`);
 });
 
 test("every command exposed by board:command has a documented positional mapping", async t => {
@@ -142,6 +206,51 @@ test("every command exposed by board:command has a documented positional mapping
     assert.deepEqual(result, ["board:command", action, undefined, input, "board"]);
   }
   t.diagnostic(`${all.length} board commands`);
+});
+
+test("standalone CLI branches belong to a documented board or role workflow", t => {
+  const definition = statements.find(statement => statement.startsWith("const commands ="));
+  assert.ok(definition);
+  const commands = runInNewContext(stripTypeScriptTypes(definition + "\ncommands")) as Map<string, string[]>;
+  const covered = new Set(Array.from(commands.values(), args => args[0]));
+  for (const group of rows("workflow")) {
+    for (const command of group.split(" ")) {
+      covered.add(command);
+    }
+  }
+  function verify(text: string) {
+    const found = new Set<string>();
+    const tree = ts.createSourceFile("cli.ts", text, ts.ScriptTarget.Latest, true);
+    function visit(node: ts.Node) {
+      if (ts.isBinaryExpression(node) && node.left.getText(tree) === "command" &&
+          node.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken && ts.isStringLiteral(node.right)) {
+        found.add(node.right.text);
+      }
+      if (ts.isArrayLiteralExpression(node) &&
+          (node.parent.parent.getText(tree).startsWith(node.getText(tree) + ".includes(command)") ||
+            ts.isVariableDeclaration(node.parent.parent) && node.parent.parent.name.getText(tree) === "taskActions")) {
+        for (const item of node.elements) {
+          if (ts.isStringLiteral(item)) {
+            found.add(item.text);
+          }
+        }
+      }
+      if (ts.isSwitchStatement(node) && node.expression.getText(tree) === "command") {
+        for (const clause of node.caseBlock.clauses) {
+          if (ts.isCaseClause(clause) && ts.isStringLiteral(clause.expression)) {
+            found.add(clause.expression.text);
+          }
+        }
+      }
+      ts.forEachChild(node, visit);
+    }
+    visit(tree);
+    verifyRoutes([...found], covered);
+    return found.size;
+  }
+  const text = source("src/cli/main.ts") + "\n" + source("src/cli/manual-board.ts");
+  t.diagnostic(`${verify(text)} standalone CLI commands`);
+  assert.throws(() => verify(text + '\nif (command === "cli-only") run();'), /operations differ/);
 });
 
 test("menu entries and keyboard shortcuts have CLI routes", async t => {
@@ -246,7 +355,12 @@ test("UI and CLI enforce the same project, busy, revision and human review check
   for (const [name, args, code] of cases) {
     const ui = await api[name](...args) as { error: { code: string } };
     assert.equal(ui.error.code, code);
-    assert.deepEqual(await dispatchDesktopAction(name, args, invoke), ui);
+    const compare = (result: unknown) => assert.deepEqual(result, ui);
+    compare(await dispatchDesktopAction(name, args, invoke));
+    for (const replacement of [{ ok: true }, { ok: false, error: { code: "IO_ERROR" } }]) {
+      const changed = await dispatchDesktopAction(name, args, () => replacement);
+      assert.throws(() => compare(changed), assert.AssertionError);
+    }
   }
 });
 
@@ -369,6 +483,7 @@ function rendererBindings() {
     ["projectStatistics", "view.panel statistics", "retry"],
     ["projectStatistics", "command project-usage", "project"],
     ["projectStatistics", "command daily-summary", "show"],
+    ["historySection", "command timeline", "read"],
     ["projectStatistics", "command application-usage", "application"],
     ["openSettingsMenu", "view.menu settings", "app"],
     ["openSettingsMenu", "view.menu board-settings", "board"],
@@ -1206,6 +1321,53 @@ test("renderer view actions apply filters, browse results and reject stale reque
 
 const cli = fileURLToPath(new URL("../src/cli/main.ts", import.meta.url));
 
+test("reviewer output is readable beyond the preview without opening a save dialog", async t => {
+  const project = mkdtempSync(join(tmpdir(), "review-output-"));
+  t.after(() => {
+    rmSync(project, { recursive: true, force: true, maxRetries: 5 });
+    assert.ok(!existsSync(project));
+  });
+  mkdirSync(join(project, ".tasks"));
+  const id = "T-0001";
+  const text = "x".repeat(16383) + "🐾\npassword=private\nfailure";
+  await withReviewerChat(project, id, () => {}, async publish => {
+    publish([{ id: "1", type: "commandExecution", title: "test", text, status: "failed", exitCode: 3 }]);
+  });
+  const definition = statements.find(item => item.startsWith('ipcMain.handle("board:reviewerChat"'));
+  assert.ok(definition);
+  const handler = runInNewContext(stripTypeScriptTypes(definition), {
+    ipcMain: { handle: (_channel: string, fn: Invoke) => fn },
+    stateOf: () => ({ project }),
+    taskIdPattern, readReviewerChatPage, readReviewerCommandOutput, logPage, TaskboardError, cliFailure,
+    t: (key: string) => key,
+  });
+  const invoke: Invoke = (channel, ...args) => {
+    assert.equal(channel, "board:reviewerChat");
+    return handler("event", ...args);
+  };
+  const api = preload("preload.cjs", invoke);
+  const read = async (query?: unknown) => {
+    const result = await dispatchDesktopAction("reviewerChat", [id, query], invoke);
+    assert.deepEqual(result, await api.reviewerChat(id, query));
+    return result as ReturnType<typeof handler>;
+  };
+  const [attempt] = (await read()).data.attempts;
+  const position = attempt.items[0].reviewerOutputPosition;
+  assert.equal(position, 0);
+  const selector = { attempt: attempt.id, position };
+  for (const offset of [-1, "2e2", "3a", 16384]) {
+    assert.equal((await read({ ...selector, offset })).error.code, "INVALID_INPUT");
+  }
+  const first = (await read(selector)).data;
+  assert.equal(first.nextOffset, 16385);
+  const last = (await read({ ...selector, offset: first.nextOffset })).data;
+  assert.equal(last.nextOffset, undefined);
+  const saved = readReviewerCommandOutput(project, id, attempt.id, position);
+  assert.equal(saved, text);
+  assert.equal(first.output + last.output, saved.replace("private", "[redacted]"));
+  assert.equal((await read({ ...selector, position: 1 })).error.code, "REVIEWER_CHAT_FAILED");
+});
+
 test("check-log reads the same failed attempt through the card and offline CLI after restart", async t => {
   const profile = realpathSync(mkdtempSync(join(tmpdir(), "check-history-")));
   t.after(() => {
@@ -1225,7 +1387,8 @@ test("check-log reads the same failed attempt through the card and offline CLI a
   const before = readFileSync(boardFile);
   const runId = randomUUID();
   const failure = {
-    runId, stage: "merge", command: "cargo test", platform: "WSL archlinux", durationMs: 230,
+    runId, name: "Проверка хранилища", started: Date.parse("2026-03-01T09:00:00Z"),
+    stage: "merge", command: "cargo test", platform: "WSL archlinux", durationMs: 230,
     environment: { host: "win32", versions: { token: "sensitive" } },
     passed: false, outcome: "failed", exitCode: 101, reason: "StorageFull", truncated: true,
     targetHead: "a".repeat(40), submitted: "b".repeat(40), tree: "c".repeat(40),
@@ -1267,6 +1430,7 @@ test("check-log reads the same failed attempt through the card and offline CLI a
     exitCode: 0, reason: null, truncated: false, tree: "d".repeat(40) }, "OK");
   const list = invoke(project, args, {});
   assert.equal(list.data.runs.length, 4);
+  assert.ok(invoke(project, args, {}, false).includes(failure.name));
   assert.deepEqual(await ui({}), list);
   assert.doesNotMatch(JSON.stringify(list), /sensitive/);
   const first = invoke(project, [...args, runId], {});
@@ -1280,6 +1444,36 @@ test("check-log reads the same failed attempt through the card and offline CLI a
   assert.deepEqual(rendered, second);
   assert.doesNotMatch(JSON.stringify(rendered), /sensitive|two/);
   assert.equal(first.data.output + second.data.output, masked);
+  const visible: string[] = [];
+  let loadMore: (() => Promise<void>) | undefined;
+  const display = runInNewContext(rendererFunction("showCheckLog") + "\nshowCheckLog", {
+    api,
+    element: () => ({ append: (text: string) => visible.push(text) }),
+    button(_label: unknown, action: () => Promise<void>) {
+      loadMore = action;
+      return {
+        remove() {
+          loadMore = undefined;
+        },
+      };
+    },
+  });
+  await display({ append() {} }, project, id, { lastError: true });
+  assert.ok(loadMore);
+  await loadMore();
+  assert.equal(loadMore, undefined);
+  const log = visible.join("");
+  assert.ok(log.endsWith(masked));
+  for (const field of [failure.name, runId, failure.command, failure.platform, "exit=101", "StorageFull", "truncated=true"]) {
+    assert.ok(log.slice(0, -masked.length).includes(field), field);
+  }
+  const verifyPage = (data: unknown) => assert.deepEqual(data, first.data);
+  verifyPage((await ui({ runId }) as { data: unknown }).data);
+  for (const key of ["output", "reason", "exitCode", "nextOffset"]) {
+    const incomplete = { ...first.data };
+    delete incomplete[key];
+    assert.throws(() => verifyPage(incomplete), assert.AssertionError);
+  }
   assert.match(invoke(project, [...args, "last-error"], {}, false), /StorageFull/);
   const foreign = invoke(other, args, { runId });
   assert.equal(foreign.error.code, "CHECK_LOG_NOT_FOUND");
@@ -1871,7 +2065,7 @@ test("release details open and close without downloading in both welcome and pro
     await assert.rejects(run("view.updateDetails"), /no update/i);
     assert.equal(updateDialog.open, false);
     appUpdate.candidate = candidate;
-    assert.partialDeepStrictEqual(structuredClone(await run("view.updateDetails")), { updateOpen: true, version: candidate.version });
+    assert.partialDeepStrictEqual(structuredClone(await run("view.updateDetails")), { updateOpen: true, ...candidate });
     assert.ok(updateDialog.open);
     assert.equal(nodes.get("update-notes")?.textContent, candidate.notes);
     assert.equal(nodes.get("update-release")?.href, candidate.url);
@@ -1976,23 +2170,30 @@ function runCli(project: string, argv: string[], input: unknown, expectedExit: n
   });
 }
 
-async function dailyPanel(api: Api) {
+async function statisticsPanel(api: Api, project: string) {
   const inputs: { value: string }[] = [];
   const buttons: { id: string; click: () => Promise<void> }[] = [];
+  const sections: { id: string; open: boolean }[] = [];
+  const results: { textContent: string }[] = [];
   const element = (tag: string) => {
     const item = {
-      value: "", isConnected: true,
+      value: "", isConnected: true, open: false, id: "", textContent: "",
       append() {},
       replaceChildren() {},
       setAttribute() {},
     };
     if (tag === "input") {
       inputs.push(item);
+    } else if (tag === "details") {
+      sections.push(item);
+    } else if (tag === "pre") {
+      results.push(item);
     }
     return item;
   };
   const context = {
-    api, frame: { board: true }, sheet: { open: true }, body: element("body"), projectGeneration: 1,
+    api, frame: { board: true, project }, sheet: { open: true }, body: element("body"), projectGeneration: 1,
+    t: (key: string) => key,
     element, projectName: () => "Test", byId: element, openSheet() {}, bindLocalized() {},
     releaseLocalizedTree() {}, setTimeout() {}, clearTimeout() {},
     button(_label: unknown, click: () => Promise<void>) {
@@ -2004,14 +2205,64 @@ async function dailyPanel(api: Api) {
   await runInNewContext(rendererFunction("projectStatistics") + "\nprojectStatistics()", context);
   const show = buttons.find(button => button.id === "daily-show");
   assert.ok(show);
-  return (date: string, timeZone: string) => {
+  const calculate = (date: string, timeZone: string) => {
     inputs[0].value = date;
     inputs[1].value = timeZone;
     return show.click();
   };
+  async function history(action: string, values: string[]) {
+    const section = sections.find(item => item.id === action);
+    const read = buttons.find(item => item.id === action + "-read");
+    assert.ok(section && read);
+    section.open = true;
+    const timeline = action === "timeline";
+    for (const [index, value] of values.entries()) {
+      inputs[(timeline ? 2 : 6) + index].value = value;
+    }
+    await read.click();
+    return results[timeline ? 0 : 1].textContent;
+  }
+  return { calculate, history };
 }
 
-test("daily summary button and both CLI routes agree on data, errors and project selection", async t => {
+test("manual moves persist across both interfaces and stale writes fail in both", async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "manual-parity-")));
+  t.after(() => {
+    rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+    assert.ok(!existsSync(root));
+  });
+  const columns = initializeBoard({ root, directory: join(root, ".tasks"), repository: null },
+    store => store.index.settings.manualColumns!, "manual");
+  const commands = statements.filter(statement =>
+    statement.startsWith("const commands =") || statement.startsWith('ipcMain.handle("board:command"'));
+  const handlers = new Map<string, Invoke>();
+  runInNewContext(stripTypeScriptTypes(commands.join("\n")), {
+    ipcMain: { handle: handlers.set.bind(handlers) },
+    stateOf: () => ({ project: root }),
+    executorFullAccess: () => false,
+    app: { getPath: () => root },
+    callCli, cliFailure, t: (key: string) => key,
+  });
+  const api = preload("preload.cjs", (channel, ...args) => handlers.get(channel)!("event", ...args));
+  const created = await callCli<{ id: string; revision: number }>(root, ["create"], { title: "Move", actor: "user" });
+  assert.ok(created.ok);
+  const { id, revision } = created.data;
+  const move = { revision, to: columns[1].id };
+  const moved = await api.command("manual-move", id, move, root) as { data: { revision: number; status: string } };
+  assert.equal(moved.data.status, move.to);
+  const read = await callCli(root, ["show", id]);
+  assert.partialDeepStrictEqual(read, moved);
+  const stale = await callCli(root, ["manual-move", id], { ...move, actor: "user" });
+  assert.partialDeepStrictEqual(stale, { ok: false, error: { code: "REVISION_CONFLICT" } });
+  assert.deepEqual(await api.command("manual-move", id, move, root), stale);
+  const finish = { actor: "user", revision: moved.data.revision, to: columns[2].id };
+  const closed = await callCli<{ status: string; closedAt: string }>(root, ["manual-move", id], finish);
+  assert.ok(closed.ok && closed.data.closedAt);
+  assert.equal(closed.data.status, finish.to);
+  assert.partialDeepStrictEqual(structuredClone(await api.command("show", id, {}, root)), closed);
+});
+
+test("daily summary, timeline and worklog agree on data, errors and project selection", async t => {
   const profile = realpathSync(mkdtempSync(join(tmpdir(), "daily-parity-")));
   t.after(() => {
     rmSync(profile, { recursive: true, force: true, maxRetries: 5 });
@@ -2050,7 +2301,7 @@ test("daily summary button and both CLI routes agree on data, errors and project
       response = await handlers.get(channel)!(event, ...args);
       return response;
     });
-    const calculate = await dailyPanel(api);
+    const { calculate, history } = await statisticsPanel(api, project);
     const read = (input: unknown, exit: number, ids: string[] = []) =>
       runCli(project, [cli, "--project", project, "--json", "daily-summary", ...ids, "--stdin"], input, exit);
     const desktopRead = (args: unknown[], exit: number) => desktopCli(project, profile, name, { args }, exit);
@@ -2080,6 +2331,38 @@ test("daily summary button and both CLI routes agree on data, errors and project
     assert.partialDeepStrictEqual(rejected, { ok: false, error: { code: "INVALID_INPUT" } });
     assert.deepEqual(await desktopRead(mismatch, 1), rejected);
     if (index === 0) {
+      const month = worklogMonth();
+      const block = { id: randomUUID(), day: month + "-01", text: "Проверка истории" };
+      const journal = join(project, ".tasks", "worklog");
+      mkdirSync(journal, { recursive: true });
+      writeWorklogBlocks(journal, [block]);
+      for (const method of ["timeline", "worklog-read"]) {
+        const timeline = method === "timeline";
+        const ids = timeline ? ["T-0001"] : [];
+        const bad = timeline ? { from: "2026-02-30T00:00:00Z" } : { month: "2026-1a" };
+        const valid = timeline ? {} : { month, search: block.text };
+        const direct = (query: unknown, exit: number) =>
+          runCli(project, [cli, "--project", project, "--json", method, ...ids, "--stdin"], query, exit);
+        const [failure, message] = await Promise.all([
+          direct(bad, 1),
+          history(method, timeline ? [ids[0], "", bad.from!] : ["", bad.month!]),
+        ]);
+        assert.deepEqual(response, failure);
+        assert.match(message, /^INVALID_INPUT · /);
+        const [reply, remote, visible] = await Promise.all([
+          direct(valid, 0),
+          desktopRead([method, ids[0], valid, project], 0),
+          history(method, timeline ? [ids[0], "", ""] : ["", month, block.text]),
+        ]);
+        assert.deepEqual(response, reply);
+        assert.deepEqual(remote, { ok: true, data: reply });
+        assert.deepEqual(reply, { ok: true, data: JSON.parse(visible) });
+        if (timeline) {
+          assert.ok(JSON.parse(visible).events.length);
+        } else {
+          assert.deepEqual(JSON.parse(visible), [block]);
+        }
+      }
       const withId = [action, "T-0001", filter];
       const [idError, windowError, desktopIdError] = await Promise.all([
         read(filter, 1, ["T-0001"]),

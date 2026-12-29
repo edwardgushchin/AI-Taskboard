@@ -1,5 +1,7 @@
 {
   "ui.cli_snapshot_failed": "Не удалось проверить временную копию CLI. Команда не запущена.",
+  "statistics.timeline": "Хронология",
+  "statistics.worklog": "Журнал работы",
   "daily.title": "Сводка за сутки",
   "daily.date": "Дата",
   "daily.zone": "Часовой пояс IANA",

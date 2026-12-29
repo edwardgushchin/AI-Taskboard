@@ -105,6 +105,7 @@ import { readReviewReports, saveReviewReports } from "./review-history.ts";
 import { CodexRoutingRetry, routingRetryDelayMs } from "./codex-routing-retry.ts";
 import { reviewDecisionSequence } from "../cli/expert-team.ts";
 import { readReviewerChatPage, readReviewerCommandOutput, reviewerActivity, withReviewerChat } from "./reviewer-chat.ts";
+import { logPage } from "../cli/check-log.ts";
 import { reclaimReviewerChats } from "./reviewer-chat-reclaim.ts";
 import { readStageRunHistory } from "./stage-run-history.ts";
 import { compactStageRunHistory } from "./stage-run-compaction.ts";
@@ -338,6 +339,8 @@ const commands = new Map<string, string[]>([
   ["create", ["create"]],
   ["manual-move", ["manual-move"]], ["manual-columns", ["manual-columns"]],
   ["daily-summary", ["daily-summary"]],
+  ["timeline", ["timeline"]],
+  ["worklog-read", ["worklog-read"]],
   ["project-usage", ["project-usage"]],
   ["metrics", ["metrics"]],
   ["check-log", ["check-log"]],
@@ -5778,9 +5781,23 @@ ipcMain.handle("board:reviewerChat", (event, id: unknown, before: unknown) => {
   const { project } = stateOf(event);
   if (!project || typeof id !== "string" || !taskIdPattern.test(id)) return cliFailure("INVALID_INPUT", t("errors.f6cce3ef8b13aaf9"));
   try {
+    if (before && typeof before === "object") {
+      const { attempt, position, offset = 0 } = before as Record<string, unknown>;
+      if (Object.keys(before).some(key => !["attempt", "position", "offset"].includes(key)) ||
+          typeof attempt !== "string" || !attempt || attempt.length > 256 ||
+          typeof position !== "number" || !Number.isSafeInteger(position) || position < 0 ||
+          typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0) {
+        return cliFailure("INVALID_INPUT", t("errors.f6cce3ef8b13aaf9"));
+      }
+      const page = logPage(readReviewerCommandOutput(project, id, attempt, position), offset);
+      return { ok: true, data: { attempt, position, ...page } };
+    }
     if (before !== undefined && typeof before !== "string") return cliFailure("INVALID_INPUT", t("errors.f6cce3ef8b13aaf9"));
     return { ok: true, data: readReviewerChatPage(project, id, before) };
   } catch (error) {
+    if (error instanceof TaskboardError && error.code === "INVALID_INPUT") {
+      return cliFailure(error.code, error.message);
+    }
     return cliFailure("REVIEWER_CHAT_FAILED", (error as Error).message);
   }
 });
@@ -10457,7 +10474,7 @@ ipcMain.handle("board:command", async (event, command: unknown, id: unknown, inp
     if (typeof id !== "string" || input !== undefined) return cliFailure("INVALID_INPUT", t("errors.38d774058da8c2d9"));
     return callCli(state.project, [...args, id]);
   }
-  if (args[0] !== "git" && command !== "project-usage" && command !== "daily-summary") {
+  if (args[0] !== "git" && !["project-usage", "daily-summary", "timeline", "worklog-read"].includes(args[0])) {
     input = { ...(input as Record<string, unknown> ?? {}), actor: "user" };
   }
   const fields = input as Record<string, unknown>;

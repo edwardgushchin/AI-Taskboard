@@ -1,5 +1,7 @@
 {
   "ui.cli_snapshot_failed": "No se pudo verificar la copia temporal de la CLI. No se inició el comando.",
+  "statistics.timeline": "Cronología",
+  "statistics.worklog": "Registro de trabajo",
   "daily.title": "Resumen diario",
   "daily.date": "Fecha",
   "daily.zone": "Zona horaria IANA",
