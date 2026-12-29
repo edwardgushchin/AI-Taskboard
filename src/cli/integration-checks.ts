@@ -4,7 +4,7 @@ import { reviewArtifactFiles } from "./artifacts.ts";
 import { lintCandidates, requireOpenReferences } from "./lint-exceptions.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { isDeepStrictEqual } from "node:util";
-import { checkEnvironment, integrationCheck, passedCheck, type Snapshot } from "../desktop/project-check-runner.ts";
+import { checkEnvironment, integrationCheck, passedCheck, StaleAcceptance, type Snapshot } from "../desktop/project-check-runner.ts";
 import { checkProfile, checkSettingsKey, planProjectChecks, submissionSettings } from "../desktop/project-check-settings.ts";
 import { autoQueuePaused } from "./auto-queue.ts";
 import { git, resolveCommit } from "./git.ts";
@@ -27,8 +27,6 @@ type Plan = {
 };
 type Decision = { plan: Plan; failure?: Report; mergeOnly?: boolean };
 const checked = new AsyncLocalStorage<Decision>();
-
-class StaleAcceptance extends TaskboardError {}
 
 class ChecksNeeded extends Error {
   plan: Plan;

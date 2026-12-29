@@ -270,7 +270,10 @@ async function remove(docker: Docker, id: string) {
 type Manifest = Awaited<ReturnType<typeof manifest>>;
 const clippyConfig = ([path]: Manifest[number]) => /(?:^|\/)\.?clippy\.toml$/.test(path);
 
-async function run(project: string, file: string, report: Result, rustImage: RustImage | undefined, signal?: AbortSignal, baselineConfig?: Manifest) {
+export class StaleAcceptance extends TaskboardError {}
+
+async function run(project: string, file: string, report: Result, rustImage: RustImage | undefined,
+  signal?: AbortSignal, baselineConfig?: Manifest, ensureCurrent?: () => void) {
   let config: Manifest = [];
   const { rule, id, environment } = report;
   const name = "taskboard-" + id;
@@ -501,9 +504,13 @@ async function run(project: string, file: string, report: Result, rustImage: Rus
   if (clippy(rule) && !baselineConfig && !report.truncated && report.outcome === "failed" && report.exitCode === 101) {
     try {
       // The first container has released its abort listener. Follow the caller through the second run.
-      await compareClippy(project, file, report, signal ?? controller.signal, config, rustImage);
+      await compareClippy(project, file, report, signal ?? controller.signal, config, rustImage, ensureCurrent);
       signal?.throwIfAborted();
     } catch (error) {
+      if (error instanceof StaleAcceptance) {
+        removeFile(file + ".pending");
+        throw error;
+      }
       report.outcome = signal?.aborted ? "cancelled" : "start-error";
       report.output = redactSecrets(String(error));
     }
@@ -519,7 +526,8 @@ async function run(project: string, file: string, report: Result, rustImage: Rus
   return report;
 }
 
-async function compareClippy(project: string, file: string, report: Result, signal: AbortSignal, config: Manifest, rustImage?: RustImage) {
+async function compareClippy(project: string, file: string, report: Result, signal: AbortSignal,
+  config: Manifest, rustImage?: RustImage, ensureCurrent?: () => void) {
   const current = JSON.parse(report.output);
   if (!current.complete || current.missing.length || current.strictExit !== 101 || !current.visible.length) {
     return;
@@ -532,6 +540,7 @@ async function compareClippy(project: string, file: string, report: Result, sign
   const path = file.replace(report.id, previous.id);
   running.add(previous.id);
   try {
+    ensureCurrent?.();
     await run(project, path, previous, rustImage, signal, config);
     signal.throwIfAborted();
     if (previous.truncated || !isDeepStrictEqual(previous.environment, report.environment) ||
@@ -811,7 +820,7 @@ async function sharedCheck(dir: string, project: string, report: Result, rustIma
         // Another acceptance may have advanced the target while we waited for this bucket.
         ensureCurrent?.();
         cache.save();
-        const result = await run(project, file, report, rustImage, signal);
+        const result = await run(project, file, report, rustImage, signal, undefined, ensureCurrent);
         cache.save(result);
         return publish(result);
       }, 0);
