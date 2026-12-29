@@ -935,7 +935,7 @@ test("board snapshots keep cards and verified history while a named session awai
   mkdirSync(month, { recursive: true });
   const name = "2026-09-06--110100--sdl3cs-milestone-2.md";
   const source = join(month, name);
-  const id = "2".repeat(16);
+  const id = "sdl3-cs-milestone-2-20260906-110100";
   const text = "# Codex Worklog\n\n- Начат: 2026-09-06T11:01:00+03:00\n\n## Хронология\n\n" +
     oldSessionTurn(id, "Пример", "11:01");
 
@@ -948,6 +948,8 @@ test("board snapshots keep cards and verified history while a named session awai
   assert.equal(await openBoard(), undefined);
   assert.equal(existsSync(source), false);
   const expected = [previous, { id, day: "2026-09-06", text }];
+  assert.deepEqual(readProjectWorklog(project), expected);
+  assert.equal(await openBoard(), undefined);
   assert.deepEqual(readProjectWorklog(project), expected);
 
   // Recreate the files left by a stop after SQLite commit but before cleanup.
@@ -970,6 +972,37 @@ test("board snapshots keep cards and verified history while a named session awai
   assert.equal((await openBoard()).reason, "conflict");
   assert.equal(readFileSync(source, "utf8"), text.replace("Пример", "Конфликт"));
   assert.deepEqual(readProjectWorklog(project), expected);
+});
+
+test("legacy turns require one intact marker per heading before importing the session", t => {
+  const project = fixture(t);
+  const month = join(project, ".dev-diary", "2026", "11");
+  mkdirSync(month, { recursive: true });
+  const source = join(month, oldSessionName);
+  const first = oldSessionTurn("1234567890abcdef", "First");
+  const id = "sample-20261112-194800";
+  const second = oldSessionTurn(id, "Second");
+  for (const damaged of [
+    second.replace("codex-worklog-turn", "note"),
+    second.replace(id, "some-comment"),
+    second.replace(id, "sample-20261131-194800"),
+    second.replace(id, "sample-20261112-19480a"),
+    second.replace(" -->", ""),
+    second + "<!-- codex-worklog-turn:broken\n",
+    second + "<!-- codex-worklog-turn:1234567890abcdef -->\n",
+  ]) {
+    const contents = oldSessionHeader + first + damaged;
+    writeFileSync(source, contents);
+    assert.equal(migrateWorklog(project).issues[0]?.reason, "format");
+    assert.equal(readFileSync(source, "utf8"), contents);
+    assert.deepEqual(readProjectWorklog(project), []);
+  }
+  writeFileSync(source, oldSessionHeader + first + second);
+  assert.equal(migrateWorklog(project).complete, true);
+  assert.deepEqual(readProjectWorklog(project), [
+    { id: "1234567890abcdef", day: "2026-11-12", text: oldSessionHeader + first },
+    { id, day: "2026-11-12", text: second },
+  ]);
 });
 
 test("named sessions reject invalid filenames and headers before importing any turns", t => {
