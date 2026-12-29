@@ -10,6 +10,28 @@ export const probes = [];
 export function restore() {
   ChildProcess.prototype.spawn = original;
 }
+
+function snapshotInput(linux) {
+  if (!linux) {
+    return 'const input = require("node:fs").readFileSync(0, "utf8");';
+  }
+  return `
+    const fs = require("node:fs");
+    if (process.env.TEST_CHANGE_WHILE_WAITING) {
+      fs.appendFileSync(process.env.TEST_CHANGE_WHILE_WAITING, "// changed during wait");
+    }
+    fs.writeSync(1, process.env.TEST_CHANGE_WHILE_WAITING ? "W" : "+");
+    const buffer = Buffer.alloc(65536);
+    let input = "";
+    while (!input.endsWith("\\0")) {
+      const count = fs.readSync(0, buffer);
+      if (!count) {
+        process.exit(127);
+      }
+      input += buffer.toString("utf8", 0, count);
+    }
+  `;
+}
 ChildProcess.prototype.spawn = function (options) {
   const { file, args, windowsHide, cwd } = options;
   if (/docker/i.test(file)) {
@@ -65,7 +87,7 @@ raise SystemExit(1)
     const platform = linux ? "WSL" : "Windows";
     appendFileSync(join(tmpdir(), "clippy-runs"), platform + "\n");
     const script = `
-      require("node:fs").readFileSync(0);
+      ${snapshotInput(linux)}
       if (${linux} && process.env.TEST_ADVANCE_TARGET) {
         require("node:child_process").execFileSync("git", ["commit", "--allow-empty", "-m", "advance"], {
           cwd: process.env.TEST_ADVANCE_TARGET, windowsHide: true,
@@ -84,7 +106,7 @@ raise SystemExit(1)
     assert.deepEqual(args.slice(-3), [".", "cargo", "test"]);
     appendFileSync(join(tmpdir(), "runs"), cwd + "\n");
     const script = `
-      const input = require("node:fs").readFileSync(0, "utf8");
+      ${snapshotInput(linux)}
       require("node:assert")(input.includes("fn snapshot") && input.includes("toolchain changed"));
       console.log("checked snapshot");
       process.exit(${linux ? Number(process.env.TEST_WSL_EXIT || 0) : 0});

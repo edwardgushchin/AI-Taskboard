@@ -247,12 +247,14 @@ for _ in range(200):
 sys.exit(2)
 `;
     const harness = String.raw`
-import os, subprocess, sys, tempfile, time
+import os, select, subprocess, sys, tempfile, time
 from pathlib import Path
-def start(control, code):
+def launch(control, code, program):
     control.mkdir()
-    proc = subprocess.Popen([sys.executable, "-c", sys.argv[1], sys.argv[2], str(code)],
-                            cwd=control, stdout=subprocess.PIPE, text=True)
+    return subprocess.Popen([sys.executable, "-c", sys.argv[1], sys.argv[2], str(code), program],
+                            cwd=control, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+def running(proc):
     path, pid = proc.stdout.readline().split()
     return proc, Path(path), pid
 
@@ -279,15 +281,32 @@ with tempfile.TemporaryDirectory(dir="/var/tmp") as root:
     os.environ.update(TMPDIR="/dev/full", TMP=root, TEMP=root)
     for index, code in enumerate([0, 101, 127, 0]):
         control = base / str(index)
-        first = start(control, code)
-        other = start(base / ("other" + str(index)), 0)
+        first = running(launch(control, code, "rust-architecture"))
+        other = running(launch(base / ("other" + str(index)), 0, "rust-architecture"))
         assert first[1] != other[1]
         if code == 127:
-            (control / "cancel").touch()
+            first[0].stdin.close()
         finish(first, code)
         assert (other[1] / "same-name").read_text() == "local"
         finish(other, 0)
         assert foreign.read_text() == "untouched"
+
+    for index, code in enumerate([101, 127, 0]):
+        holder = launch(base / f"active{index}", code, "cargo")
+        # Independent checks can already be ahead of this group.
+        assert holder.stdout.read(1) in ("+", "W")
+        first = running(holder)
+        queued = launch(base / f"queued{index}", 0, "cargo")
+        cancelled = launch(base / f"cancelled{index}", 0, "cargo")
+        assert not select.select([queued.stdout, cancelled.stdout], [], [], 0.5)[0]
+        cancelled.stdin.close()
+        assert cancelled.wait(timeout=3) == 127
+        assert cancelled.stdout.read() == ""
+        if code == 127:
+            holder.stdin.close()
+        finish(first, code)
+        assert queued.stdout.read(1) == "W"
+        finish(running(queued), 0)
 `;
     const args = ["-I", "-c", harness, wslSnapshot, worker];
     if (process.platform === "win32") {
@@ -436,6 +455,13 @@ if (process.platform === "win32") {
     assert.equal(failed.checks[0].data.outcome, "passed");
     assert.equal(failed.checks[1].data.outcome, "failed");
     await submit(failed.token, "CHECKS_REQUIRED");
+    Object.assign(env, { TEST_CHANGE_WHILE_WAITING: join(worktree, "main.rs") });
+    const stale = await preview();
+    assert.equal(stale.checks[1].data.outcome, "start-error");
+    assert.match(stale.checks[1].data.output, /preview changed while waiting/);
+    await submit(stale.token, "STALE_SNAPSHOT");
+    writeFileSync(join(worktree, "main.rs"), "fn snapshot() {}");
+    Object.assign(env, { TEST_CHANGE_WHILE_WAITING: "" });
     Object.assign(env, { TEST_WSL_EXIT: "0", TEST_WSL_VERSION: "1.93" });
     const ready = await preview();
     const [windows, arch] = ready.checks;
@@ -476,7 +502,9 @@ if (process.platform === "win32") {
     assert.deepEqual(readProjectChecks(profile, project), { version: 3, rules: [rule] });
     assert.equal(existsSync(join(root, "docker-called")), false);
     for (const cwd of readFileSync(join(root, "runs"), "utf8").trim().split("\n")) {
-      assert.equal(existsSync(cwd), false);
+      if (cwd !== root) {
+        assert.equal(existsSync(cwd), false);
+      }
     }
   });
 }
