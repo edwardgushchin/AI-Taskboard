@@ -447,6 +447,21 @@ body:has(> .project-tabs:not([hidden]))::before {
   position: absolute; inset: 3px 3px auto auto; border-radius: 5px;
   background: var(--panel); color: var(--text);
 }
+.integration-checks {
+  min-width: 0;
+  max-height: min(22vh, 160px);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.integration-checks summary {
+  cursor: pointer;
+}
+.integration-checks pre {
+  margin: 6px 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
 .board-draft-field > .draft-progress {
   padding: 7px 10px; border-radius: 7px; color: var(--warn); background: var(--warn-bg);
 }

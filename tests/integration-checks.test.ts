@@ -32,6 +32,10 @@ test("approved merge failure returns once, respects holds, preserves local state
   await cli(["auto-queue"], { revision: 2, release: [id] });
   const manual = await cli(accept, { ...input, autoMode: false }, "INTEGRATION_CHECK_FAILED");
   assert.equal(manual.details.tree, tree);
+  assert.equal(manual.details.command, "deslop-please");
+  assert.match(manual.details.output, /long-file/);
+  assert.ok(!manual.message.includes(tree));
+  assert.doesNotMatch(manual.message, /long-file|run=/);
   assert.equal(runs.size, 1);
   assert.equal(saved().length, 0);
 

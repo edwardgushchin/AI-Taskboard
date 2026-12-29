@@ -998,7 +998,7 @@ function renderRunActivity(container, items, completed = false, durationMs, task
   }
 }
 
-function updateChat({ project, id, type, text, items, requestId, savedRevision, savedRun, runThreadId, goal, goalId, goalRunning, goalResuming, goalResumeWaiting, goalRecoveryWaiting, goalConflict, error, errorCode, timedOutTasks, question, managerRun, managerBusy, managerWork, at }) {
+function updateChat({ project, id, type, text, items, requestId, savedRevision, savedRun, runThreadId, goal, goalId, goalRunning, goalResuming, goalResumeWaiting, goalRecoveryWaiting, goalConflict, error, errorCode, check, timedOutTasks, question, managerRun, managerBusy, managerWork, at }) {
   if (type === "orchestrator-question") {
     if (frame.project === project) {
       frame.managerQuestion = question;
@@ -1041,6 +1041,9 @@ function updateChat({ project, id, type, text, items, requestId, savedRevision, 
     }
     else if (type === "orchestrator-question-timeouts") {
       composer?.questionTimeouts?.(timedOutTasks);
+    }
+    else if (type === "orchestrator-integration-check") {
+      composer?.integrationCheck?.(id, check);
     }
     else if (type === "orchestrator-review-error") composer?.reviewError?.(error, id, errorCode);
     else if (type === "orchestrator-ready") composer?.enableStop?.();
