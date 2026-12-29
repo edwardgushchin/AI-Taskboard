@@ -5877,7 +5877,7 @@ ipcMain.handle("board:goal", async (event, kind: unknown, objective: unknown) =>
       if (boardBudgetFailure(board.project, settings)) {
         return resumeBoardGoal(event.sender, board, objective, undefined, true);
       }
-      return changeBoardGoal(board.project, projectIdentity(board.project), { kind: "resume" });
+      return changeBoardGoal(board.project, projectIdentity(board.project), { kind: "resume", expectedObjective: objective });
     }
     return resumeBoardGoal(event.sender, board, objective);
   }
@@ -5933,7 +5933,7 @@ async function resumeBoardGoal(sender: Electron.WebContents, board: Board, objec
         }
         const budget = boardBudgetFailure(project);
         const result = budget ?? (iterative
-          ? await changeBoardGoal(project, key, { kind: "resume" })
+          ? await changeBoardGoal(project, key, { kind: "resume", expectedObjective: objective })
           : await runBoardRequest(sender, board, "", [], "resume"));
         if (result.ok) {
           const error = result.data && "error" in result.data && result.data.error;
@@ -8146,7 +8146,8 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         stageReporter: stages,
         goal: goal === true ? requestText : undefined,
         resumeGoal: goal === "resume",
-        resumeExpectedObjective: goal === "resume" && resume?.automatic ? resume.objective : undefined,
+        resumeExpectedObjective: goal === "resume" ? resume?.objective : undefined,
+        automaticResume: Boolean(resume?.automatic),
         iterativeGoal: Boolean(iteration),
         disableGoalCreation: lane === "chat" && !goal,
         finishGoalTurn: goal && !iteration

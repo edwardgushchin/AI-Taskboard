@@ -12079,6 +12079,7 @@ for (const client of ["UI", "CLI"]) {
         assert.equal(id, f.threadId);
         assert.equal(prompt, "");
         assert.ok(session?.resume);
+        assert.equal(session.resumeExpectedObjective, objective);
         session.update(active);
         session.accepted();
         assert.equal((await act("board_list", {})).ok, true);
@@ -12109,6 +12110,19 @@ for (const client of ["UI", "CLI"]) {
     }
   });
 }
+
+test("iterative resume passes the selected objective to the Codex connection", async t => {
+  const f = fixture(t);
+  await f.cli(["init"]);
+  await f.cli(["settings"], { autoMode: true });
+  const goalId = randomUUID();
+  const goal = { objective: "Selected goal", status: "blocked" };
+  writeJson(f.binding, { provider: "codex", id: f.threadId, goalId, history: "local", goal });
+  saveIterativeGoal(f.project, { goalId, enabled: true, questions: [] });
+  await f.resume(goal.objective, async () => assert.fail("Unexpected turn during iterative resume"));
+  assert.equal(f.idleGoalActions.length, 1);
+  assert.deepEqual({ ...f.idleGoalActions[0] }, { kind: "resume", expectedObjective: goal.objective });
+});
 
 test("an existing independent Codex goal remains visible as a conflict without changing its data", async t => {
   const f = fixture(t);
