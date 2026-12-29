@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync,
+  renameSync, rmSync, watch, writeFileSync } from "node:fs";
 import { lstat, mkdir, readFile, readlink, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { once } from "node:events";
@@ -26,6 +27,68 @@ export function onCliSnapshotRecovery(notify: () => void) {
   onRecovery = notify;
 }
 export let snapshotEndpoint: string | undefined;
+const executorChannels = new Set<() => void>();
+
+// Windows sandboxes can deny access to the host pipe. Watch only for UUIDs
+// in runTemp. Never write an answer through a path controlled by the executor.
+export function openExecutorChannel(runTemp: string) {
+  if (!snapshotEndpoint) {
+    throw new Error("No running CLI snapshot owner.");
+  }
+  const requests = mkdtempSync(join(runTemp, "cli-"));
+  const replies = mkdtempSync(join(root, "cli-"));
+  const active = new Set<string>();
+  let watcher: import("node:fs").FSWatcher | undefined;
+  function close() {
+    watcher?.close();
+    watcher = undefined;
+    executorChannels.delete(close);
+    try {
+      rmSync(replies, { recursive: true, force: true });
+    } catch (error) {
+      // The snapshot root is also removed at shutdown. Keep runTemp cleanup independent.
+      console.warn("Could not remove CLI snapshot replies", error);
+    }
+  }
+  async function respond(id: string) {
+    const request = join(requests, id);
+    const reply = join(replies, id);
+    if (!existsSync(request)) {
+      rmSync(reply, { force: true });
+      return;
+    }
+    if (active.has(id) || existsSync(reply)) {
+      return;
+    }
+    active.add(id);
+    try {
+      const result = await ensureCliSnapshot()!.then(() => "OK", snapshotFailure);
+      if (watcher && existsSync(request)) {
+        writeFileSync(reply + ".tmp", result, { flag: "wx" });
+        renameSync(reply + ".tmp", reply);
+      }
+    } finally {
+      active.delete(id);
+    }
+  }
+  function failed(error: Error) {
+    console.warn("CLI snapshot channel failed", error.message);
+    close();
+  }
+  try {
+    watcher = watch(requests, { persistent: false }, (event, name) => {
+      if (watcher && event === "rename" && name && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(name)) {
+        void respond(name).catch(failed);
+      }
+    });
+    watcher.on("error", failed);
+    executorChannels.add(close);
+    return { requests, replies, close };
+  } catch (error) {
+    close();
+    throw error;
+  }
+}
 
 function stamp(stat: import("node:fs").BigIntStats) {
   return [stat.dev, stat.ino, stat.size, stat.ctimeNs, stat.mtimeNs].join(":");
@@ -150,6 +213,9 @@ export async function captureCliSnapshot() {
   snapshotEndpoint = endpoint;
   return () => {
     server.close();
+    for (const close of executorChannels) {
+      close();
+    }
     failed = false;
     onRecovery = undefined;
     files.clear();
