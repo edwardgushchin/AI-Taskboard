@@ -68,6 +68,8 @@ import { projectRulesAction } from "../src/desktop/project-rules-action.ts";
 import { projectRulesTool, appendRuleTool, goalChatTools, goalWorkTools, managerRequestContext, managerRequestInstructions,
   migrateRulesTool } from "../src/desktop/manager-request-context.ts";
 import { russianWriting } from "../src/desktop/russian-writing.ts";
+import { mergeDeferred } from "../src/cli/merge-waits.ts";
+import { reviewBoard } from "./fixtures/watch-review.ts";
 import { autoQueuePaused, autoQueueSettings, earliestOpenRelease, releaseWait, updateAutoQueue } from "../src/cli/auto-queue.ts";
 import { recordBoardChange } from "../src/cli/timeline.ts";
 import { LaunchWaits } from "../src/desktop/launch-waits.ts";
@@ -120,7 +122,7 @@ const dispatcherSource = stripTypeScriptTypes(main.statements.map(node => node.g
   text.startsWith("function scheduleAutoBoard(")).join("\n"));
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII=", "base64");
 const dispatcherRecovery = { boardDecisions, hasDispatchPlan, executorSnapshot, runtimeEntries, onBoard, runtimeLocation, queueMissingExecutorContinuations, taskWriterId, TaskboardError,
-  autoQueuePaused,
+  mergeDeferred, autoQueuePaused,
   quotaPlanSettings: () => ({ enabled: false }),
   readAutoBoardVersion: async () => undefined,
   availableRoleModel, roleModelChain, taskAgentSettings, taskQuotaProvider: () => "Codex",
@@ -382,7 +384,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
     boardReviewModeTool, reviewModeConfirmation, reviewModeQuestion, reviewModeReceipt,
     reviewModeReply, setReviewModeFromChat,
     advancedRepairFailure, reviewsAcceptanceRepair, usesIndependentReviewer, defaultBoardAgents, reviewVerifier, reviewReportProblem, reviewSkillActionIssue,
-    taskIdPattern, reviewDecisionSequence, retryReview, autoQueuePaused, recordBoardChange,
+    taskIdPattern, reviewDecisionSequence, retryReview, mergeDeferred, autoQueuePaused, recordBoardChange,
     existsSync, storageDirectory, readdirSync, rmSync, hash, randomUUID, readJson, writeJson, saveReviewReports, withReviewerChat, reviewerActivity,
     backgroundDialogueHistory, backgroundGoalHistory, completedManagerAnswer, goalActivityItems, goalMessages, hasGoalHistory, hasManagerMessage, managerChatItems, managerHistoryFile, managerUnread, managerUnreadSnapshot,
     managerWorkItems, readDialogueReference, readManagerHistory, readManagerProviderHistory, readManagerRecovery, readManagerView,
@@ -2030,6 +2032,72 @@ test("only the current owner objective authorizes the reserve rule", async t => 
   }
 });
 
+test("a branch wait keeps deferred integration out of both CLI and manager queue choices", async t => {
+  const f = fixture(t);
+  const { location, git, base } = reviewBoard(f.project, 3);
+  const target = "refs/heads/main";
+  git("branch", "other", base);
+  onBoard(location, store => {
+    store.index.settings.reviewMode = "reviewer";
+    store.index.settings.autoMode = true;
+    store.saveIndex();
+    for (const id of ["T-0001", "T-0002"]) {
+      const task = store.card(id);
+      const checkout = task.git;
+      assert.ok(checkout?.worktree && checkout.submission);
+      const path = checkout.worktree;
+      git("-C", path, "-c", "user.name=Test", "-c", "user.email=test@example.org",
+        "commit", "--allow-empty", "-qm", "Submit " + id);
+      checkout.submission.sha = git("-C", path, "rev-parse", "HEAD");
+      if (id === "T-0002") {
+        checkout.target = "refs/heads/other";
+      } else {
+        task.priority = "urgent";
+      }
+      store.save(task);
+    }
+    store.save({
+      ...store.card("T-0003"), status: "in_progress",
+      git: { target, base, branch: "refs/heads/ai-taskboard/T-0003" },
+    });
+  });
+  await f.pushBoard();
+  const result = await f.run("Check branch waits", async act => {
+    const read = async () => {
+      const cli = await f.cli(["auto-queue"]);
+      const manager = await act("board_auto_queue", {});
+      assert.ok(cli.ok && manager.ok, JSON.stringify([cli.error, manager.error]));
+      assert.deepEqual(manager.data.plan, cli.data.plan);
+      return cli.data;
+    };
+    const initial = await read();
+    assert.equal(initial.plan.next.id, "T-0001");
+    assert.equal(initial.plan.next.action, "integrate");
+    const deferMerges = { id: "T-0003", minutes: 30, reason: "Keep main stable" };
+    const deferred = await act("board_auto_queue", { revision: initial.revision, deferMerges });
+    assert.ok(deferred.ok, JSON.stringify(deferred));
+    const during = await read();
+    assert.equal(during.plan.next.id, "T-0002");
+    assert.equal(during.plan.next.action, "integrate");
+    assert.deepEqual(during.plan.alternatives, []);
+    assert.ok(during.plan.waiting.some((item: { id: string; reason: string }) =>
+      item.id === "T-0001" && item.reason === "merge-deferred"));
+    const resumed = await f.cli(["auto-queue"], { revision: during.revision, resumeMerges: target });
+    assert.ok(resumed.ok, JSON.stringify(resumed));
+    const restored = await read();
+    assert.deepEqual(restored.plan, initial.plan);
+    const again = await f.cli(["auto-queue"], { revision: restored.revision, deferMerges });
+    assert.ok(again.ok, JSON.stringify(again));
+    git("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "--allow-empty", "-qm", "Advance main");
+    const changed = await read();
+    assert.equal(changed.plan.next.id, "T-0001");
+    assert.equal(changed.plan.next.action, "review");
+    assert.equal(changed.plan.next.reason, "target-changed");
+    return { text: "Queue restored" };
+  });
+  assert.equal(result.data?.answer, "Queue restored", JSON.stringify(result));
+});
+
 test("a goal controls the persistent automatic queue and receives live board changes", async t => {
   const f = fixture(t);
   assert.equal((await f.cli(["init"], { git: false })).ok, true);
@@ -2991,6 +3059,37 @@ test("a busy draft approval wakes once after release across restart", async t =>
   assert.equal(started.data?.task.status, "in_progress", JSON.stringify(started));
   assert.equal(nextReadyTask([started.data.task], new Map(), () => false), undefined);
   assert.equal(f.activeOperations(), 0);
+});
+
+test("a stale goal_report and interrupted manager leave only a bounded branch wait", async t => {
+  const { f, draft, board, step } = await goalIterationFixture(t);
+  const target = "refs/heads/develop2";
+  const result = await f.iterate(board, step, async act => {
+    assert.ok((await act("goal_read", {})).ok);
+    assert.ok((await f.cli(["start", draft.id])).ok);
+    onBoard(locateBoard(f.project), store => {
+      store.save({ ...store.card(draft.id), git: { target, branch: "refs/heads/task", base: "a".repeat(40) } });
+    });
+    const queue = await act("board_auto_queue", {});
+    const deferMerges = { id: draft.id, minutes: 30, reason: "Keep target stable" };
+    const change = { revision: queue.data.queue.revision, deferMerges };
+    const saved = await act("board_auto_queue", change);
+    assert.ok(saved.ok, JSON.stringify(saved));
+    assert.equal(saved.data.enabled, true);
+    assert.equal(saved.data.queue.mergeWaits[0].target, target);
+    assert.equal((await act("board_auto_queue", change)).error.code, "REVISION_CONFLICT");
+    const text = "Waiting for: submission of " + draft.id;
+    const stale = await act("goal_report", { text });
+    assert.equal(stale.error?.code, "REVISION_CONFLICT", JSON.stringify(stale));
+    return { text, goalStatus: "active" };
+  });
+  assert.equal(result.ok, false);
+  const read = async () => (await f.cli(["auto-queue"])).data;
+  assert.equal((await read()).mergeWaits.length, 1);
+  const blocked = await f.cli(["block", draft.id], { reason: "Provider offline", condition: "Provider available" });
+  assert.ok(blocked.ok, JSON.stringify(blocked));
+  assert.deepEqual((await read()).mergeWaits, []);
+  assert.equal(readBoardSettings(locateBoard(f.project)).autoMode, true);
 });
 
 test("a reserve wait survives executor turn registration and log writes after launch", async t => {
@@ -4053,6 +4152,7 @@ for (const modeChange of [false, true]) {
     const project = "automatic-review-dispatch";
     const task = {
       id: "T-0001", status: "review", revision: 3, expertReviewPlanned: true, reviewApproved: true,
+      gitTarget: "refs/heads/main",
       reviewApprovalTargetHead: "approved", reviewTargetHead: modeChange ? "approved" : "advanced",
     };
     const autoQueue = { paused: true, held: [] as string[], order: [], revision: 1 };
@@ -4127,6 +4227,15 @@ for (const modeChange of [false, true]) {
     await tick();
     assert.deepEqual(reads, []);
     autoQueue.held = [];
+    const waitForSubmission = {
+      id: "T-0002", target: task.gitTarget, reason: "Keep target stable",
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    };
+    Object.assign(autoQueue, { mergeWaits: [waitForSubmission] });
+    await tick();
+    assert.deepEqual(reads, []);
+    assert.equal(acceptCalls, 0);
+    waitForSubmission.target = "refs/heads/other";
     await tick();
     if (modeChange) {
       assert.deepEqual(errors, []);

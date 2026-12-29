@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { reconcileMergeWaits } from "./merge-waits.ts";
 import { incompleteDraftReply, legacyDraftTurn, recoveringLegacyDraftTurn, resumeLegacyDraft } from "./legacy-draft-discussion.ts";
 import { deferOwnerQuestion, draftOwnerAnswers, markOwnerDecision } from "./draft-owner-answer.ts";
 import { foreignUsageFailure } from "./legacy-draft-discussion.ts";
@@ -92,7 +93,7 @@ const help = [
   "Commands: init, list, show, timeline [TASK-ID] [--stdin], daily-summary --stdin, create, update, comment, approve, return-to-draft, start, progress,",
   "          pause, block, resume, unblock, build, preview, submit, review, accept, restore-changes, request-changes, cancel, cleanup, cleanup-status, settings, watch, doctor",
   "          defer-owner-question TASK-ID --stdin (actor manager, revision, question, reason; requires --project)",
-  "          auto-queue (read controls), auto-queue --stdin (revision, paused, order, hold, release, replaceHold, waitFor, confirm, linkPublication)",
+  "          auto-queue (read controls), auto-queue --stdin (revision, paused, order, hold, release, replaceHold, waitFor, confirm, linkPublication, deferMerges {id, minutes: 1-1440, reason} until submission/block/cancellation, resumeMerges: target ref)",
   "          project-checks [show|preview|request|apply|fulfill] --project PATH [--profile ABSOLUTE_PATH]",
   "            request --stdin asks the active desktop to confirm a Rust image preview (version, rustImage, token)",
   "            show [--stdin] accepts {paths}. Preview {version,index,rule}, {version,preset,cwd,extra},",
@@ -233,6 +234,7 @@ function compactTask(task: Task, settings: BoardSettings) {
       ? policyNotice.reviewPolicySubmission === task.history.findLastIndex(event => event.action === "submit") + 1
       : undefined,
     reviewSubmissionSequence: status === "review" ? task.history.findLastIndex(event => event.action === "submit" && event.to === "review") + 1 : undefined,
+    gitTarget: task.result?.noChanges ? undefined : task.git?.target,
     acceptanceRepair: task.acceptanceRepair, acceptanceWait: task.acceptanceWait,
     id, title, description: description.slice(0, 512), status, revision, tags, priority, attachments,
     coverAttachment, codexThreadId, codexArchivePending: task.codexArchivePending, createdAt, updatedAt, blocked, subtasks, criteria: task.criteria, goalThreadId, managerGoalId, summary, nextStep,
@@ -437,6 +439,7 @@ type CachedCard = {
 
 function snapshotBoard(store: BoardStore, compact = false, cache = new Map<string, CachedCard>(),
   reviews = new ReviewSnapshot()) {
+  reconcileMergeWaits(store);
   migrateExperts(store);
   upgradeTagCatalog(store, false);
   const archived = store.archivedCards();
@@ -2923,6 +2926,7 @@ async function main() {
               const code = error instanceof TaskboardError ? error.code : "UNKNOWN";
               const resume: Record<string, string> = {
                 AUTO_QUEUE_PAUSED: "until resumed and released",
+                MERGE_DEFERRED: "until branch wait ends",
                 AUTO_MODE_DISABLED: "until automatic mode enabled",
                 BOARD_BUSY: "retry after lock release",
                 TARGET_CHANGED: "await current target approval",

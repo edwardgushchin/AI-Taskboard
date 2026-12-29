@@ -85,7 +85,7 @@ const actions = {
   },
   board_set_auto_mode: { description: "Enable or disable automatic dispatch on the current agent board. Give the reason for your decision. Returns the saved state of the same setting as the Auto mode button. Available to the conversational manager and goal manager without a separate confirmation.",
     properties: { enabled: { type: "boolean" }, reason }, required: ["enabled", "reason"] },
-  board_auto_queue: { description: "Read or control the live automatic queue. Read first, then pass its queue revision when changing controls. order lists preferred task IDs first. An empty order restores normal ordering. Use hold for an unconditional manual pause. For conditional waits use waitFor with project, id and reason. For publication include origin repository and exact tag. Use linkPublication with project, key and task when the publication card appears. For other conditions use confirm with project, key and basis. Review legacy holds without manual or conditions. Only include legacyBasis when the original condition and absence of later manual pauses are verified. Never infer confirmation from text. If an existing hold was set solely to wait for acceptance of a known card, use replaceHold with the held card's id and revision and the prerequisite's dependency ID. This adds the dependency before releasing the hold and preserves other dependencies. Send replaceHold on its own with the queue revision. Use release only for manual holds. Pausing dispatch leaves running work and review active.",
+  board_auto_queue: { description: "Read or control the live automatic queue. To stabilize a branch keep autoMode enabled. Use deferMerges with a running Git task id, reason and minutes (1-1440). All automatic merges into its target wait until submission, block, cancellation or timeout. Read mergeWaits and use resumeMerges with the exact target ref to end early. Read first, then pass its queue revision when changing controls. order lists preferred task IDs first. An empty order restores normal ordering. Use hold for an unconditional manual pause. For conditional waits use waitFor with project, id and reason. For publication include origin repository and exact tag. Use linkPublication with project, key and task when the publication card appears. For other conditions use confirm with project, key and basis. Review legacy holds without manual or conditions. Only include legacyBasis when the original condition and absence of later manual pauses are verified. Never infer confirmation from text. If an existing hold was set solely to wait for acceptance of a known card, use replaceHold with the held card's id and revision and the prerequisite's dependency ID. This adds the dependency before releasing the hold and preserves other dependencies. Send replaceHold on its own with the queue revision. Use release only for manual holds. Pausing dispatch leaves running work and review active.",
     properties: { revision: { type: "integer", minimum: 0 }, paused: { type: "boolean" },
       order: { type: "array", uniqueItems: true, items: taskReference.id },
       hold: { type: "array", uniqueItems: true, items: taskReference.id },
@@ -97,6 +97,10 @@ const actions = {
       confirm: { type: "object", properties: {
         project: { type: "string" }, key: { type: "string" }, basis: { type: "string" },
       }, required: ["project", "key", "basis"], additionalProperties: false },
+      deferMerges: { type: "object", properties: {
+        id: taskReference.id, minutes: { type: "integer", minimum: 1, maximum: 1440 }, reason: { type: "string" },
+      }, required: ["id", "minutes", "reason"], additionalProperties: false },
+      resumeMerges: { type: "string" },
       linkPublication: { type: "object", properties: {
         project: { type: "string" }, key: { type: "string" }, task: taskReference.id,
       }, required: ["project", "key", "task"], additionalProperties: false },
@@ -737,7 +741,7 @@ export function boardActions(project: string, attachments: { path: string; name:
     if (action === "board_auto_queue") {
       const result = await callCli<{ plan?: unknown }>(project, ["auto-queue"], input);
       if (!result.ok) return result;
-      const current = await callCli<{ settings: BoardSettings; tasks: (Task & { unfinishedDependencies?: string[]; mergeRepair?: boolean })[] }>(project, ["list", "--compact"]);
+      const current = await callCli<{ settings: BoardSettings; tasks: (Task & { gitTarget?: string; unfinishedDependencies?: string[]; mergeRepair?: boolean })[] }>(project, ["list", "--compact"]);
       if (!current.ok) return current;
       const release = current.data.settings.autoMode ? earliestOpenRelease(current.data.tasks) : undefined;
       return { ok: true, data: {
@@ -749,7 +753,7 @@ export function boardActions(project: string, attachments: { path: string; name:
         tasks: current.data.tasks.filter(task => !["done", "cancelled"].includes(task.status)).map(task => ({
           id: task.id, title: task.title, status: task.status, revision: task.revision, priority: task.priority,
           dueDate: task.dueDate, dependencies: task.dependencies, unfinishedDependencies: task.unfinishedDependencies,
-          schedule: task.schedule, running: isTaskRunning(task.id), releaseWait: releaseWait(task, release),
+          gitTarget: task.gitTarget, schedule: task.schedule, running: isTaskRunning(task.id), releaseWait: releaseWait(task, release),
         })),
       } };
     }

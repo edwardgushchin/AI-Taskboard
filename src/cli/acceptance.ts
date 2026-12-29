@@ -1,3 +1,4 @@
+import { mergeDeferred, reconcileMergeWaits } from "./merge-waits.ts";
 import { autoQueuePaused } from "./auto-queue.ts";
 import type { BrowserWindow } from "electron";
 import localization from "../desktop/localization.cjs";
@@ -1093,6 +1094,13 @@ function executeAcceptance(store: BoardStore, task: Task, input: Record<string, 
   }
   const continuing = input.continueRepair === true || input.recheckRepair === true;
   const automatic = input.autoMode === true || (continuing && task.acceptanceRepair?.autoMode);
+  if ((automatic || input.actor === "manager" || (continuing && task.acceptanceRepair?.actor === "manager")) &&
+      !task.result?.noChanges && task.git?.target) {
+    reconcileMergeWaits(store);
+    if (mergeDeferred(store.index.settings, task.git.target)) {
+      throw new TaskboardError("MERGE_DEFERRED", "Automatic merges are deferred.", { target: task.git.target });
+    }
+  }
   if (automatic && (autoQueuePaused(store.index.settings, task.id) || task.schedule?.paused)) {
     throw new TaskboardError("AUTO_QUEUE_PAUSED", "The automatic queue or task is paused.");
   }

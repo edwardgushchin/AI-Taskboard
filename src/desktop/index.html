@@ -103,6 +103,22 @@
         <input id="auto-queue-pause-switch" type="checkbox" role="switch">
         <span data-i18n-text="autoMode.pauseQueue"></span>
       </label>
+      <section id="merge-waits" hidden>
+        <strong data-i18n-text="autoMode.mergeWait"></strong>
+        <div id="merge-wait-list" role="status"></div>
+        <form id="merge-wait-form">
+          <select id="merge-task" required data-i18n-aria-label="autoMode.mergeWait"></select>
+          <label>
+            <span data-i18n-text="autoMode.minutes"></span>
+            <input id="merge-minutes" inputmode="numeric" pattern="[1-9][0-9]{0,3}" value="30" required size="4">
+          </label>
+          <label>
+            <span data-i18n-text="ui.reason_927778b8"></span>
+            <input id="merge-reason" required>
+          </label>
+          <button type="submit" class="button" data-i18n-text="autoMode.defer"></button>
+        </form>
+      </section>
       <section aria-labelledby="iterative-goal-title">
         <strong id="iterative-goal-title" data-i18n-text="autoMode.iterative"></strong>
         <div role="status">

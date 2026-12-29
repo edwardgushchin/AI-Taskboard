@@ -132,6 +132,7 @@ import type { taskActivity } from "../cli/task-activity.ts";
 import { LaunchWaits } from "./launch-waits.ts";
 import { writeBlocker } from "../cli/write-plan.ts";
 import { hasDispatchPlan, launchableTasks, needsExpertReassessment, nextReadyTask } from "./auto-queue.ts";
+import { mergeDeferred } from "../cli/merge-waits.ts";
 import { autoQueuePaused, autoQueueSettings } from "../cli/auto-queue.ts";
 import { allowsSavedEdit, ownerManagerEdit, remainingBoardTagEdits, savedEditTool, type SavedManagerEdit } from "./manager-saved-edit.ts";
 import { automationDelivery, pendingReviewApprovals } from "./automation-delivery.ts";
@@ -147,7 +148,7 @@ interface Board {
   expertCatalogVersion?: string;
   settings: BoardSettings;
   tags: BoardTag[];
-  tasks: (Task & { questionAudience?: "owner" | "manager"; activity?: ReturnType<typeof taskActivity>; historyLength?: number; reviewApproved?: boolean; reviewApprovalTargetHead?: string | null; acceptanceWaitUnchanged?: boolean; reviewNoted?: true;
+  tasks: (Task & { gitTarget?: string; questionAudience?: "owner" | "manager"; activity?: ReturnType<typeof taskActivity>; historyLength?: number; reviewApproved?: boolean; reviewApprovalTargetHead?: string | null; acceptanceWaitUnchanged?: boolean; reviewNoted?: true;
     reviewStagePause?: { targetHead: string | null; missingStages: { key: string; title: string }[]; continueStages?: true };
     reviewPolicyNotified?: boolean;
     reviewHasCommit?: true; reviewPending?: true; reviewSubmissionSequence?: number; reviewDecision?: number; mergeRepair?: true; unfinishedDependencies?: string[];
@@ -3307,6 +3308,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
     !watch.reviewAdmissionError && task.status === "review" && taskReviewMode(task, settings) === "reviewer" &&
     !autoQueuePaused(settings, task.id) && !task.schedule?.paused &&
     !task.expertPlanPending && !task.acceptanceRepair && !task.acceptanceWaitUnchanged && task.reviewApproved &&
+    !mergeDeferred(settings, task.gitTarget) &&
     !executorBusy(project, task.id) && !watch.reviewerRuns.has(task.id) &&
     (queue.integrations.get(integrationKey(task, settings)) ?? 0) <= now &&
     (queue.integrations.get(integrationBusyKey(task, settings)) ?? 0) <= now &&
@@ -3732,7 +3734,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
               retryStaleSubmission("accept " + task.id + ": " + accepted.error.message);
               continue;
             }
-            if (accepted.error.code === "TARGET_CHANGED") {
+            if (accepted.error.code === "TARGET_CHANGED" || accepted.error.code === "MERGE_DEFERRED") {
               queue.integrations.delete(attempt);
               deferredIntegrations.add(task.id);
               continue;
@@ -4618,6 +4620,7 @@ function scheduleRecurringTasks(now = Date.now()) {
     for (const task of watch.board.tasks) {
       if (task.status === "review" && task.acceptanceRepair &&
           (task.acceptanceRepair.phase !== "failed" || advancedRepairFailure(task.acceptanceRepair)) &&
+          (task.acceptanceRepair.actor !== "manager" || !mergeDeferred(watch.board.settings, task.gitTarget)) &&
           !autoQueuePaused(watch.board.settings, task.id) && !quotaPlanPaused(now)) {
         void continueAcceptance(project, task).catch(error => console.error("Could not continue acceptance", task.id, error));
       }
@@ -10405,6 +10408,14 @@ ipcMain.handle("board:command", async (event, command: unknown, id: unknown, inp
   const state = stateOf(event);
   if (expectedProject !== undefined && expectedProject !== state.project) {
     return cliFailure("INVALID_INPUT", t("errors.38d774058da8c2d9"));
+  }
+  if (command === "merge-wait") {
+    const { project, revision, deferMerges, resumeMerges } = (input ?? {}) as Record<string, unknown>;
+    if (id !== undefined || !state.project || project !== state.project || !Number.isSafeInteger(revision) ||
+        (deferMerges === undefined) === (resumeMerges === undefined)) {
+      return cliFailure("INVALID_INPUT", t("errors.38d774058da8c2d9"));
+    }
+    return callCli(state.project, ["auto-queue"], { revision, deferMerges, resumeMerges });
   }
   if (command === "auto-queue-pause") {
     const { project, revision, paused } = (input ?? {}) as Record<string, unknown>;

@@ -1,3 +1,4 @@
+import { reconcileMergeWaits } from "./merge-waits.ts";
 import { defaultColumns, validateColumns, isManual } from "./manual-board.ts";
 import { isFileLink } from "./attachment-links.ts";
 import {
@@ -710,6 +711,7 @@ export class BoardStore {
 
   save(task: Task): Task {
     writeJson(join(this.subdirectory("tasks"), task.id + ".json"), task);
+    reconcileMergeWaits(this, task);
     const discussion = task.draftDiscussion;
     const retainsInput = discussion?.replayInput || (discussion?.phase === "running" || discussion?.phase === "recovering") &&
       discussion.request?.inputSnapshot;

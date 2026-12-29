@@ -1,3 +1,4 @@
+import { changeMergeWait, reconcileMergeWaits } from "./merge-waits.ts";
 import { changeCondition, heldAfterRelease, requireHoldReview } from "./queue-conditions.ts";
 import { reviewDeferredQuestions } from "./draft-owner-answer.ts";
 import semver from "semver";
@@ -47,16 +48,20 @@ export function autoQueuePaused(settings: BoardSettings, id: string) {
 
 export function updateAutoQueue(store: BoardStore, input: Record<string, unknown>) {
   if (isManual(store.index.settings)) throw new TaskboardError("MANUAL_BOARD", "Automatic queues require an agent board.");
-  if (Object.keys(input).some(key => !["revision", "paused", "order", "hold", "release", "replaceHold", "waitFor", "confirm", "linkPublication"].includes(key))) {
-    throw new TaskboardError("INVALID_INPUT", "Use revision, paused, order, hold, release, waitFor, confirm, linkPublication or replaceHold for the automatic queue.");
+  if (Object.keys(input).some(key => !["revision", "paused", "order", "hold", "release", "deferMerges", "resumeMerges", "replaceHold", "waitFor", "confirm", "linkPublication"].includes(key))) {
+    throw new TaskboardError("INVALID_INPUT", "Use revision, paused, order, hold, release, waitFor, confirm, linkPublication, deferMerges, resumeMerges or replaceHold for the automatic queue.");
   }
+  reconcileMergeWaits(store);
   const previous = autoQueueSettings(store.index.settings);
   if (!Object.keys(input).length) return previous;
   if (input.revision !== previous.revision) throw new TaskboardError("REVISION_CONFLICT", "The automatic queue changed. Read it before updating.");
-  for (const field of ["waitFor", "confirm", "linkPublication"]) {
+  for (const field of ["deferMerges", "resumeMerges", "waitFor", "confirm", "linkPublication"]) {
     if (Object.hasOwn(input, field)) {
       if (Object.keys(input).length !== 2) {
         throw new TaskboardError("INVALID_INPUT", "Change one condition at a time.");
+      }
+      if (field === "deferMerges" || field === "resumeMerges") {
+        return changeMergeWait(store, previous, field, input[field]);
       }
       return changeCondition(store, previous, field, input[field]);
     }

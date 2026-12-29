@@ -6,6 +6,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import { applyAcceptance } from "../src/cli/acceptance.ts";
+import { mergeDeferred } from "../src/cli/merge-waits.ts";
 import { updateAutoQueue } from "../src/cli/auto-queue.ts";
 import { checkPublications } from "../src/cli/queue-conditions.ts";
 import { planQueue } from "../src/cli/queue-plan.ts";
@@ -14,6 +16,87 @@ import { nextReadyTask } from "../src/desktop/auto-queue.ts";
 import { goalQueueCondition } from "../src/desktop/iterative-goal.ts";
 import { initializeBoard, locateBoard, onBoard } from "../src/cli/storage.ts";
 import { matchesQueuedExecutor, recordReviewReturnFailure, runtimeEntries } from "../src/desktop/board-runtime.ts";
+
+function mergeFixture(t: import("node:test").TestContext) {
+  const root = mkdtempSync(join(tmpdir(), "taskboard-merge-wait-"));
+  t.after(() => {
+    rmSync(root, { recursive: true, maxRetries: 3 });
+    assert.equal(existsSync(root), false);
+  });
+  const location = { root, directory: join(root, ".tasks"), repository: null };
+  initializeBoard(location, store => {
+    store.index.settings.autoMode = true;
+    for (const [id, target] of [["T-0001", "refs/heads/main"], ["T-0002", "refs/heads/next"]]) {
+      store.create({
+        ...createTask(id, plannedDraft({ title: id, criteria: ["Done"] })),
+        status: "in_progress",
+        git: { target, branch: "refs/heads/" + id, base: "a".repeat(40) },
+      });
+    }
+  });
+  return location;
+}
+
+test("branch waits gate late arrivals, preserve other targets and release on submission or cancellation", t => {
+  const location = mergeFixture(t);
+  const id = "T-0001";
+  const target = "refs/heads/main";
+  const deferMerges = { id, minutes: 1, reason: "Keep target stable" };
+  const change = (input: Record<string, unknown>) => onBoard(location, store => updateAutoQueue(store, input));
+  for (const minutes of ["1x", "1e2", "0x10", 0, 1.5, 1441]) {
+    assert.throws(() => change({ revision: 0, deferMerges: { ...deferMerges, minutes } }), { code: "INVALID_INPUT" });
+  }
+  change({ revision: 0, deferMerges });
+  assert.throws(() => change({ revision: 0, deferMerges }), { code: "REVISION_CONFLICT" });
+  assert.throws(() => change({ revision: 1, deferMerges }), { code: "INVALID_TRANSITION" });
+  onBoard(location, store => {
+    const settings = store.index.settings;
+    assert.equal(settings.autoMode, true);
+    assert.ok(mergeDeferred(settings, target));
+    assert.ok(!mergeDeferred(settings, "refs/heads/next"));
+    const late = store.card("T-0002");
+    const review = { ...late, status: "review" as const, git: { ...late.git!, target } };
+    for (const input of [{ autoMode: true }, { actor: "manager" }]) {
+      assert.throws(() => applyAcceptance(store, review, input), { code: "MERGE_DEFERRED" });
+    }
+  });
+  change({ revision: 1, deferMerges: { ...deferMerges, id: "T-0002" } });
+  onBoard(location, store => store.save({ ...store.card(id), status: "review" }));
+  const remaining = change({});
+  assert.deepEqual(remaining.mergeWaits?.map(wait => wait.id), ["T-0002"]);
+  onBoard(location, store => store.save({ ...store.card("T-0002"), status: "cancelled" }));
+  assert.deepEqual(change({}).mergeWaits, []);
+});
+
+test("manual pause and holds survive restart, expiry and explicit merge release", t => {
+  const location = mergeFixture(t);
+  const deferMerges = { id: "T-0001", minutes: 1440, reason: "Wait for submission" };
+  onBoard(location, store => {
+    store.index.settings.autoQueue = { revision: 1, held: ["T-0002"], manual: ["T-0002"], order: [], paused: true };
+    updateAutoQueue(store, { revision: 1, deferMerges });
+  });
+  onBoard(location, store => {
+    const current = updateAutoQueue(store, {});
+    assert.equal(current.mergeWaits?.length, 1);
+    const resumed = updateAutoQueue(store, { revision: 2, resumeMerges: "refs/heads/main" });
+    assert.deepEqual(resumed.mergeWaits, []);
+    const saved = updateAutoQueue(store, { revision: 3, deferMerges });
+    saved.mergeWaits![0].expiresAt = new Date(0).toISOString();
+    store.index.settings.autoMode = false;
+    store.saveIndex();
+  });
+  for (let pass = 0; pass < 2; pass++) {
+    onBoard(location, store => {
+      const queue = updateAutoQueue(store, {});
+      assert.equal(queue.revision, 5);
+      assert.deepEqual(queue.mergeWaits, []);
+      assert.equal(queue.paused, true);
+      assert.deepEqual(queue.held, ["T-0002"]);
+      assert.deepEqual(queue.manual, ["T-0002"]);
+      assert.equal(store.index.settings.autoMode, false);
+    });
+  }
+});
 
 test("queue controls persist, reject stale edits and gate an automatic start under the board lock", t => {
   const project = mkdtempSync(join(tmpdir(), "taskboard-auto-controls-"));
