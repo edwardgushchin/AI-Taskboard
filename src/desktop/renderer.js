@@ -9413,7 +9413,71 @@ const goalRule = byId("iterative-goal-rule");
 const goalEvents = byId("iterative-goal-events");
 const goalLastRun = byId("iterative-goal-last-run");
 
+function renderMergeWaits() {
+  const project = frame.project;
+  const queue = frame.board?.settings.autoQueue;
+  const revision = queue?.revision ?? 0;
+  const waits = queue?.mergeWaits ?? [];
+  const tasks = (frame.board?.tasks ?? []).filter(task =>
+    task.status === "in_progress" && task.gitTarget && !waits.some(wait => wait.target === task.gitTarget));
+  const panel = byId("merge-waits");
+  panel.hidden = !tasks.length && !waits.length;
+  const select = byId("merge-task");
+  const form = byId("merge-wait-form");
+  if (form.dataset.project !== project) {
+    form.reset();
+    form.dataset.project = project;
+  }
+  const options = tasks.map(task => [task.id, task.gitTarget]);
+  const key = JSON.stringify([project, localization.locale, revision, waits, options]);
+  if (panel.dataset.snapshot === key) {
+    return;
+  }
+  panel.dataset.snapshot = key;
+  const previous = select.value;
+  select.replaceChildren(...options.map(([id, target]) => new Option(id + " · " + target, id)));
+  if (tasks.some(task => task.id === previous)) {
+    select.value = previous;
+  }
+  form.hidden = !tasks.length;
+  byId("merge-wait-list").replaceChildren(...waits.map(wait => {
+    const row = document.createElement("p");
+    const end = new Date(wait.expiresAt).toLocaleString();
+    row.textContent = [wait.id, wait.target, end, wait.reason].join(" · ") + " ";
+    const cancel = document.createElement("button");
+    cancel.className = "button quiet";
+    cancel.textContent = t("tagMerge.cancel");
+    cancel.addEventListener("click", protect(() =>
+      command("merge-wait", undefined, { project, revision, resumeMerges: wait.target })));
+    row.append(cancel);
+    return row;
+  }));
+}
+
+const submitMergeWait = protect(async () => {
+  const input = byId("merge-minutes");
+  if (!input.checkValidity()) {
+    input.reportValidity();
+    return;
+  }
+  const revision = frame.board?.settings.autoQueue?.revision ?? 0;
+  const deferMerges = {
+    id: byId("merge-task").value,
+    minutes: Number(input.value),
+    reason: byId("merge-reason").value,
+  };
+  if (await command("merge-wait", undefined, { project: frame.project, revision, deferMerges })) {
+    byId("merge-reason").value = "";
+  }
+});
+
+byId("merge-wait-form").addEventListener("submit", event => {
+  event.preventDefault();
+  void submitMergeWait();
+});
+
 function renderAutoMode() {
+  renderMergeWaits();
   const settings = frame.board?.settings;
   const goal = frame.goalIteration;
   const queue = queuePauses.get(frame.project);
