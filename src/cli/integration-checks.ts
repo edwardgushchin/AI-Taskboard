@@ -4,13 +4,13 @@ import { reviewArtifactFiles } from "./artifacts.ts";
 import { lintCandidates, requireOpenReferences } from "./lint-exceptions.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { isDeepStrictEqual } from "node:util";
-import { checkEnvironment, integrationCheck, passedCheck, type Snapshot } from "../desktop/project-check-runner.ts";
+import { checkEnvironment, integrationCheck, passedCheck, StaleAcceptance, type Snapshot } from "../desktop/project-check-runner.ts";
 import { checkProfile, checkSettingsKey, planProjectChecks, submissionSettings } from "../desktop/project-check-settings.ts";
 import { autoQueuePaused } from "./auto-queue.ts";
-import { git } from "./git.ts";
+import { git, resolveCommit } from "./git.ts";
 import { TaskboardError, taskReviewMode, taskReviewModeVersion, type Task } from "./model.ts";
 import { currentReviewApproval } from "./task-messages.ts";
-import type { BoardStore } from "./storage.ts";
+import { BoardStore } from "./storage.ts";
 
 type Report = Awaited<ReturnType<typeof integrationCheck>>;
 type Plan = {
@@ -30,11 +30,31 @@ const checked = new AsyncLocalStorage<Decision>();
 
 class ChecksNeeded extends Error {
   plan: Plan;
+  ensureCurrent: () => void;
   reviews = new Map<string, ReturnType<typeof reviewArtifactFiles>[number]>();
 
-  constructor(plan: Plan, store: BoardStore, task: Task) {
+  constructor(plan: Plan, store: BoardStore, task: Task, approvalHead: string, liveHead: string) {
     super("Run integration checks outside the board transaction.");
     this.plan = plan;
+    const target = task.git!.target;
+    const location = store.location;
+    this.ensureCurrent = () => {
+      const head = resolveCommit(plan.project, target);
+      if (head !== liveHead) {
+        throw new StaleAcceptance("TARGET_CHANGED", "The target branch advanced. Review the changes again.", { head });
+      }
+      const current = new BoardStore(location);
+      const card = current.card(plan.snapshot.taskId);
+      const settings = current.index.settings;
+      if (card.status !== "review" || card.revision !== plan.revision || card.git?.submission?.sha !== plan.snapshot.head ||
+          taskReviewMode(card, settings) !== plan.mode || taskReviewModeVersion(card, settings) !== plan.modeVersion ||
+          submissionSettings(plan.project).version !== plan.version) {
+        throw new StaleAcceptance("CHECKS_CHANGED", "The integration inputs changed. Review the current target again.");
+      }
+      if (plan.mode === "reviewer" && currentReviewApproval(card, settings)?.reviewApproval?.targetHead !== approvalHead) {
+        throw new StaleAcceptance("REVIEW_REQUIRED", "Review the current target and submission before integration.");
+      }
+    };
     try {
       const files = reviewArtifactFiles(store, task);
       for (const check of task.result?.boardChecks ?? []) {
@@ -49,13 +69,13 @@ class ChecksNeeded extends Error {
   }
 }
 
-async function evaluate({ plan, reviews }: ChecksNeeded): Promise<Decision> {
+async function evaluate({ plan, reviews, ensureCurrent }: ChecksNeeded): Promise<Decision> {
   const { project, snapshot, version } = plan;
   const reports: Report[] = [];
   for (const rule of plan.rules) {
     const check = async (tree: string) => {
       const review = tree === snapshot.tree ? reviews.get(rule.name) : "independent";
-      const report = await integrationCheck(checkProfile(), project, { ...snapshot, tree }, rule, version, review);
+      const report = await integrationCheck(checkProfile(), project, { ...snapshot, tree }, rule, version, review, ensureCurrent);
       reports.push(report);
       return report;
     };
@@ -106,6 +126,9 @@ export async function withIntegrationChecks<T>(attempt: () => T): Promise<T> {
       decision = await evaluate(error);
     } catch (cause) {
       if (plan.automatic) recordAcceptancePhase(plan.project, task, "checks-failed");
+      if (cause instanceof StaleAcceptance) {
+        throw cause;
+      }
       throw new TaskboardError("CHECKS_REQUIRED", "Cannot verify integration checks.", {
         ...error.plan.snapshot, reason: String(cause),
       });
@@ -118,7 +141,7 @@ export async function withIntegrationChecks<T>(attempt: () => T): Promise<T> {
 }
 
 export function requireIntegrationChecks(store: BoardStore, task: Task, targetHead: string, tree: string,
-  automatic = false, approvalHead = targetHead) {
+  automatic = false, approvalHead = targetHead, liveHead = approvalHead) {
   const mode = taskReviewMode(task, store.index.settings);
   if (automatic && (!store.index.settings.autoMode || mode !== "reviewer")) {
     throw new TaskboardError("AUTO_MODE_DISABLED", "Automatic integration is disabled.");
@@ -159,7 +182,7 @@ export function requireIntegrationChecks(store: BoardStore, task: Task, targetHe
   };
   if (!decision) {
     if (rules.length) {
-      throw new ChecksNeeded(plan, store, task);
+      throw new ChecksNeeded(plan, store, task, approvalHead, liveHead);
     }
     return { version: settings.version };
   }

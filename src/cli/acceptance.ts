@@ -648,7 +648,7 @@ function acceptanceModeChanged(store: BoardStore, task: Task, intent: AcceptInte
 }
 
 function finishInterrupted(store: BoardStore, task: Task, repo: Repository, intent: AcceptIntent, integrated: string) {
-  requireIntegrationChecks(store, task, intent.parent, intent.tree);
+  requireIntegrationChecks(store, task, intent.parent, intent.tree, false, intent.parent, targetHead(repo, intent.target));
   const path = reviewWorktreePath(findWorktree(repo, intent.target));
   if (path && intent.mode === "merge" && resolveCommit(path, "HEAD") === integrated &&
       resolveCommit(path, "MERGE_HEAD") === intent.submitted && resolveCommit(path, "ORIG_HEAD") === intent.parent &&

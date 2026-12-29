@@ -61,6 +61,25 @@ raise SystemExit(1)
       }
     }
     options.args = [options.file, "-I", "-X", "utf8", "-c", probe];
+  } else if (args.includes("clippy")) {
+    const platform = linux ? "WSL" : "Windows";
+    appendFileSync(join(tmpdir(), "clippy-runs"), platform + "\n");
+    const script = `
+      require("node:fs").readFileSync(0);
+      if (${linux} && process.env.TEST_ADVANCE_TARGET) {
+        require("node:child_process").execFileSync("git", ["commit", "--allow-empty", "-m", "advance"], {
+          cwd: process.env.TEST_ADVANCE_TARGET, windowsHide: true,
+        });
+      }
+      console.log(JSON.stringify({
+        normal: "", complete: true, missing: [], strictExit: 101,
+        visible: [{ lint: "clippy::example", key: "example", message: "existing finding" }],
+        exceptions: [], count: 0, diagnostics: [], suppressed: 0,
+      }));
+      process.exitCode = 101;
+    `;
+    options.file = process.execPath;
+    options.args = [process.execPath, "-e", script];
   } else {
     assert.deepEqual(args.slice(-3), [".", "cargo", "test"]);
     appendFileSync(join(tmpdir(), "runs"), cwd + "\n");

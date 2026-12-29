@@ -198,6 +198,38 @@ if (process.platform === "win32") {
     }
   });
 
+  test("Clippy skips the baseline when the target advances during the WSL run", async t => {
+    const { project, env, git, setup, cli } = fixture(t);
+    const { id, submit } = await setup();
+    const profile = env.AI_TASKBOARD_CHECK_PROFILE;
+    const mock = new URL("./fixtures/local-rust.mjs?clippy", import.meta.url);
+    Object.assign(env, { NODE_OPTIONS: "--import=" + mock.href });
+    const { restore } = await import(mock.href);
+    t.after(restore);
+    const rule = {
+      name: "lint", program: "cargo", args: ["clippy", "--", "-D", "warnings"],
+      cwd: ".", patterns: [], stages: ["merge"], mode: "required", seconds: 30,
+    };
+    await projectChecks(profile, () => project, project, { version: 0, index: 0, rule }, async () => true);
+    const edit = { version: 1, trustedRustWsl: "Arch" };
+    const plan = await cliProjectChecks(profile, project, "preview", edit, async () => assert.fail());
+    assert.ok(plan && "token" in plan);
+    await cliProjectChecks(profile, project, "apply", { ...edit, token: plan.token }, async () => true);
+    const task = await submit();
+    const input = { revision: task.revision, targetHead: git("rev-parse", "HEAD"), actor: "user" };
+    const runs = () => readFileSync(join(env.TEMP, "clippy-runs"), "utf8").trim().split("\n");
+    Object.assign(env, { TEST_ADVANCE_TARGET: project });
+    await cli(["accept", id], input, "TARGET_CHANGED");
+    assert.deepEqual(runs(), ["Windows", "Windows", "WSL"]);
+    assert.equal((await cli(["show", id])).status, "review");
+
+    Object.assign(env, { TEST_ADVANCE_TARGET: "" });
+    input.targetHead = git("rev-parse", "HEAD");
+    assert.equal((await cli(["accept", id], input)).status, "done");
+    assert.deepEqual(runs().slice(3), ["Windows", "Windows", "WSL", "WSL"]);
+    assert.equal(existsSync(join(env.TEMP, "docker-called")), false);
+  });
+
   test("Windows and Arch WSL independently gate preview, submission and acceptance", async t => {
     const { project, env, git, setup, cli } = fixture(t);
     const { id, worktree } = await setup(false);
