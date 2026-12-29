@@ -3353,8 +3353,9 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
       publishReviewActivity(project);
     }
   };
-  if (inactive && watch.launchWaits?.current.size) {
-    observe({ ...watch.board, tasks: [] }, now, () => undefined);
+  if (inactive && watch.launchWaits) {
+    const snapshot = isManual(watch.board.settings) ? { ...watch.board, tasks: [] } : watch.board;
+    observe(snapshot, now, () => undefined);
   }
   if (inactive && !needsCleanup) return;
   const hardPauseAtStart = Boolean(turnsPaused(watch.board.settings));
@@ -3599,20 +3600,24 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
       };
       // Persisted continuations used to be dispatched ahead of the board work below.
       const deferred = hardPause ? undefined : nextDeferredExecutor(board, watch, available, attemptedDeferred);
-      if (!executorOnly) {
-        const at = Date.now();
-        observe(board, at, task => {
-          if (hardPause) return "budget";
-          if (quotaBlocked(task, board.settings, at)) return "quota";
-          if (executorBusy(project, task.id) || queue.launches.has(launchKey(task))) return "busy";
-          if (task.mergeRepair ? !available.reviewer : available.executor <= (deferred?.reserved ?? 0)) {
-            return task.mergeRepair ? "reviewer-busy" : "executor-busy";
-          }
-          if (task.milestone && queue.milestonesError !== undefined && at - queue.milestonesAt < 60_000) {
-            return "milestones";
-          }
-        });
-      }
+      const at = Date.now();
+      observe(board, at, task => {
+        if (hardPause) {
+          return "budget";
+        }
+        if (quotaBlocked(task, board.settings, at)) {
+          return "quota";
+        }
+        if (executorBusy(project, task.id) || queue.launches.has(launchKey(task))) {
+          return "busy";
+        }
+        if (task.mergeRepair ? !available.reviewer : available.executor <= (deferred?.reserved ?? 0)) {
+          return task.mergeRepair ? "reviewer-busy" : "executor-busy";
+        }
+        if (task.milestone && queue.milestonesError !== undefined && at - queue.milestonesAt < 60_000) {
+          return "milestones";
+        }
+      });
       if (executorOnly) {
         if (deferred && await dispatch(deferred)) {
           continue;

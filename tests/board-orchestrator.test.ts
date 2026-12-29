@@ -2253,6 +2253,9 @@ test("the card and task sheet show the current dispatch reason and its timestamp
     render(target, task, { compactQueue });
     assert.equal(target.hidden, false);
     assert.equal(target.textContent, "autoMode.queuePaused · 10:00:00");
+    Object.assign(wait, { reason: "dependencies", at: "10:00:30" });
+    render(target, task, { compactQueue });
+    assert.equal(target.textContent, "ui.blocked_by_dependencies_07f97df3 · 10:00:30");
     Object.assign(wait, { reason: "held", at: "10:01:00" });
     render(target, task, { compactQueue });
     assert.equal(target.textContent, "autoMode.held · 10:01:00");

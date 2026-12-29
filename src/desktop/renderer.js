@@ -1531,7 +1531,7 @@ function renderAgentRunStatus(target, task, { compactQueue = false, meta } = {})
       scheduled: "ui.next_run_c1b8ce6d",
       owner: "autoMode.owner",
       manager: "task_question.waiting_for_manager",
-      dependencies: "experts.stage_waiting",
+      dependencies: "ui.blocked_by_dependencies_07f97df3",
       "earlier-release": "autoMode.earlierRelease",
       "expert-plan": "autoMode.plan",
       budget: "limits.board.exhausted",
