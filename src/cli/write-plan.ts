@@ -35,7 +35,10 @@ export function writeBlocker(task: PlannedTask, peers: Iterable<PlannedTask>) {
       continue;
     }
     // Late plan edits must leave one continuation eligible, even after restart.
-    if (task.status === "in_progress" && peer.status === "in_progress") {
+    if (task.status === "review" && peer.status === "in_progress") {
+      continue;
+    }
+    if (task.status === peer.status && !peer.checkoutTarget) {
       const own = writeSince(task) ?? "";
       const theirs = writeSince(peer) ?? "";
       if (own < theirs || (own === theirs && task.id < peer.id)) {

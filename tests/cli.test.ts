@@ -30,7 +30,7 @@ import { boardActions } from "../src/desktop/board-actions.ts";
 import { setReviewModeFromChat, taskChatActions } from "../src/desktop/chat-actions.ts";
 import { skillEvidence } from "../src/desktop/skill-evidence.ts";
 import { resultFiles } from "../src/desktop/task-result.ts";
-import { matchesQueuedExecutor, registerRuntime, rememberExecutor, runtimeEntries, runtimeTransaction } from "../src/desktop/board-runtime.ts";
+import { deferExecutor, matchesQueuedExecutor, registerRuntime, rememberExecutor, runtimeEntries, runtimeTransaction } from "../src/desktop/board-runtime.ts";
 
 const entry = fileURLToPath(new URL("../src/cli/main.ts", import.meta.url));
 function worklogText(root: string) {
@@ -2563,6 +2563,46 @@ test("planned writes serialize racing starts and leave a manual request ready un
   const released = cli(root, ["start", loser]).task;
   assert.equal(released.status, "in_progress");
   assert.equal(released.launchRequested, undefined);
+});
+
+test("planned writes keep the selected target and manual continuation across plan edits", t => {
+  const root = fixture(t, true);
+  cli(root, ["init"]);
+  const files = [{ path: "visual/render.rs", area: "commands" }];
+  const create = (title: string) => {
+    const { id } = cli(root, ["create"], { title, criteria: ["Verified"], writePlan: { files } });
+    approveFixture(root, ["approve", id]);
+    return id;
+  };
+  const first = create("First");
+  const second = create("Second");
+  git(root, "switch", "-c", "other");
+  const owner = cli(root, ["start", first]);
+  assert.equal(owner.task.git.target, "refs/heads/main");
+  cli(root, ["start", second], undefined, "WRITE_AREA_BUSY");
+  const override = cli(root, ["start", second], { target: "other" });
+  assert.equal(override.task.git.target, "refs/heads/other");
+  const third = create("Third");
+  cli(root, ["update", third], { writePlan: null });
+  const { worktree } = cli(root, ["start", third]);
+  for (const thread of [undefined, randomUUID()]) {
+    const task = cli(root, ["update", third], { codexThreadId: thread, writePlan: { files } });
+    const request = cli(root, ["start", third, "--compact"], {
+      actor: "manager", revision: task.revision, launchDetails: true,
+    });
+    assert.equal(request.queued, true);
+    const changed = cli(root, ["update", third], { writePlan: { files: [{ ...files[0], area: "help" }] } });
+    const entry = runtimeEntries(root).find(item => matchesQueuedExecutor(item, changed));
+    assert.ok(entry?.manualStart);
+    assert.equal(entry.restart?.threadId, thread);
+    assert.equal(entry.restart?.cwd ?? entry.earlyLaunch?.cwd, worktree);
+    const resumed = cli(root, ["start", third, "--compact"], {
+      actor: "agent", revision: changed.revision, queuedExecutor: true, launchDetails: true,
+    });
+    assert.equal(resumed.worktree, worktree);
+    assert.equal(resumed.task.codexThreadId, thread);
+    assert.ok(deferExecutor(root, third, undefined, entry.revision));
+  }
 });
 
 test("planned writes keep dirty work through late overlap, review return and integration", t => {

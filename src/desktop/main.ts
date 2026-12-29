@@ -3368,6 +3368,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
         now < idle.until && !agentSlots.entries(project).some(entry => entry.kind === "queue") &&
         !currentActiveGoal(project)) return;
     queue.idle = undefined;
+    const busyAreas = new Set<string>();
     const attemptedDeferred = new Map<string, "reserve" | "skip">();
     const deferredIntegrations = new Set<string>();
     let executorReleased = false;
@@ -3476,7 +3477,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
         }
         const ready = launchable.filter(task =>
           (task.mergeRepair ? available.reviewer : available.executor > reserved) && !executorBusy(project, task.id) &&
-          !queue.launches.has(launchKey(task)));
+          !busyAreas.has(task.id) && !queue.launches.has(launchKey(task)));
         const scheduled = board.settings.autoMode ? [] : ready.filter(task => task.schedule);
         const canRefreshMilestones = decisionTime - queue.milestonesAt >= 60_000;
         const automatic = ready.filter(task => (board.settings.autoMode || !task.schedule) &&
@@ -3511,7 +3512,12 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
         const result = await launchTask(project, task.id, undefined, false, task.revision, undefined, Boolean(task.schedule), false, false,
           Boolean(board.settings.autoMode), false, controls?.revision ?? 0);
         if (!result.ok) {
-          if (["WRITE_AREA_BUSY", "BOARD_BUSY", "REVISION_CONFLICT", "INVALID_TRANSITION", "PENDING_OPERATION", "LAUNCH_IN_PROGRESS", "CHAT_BUSY", "EXECUTOR_LIMIT", "REVIEWER_LIMIT",
+          if (result.error.code === "WRITE_AREA_BUSY") {
+            queue.launches.delete(attempt);
+            busyAreas.add(task.id);
+            return true;
+          }
+          if (["BOARD_BUSY", "REVISION_CONFLICT", "INVALID_TRANSITION", "PENDING_OPERATION", "LAUNCH_IN_PROGRESS", "CHAT_BUSY", "EXECUTOR_LIMIT", "REVIEWER_LIMIT",
               "PROVIDER_QUOTA", "BOARD_CODEX_BUDGET", "PROJECT_CLOSING", "DEPENDENCIES_INCOMPLETE", "EXPERT_PLAN_REQUIRED", "EXPERT_PLAN_STALE",
               "AUTO_MODE_DISABLED", "AUTO_QUEUE_PAUSED", "AUTO_QUEUE_CHANGED", "AUTO_RELEASE_WAIT"].includes(result.error.code)) {
             queue.launches.delete(attempt);
@@ -4401,6 +4407,9 @@ async function continueAcceptance(project: string, task: Board["tasks"][number])
       if (result.ok) broadcastBoardChat(project, "orchestrator-review-error", { id: task.id });
     } else if (task.acceptanceRepair?.phase === "queued") {
       result = await launchTask(project, task.id, undefined, false, task.revision, undefined, false, true);
+      if (!result.ok && result.error.code === "WRITE_AREA_BUSY") {
+        return;
+      }
       if (result.ok) broadcastBoardChat(project, "orchestrator-review-error", { id: task.id });
     } else if (task.acceptanceRepair?.phase === "checking") {
       const review = await callCli<{ targetHead: string; revision: number; reviewMode: ReviewMode; reviewModeVersion?: number;

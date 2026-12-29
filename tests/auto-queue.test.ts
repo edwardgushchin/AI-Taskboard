@@ -1,3 +1,4 @@
+import { writeBlocker } from "../src/cli/write-plan.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
@@ -6,6 +7,17 @@ import { earliestOpenRelease, releaseWait } from "../src/cli/auto-queue.ts";
 import { goalQueueCondition } from "../src/desktop/iterative-goal.ts";
 
 const task = (id: string, extra: Partial<QueueTask> = {}): QueueTask => ({ id, status: "ready", priority: "normal", ...extra });
+test("review repair precedes a restart and two repairs cannot wait for each other", () => {
+  const writePlan = { target: "refs/heads/main", files: [{ path: "visual/mod.rs", area: "commands" }] };
+  const restart = task("T-0428", { status: "in_progress", writePlan, writeSince: "2026-12-01" });
+  const repair = task("T-0431", { status: "review", writePlan, writeSince: "2026-12-02" });
+  assert.equal(writeBlocker(restart, [repair])?.id, repair.id);
+  assert.equal(writeBlocker(repair, [restart]), undefined);
+  restart.status = "review";
+  assert.equal(writeBlocker(restart, [repair]), undefined);
+  assert.equal(writeBlocker(repair, [restart])?.id, restart.id);
+});
+
 test("StellarDown keeps the command list through review and skips it without spending a slot", () => {
   const files = ["visual/mod.rs", "visual/render.rs"].map(path => ({ path, area: "commands" }));
   const writePlan = { target: "refs/heads/main", files };

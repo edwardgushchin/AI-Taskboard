@@ -719,6 +719,22 @@ test("a free executor slot goes to the eligible urgent card across ready and per
   }
 });
 
+test("a late write conflict skips only that launch in the current pass", async () => {
+  const f = fixture();
+  f.add("T-0431", { priority: "urgent" });
+  f.add("T-0432");
+  f.failLaunch("WRITE_AREA_BUSY");
+  await f.tick();
+  assert.deepEqual(f.launchRequests, ["T-0431", "T-0432"]);
+  assert.deepEqual(f.launches, ["T-0432"]);
+  assert.equal(f.board.tasks[0].status, "ready");
+  f.finish("T-0432");
+  await f.tick();
+  assert.deepEqual(f.launches, ["T-0432", "T-0431"]);
+  f.finish("T-0431");
+  assert.deepEqual(f.errors, []);
+});
+
 test("an overlapping restart leaves capacity for independent work until the plan changes", async () => {
   const f = fixture();
   const writePlan = { target: "refs/heads/main", files: [{ path: "visual/render.rs", area: "commands" }] };

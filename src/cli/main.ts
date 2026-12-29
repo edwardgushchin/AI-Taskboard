@@ -2245,19 +2245,23 @@ function startTask(location: BoardLocation, id: string, input: Record<string, un
   if (retry && (input.queueExecutor !== true || input.queuedExecutor === true)) {
     throw new TaskboardError("INVALID_INPUT", "A manual executor retry must be queued.");
   }
-  const enqueue = input.queueExecutor === true ? (task: Task) => {
+  const queueManual = (task: Task, waitForArea = false) => {
     const cwd = task.git?.worktree ?? task.workingDirectory;
-    if (retry && !cwd) throw new TaskboardError("CORRUPT_STORAGE", "The executor has no assigned directory.");
+    if ((retry || waitForArea) && !cwd) {
+      throw new TaskboardError("CORRUPT_STORAGE", "The executor has no assigned directory.");
+    }
     const pending = {
       revision: task.revision,
       manualStart: true as const,
+      restart: waitForArea && task.codexThreadId && cwd ? { cwd, threadId: task.codexThreadId } : undefined,
       earlyLaunch: !task.codexThreadId && cwd ? { cwd } : undefined,
       manualRetry: retry && cwd ? { cwd, threadId: task.codexThreadId } : undefined,
     };
     if (!deferExecutor(location.root, id, pending, undefined, true)) {
       throw new TaskboardError("CHAT_BUSY", "This task already has an active writer.");
     }
-  } : launchSlot ? (task: Task) => {
+  };
+  const enqueue = input.queueExecutor === true ? queueManual : launchSlot ? (task: Task) => {
     const cwd = task.git?.worktree ?? task.workingDirectory;
     if (!cwd) throw new TaskboardError("CORRUPT_STORAGE", "The executor has no assigned directory.");
     queueEarlyExecutor(location.root, task, launchSlot, cwd, {
@@ -2361,6 +2365,9 @@ function startTask(location: BoardLocation, id: string, input: Record<string, un
           throw new TaskboardError("INVALID_TRANSITION", "The task is not due to run.");
         }
       }
+      if (!task.git && !task.workingDirectory && task.writePlan?.target && input.target === undefined) {
+        input = { ...input, target: task.writePlan.target };
+      }
       if (task.writePlan && !task.workingDirectory && location.repository) {
         requireRevision(task, input.revision);
         const target = task.git?.target ?? localBranch(location.repository,
@@ -2375,9 +2382,7 @@ function startTask(location: BoardLocation, id: string, input: Record<string, un
               waiting = store.save(record({ ...task, launchRequested: true }, "write-wait", input.actor,
                 task.status, JSON.stringify(overlap)));
             } else if (task.status === "in_progress" && !queued) {
-              if (!deferExecutor(location.root, id, { revision: task.revision, manualStart: true }, undefined, true)) {
-                throw new TaskboardError("CHAT_BUSY", "This task already has an active writer.");
-              }
+              queueManual(task, true);
             }
             return { started: { task: taskLaunchState(waiting), queued: true, overlap } };
           }
