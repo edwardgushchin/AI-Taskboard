@@ -33,8 +33,11 @@ export type Snapshot = {
 
 type Rule = ReturnType<typeof planProjectChecks>["applicable"][number];
 type Outcome = "passed" | "failed" | "start-error" | "cancelled" | "timeout" | "interrupted";
+const runtime = { node: process.version, platform: process.platform, arch: process.arch };
+
 type Result = {
   id: string;
+  runtime?: typeof runtime;
   forced?: boolean;
   snapshot: Snapshot;
   version: number;
@@ -663,10 +666,10 @@ export function latestCheck(profile: string, project: string, snapshot: Snapshot
 
 // A profile-local signature binds the complete outcome, including its exit status.
 // Sharded SQLite locks also coalesce requests from independent CLI processes.
-function cacheBucket(dir: string, snapshot: Snapshot, rule: Rule, version: number) {
+function cacheBucket(dir: string, snapshot: Snapshot, rule: Rule, version: number, launcher = runtime) {
   const comparison = rule.program === "deslop-please" || clippy(rule) ? lintBase(snapshot) : null;
   const key = digest(JSON.stringify([
-    dir, snapshot.tree, comparison, version, rule, containerScript(rule), process.version, process.platform, process.arch, 3,
+    dir, snapshot.tree, comparison, version, rule, containerScript(rule), launcher.node, launcher.platform, launcher.arch, 3,
     snapshot.stage === "review" ? [snapshot.taskId, snapshot.head, snapshot.targetHead, snapshot.base,
       snapshot.token, snapshot.paths] : null,
     runsAffectedTests(rule) ? snapshot.paths : null,
@@ -835,7 +838,7 @@ async function sharedCheck(dir: string, project: string, report: Result, rustIma
 
 function newReport(snapshot: Snapshot, rule: Rule, version: number): Result {
   return {
-    id: randomUUID(), snapshot, version, rule,
+    id: randomUUID(), snapshot, version, rule, runtime,
     environment: { host: process.platform, image: "", docker: "" },
     started: Date.now(), durationMs: 0, outcome: "start-error", exitCode: null,
     output: "", sha256: digest(""), pending: true, truncated: false,
@@ -883,7 +886,7 @@ function verifiedReview(profile: string, project: string, evidence: ReviewEviden
       return "different-submission";
     }
     const dir = reports(profile, project, false);
-    const latest = readJson(latestFile(dir, preview, rule.name)) as { id: string; signature: string };
+    const latest = readJson(latestFile(dir, preview, rule.name)) as { id: string; key: string; signature: string };
     if (latest.id !== saved.runId) {
       return "different-run";
     }
@@ -895,7 +898,11 @@ function verifiedReview(profile: string, project: string, evidence: ReviewEviden
     if (!isDeepStrictEqual(preview, source)) {
       return "different-preview";
     }
-    const cache = cacheBucket(dir, source, report.rule, report.version);
+    // Reconstruct the producer's key for authentication only. Reuse still requires the current runtime.
+    const cache = cacheBucket(dir, source, report.rule, report.version, report.runtime);
+    if (latest.key !== cache.key) {
+      return report.runtime === undefined ? "unverified-legacy-report" : "invalid-signature";
+    }
     if (!latest.signature || latest.signature !== cache.sign(report)) {
       return "invalid-signature";
     }
@@ -929,10 +936,11 @@ function verifiedReview(profile: string, project: string, evidence: ReviewEviden
     if (!environment.host || !identified) {
       return "incomplete-inputs";
     }
-    if (!isDeepStrictEqual(report.environment, environment)) {
-      return "different-environment";
-    }
     const comparison = compareCheckSnapshots(source, merge);
+    if ((report.runtime !== undefined && !isDeepStrictEqual(report.runtime, runtime)) ||
+        !isDeepStrictEqual(report.environment, environment)) {
+      return comparison === "different-tree" ? "different-environment-and-tree" : "different-environment";
+    }
     return comparison === "match" ? report : comparison;
   } catch {
     return "unverified-report";

@@ -420,7 +420,7 @@ export async function codexStatus(dataDirectory: string): Promise<CodexStatus> {
   }
 }
 
-export function taskboardCliLaunch(native: string, entry: string): string[] {
+export function taskboardCliLaunch(native: string, entry: string, channel?: { requests: string; replies: string }) {
   if (isFile(native)) return [native];
   if (!isFile(entry)) return [];
   const node = process.platform === "win32" ? "node.exe" : "node";
@@ -429,7 +429,7 @@ export function taskboardCliLaunch(native: string, entry: string): string[] {
   if (!developerNode) return [];
   const launch = [developerNode, "--disable-warning=ExperimentalWarning"];
   if (snapshotEndpoint) {
-    launch.push("--import", executorPreload(snapshotEndpoint));
+    launch.push("--import", executorPreload(channel ?? snapshotEndpoint));
   }
   return [...launch, entry];
 }

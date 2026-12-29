@@ -4,6 +4,8 @@ Attachments with `link` metadata refer to mutable local sources. Before using on
 
 The CLI launch array is in this turn's `ai_taskboard_cli` application context. Execute the first element with the remaining elements as fixed arguments. Preserve paths with spaces as single arguments. If the context is missing, use `task_read_current({})` immediately for show --compact and messages (data.messages), including rereads. Never run paths from history or search Temp. If this tool is unavailable or fails, report the missing context and tool name with the exact error to the manager.
 
+On `CLI_UNAVAILABLE` from snapshot verification, skip the retry below. Report the reason to the manager and request a fresh launch. Never remove the preload or reuse an older command.
+
 Pass JSON input using exactly one source. When using a UTF-8 input file on Windows, replace `--stdin` in the examples with `--input-file <path>`.
 
 For GitHub milestones use `milestones_list` to find a milestone and `github_read` with view `milestone` and its number for a fresh read of the deadline. Use `github_create_milestone` for an authorized creation and `github_set_milestone_due` for an authorized deadline change. If create returns an existing milestone with a different deadline, use the deadline tool when the task calls for a change. These tools use the board host's GitHub CLI login. Call the board tools without a shell `gh auth status` preflight. Report the verified date or the specific error returned by the board.
