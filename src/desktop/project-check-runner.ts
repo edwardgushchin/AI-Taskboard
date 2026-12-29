@@ -3,7 +3,8 @@ import { compareLint } from "./lint-comparison.ts";
 import { rustLint } from "./rust-lint.ts";
 import { execFile, spawn } from "node:child_process";
 import { createHash, createHmac, randomUUID } from "node:crypto";
-import { existsSync, createReadStream, readdirSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, createReadStream, readdirSync, statSync } from "node:fs";
+import { once } from "node:events";
 import { defaultRustImage, localDocker, localImageId, type RustImage } from "./local-docker.ts";
 export { localDocker };
 import { tmpdir } from "node:os";
@@ -47,6 +48,7 @@ type Result = {
   reuse?: { source: string; head: string; tree: string; started: number; reason: string };
   started: number;
   durationMs: number;
+  wslWaitMs?: number;
   outcome: Outcome;
   resourceHint?: string;
   exitCode: number | null;
@@ -109,7 +111,13 @@ if {p.parent.name for p in interfaces if int(p.read_text(), 16) & 1} != {"lo"}:
 root = pathlib.Path("/tmp/source")
 `;
 
-const unpack = String.raw`
+function unpack(wsl: boolean) {
+  const end = wsl ? String.raw`if stream.read(1) != b"\0":
+    sys.exit("Invalid snapshot end")
+with open(os.devnull, "rb") as empty:
+    os.dup2(empty.fileno(), 0)` : `if stream.read(1):
+    sys.exit("Unexpected data")`;
+  return String.raw`
 stream = sys.stdin.buffer
 root.mkdir()
 names = []
@@ -138,8 +146,7 @@ for name, oid, mode in records:
     path.chmod(mode)
     if stream.read(1) != b"\n":
         sys.exit("Invalid Git framing")
-if stream.read(1):
-    sys.exit("Unexpected data")
+${end}
 os.chdir(root / sys.argv[1])
 if sys.argv[2] in ("npm", "node"):
     deps = pathlib.Path("/opt/check")
@@ -171,12 +178,18 @@ if sys.argv[2] == "cargo":
             sys.exit(127)
 `;
 
+}
+
 export function runsEslint(rule: Rule) {
   return rule.program === "eslint" || rule.program === "node" && rule.args[0] === "node_modules/eslint/bin/eslint.js";
 }
 
 function clippy(rule: Rule) {
   return rule.program === "cargo" && rule.args[0] === "clippy";
+}
+
+function wslCargo(rule: Rule) {
+  return rule.localPlatform?.startsWith("WSL ") && rule.program === "cargo";
 }
 
 function lintBase(snapshot: Snapshot) {
@@ -196,7 +209,7 @@ if versions() != expected:
     sys.exit("Rust toolchain changed in the snapshot")
 ` : "";
   const action = rule.program === "rust-architecture" ? rustArchitecture : clippy(rule) ? rustLint : launch;
-  return prefix + unpack + verify + action;
+  return prefix + unpack(!!rule.localPlatform?.startsWith("WSL ")) + verify + action;
 }
 
 const launch = String.raw`
@@ -283,12 +296,12 @@ async function run(project: string, file: string, report: Result, rustImage: Rus
   const name = "taskboard-" + id;
   const output: Buffer[] = [];
   let size = 0;
-  const watchSpace = rule.localPlatform?.startsWith("WSL ");
+  const wsl = rule.localPlatform?.startsWith("WSL ");
   let tail = "";
   let storageFull = false;
   function collect(chunk: Buffer) {
     // Cargo may print the failure after the report limit or across two chunks.
-    if (watchSpace && !storageFull) {
+    if (wsl && !storageFull) {
       const text = tail + chunk.toString();
       storageFull = /\bStorageFull\b|No space left on device/.test(text);
       tail = text.slice(-32);
@@ -345,6 +358,9 @@ async function run(project: string, file: string, report: Result, rustImage: Rus
       await runSnapshot();
     }
   } catch (error) {
+    if (error instanceof StaleAcceptance) {
+      throw error;
+    }
     const failure = error as NodeJS.ErrnoException & { stderr?: string };
     const detail = failure.stderr || failure.message;
     const missing = failure.code === "ENOENT" && failure.path === deslopBinary || /No such image/i.test(detail);
@@ -392,12 +408,12 @@ async function run(project: string, file: string, report: Result, rustImage: Rus
       }
       Object.assign(environment, selected);
       controller.signal.throwIfAborted();
-      scratch = await mkdtemp(join(tmpdir(), "taskboard-rust-"));
+      if (!wsl) {
+        scratch = await mkdtemp(join(tmpdir(), "taskboard-rust-"));
+      }
       const script = Buffer.from(containerScript(rule));
       // Clippy's audit exceeds the Windows command-line limit. Frame it before the manifest.
-      const wsl = rule.localPlatform !== "Windows";
-      const cancelFile = join(scratch, "cancel");
-      const child = startRustPython(rule.localPlatform, scratch, [
+      const child = startRustPython(rule.localPlatform, scratch ?? tmpdir(), [
         "-c", ...(wsl ? [wslSnapshot] : []), "import sys; exec(sys.stdin.buffer.read(" + script.length + "))",
         rule.cwd, rule.program, ...rule.args,
       ]);
@@ -405,25 +421,47 @@ async function run(project: string, file: string, report: Result, rustImage: Rus
       let fallback: NodeJS.Timeout | undefined;
       const abort = () => {
         if (wsl) {
-          try {
-            writeFileSync(cancelFile, "");
-            fallback = setTimeout(stop, 30_000);
-            return;
-          } catch {
-            // The control directory is no longer writable.
-          }
+          child.stdin.destroy();
+          fallback = setTimeout(stop, 30_000);
+          return;
         }
         void stop();
       };
       controller.signal.addEventListener("abort", abort, { once: true });
+      // The supervisor can close while we revalidate the snapshot after waiting.
+      const exit = closed(child);
+      child.stderr.on("data", collect);
       try {
-        const code = await transferSnapshot(child, records, script);
+        if (wslCargo(rule)) {
+          const start = Date.now();
+          const ready = await Promise.race([once(child.stdout, "data").then(([data]) => data), exit]);
+          report.wslWaitMs = Date.now() - start;
+          controller.signal.throwIfAborted();
+          if (!Buffer.isBuffer(ready) || !/^[+W]$/.test(ready.toString())) {
+            throw new Error("WSL Cargo supervisor failed to acquire the lock");
+          }
+          if (ready.toString() === "W") {
+            await ensureCurrent?.();
+            controller.signal.throwIfAborted();
+          }
+        }
+        if (child.exitCode !== null || child.signalCode !== null) {
+          await exit;
+          return;
+        }
+        const code = await transferSnapshot(child, records, script, exit);
         if (code !== null && code !== 127) {
           report.exitCode = code;
           report.outcome = code === 0 ? "passed" : "failed";
         }
       } finally {
         controller.signal.removeEventListener("abort", abort);
+        if (wsl && child.exitCode === null && child.signalCode === null) {
+          if (!fallback) {
+            abort();
+          }
+          await exit;
+        }
         clearTimeout(fallback);
         await stop();
       }
@@ -470,22 +508,27 @@ async function run(project: string, file: string, report: Result, rustImage: Rus
     }
   }
 
+  function closed(child: ReturnType<typeof startRustPython>) {
+    return new Promise<number | null>(resolve => {
+      child.on("error", error => collect(Buffer.from(error.message)));
+      child.once("close", resolve);
+    });
+  }
+
   async function transferSnapshot(child: ReturnType<typeof startRustPython>,
-    records: readonly (readonly (string | number)[])[], script?: Buffer) {
+    records: readonly (readonly (string | number)[])[], script?: Buffer, exit = closed(child)) {
     const blobs = spawn("git", ["--no-replace-objects", "cat-file", "--batch"], {
       cwd: project, windowsHide: true, signal: controller.signal,
     });
     child.stdout.on("data", collect);
-    child.stderr.on("data", collect);
+    if (!script) {
+      child.stderr.on("data", collect);
+    }
     blobs.stderr.on("data", collect);
     timer = setTimeout(() => {
       stopped ??= "timeout";
       controller.abort();
     }, rule.seconds * 1000);
-    const closed = (process: typeof child) => new Promise<number | null>(resolve => {
-      process.on("error", error => collect(Buffer.from(error.message)));
-      process.once("close", resolve);
-    });
     child.stdin.on("error", () => blobs.kill());
     if (script) {
       child.stdin.write(script);
@@ -493,10 +536,16 @@ async function run(project: string, file: string, report: Result, rustImage: Rus
     }
     const tests = runsAffectedTests(rule) ? affectedTests(records.map(([name]) => String(name)), report.snapshot.paths) : null;
     child.stdin.write(JSON.stringify([records, tests]) + "\n");
-    const sent = pipeline(blobs.stdout, child.stdin).catch(() => false);
+    // In WSL a NUL after the final framed blob replaces EOF. Closing the pipe
+    // signals cancellation to the supervisor, including on abrupt CLI exit.
+    const sent = pipeline(blobs.stdout, child.stdin, { end: !wsl }).then(() => {
+      if (wsl) {
+        child.stdin.write("\0");
+      }
+    }).catch(() => false);
     blobs.stdin.on("error", () => blobs.kill());
     blobs.stdin.end(records.map(([, hash]) => hash + "\n").join(""));
-    const [code, gitCode, transfer] = await Promise.all([closed(child), closed(blobs), sent]);
+    const [code, gitCode, transfer] = await Promise.all([exit, closed(blobs), sent]);
     clearTimeout(timer);
     return !stopped && gitCode === 0 && transfer !== false ? code : null;
   }
@@ -559,8 +608,8 @@ async function compareClippy(project: string, file: string, report: Result, sign
   const path = file.replace(report.id, previous.id);
   running.add(previous.id);
   try {
-    ensureCurrent?.();
-    await run(project, path, previous, rustImage, signal, config);
+    await ensureCurrent?.();
+    await run(project, path, previous, rustImage, signal, config, ensureCurrent);
     signal.throwIfAborted();
     if (previous.truncated || !isDeepStrictEqual(previous.environment, report.environment) ||
         ![0, 101].includes(previous.exitCode ?? -1)) {
@@ -855,7 +904,9 @@ async function sharedCheck(dir: string, project: string, report: Result, rustIma
           return publish({ ...prior, reuse });
         }
         // Another acceptance may have advanced the target while we waited for this bucket.
-        ensureCurrent?.();
+        if (snapshot.stage === "merge") {
+          ensureCurrent?.();
+        }
         cache.save();
         const result = await run(project, file, report, rustImage, signal, undefined, ensureCurrent);
         cache.save(result);
@@ -1023,7 +1074,7 @@ export async function integrationCheck(profile: string, project: string, snapsho
 }
 
 export async function runProjectCheck(profile: string, project: string, source: Snapshot, name: string,
-  signal?: AbortSignal, force = false, submission = false) {
+  signal?: AbortSignal, force = false, refreshPreview?: () => string, submission = false) {
   const snapshot = structuredClone(source);
   const settings = executionSettings(readProjectChecks(profile, project));
   const { rustImage } = settings;
@@ -1045,8 +1096,27 @@ export async function runProjectCheck(profile: string, project: string, source: 
   const latest = latestFile(dir, snapshot, name);
   withLock(dir, () => writeJson(latest, { id }));
   running.add(id);
+  async function verifyPreview() {
+    if (snapshot.stage !== "review") {
+      return;
+    }
+    let token: string | undefined;
+    if (refreshPreview) {
+      token = refreshPreview();
+    } else {
+      const { callCli } = await import("./cli.ts");
+      const latest = await callCli<{ token: string }>(project, ["preview", snapshot.taskId, "--compact"]);
+      if (!latest.ok) {
+        throw new Error(latest.error.message);
+      }
+      token = latest.data.token;
+    }
+    if (token !== snapshot.token) {
+      throw new Error("The preview changed while waiting for WSL Cargo. Prepare a new submission.");
+    }
+  }
   const check = snapshot.stage === "review"
-    ? sharedCheck(dir, project, report, rustImage, signal, force)
+    ? sharedCheck(dir, project, report, rustImage, signal, force, wslCargo(rule) ? verifyPreview : undefined)
     : run(project, resultFile(dir, id), report, rustImage, signal);
   const result = check.then(value => trackCheck(dir, project, report, value, force, undefined, submission)).finally(() => {
     running.delete(id);
@@ -1056,14 +1126,15 @@ export async function runProjectCheck(profile: string, project: string, source: 
   return result;
 }
 
-export async function runPreviewChecks(profile: string, project: string, snapshot: Snapshot, signal?: AbortSignal, force = false, submission = false) {
+export async function runPreviewChecks(profile: string, project: string, snapshot: Snapshot, signal?: AbortSignal,
+  force = false, refreshPreview?: () => string, submission = false) {
   const { rules } = executionSettings(readProjectChecks(profile, project));
   const plan = planProjectChecks(rules, snapshot.paths.map(path => ({ path })));
   const results = [];
   for (const rule of plan.applicable) {
     if (!rule.stages.includes("review")) continue;
     signal?.throwIfAborted();
-    const result = await runProjectCheck(profile, project, snapshot, rule.name, signal, force, submission);
+    const result = await runProjectCheck(profile, project, snapshot, rule.name, signal, force, refreshPreview, submission);
     results.push(reviewCheck(profile, project, snapshot.taskId, { runId: result.id }));
   }
   return results;

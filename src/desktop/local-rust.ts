@@ -18,17 +18,38 @@ export function startRustPython(platform: string, cwd: string, args: string[]) {
 // Keep the supervisor outside the worker's session. Killing wsl.exe alone
 // does not reliably stop Cargo or release its Linux working directory.
 export const wslSnapshot = String.raw`
-import os, signal, subprocess, sys, tempfile
-control = os.getcwd()
+import fcntl, os, select, signal, subprocess, sys, tempfile
+# Windows keeps the input pipe open until exit. Even a killed CLI drops its end.
+owner = select.poll()
+owner.register(0, select.POLLHUP)
+def check_owner(*_):
+    if owner.poll(0):
+        sys.exit(127)
+
+if sys.argv[3:4] == ["cargo"]:
+    # Advisory lock on a stable inode in this distribution. No lock file to
+    # replace or reap. Only the supervisor holds it, through directory cleanup.
+    gate = os.open("/var/tmp", os.O_DIRECTORY)
+    try:
+        fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        ready = b"+"
+    except BlockingIOError:
+        signal.signal(signal.SIGALRM, check_owner)
+        signal.setitimer(signal.ITIMER_REAL, 0.2, 0.2)
+        fcntl.flock(gate, fcntl.LOCK_EX)
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        ready = b"W"
+    check_owner()
+    os.write(1, ready)
+
 with tempfile.TemporaryDirectory(prefix="taskboard-rust-", dir="/var/tmp") as work:
     scratch = os.path.join(work, "tmp")
     os.mkdir(scratch)
     os.environ.update(TMPDIR=scratch, TMP=scratch, TEMP=scratch)
     worker = subprocess.Popen([sys.executable, "-I", "-X", "utf8", "-c", *sys.argv[1:]],
                               cwd=work, start_new_session=True)
-    os.close(0)
     try:
-        while os.path.isdir(control) and not os.path.exists("cancel"):
+        while not owner.poll(0):
             try:
                 sys.exit(worker.wait(timeout=0.2))
             except subprocess.TimeoutExpired:

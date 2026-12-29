@@ -62,7 +62,7 @@ async function checkSubmission(project: string, id: string, input: Record<string
     signal.throwIfAborted();
     if (checks && tree && targetHead) {
       await runPreviewChecks(profile, project, { taskId: id, head, token, paths, tree, targetHead, stage: "review",
-        ...(base && { base }) }, signal, false, true);
+        ...(base && { base }) }, signal, false, undefined, true);
       signal.throwIfAborted();
     }
     previous = preview.data;
