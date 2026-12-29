@@ -21,13 +21,15 @@ import { isDeepStrictEqual } from "node:util";
 import { availableRoleModel } from "../src/desktop/agent-settings.ts";
 import { hasDispatchPlan, launchableTasks, needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
 import { isManualExecutorRequest, matchesQueuedExecutor, turnRecoveryDue, turnRecoveryExhausted, waitingForWriter, type RuntimeEntry } from "../src/desktop/board-runtime.ts";
-import { executorSnapshot, intervalDeadline, iterativeEnabled, type IterativeGoalState } from "../src/desktop/iterative-goal.ts";
+import { boardDecisions, executorSnapshot, intervalDeadline, iterativeEnabled, type IterativeGoalState } from "../src/desktop/iterative-goal.ts";
 import { confirmExecutorTurn } from "../src/desktop/codex-queued-turn.ts";
 import { CodexRpcRejection } from "../src/desktop/codex-rpc.ts";
 import { pendingReviewApprovals } from "../src/desktop/automation-delivery.ts";
 import { reviewsAcceptanceRepair, taskAgentSettings, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer } from "../src/cli/model.ts";
 import { reviewSkillActionIssue } from "../src/cli/expert-team.ts";
-import { recordAcceptancePhase } from "../src/cli/timeline.ts";
+import { DatabaseSync } from "node:sqlite";
+import { LaunchWaits } from "../src/desktop/launch-waits.ts";
+import { recordAcceptancePhase, recordProvider } from "../src/cli/timeline.ts";
 import { writeJson } from "../src/cli/storage.ts";
 import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
 
@@ -178,7 +180,7 @@ function fixture(mode = "human", readVersion?: () => Promise<string | undefined>
     currentActiveGoal: () => iterativeGoal?.goalId,
     goalMessages: () => [],
     intervalDeadline,
-    hasDispatchPlan, executorSnapshot, runtimeEntries: () => queued,
+    hasDispatchPlan, boardDecisions, executorSnapshot, runtimeEntries: () => queued,
     agentSlots: { ...slots, entries: () => queued, defer: (_: string, id: string) => {
       const index = queued.findIndex(entry => entry.task === id);
       if (index >= 0) queued.splice(index, 1);
@@ -326,6 +328,7 @@ function fixture(mode = "human", readVersion?: () => Promise<string | undefined>
   };
   return { board, watch, slots, queued, launches, accepted, reviews, notices, calls, errors, tick, add, finish, managers, dialogues,
     reads, versionChecks, versions, settle,
+    notify: () => runtime.scheduleAutoBoard(watch, Date.now()),
     setIterativeGoal: (state: IterativeGoalState) => {
       iterativeGoal = state;
       watch.runtime = [];
@@ -1231,6 +1234,181 @@ test("approved cards in human acceptance modes stay out of the background turn",
   }
 });
 
+test("a single schedule stays visible without auto mode until it is due", async t => {
+  const project = mkdtempSync(join(tmpdir(), "schedule-"));
+  t.after(() => rmSync(project, { recursive: true }));
+  mkdirSync(join(project, ".tasks"));
+  const f = fixture("human");
+  f.board.settings.autoMode = false;
+  f.watch.launchWaits = new LaunchWaits(project);
+  const id = "T-0499";
+  const schedule = { paused: false, nextAt: new Date(Date.now() + 60_000).toISOString() };
+  f.add(id, { schedule });
+  for (const reason of ["scheduled", "schedule-paused", "scheduled"]) {
+    schedule.paused = reason === "schedule-paused";
+    await f.tick();
+    const entry = f.watch.launchWaits.current.get(id);
+    assert.equal(entry?.reason, reason);
+    assert.ok(entry.at);
+    await f.tick();
+    assert.equal(f.watch.launchWaits.current.get(id)?.at, entry.at);
+    assert.deepEqual(f.launchRequests, []);
+  }
+  schedule.nextAt = new Date(0).toISOString();
+  await f.tick();
+  assert.deepEqual(f.launchRequests, [id]);
+  f.finish(id);
+  assert.equal(f.watch.launchWaits.current.size, 0);
+  const db = new DatabaseSync(join(project, ".tasks", "timeline.sqlite"), { readOnly: true });
+  try {
+    const rows = db.prepare("SELECT reason, result FROM events WHERE event='dispatch' ORDER BY seq").all();
+    assert.deepEqual(rows.map(row => row.reason ?? row.result),
+      ["scheduled", "schedule-paused", "scheduled", "eligible", "left"]);
+  } finally {
+    db.close();
+  }
+});
+
+function recordTestLaunch(f: ReturnType<typeof fixture>, project: string, id: string) {
+  const shared = createAgentSlots(true);
+  shared.remember(project);
+  f.afterLaunch(() => {
+    const slot = shared.acquire(project, "executor", undefined, id);
+    assert.ok(slot?.id);
+    try {
+      recordProvider(project, id, slot.id, "completed");
+    } finally {
+      slot();
+    }
+  });
+}
+
+test("executor pass records the last dependency before launching during a review read", async t => {
+  const project = mkdtempSync(join(tmpdir(), "executor-pass-"));
+  t.after(() => rmSync(project, { recursive: true }));
+  mkdirSync(join(project, ".tasks"));
+  const f = fixture("reviewer");
+  f.watch.launchWaits = new LaunchWaits(project);
+  const id = "T-0499";
+  f.add(id, { dependencies: ["T-0507"], unfinishedDependencies: ["T-0507"] });
+  f.add("T-0507", { status: "review" });
+  f.add("T-0508", { status: "review", reviewApproved: true });
+  recordTestLaunch(f, project, id);
+  const review = Promise.withResolvers<void>();
+  f.watch.runCli = async ([command]: string[]) => {
+    if (command === "list") {
+      return { ok: true, data: structuredClone(f.board) };
+    }
+    assert.equal(command, "review");
+    f.watch.runCli = undefined;
+    await review.promise;
+    return { ok: false, error: { code: "BOARD_BUSY" } };
+  };
+  f.notify();
+  await new Promise(resolve => setImmediate(resolve));
+  try {
+    assert.equal(f.watch.launchWaits.current.get(id)?.reason, "dependencies");
+    f.board.tasks[1].status = "done";
+    f.notify();
+    f.notify();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(f.launchRequests, [id]);
+    const db = new DatabaseSync(join(project, ".tasks", "timeline.sqlite"), { readOnly: true });
+    try {
+      const rows = db.prepare("SELECT event, result, attempt FROM events WHERE task=? ORDER BY seq").all(id);
+      assert.deepEqual(rows.map(row => row.event + "/" + row.result),
+        [
+          "dependencies/waiting", "dispatch/waiting", "dependencies/satisfied", "dispatch/eligible",
+          "request/received", "admission/granted", "provider/completed", "release/released", "retry/none", "dispatch/left",
+        ]);
+      const attempt = rows.slice(4, 8);
+      assert.ok(attempt[0].attempt);
+      assert.ok(attempt.every(row => row.attempt === attempt[0].attempt));
+    } finally {
+      db.close();
+    }
+  } finally {
+    review.resolve();
+    await f.settle();
+  }
+  assert.deepEqual(f.launchRequests, [id]);
+  f.finish(id);
+});
+
+test("five dependencies, queue controls and capacity precede a single launch request", async t => {
+  const project = mkdtempSync(join(tmpdir(), "dispatch-"));
+  t.after(() => rmSync(project, { recursive: true }));
+  mkdirSync(join(project, ".tasks"));
+  const f = fixture("human");
+  const id = "T-0499";
+  const dependencies = ["T-0503", "T-0504", "T-0505", "T-0506", "T-0507"];
+  f.add(id, { dependencies });
+  for (const dependency of dependencies) {
+    f.add(dependency, { status: "review", reviewApproved: true });
+  }
+  const task = f.board.tasks[0];
+  const reopen = () => {
+    f.watch.launchWaits = new LaunchWaits(project);
+  };
+  reopen();
+  const wait = async (reason: string) => {
+    await f.tick();
+    const entry = f.watch.launchWaits.current.get(id);
+    assert.equal(entry?.reason, reason);
+    assert.deepEqual(f.launchRequests, []);
+    return entry.at;
+  };
+  for (const dependency of f.board.tasks.slice(1)) {
+    await wait("dependencies");
+    dependency.status = "done";
+  }
+  const queue = f.board.settings.autoQueue = { paused: true, held: [id], order: [], revision: 1 };
+  const paused = await wait("queue-paused");
+  reopen();
+  assert.equal(await wait("queue-paused"), paused);
+  queue.paused = false;
+  const held = await wait("held");
+  assert.ok(held > paused);
+  queue.held = [];
+  task.questionAudience = "owner";
+  await wait("owner");
+  delete task.questionAudience;
+  task.schedule = { paused: true, nextAt: new Date(Date.now() + 60_000).toISOString() };
+  await wait("schedule-paused");
+  task.schedule.paused = false;
+  await wait("scheduled");
+  delete task.schedule;
+  task.expertWorkPlanned = false;
+  await wait("expert-plan");
+  task.expertWorkPlanned = true;
+  f.waitForQuotaPlan(true);
+  await wait("quota");
+  f.waitForQuotaPlan(false);
+  f.add("T-0508", { priority: "urgent" });
+  await f.tick();
+  assert.deepEqual(f.launchRequests, ["T-0508"]);
+  assert.equal(f.watch.launchWaits.current.get(id)?.reason, "executor-busy");
+  f.finish("T-0508");
+  await f.tick();
+  reopen();
+  await f.tick();
+  assert.deepEqual(f.launchRequests, ["T-0508", id]);
+  assert.equal(f.watch.launchWaits.current.size, 0);
+  f.finish(id);
+  const db = new DatabaseSync(join(project, ".tasks", "timeline.sqlite"), { readOnly: true });
+  try {
+    const rows = db.prepare("SELECT * FROM events WHERE task=? ORDER BY seq").all(id);
+    assert.equal(rows.filter(row => row.event === "dependencies" && row.result === "satisfied").length, 1);
+    assert.equal(rows.find(row => row.reason === "held")?.at, held);
+    assert.deepEqual(rows.filter(row => row.event === "dispatch").map(row => row.reason ?? row.result),
+      ["dependencies", "queue-paused", "held", "owner", "schedule-paused", "scheduled", "expert-plan",
+        "quota", "eligible", "executor-busy", "eligible", "left"]);
+    assert.ok(!rows.some(row => row.event === "provider"), "status alone does not confirm a turn");
+  } finally {
+    db.close();
+  }
+});
+
 test("automatic cycles share slots across windows and release dependencies only after acceptance in each mode", async () => {
   for (const mode of ["human", "reviewer"]) {
     const f = fixture(mode);
@@ -1876,6 +2054,22 @@ test("a card leaving review during the read does not delay acceptance of another
   assert.deepEqual(f.errors, []);
 });
 
+test("last dependency completed during a stale read wakes the dispatcher without a timer", async () => {
+  const f = fixture();
+  f.add("T-0499", { dependencies: ["T-0507"], unfinishedDependencies: ["T-0507"] });
+  f.add("T-0507", { status: "review" });
+  f.watch.runCli = () => {
+    const stale = structuredClone(f.board);
+    f.board.tasks[1].status = "done";
+    f.watch.snapshotRevision = 1;
+    f.watch.runCli = undefined;
+    return { ok: true, data: stale };
+  };
+  await f.tick();
+  assert.deepEqual(f.launchRequests, ["T-0499"]);
+  f.finish("T-0499");
+});
+
 test("approval arriving during the final stale list wakes acceptance without another tick", async () => {
   const f = fixture("reviewer");
   f.add("T-0001", { status: "review", reviewApproved: false });
@@ -1903,6 +2097,8 @@ for (const delay of [0, 2000]) {
     await cli(["auto-queue"], { revision: 1, paused: false, release: [id] });
     const f = fixture("reviewer");
     f.watch.integration = true;
+    f.watch.launchWaits = new LaunchWaits(project);
+    recordTestLaunch(f, project, dependent.id);
     const mark = (phase: string) => t.diagnostic(new Date().toISOString() + " " + phase);
     const beforeApproval = await cli(["list", "--compact"]);
     Object.assign(f.board, { settings: beforeApproval.settings, tasks: beforeApproval.tasks });
@@ -1945,7 +2141,17 @@ for (const delay of [0, 2000]) {
     assert.deepEqual(f.notices, []);
     assert.deepEqual(f.launches, [dependent.id]);
     mark("dependent dispatched");
+    const released = await cli(["timeline", dependent.id]);
+    const decisions = released.events.filter((row: { event: string }) =>
+      row.event === "dependencies" || row.event === "dispatch");
+    assert.deepEqual(decisions.slice(0, 4).map((row: { result: string }) => row.result),
+      ["waiting", "waiting", "satisfied", "eligible"]);
     assert.equal(f.calls.filter(([name]) => name === "accept").length, 1);
+    const attempt = released.events.filter((row: { event: string }) =>
+      ["request", "admission", "provider", "release"].includes(row.event));
+    assert.deepEqual(attempt.map((row: { result: string }) => row.result),
+      ["received", "granted", "completed", "released"]);
+    assert.ok(attempt[0].attempt && attempt.every((row: { attempt: string }) => row.attempt === attempt[0].attempt));
     const result = await cli(["show", id]);
     assert.equal(result.status, "done");
     assert.equal(git("rev-list", "--first-parent", "--count", targetHead + "..HEAD"), "1");
@@ -1959,6 +2165,7 @@ for (const delay of [0, 2000]) {
     const stages = timeline.events.filter((event: { event: string }) => event.event === "acceptance");
     assert.deepEqual(stages.map((event: { result: string }) => event.result),
       ["queued", "started", "checking", "checks-passed", "merging", "accepted"]);
+    assert.ok(stages.at(-1).at <= decisions[2].at && decisions[2].at <= attempt[0].at);
     assert.ok(stages.every((event: { reason: string }) => event.reason.startsWith("r" + revision)));
     assert.ok(Date.parse(stages[3].at) - Date.parse(stages[2].at) >= delay);
     disposed(1);

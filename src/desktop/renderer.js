@@ -1521,6 +1521,33 @@ function goalReviewStops(frame, goalId) {
 
 function renderAgentRunStatus(target, task, { compactQueue = false, meta } = {}) {
   const boardTask = frame.board?.tasks.find(card => card.id === task.id) ?? task;
+  const wait = frame.launchWaits?.[task.id];
+  if (boardTask.status === "ready" && wait?.reason && !frame.startingTasks?.includes(task.id)) {
+    const labels = {
+      "queue-paused": "autoMode.queuePaused",
+      "write-blocked": "autoMode.writeBlocked",
+      held: "autoMode.held",
+      "schedule-paused": "ui.schedule_paused",
+      scheduled: "ui.next_run_c1b8ce6d",
+      owner: "autoMode.owner",
+      manager: "task_question.waiting_for_manager",
+      dependencies: "ui.blocked_by_dependencies_07f97df3",
+      "earlier-release": "autoMode.earlierRelease",
+      "expert-plan": "autoMode.plan",
+      budget: "limits.board.exhausted",
+      quota: "ui.waiting_for_provider_quota",
+      busy: "agentActivity.busy",
+      "executor-busy": "ui.waiting_for_an_available_executor_cc0934a8",
+      "reviewer-busy": "ui.waiting_for_a_reviewer_slot_8918dd95",
+      milestones: "ui.could_not_load_github_milestones_check_your_conn_1a4e6e9b",
+    };
+    const label = wait.reason === "scheduled" && boardTask.schedule
+      ? t(labels.scheduled) + " " + shortDate(boardTask.schedule.nextAt)
+      : t(labels[wait.reason]);
+    target.textContent = label + " · " + shortDate(wait.at);
+    target.hidden = false;
+    return;
+  }
   if (boardTask.status === "review" && boardTask.expertPlanPending) {
     const status = t(boardTask.expertPlanMissing ? "ui.expert_reassessment_blocked" : "ui.expert_reassessment_waiting");
     if (target.firstElementChild || target.textContent !== status) target.textContent = status;
@@ -1785,7 +1812,7 @@ function cardSignature(task, cover, checkId) {
     task.tags?.map(name => boardTags.get(tagKey(name)) ?? { name }), cover?.file,
     frame.runningTasks?.includes(task.id) ?? false, frame.startingTasks?.includes(task.id), waitsForExecutor,
     frame.refreshingTasks?.includes(task.id), frame.reviewingTasks?.[task.id], waitsForReview, frame.retryingReviewTasks?.includes(task.id),
-    frame.queuePauses?.[task.id], frame.routingRetries?.[task.id],
+    frame.launchWaits?.[task.id], frame.queuePauses?.[task.id], frame.routingRetries?.[task.id],
     frame.budgetPausedTasks?.includes(task.id), task.status, task.mergeRepair, task.acceptanceRepair,
     task.acceptanceWaitUnchanged, task.expertPlanPending, task.expertPlanMissing, task.reviewStagePause,
     task.reviewStop?.kind, checkId, Boolean(task.codexThreadId),
@@ -1859,7 +1886,8 @@ function card(task) {
   const block = task.status === "blocked" ? task.blocked : undefined;
   const manualWait = block && explicitDependencyWait(block.reason);
   const waiting = manualWait?.length ? manualWait : task.unfinishedDependencies ?? [];
-  if (manualWait || (waiting.length && ["ready", "blocked"].includes(task.status))) {
+  const obstacle = task.status === "ready" && frame.launchWaits?.[task.id]?.reason;
+  if (manualWait || (waiting.length && (!obstacle || obstacle === "dependencies") && ["ready", "blocked"].includes(task.status))) {
     item.append(dependencyBadge(waiting, manualWait ? block : undefined));
   } else if (task.description && task.status !== "blocked") {
     item.append(cardDescription(task.description));

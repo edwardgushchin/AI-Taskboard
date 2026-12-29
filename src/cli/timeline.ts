@@ -11,6 +11,7 @@ interface Change {
   event: string;
   result: string;
   reason?: string;
+  at?: string;
 }
 
 export function timelinePath(project: string) {
@@ -41,7 +42,7 @@ function append(project: string, changes: Change[]) {
         CREATE INDEX IF NOT EXISTS attempt_events ON events(attempt, event);
         CREATE INDEX IF NOT EXISTS task_events ON events(task, event);`);
       const insert = db.prepare("INSERT INTO events(task,attempt,event,result,reason,at) VALUES(?,?,?,?,?,?)");
-      const latest = db.prepare("SELECT result, reason FROM events WHERE task IS ? AND event=? ORDER BY seq DESC LIMIT 1");
+      const latest = db.prepare("SELECT result, reason, at FROM events WHERE task IS ? AND event=? ORDER BY seq DESC LIMIT 1");
       const outcome = db.prepare("SELECT result FROM events WHERE attempt=? AND event='provider' ORDER BY seq DESC LIMIT 1");
       const at = new Date().toISOString();
       for (const change of changes) {
@@ -49,6 +50,14 @@ function append(project: string, changes: Change[]) {
         const key = task && taskIdPattern.test(task) ? task : null;
         const attempt = change.attempt && codexThreadPattern.test(change.attempt) ? change.attempt : null;
         const { event, result } = change;
+        if (event === "dispatch" || event === "dependencies") {
+          const previous = latest.get(key, event);
+          if (previous?.result === result && previous.reason === (change.reason ?? null)) {
+            change.at = String(previous.at);
+            continue;
+          }
+          change.at = at;
+        }
         if (event === "admission") {
           const previous = result === "granted" ? undefined : latest.get(key, event);
           if (previous?.result === result && previous.reason === change.reason) {
@@ -79,6 +88,10 @@ function append(project: string, changes: Change[]) {
       // A read-only board can also prevent creation of the first gap marker.
     }
   }
+}
+
+export function recordLaunchChanges(project: string, changes: Change[]) {
+  append(project, changes);
 }
 
 export function recordAcceptancePhase(project: string, task: { id: string; revision: number },

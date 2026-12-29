@@ -129,6 +129,7 @@ import { acknowledgeInterval, goalQueueCondition, intervalDeadline, iterativeEna
   boardDecisions, goalEventConditions, goalReserveTarget, iterationDirectiveAfterEdit, normalizeGoalRules, readIterativeGoal, saveIterativeGoal,
   type GoalReason, type IterationDirective, type IterativeGoalState } from "./iterative-goal.ts";
 import type { taskActivity } from "../cli/task-activity.ts";
+import { LaunchWaits } from "./launch-waits.ts";
 import { writeBlocker } from "../cli/write-plan.ts";
 import { hasDispatchPlan, launchableTasks, needsExpertReassessment, nextReadyTask } from "./auto-queue.ts";
 import { autoQueuePaused, autoQueueSettings } from "../cli/auto-queue.ts";
@@ -283,6 +284,7 @@ interface BoardWatch {
   shared?: { runtime: string; context?: string; goalRunning: boolean; activity: string; queue: number; history: number;
     binding: number; iteration: number; unread: number };
   reviewReports: Map<string, ReviewedSubmission>;
+  launchWaits?: LaunchWaits;
   integrationErrors?: Map<string, { revision: number; head?: string | null; check: boolean }>;
   reviewerRuns: Map<string, Promise<void>>;
 }
@@ -889,6 +891,7 @@ function frame(state: ProjectTab) {
     startingTasks,
     replyingTasks: state.board?.tasks.filter(task => (replyingTasks.has(state.project + "\0" + task.id) || sharedRuns.some(entry => entry.kind === "task" && entry.task === task.id))).map(task => task.id),
     queuePauses,
+    launchWaits: watch?.launchWaits?.current.size ? Object.fromEntries(watch.launchWaits.current) : undefined,
     waitingTasks: state.board?.tasks.filter(task => {
       const repairQueued = task.status === "review" && task.acceptanceRepair?.phase === "queued";
       if (task.status !== "in_progress" && !repairQueued) {
@@ -1103,10 +1106,11 @@ function subscribe(project: string, board: Board): BoardWatch {
   let stopped = false;
   let startedArchiveSweep = false;
   const watch: BoardWatch = {
-    tabs, board, listeners: new Set(), reviewAttempts: new Map(),
+    tabs, board, listeners: new Set(), reviewAttempts: new Map(), launchWaits: new LaunchWaits(project),
     reviewReports: readReviewReports(app.getPath("userData"), project), reviewerRuns: new Map(),
     stop: () => {
       stopped = true;
+      watch.launchWaits = undefined;
       watch.handoffs?.clear();
       watch.unreadMigration?.abort();
       watch.goalRecovery?.controller.abort();
@@ -3340,6 +3344,19 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
         !watch.board.managerInbox?.some(message => message.draftQuestion));
   const needsCleanup = (queue.launches.size > 0 || queue.integrations.size > 0 || queue.questionTimeouts.size > 0) &&
     queue.cleanupSnapshot !== watch.snapshotRevision;
+  const quotaBlocked = (task: Board["tasks"][number], settings: BoardSettings, at: number) => {
+    const provider = taskQuotaProvider(task, settings);
+    return (quotaWait && provider !== "Kimi") || quotaPlanPaused(at, provider);
+  };
+  const observe = (board: Board, at: number, wait: (task: Board["tasks"][number]) => string | undefined) => {
+    if (watch.launchWaits?.update(board.tasks, board.settings, at, wait)) {
+      publishReviewActivity(project);
+    }
+  };
+  if (inactive && watch.launchWaits) {
+    const snapshot = isManual(watch.board.settings) ? { ...watch.board, tasks: [] } : watch.board;
+    observe(snapshot, now, () => undefined);
+  }
   if (inactive && !needsCleanup) return;
   const hardPauseAtStart = Boolean(turnsPaused(watch.board.settings));
   const pausedAtStart = Boolean(quotaWait) || hardPauseAtStart || quotaPlanPaused(now);
@@ -3349,6 +3366,10 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
       !(watch.board.settings.autoMode && watch.board.tasks.some(task => canIntegrate(task, watch.board.settings, true))) &&
       (hardPauseAtStart || !agentSlots.entries(project).some(entry => entry.kind === "queue" &&
         (entry.reviewReturnFailure || entry.dailySharePaused || isManualExecutorRequest(entry)))));
+  if (!inactive && cleanupOnly) {
+    observe(watch.board, now, () => hardPauseAtStart ? "budget" : "quota");
+    queue.idle = undefined;
+  }
   if (cleanupOnly && !needsCleanup) return;
   queue.running = true;
   const waitForReview = async <T>(operation: Promise<T>) => {
@@ -3515,8 +3536,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
       const dispatch = async ({ candidate: deferred, reserved }: ReturnType<typeof nextDeferredExecutor>) => {
         const decisionTime = Date.now();
         const launchable = launchableTasks(eligibleTasks, decisionTime, controls, board.tasks)
-          .filter(task => (!quotaWait || taskQuotaProvider(task, board.settings) === "Kimi") &&
-            !quotaPlanPaused(decisionTime, taskQuotaProvider(task, board.settings)));
+          .filter(task => !quotaBlocked(task, board.settings, decisionTime));
         if (queue.launches.size) {
           for (const task of launchable) {
             const reason = queue.launches.get(launchKey(task));
@@ -3580,6 +3600,24 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
       };
       // Persisted continuations used to be dispatched ahead of the board work below.
       const deferred = hardPause ? undefined : nextDeferredExecutor(board, watch, available, attemptedDeferred);
+      const at = Date.now();
+      observe(board, at, task => {
+        if (hardPause) {
+          return "budget";
+        }
+        if (quotaBlocked(task, board.settings, at)) {
+          return "quota";
+        }
+        if (executorBusy(project, task.id) || queue.launches.has(launchKey(task))) {
+          return "busy";
+        }
+        if (task.mergeRepair ? !available.reviewer : available.executor <= (deferred?.reserved ?? 0)) {
+          return task.mergeRepair ? "reviewer-busy" : "executor-busy";
+        }
+        if (task.milestone && queue.milestonesError !== undefined && at - queue.milestonesAt < 60_000) {
+          return "milestones";
+        }
+      });
       if (executorOnly) {
         if (deferred && await dispatch(deferred)) {
           continue;
@@ -4049,7 +4087,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
       // An approval can arrive after the last list snapshot while this pass still owns the queue.
       const { settings, tasks } = watch.board;
       if (watch.snapshotRevision !== snapshotRevision && settings.autoMode &&
-          tasks.some(task => canIntegrate(task, settings, pausedAtStart))) {
+          tasks.some(task => canIntegrate(task, settings, pausedAtStart) || task.status === "ready")) {
         scheduleAutoBoard(watch);
       }
     }
