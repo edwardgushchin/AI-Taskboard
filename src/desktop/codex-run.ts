@@ -22,7 +22,7 @@ import { computerUseServer, computerUseSurfaceStatus, openComputerUse } from "./
 import { githubReadTool, readBoardGitHub } from "./github-read.ts";
 import { checkWaitInstructions, checkWaitTool, executorToolTimeoutSeconds, waitForCheck } from "./check-wait.ts";
 import { executorToolConfig, verifyExecutorTools } from "./provider-tools.ts";
-import { callCli } from "./cli.ts";
+import { callCli, cliFailure } from "./cli.ts";
 import { executorResultTool, recordExecutorResult } from "./executor-results.ts";
 import { bundled, entry } from "./cli.ts";
 import { taskboardCliLaunch } from "./codex.ts";
@@ -74,6 +74,12 @@ export function executorInstructions() {
   ].join("\n\n"), { executorGuide: true });
 }
 
+const readCurrentTool = {
+  name: "task_read_current",
+  description: "Read the assigned card (show --compact) and its executor inbox when this turn lacks ai_taskboard_cli. Never reuse a CLI command from history.",
+  inputSchema: { type: "object", properties: {}, additionalProperties: false },
+};
+
 const requestTool = {
   name: "task_tool_request", description: "Request a missing provider MCP tool for this task. The manager receives a question. Assignment requires a restarted task run; provider permissions still apply.",
   inputSchema: {
@@ -109,7 +115,7 @@ const accessTool = {
 };
 export function executorContextTools({ recurring = false, requestAccess = false } = {}) {
   const tools = [
-    worklogTool, checkWaitTool, spaceTool, requestTool, executorResultTool, previewCheckTool, githubReadTool,
+    worklogTool, checkWaitTool, spaceTool, requestTool, readCurrentTool, executorResultTool, previewCheckTool, githubReadTool,
     milestonesListTool, githubCreateMilestoneTool, githubSetMilestoneDueTool, ...executorExpertTools,
   ];
   if (recurring) tools.push(recurringChildTool);
@@ -322,6 +328,16 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   let guiEvidence: ReturnType<typeof windowsGuiEvidence> | undefined;
   const checkPreview = desktopProfile && previewChecks(desktopProfile, project, task.id);
   const mcp = await openBoardMcp(tools, async (name, args, requestSignal) => {
+    if (name === readCurrentTool.name) {
+      if (args !== undefined && (!args || typeof args !== "object" || Array.isArray(args) || Object.keys(args).length)) {
+        return cliFailure("INVALID_INPUT", "task_read_current takes no arguments. The board fixes the project and card.");
+      }
+      const reply = await callCli<Task>(project, ["show", task.id, "--compact"], { includeAgentMessages: true });
+      if (reply.ok && (reply.data.id !== task.id || reply.data.createdAt !== task.createdAt || reply.data.revision < task.revision)) {
+        return cliFailure("STALE_SNAPSHOT", "The assigned card identity changed or its revision regressed. Restart the executor.");
+      }
+      return worklog.remind(reply);
+    }
     if (name === "expert_stage") return worklog.remind(await stages.report(args));
     if (name === "expert_verify_skills") return worklog.remind(await stages.verify(args));
     if (name === skillCommandTool.name && hasSkillCommand) {
@@ -857,6 +873,9 @@ export async function startCodexRun(client: Client, project: string, cwd: string
         "У задачи нет отдельной ветки или worktree. Используй сценарий сдачи результата вне Git из инструкции.",
       ] : []),
       executorCardReference(task, Boolean(existing)),
+      ...(localTools.includes(readCurrentTool.name) ? [
+        "Если контекст ai_taskboard_cli текущего хода недоступен, сразу прочитай карточку и сообщения через await tools.mcp__ai_taskboard__task_read_current({}).",
+      ] : []),
       ...(localTools.includes("team_inbox") ? [
         "Для чтения почты используй await tools.mcp__ai_taskboard__team_inbox({}) или передай {afterSequence}. " +
         "Для подтверждённых инструментов доски не повторяй поиск в ALL_TOOLS, если вызов доступен.",

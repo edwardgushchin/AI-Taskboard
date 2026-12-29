@@ -1835,6 +1835,18 @@ async function codexLaunchFixture(t: TestContext) {
     '    result = { turn: { id: turnId, status: "inProgress" } };',
     '  }',
     '  if (method === "turn/steer") {',
+    '    if (params.input[0].text === "Read assigned card") {',
+    '      const url = flags.find(flag => flag.startsWith("mcp_servers.ai_taskboard=")).match(/http[^"]+/)[0];',
+    '      const headers = { authorization: "Bearer " + process.env.AI_TASKBOARD_MCP_TOKEN };',
+    '      const replies = [];',
+    '      for (const args of [{ id: "T-0002" }, { project: ".." }, {}]) {',
+    '        const body = JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call",',
+    '          params: { name: "task_read_current", arguments: args } });',
+    '        const response = await fetch(url, { method: "POST", headers, body });',
+    '        replies.push(JSON.parse((await response.json()).result.content[0].text));',
+    '      }',
+    '      fs.writeFileSync(capture + ".card", JSON.stringify({ replies, url }));',
+    '    }',
     '    send({ method: "item/agentMessage/delta", params: { threadId: thread, itemId: "live", delta: params.input[0].text } });',
     '    if (params.input[0].text === "reject") { send({ id, error: { message: "No active turn" } }); return; }',
     '    if (params.clientUserMessageId) {',
@@ -2487,6 +2499,94 @@ test("a review return reports an active saved chat as busy and starts once when 
   assert.equal(await (await start("idle")).completion, undefined);
   assert.equal(starts().length, 1);
   assert.equal(activeRunSummary().total, 0);
+});
+
+test("executor reads the current card without turn context across two CLI snapshot restarts", async t => {
+  const { folder, worktree, capture, thread, task, client } = await codexLaunchFixture(t);
+  const draft = await callCli<Task>(folder, ["create"], plannedDraft({
+    title: "Assigned card", description: "Read after restart", criteria: ["Check the current revision"], workingDirectory: folder,
+  }));
+  assert.ok(draft.ok);
+  confirmFixtureDraft(folder, task.id);
+  assert.ok((await callCli(folder, ["approve", task.id])).ok);
+  assert.ok((await callCli(folder, ["start", task.id])).ok);
+  const assigned = { ...task, createdAt: draft.data.createdAt, revision: draft.data.revision };
+  const initial = await startCodexRun(client("completed"), folder, worktree, assigned,
+    undefined, undefined, undefined, async () => ({ clientId: "orphan-request", recover: false }));
+  await initial.completion;
+  const first = JSON.parse(readFileSync(capture, "utf8")).requests.at(-1);
+  assert.equal(first.method, "turn/start");
+  assert.equal(first.params.clientUserMessageId, "orphan-request");
+  assert.ok(first.params.additionalContext.ai_taskboard_cli);
+  assert.match(first.params.input[0].text, /mcp__ai_taskboard__task_read_current/);
+
+  const modules = fileURLToPath(import.meta.resolve("markdown-it")).split("node_modules")[0] + "node_modules";
+  for (const cycle of [1, 2]) {
+    const root = join(folder, "snapshot " + cycle);
+    await fsPromises.cp(new URL("../src", import.meta.url), join(root, "src"), { recursive: true });
+    writeFileSync(join(root, "package.json"), '{"type":"module"}');
+    symlinkSync(modules, join(root, "node_modules"), "junction");
+    const desktop = join(root, "src", "desktop");
+    const guard = await import(pathToFileURL(join(desktop, "cli-snapshot.ts")).href);
+    const close = await guard.captureCliSnapshot();
+    try {
+      const runner: typeof import("../src/desktop/codex-run.ts") =
+        await import(pathToFileURL(join(desktop, "codex-run.ts")).href);
+      const recover = (createdAt: string) => runner.startCodexRun(
+        client("orphan-live"), folder, worktree, { ...assigned, createdAt, codexThreadId: thread },
+        undefined, undefined, undefined, async () => ({
+          clientId: "orphan-request", recover: true, requireCompletion: true,
+        }), undefined, thread, true, undefined, false, true);
+      const run = await recover(assigned.createdAt);
+      try {
+        assert.ok(run.recovered);
+        assert.ok((await callCli(folder, ["manager-message", task.id], { text: "Update " + cycle })).ok);
+        const entry = join(root, "src", "cli", "main.ts");
+        const original = readFileSync(entry);
+        writeFileSync(entry, 'throw new Error("unverified snapshot")');
+        await run.steer("Read assigned card", [], "read-" + cycle);
+        assert.deepEqual(readFileSync(entry), original);
+      } finally {
+        await run.interrupt();
+      }
+      await run.completion;
+      const { requests, temp, pid } = JSON.parse(readFileSync(capture, "utf8"));
+      assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+      assert.equal(requests.some((r: { method: string }) => r.method === "turn/start"), false);
+      const resume = requests.find((r: { method: string }) => r.method === "thread/resume");
+      assert.match(resume.params.developerInstructions, /task_read_current/);
+      assert.equal(resume.params.permissions, "ai-taskboard");
+      const { replies, url } = JSON.parse(readFileSync(capture + ".card", "utf8"));
+      await assert.rejects(fetch(url));
+      if (process.platform === "win32") {
+        assert.equal(existsSync(temp), false);
+      }
+      const [foreign, redirected, current] = replies;
+      assert.equal(foreign.error.code, "INVALID_INPUT");
+      assert.equal(redirected.error.code, "INVALID_INPUT");
+      const card = await callCli<Task>(folder, ["show", task.id, "--compact"]);
+      const inbox = await callCli<unknown[]>(folder, ["messages", task.id]);
+      assert.ok(card.ok && inbox.ok);
+      assert.equal(card.data.status, "in_progress");
+      assert.ok(card.data.revision > assigned.revision);
+      assert.equal(inbox.data.length, cycle);
+      assert.deepEqual(current.data, { ...card.data, messages: inbox.data });
+      if (cycle === 2) {
+        const stale = await recover("2000-01-01T00:00:00.000Z");
+        try {
+          await stale.steer("Read assigned card", [], "stale");
+          const refused = JSON.parse(readFileSync(capture + ".card", "utf8")).replies.at(-1);
+          assert.equal(refused.error.code, "STALE_SNAPSHOT");
+          assert.equal(refused.data, undefined);
+        } finally {
+          await stale.interrupt();
+          await stale.completion;
+        }
+      }
+    } finally {
+      close();
+    }
+  }
 });
 
 test("a review return attaches to the late live turn and releases it without starting another turn", async t => {
