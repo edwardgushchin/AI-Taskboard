@@ -2928,7 +2928,10 @@ async function main() {
             const { head, tree, targetHead, token, paths } = preview;
             const checks = await runPreviewChecks(checkProfile(), location.root,
               { taskId: id, head, tree, targetHead, token, paths, stage: "review",
-                ...(preview.base && { base: preview.base }) }, undefined, input.force === true);
+                ...(preview.base && { base: preview.base }) }, undefined, input.force === true, () => {
+                const current = onBoard(location, store => ({ store, task: previewTask(store, id) }));
+                return previewSubmission(current.store, current.task, true, input).preview.token;
+              });
             checkArtifacts?.();
             data = { ...preview, checks };
           }
