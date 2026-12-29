@@ -432,9 +432,12 @@ export function goalEventConditions(state: IterativeGoalState, tasks: {
 type GoalBoard = {
   project: string;
   settings: BoardSettings;
+  managerInbox?: Parameters<typeof boardDecisions>[1]["managerInbox"];
   cardStamp?: string;
   delegationRevision?: string;
-  tasks: (DispatchTask & Pick<Task, "revision" | "blocked" | "nextStep" | "managerGoalId" | "goalThreadId">)[];
+  tasks: (DispatchTask & Pick<Task, "revision" | "blocked" | "nextStep" | "managerGoalId" | "goalThreadId"> & {
+    activity?: ReturnType<typeof taskActivity>;
+  })[];
 };
 
 export function executorSnapshot(entries: RuntimeEntry[]) {
@@ -468,7 +471,17 @@ export function goalDecision(board: GoalBoard, state: IterativeGoalState, thread
       reason: status === "blocked" ? blocked?.reason : undefined,
       nextStep: status === "blocked" ? blocked?.condition : nextStep,
     }));
+  // Run logs can replace a card file without changing its revision. A timed log
+  // still matters when it moves the start of a configured idle period.
+  const idle = new Set(state.rules?.filter(rule => rule.kind === "idle").map(rule => rule.scope));
+  const inputs = JSON.stringify([
+    tasks.map(task => [task.id, task.revision, task.status, task.unfinishedDependencies,
+      idle.has("board") || idle.has(task.id) ? task.activity?.work : undefined]),
+    board.managerInbox, ready, slots.map(slot => [slot.id, slot.task]),
+    entries.filter(entry => entry.kind === "executor-release").map(entry => entry.id),
+  ]);
   return {
+    inputs,
     waitFor: reserveTarget === undefined ? undefined :
       goalQueueCondition(tasks, planned, occupied, limit, now, settings.autoQueue, reserveTarget, { state, threadId, project }).waitFor,
     facts: { project, goalId: state.goalId, checks, cards, ready, queue: settings.autoQueue,
@@ -479,7 +492,7 @@ export function goalDecision(board: GoalBoard, state: IterativeGoalState, thread
 
 export function sameGoalDecision(left: ReturnType<typeof goalDecision>, right: ReturnType<typeof goalDecision>) {
   return left.facts.project === right.facts.project && left.facts.goalId === right.facts.goalId &&
-    left.threadId === right.threadId && left.cardStamp === right.cardStamp && left.delegationRevision === right.delegationRevision && left.executors === right.executors &&
+    left.threadId === right.threadId && left.inputs === right.inputs && left.delegationRevision === right.delegationRevision &&
     left.limit === right.limit && JSON.stringify(left.settings) === JSON.stringify(right.settings) &&
     JSON.stringify(left.facts.checks) === JSON.stringify(right.facts.checks);
 }

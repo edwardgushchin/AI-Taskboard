@@ -6328,6 +6328,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   // Another window may have delivered, edited or removed the message before this claim.
   let queued: QueuedBoardMessage | undefined;
   const readDecision = async (before: IterativeGoalState, reserveTarget?: number) => {
+    const thread = readBoardThread(boardThreadPath(project));
     const fresh = await callCli<Board>(project, ["list", "--compact"]);
     signal.throwIfAborted();
     if (!fresh.ok) {
@@ -6336,16 +6337,22 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     if (fresh.data.project !== project || currentActiveGoal(project) !== before.goalId) {
       throw new TaskboardError("REVISION_CONFLICT", "The project or active goal changed.");
     }
-    const decision = goalDecision(fresh.data, before, readBoardThread(boardThreadPath(project))?.id,
+    const snapshot = goalDecision(fresh.data, before, thread?.id,
       app.getPath("userData"), runtimeEntries(project),
       fresh.data.settings.taskLimits?.executor ?? agentSlots.inherited(project).executor, reserveTarget);
+    const decision = { ...snapshot, objective: thread?.goal?.objective, changeId: thread?.goalChangeId };
     return { decision, board: fresh.data };
   };
-  const verifyDecision = (store: import("../cli/storage.ts").BoardStore, decision: ReturnType<typeof goalDecision>, before: IterativeGoalState) => {
-    verifyGoalDecision(store, decision, before, currentActiveGoal(project), readBoardThread(boardThreadPath(project))?.id,
+  type Decision = Awaited<ReturnType<typeof readDecision>>["decision"];
+  const verifyDecision = (store: import("../cli/storage.ts").BoardStore, decision: Decision, before: IterativeGoalState) => {
+    const thread = readBoardThread(boardThreadPath(project));
+    if (thread?.goal?.objective !== decision.objective || thread?.goalChangeId !== decision.changeId) {
+      throw new TaskboardError("REVISION_CONFLICT", "The goal changed. Read goal_read and reassess the decision.");
+    }
+    verifyGoalDecision(store, decision, before, currentActiveGoal(project), thread?.id,
       runtimeEntries(project), store.index.settings.taskLimits?.executor ?? agentSlots.inherited(project).executor);
   };
-  let pendingIteration: { decision: ReturnType<typeof goalDecision>; before: ReturnType<typeof readIterativeGoal>; questions: string[] } | undefined;
+  let pendingIteration: { decision: Decision; before: ReturnType<typeof readIterativeGoal>; questions: string[] } | undefined;
   try {
     if (draftNotice && assigned) {
       const inbox = await callCli<ManagerInbox>(board.project, ["manager-inbox"]);
@@ -6652,7 +6659,8 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     const waiting = Boolean(next.requiredDraftId || reserveWait(next.step));
     const reserveWaitReport = source === "report" && waiting ? reserveReason : undefined;
     const { decision } = await readDecision(next, reserveWaitReport?.target);
-    if (waiting && observed && !sameGoalDecision(observed, decision)) {
+    if (observed && (observed.objective !== decision.objective || observed.changeId !== decision.changeId ||
+        (waiting && !sameGoalDecision(observed, decision)))) {
       throw new TaskboardError("REVISION_CONFLICT", "Read goal_read and reassess the waiting condition against the current board.");
     }
     if (reserveWaitReport && next.reserveTurn) {

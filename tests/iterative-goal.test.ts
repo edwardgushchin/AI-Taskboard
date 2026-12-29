@@ -296,6 +296,16 @@ test("a goal rechecks CLI cards, profile and capacity before recording a wait or
   const ready = read(false);
   verify(ready, false);
   const board = cli(project, ["list", "--compact"]);
+  const timedLog = structuredClone(board);
+  timedLog.tasks[0].activity.work = { at: new Date().toISOString(), sequence: 100 };
+  for (const scope of ["board", draft.id, "T-9999"]) {
+    const watching: IterativeGoalState = {
+      ...state, rules: [{ kind: "idle", scope, durationMs: 60000 }]
+    };
+    const before = goalDecision(board, watching, "thread", profile, [], 1);
+    const after = goalDecision(timedLog, watching, "thread", profile, [], 1);
+    assert.equal(sameGoalDecision(before, after), scope === "T-9999");
+  }
   for (const entries of [[], [...slots]]) {
     const report = goalDecision(board, state, "thread", profile, entries, 1, 4);
     const occupied = new Set(entries.map(entry => entry.task));
