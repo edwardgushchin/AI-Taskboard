@@ -282,7 +282,16 @@ async function run(project: string, file: string, report: Result, rustImage: Rus
   const name = "taskboard-" + id;
   const output: Buffer[] = [];
   let size = 0;
+  const watchSpace = rule.localPlatform?.startsWith("WSL ");
+  let tail = "";
+  let storageFull = false;
   function collect(chunk: Buffer) {
+    // Cargo may print the failure after the report limit or across two chunks.
+    if (watchSpace && !storageFull) {
+      const text = tail + chunk.toString();
+      storageFull = /\bStorageFull\b|No space left on device/.test(text);
+      tail = text.slice(-32);
+    }
     if (size < limit) {
       output.push(chunk.subarray(0, limit - size));
       size += chunk.length;
@@ -493,6 +502,12 @@ async function run(project: string, file: string, report: Result, rustImage: Rus
   report.outcome = stopped ?? (signal?.aborted ? "cancelled" : report.outcome);
   report.truncated ||= size > limit;
   report.output ||= redactSecrets(stripVTControlCharacters(Buffer.concat(output).toString()).replace(/[^\P{Cc}\n\t]/gu, ""));
+  if (storageFull && report.outcome !== "passed") {
+    report.resourceHint = "WSL reported StorageFull. Check the filesystem containing /var/tmp.";
+    if (report.truncated) {
+      report.output = report.resourceHint + "\n" + report.output;
+    }
+  }
   if (!rule.localPlatform && rule.program === "cargo" && report.outcome === "failed" && !report.output.includes("test result: FAILED")) {
     if (report.output.includes("No space left on device")) {
       report.resourceHint = "Cargo output reports no space left. Check the container tmpfs.";

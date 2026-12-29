@@ -8,7 +8,7 @@ import { fixture } from "./fixtures/integration.ts";
 import { cliProjectChecks, projectChecks, readProjectChecks } from "../src/desktop/project-check-settings.ts";
 import { reviewCheck } from "../src/desktop/project-check-runner.ts";
 import { rustLint } from "../src/desktop/rust-lint.ts";
-import { rustEnvironment } from "../src/desktop/local-rust.ts";
+import { rustEnvironment, wslSnapshot } from "../src/desktop/local-rust.ts";
 
 // Avoid starting the Git for Windows launcher for every snapshot command.
 before(() => {
@@ -140,6 +140,163 @@ test("submit probes only Rust rules selected by the current review snapshot", as
   assert.equal(readFileSync(log, "utf8"), "");
   await blocked();
 });
+
+if (process.platform === "win32" && process.env.TEST_REAL_ARCHLINUX === "1") {
+  test("real Rust gates submission and merge with private WSL temp files", async t => {
+    const { project, env, git, setup, cli } = fixture(t);
+    const { id, worktree } = await setup(false);
+    const profile = env.AI_TASKBOARD_CHECK_PROFILE;
+    const mock = new URL("./fixtures/local-rust.mjs?real", import.meta.url);
+    Object.assign(env, {
+      NODE_OPTIONS: "--import=" + mock.href,
+      WSLENV: "TMPDIR",
+      TMPDIR: "/dev/full",
+    });
+    const { restore } = await import(mock.href);
+    t.after(restore);
+    const rule = {
+      name: "tests", program: "cargo", cwd: ".", patterns: ["**/*.rs"],
+      args: ["test", "--config", "profile.test.debug=0", "--jobs", "2", "--locked", "--offline", "--workspace"],
+      stages: ["review", "merge"], mode: "required", seconds: 90,
+    };
+    await projectChecks(profile, () => project, project, { version: 0, index: 0, rule }, async () => true);
+    const edit = { version: 1, trustedRustWsl: "archlinux" };
+    const plan = await cliProjectChecks(profile, project, "preview", edit, async () => assert.fail());
+    assert.ok(plan && "token" in plan);
+    await cliProjectChecks(profile, project, "apply", { ...edit, token: plan.token }, async () => true);
+    const manifest = '[package]\nname = "trial"\nversion = "0.1.0"\nedition = "2021"\n';
+    writeFileSync(join(worktree, "Cargo.toml"), manifest + '[lib]\npath = "main.rs"\n');
+    writeFileSync(join(worktree, "Cargo.lock"), 'version = 4\n[[package]]\nname = "trial"\nversion = "0.1.0"\n');
+    const preview = async (body: string) => {
+      writeFileSync(join(worktree, "main.rs"), `
+#[test]
+fn temporary_file() {
+    let tmp = std::env::temp_dir();
+    #[cfg(target_os = "linux")]
+    {
+        assert!(tmp.starts_with("/var/tmp"));
+        assert!(!tmp.starts_with(std::env::current_dir().unwrap()));
+        assert_eq!(tmp.to_str().unwrap(), env!("TMPDIR"));
+        ${body}
+    }
+    std::fs::write(tmp.join(format!("order-arms-{}", std::process::id())), "ok").unwrap();
+}
+`);
+      const result = await cli(["preview", id, "--compact"], { runChecks: true });
+      assert.equal(result.checks.length, 2);
+      const [windows, linux] = result.checks;
+      assert.equal(windows.data.outcome, "passed", windows.data.output);
+      return { token: result.token, wsl: linux.data };
+    };
+    const submit = (token: string, failure?: string) => cli(["submit", id], {
+      token, message: "test: exercise Rust", summary: "Updated", checks: ["Checked"],
+    }, failure);
+    const full = await preview(`println!("{}", "x".repeat(70000));
+        std::fs::write("/dev/full", "x").unwrap();`);
+    assert.equal(full.wsl.exitCode, 101, full.wsl.output);
+    assert.equal(full.wsl.truncated, true);
+    assert.match(full.wsl.output, /StorageFull/);
+    assert.match(full.wsl.resourceHint, /StorageFull/);
+    await submit(full.token, "CHECKS_REQUIRED");
+    const failed = await preview("assert_eq!(1, 2);");
+    assert.match(failed.wsl.output, /assertion/);
+    assert.equal(failed.wsl.resourceHint, undefined);
+    const ready = await preview(`assert_eq!(tmp.file_name().unwrap(), "tmp");
+        if include_str!("local") == "full" {
+            std::fs::write("/dev/full", "x").unwrap();
+        }`);
+    assert.equal(ready.wsl.outcome, "passed", ready.wsl.output);
+    assert.equal(ready.wsl.environment.versions.buildEnvironment, full.wsl.environment.versions.buildEnvironment);
+    const repeated = await cli(["preview", id, "--compact"], { runChecks: true });
+    assert.equal(repeated.token, ready.token);
+    assert.equal(repeated.checks[1].data.runId, ready.wsl.runId, ready.wsl.output);
+    const task = await submit(ready.token);
+    assert.equal(task.result.boardChecks.length, 2);
+    writeFileSync(join(project, "local"), "full");
+    git("commit", "-m", "test: exhaust storage at merge", "--", "local");
+    const accept = { revision: task.revision, targetHead: git("rev-parse", "HEAD"), actor: "user" };
+    const error = await cli(["accept", id], accept, "INTEGRATION_CHECK_FAILED");
+    assert.equal(error.details.platform, "WSL archlinux");
+    assert.equal(error.details.exitCode, 101);
+    assert.match(error.details.output, /StorageFull/);
+    assert.equal(git("rev-parse", "HEAD"), accept.targetHead);
+    assert.equal((await cli(["show", id])).status, "review");
+    writeFileSync(join(project, "local"), "clean");
+    git("commit", "-m", "test: restore storage", "--", "local");
+    accept.targetHead = git("rev-parse", "HEAD");
+    assert.equal((await cli(["accept", id], accept)).status, "done");
+    assert.equal(existsSync(join(env.TEMP, "docker-called")), false);
+  });
+}
+
+if (process.platform === "linux" || (process.platform === "win32" && process.env.TEST_REAL_ARCHLINUX === "1")) {
+  test("parallel WSL supervisors release only their own temp files and process groups", () => {
+    const worker = String.raw`
+import os, pathlib, subprocess, sys, tempfile, time
+tmp = pathlib.Path(tempfile.gettempdir())
+assert tmp == pathlib.Path.cwd() / "tmp"
+assert tmp.parent.parent == pathlib.Path("/var/tmp")
+assert all(os.environ[key] == str(tmp) for key in ("TMPDIR", "TMP", "TEMP"))
+(tmp / "same-name").write_text("local")
+child = subprocess.Popen(["sleep", "30"])
+print(tmp, child.pid, flush=True)
+for _ in range(200):
+    if (tmp / "finish").exists():
+        sys.exit(int(sys.argv[1]))
+    time.sleep(0.05)
+sys.exit(2)
+`;
+    const harness = String.raw`
+import os, subprocess, sys, tempfile, time
+from pathlib import Path
+def start(control, code):
+    control.mkdir()
+    proc = subprocess.Popen([sys.executable, "-c", sys.argv[1], sys.argv[2], str(code)],
+                            cwd=control, stdout=subprocess.PIPE, text=True)
+    path, pid = proc.stdout.readline().split()
+    return proc, Path(path), pid
+
+def finish(run, expected):
+    proc, tmp, pid = run
+    if expected != 127:
+        (tmp / "finish").touch()
+    assert proc.wait(timeout=15) == expected
+    assert not tmp.parent.exists()
+    for _ in range(100):
+        stat = Path("/proc", pid, "stat")
+        try:
+            if stat.read_text().split()[2] == "Z":
+                return
+        except FileNotFoundError:
+            return
+        time.sleep(0.02)
+    raise AssertionError(pid)
+
+with tempfile.TemporaryDirectory(dir="/var/tmp") as root:
+    base = Path(root)
+    foreign = base / "same-name"
+    foreign.write_text("untouched")
+    os.environ.update(TMPDIR="/dev/full", TMP=root, TEMP=root)
+    for index, code in enumerate([0, 101, 127, 0]):
+        control = base / str(index)
+        first = start(control, code)
+        other = start(base / ("other" + str(index)), 0)
+        assert first[1] != other[1]
+        if code == 127:
+            (control / "cancel").touch()
+        finish(first, code)
+        assert (other[1] / "same-name").read_text() == "local"
+        finish(other, 0)
+        assert foreign.read_text() == "untouched"
+`;
+    const args = ["-I", "-c", harness, wslSnapshot, worker];
+    if (process.platform === "win32") {
+      execFileSync("wsl.exe", ["-d", "archlinux", "--exec", "python3", ...args], { windowsHide: true });
+    } else {
+      execFileSync("python3", args);
+    }
+  });
+}
 
 if (process.platform === "win32") {
   test("WSL probe retries only transient faults and releases each process and timer", async t => {
