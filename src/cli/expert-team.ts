@@ -998,6 +998,8 @@ export function finishTeamMailNotification(store: BoardStore, taskId: string, ro
 
 // Match the obligation or decision itself. An owner can also be just a report recipient.
 const ownerChoicePatterns = [
+  /владелец (?:должен |обязан )?лично одобрить/iu,
+  /\bowner must personally approve\b/iu,
   /(?:личн(?:ое|ый) (?:подтверждение|решение|согласие|ответ) (?:от )?владельца|владелец (?:должен )?лично (?:решить|ответить|подтвердить|утвердить))/iu,
   // Reject a negated obligation locally, so a later requirement still applies.
   /(?<!\p{L}|(?:^|\P{L})не )(?:обязател\p{L}*|требуется|нужен|нужно) (?:ответ|решение|согласие|подтверждение) (?:от )?владельца/iu,
@@ -1016,14 +1018,20 @@ function reservesOwnerChoice(text: string) {
   return ownerChoicePatterns.some(pattern => pattern.test(phrase));
 }
 
+// A sender's classification cannot make arbitrary prose safe to delegate.
+// Match the entire prompt, including punctuation, at selection and write time.
+const routineTechnicalQuestions = new Set([
+  "Какие примеры проверить при обновлении пакета?",
+  "Какие тесты запустить?",
+  "Какой алгоритм выбрать?",
+  "Which examples should we check when updating the package?",
+  "Which tests should we run?",
+  "Which algorithm should we choose?",
+]);
+
 function delegatesQuestion(basis: string, source: TaskEvent) {
   if (source.expertMessage?.technical && basis === "Менеджер решает технические вопросы реализации и проверки.") {
-    // The technical flag cannot authorize a scope change. Leave questions about
-    // requirements to the owner unless there is a rule for this exact question.
-    const question = source.text?.replace(/\s+/gu, " ") ?? "";
-    const russian = /(?:^|[^\p{L}])(?:критери\p{L}*|требовани\p{L}*|объ[её]м\p{L}* работ|услови\p{L}* при[её]мки)(?!\p{L})/iu;
-    const english = /\b(?:criterion|criteria|requirements?|scope|acceptance conditions?)\b/iu;
-    return !russian.test(question) && !english.test(question);
+    return routineTechnicalQuestions.has(source.text ?? "");
   }
   return basis === "Менеджер решает: " + source.text || basis === "Delegate to manager: " + source.text;
 }
