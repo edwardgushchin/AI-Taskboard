@@ -219,6 +219,14 @@ test("board decisions follow current recipients and project delegation on an iso
   assert.deepEqual(read().reasons, [{ kind: "question", id: draft.id, revision, sequence, basis: technical }]);
   cli(["expert-message", draft.id], { ...answer, replyTo: sequence, resolution: "delegated", basis: technical });
   assert.deepEqual(read().reasons, []);
+  for (const proposal of ["Можно ли ослабить критерий 1?", "May we relax criterion 1?", "Заменим требование к версии?"]) {
+    const replyTo = cli(["expert-message", draft.id], { ...question, text: proposal }).sequence;
+    assert.deepEqual(read().reasons, []);
+    assert.throws(() => cli(["expert-message", draft.id], {
+      ...answer, replyTo, resolution: "delegated", basis: technical,
+    }), (error: { stdout: string }) => JSON.parse(error.stdout).error.code === "INVALID_INPUT");
+    assert.ok(cli(["show", draft.id]).openOwnerQuestionSequences.includes(replyTo));
+  }
   const repeat = ask("manager");
   assert.deepEqual(read().reasons, [{ kind: "question", id: draft.id, revision, sequence: repeat }]);
 });

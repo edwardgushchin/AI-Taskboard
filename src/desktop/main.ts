@@ -7332,21 +7332,36 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
           reason.kind === "draft" || reason.kind === "question");
         const result = await runAction(name, args, toolSignal, managerRequestId,
           decisionTurn ? { id: iteration.id, reasons: iteration.reasons! } : undefined);
-        if (iteration && name === "task_approve" && !result.ok && result.error.code === "CHAT_BUSY") {
-          const { id, revision } = args as { id: string; revision: number };
+        const approvalBusy = name === "task_approve" && !result.ok && result.error.code === "CHAT_BUSY";
+        const rejectedDecision = decisionTurn && !result.ok &&
+          ["task_approve", "task_message", "team_message"].includes(name) &&
+          ["AUTO_QUEUE_PAUSED", "BOARD_BUSY", "CHAT_BUSY"].includes(result.error.code);
+        if (iteration && (approvalBusy || rejectedDecision)) {
+          const { id, revision, replyTo, basis } = args as {
+            id: string; revision: number; replyTo?: number; basis?: string;
+          };
           onBoard(runtimeLocation(project), () => {
-            if (currentActiveGoal(project) !== iteration.id) return;
+            // A paused goal still owns its receipts. Never change a replacement goal.
+            if (currentManagerGoal(project)?.id !== iteration.id) return;
             const state = readIterativeGoal(project, iteration.id);
-            const draft = iteration.reasons?.find(reason => reason.kind === "draft" && reason.id === id);
-            if (draft && state.decisions) {
-              state.decisions = state.decisions.filter(key => !key.startsWith("draft:" + id + ":"));
-              saveIterativeGoal(project, state);
+            let changed = false;
+            if (rejectedDecision && state.decisions) {
+              const key = name === "task_approve"
+                ? iteration.decisions?.find(item => item.startsWith("draft:" + id + ":"))
+                : (basis ? "owner:" : "manager:") + id + ":" + replyTo;
+              if (key && state.decisions.includes(key)) {
+                state.decisions = state.decisions.filter(item => item !== key);
+                changed = true;
+              }
             }
-            const receipt = state.reserveDrafts?.find(item => typeof item !== "string" && item.id === id);
-            if (receipt && typeof receipt !== "string" && receipt.busyRevision !== revision) {
-              receipt.busyRevision = revision;
-              saveIterativeGoal(project, state);
+            if (approvalBusy) {
+              const receipt = state.reserveDrafts?.find(item => typeof item !== "string" && item.id === id);
+              if (receipt && typeof receipt !== "string" && receipt.busyRevision !== revision) {
+                receipt.busyRevision = revision;
+                changed = true;
+              }
             }
+            if (changed) saveIterativeGoal(project, state);
           });
         }
         if (name === "task_show" && result.ok && !reviewIds) {

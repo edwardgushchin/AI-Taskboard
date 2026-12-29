@@ -1018,7 +1018,12 @@ function reservesOwnerChoice(text: string) {
 
 function delegatesQuestion(basis: string, source: TaskEvent) {
   if (source.expertMessage?.technical && basis === "Менеджер решает технические вопросы реализации и проверки.") {
-    return true;
+    // The technical flag cannot authorize a scope change. Leave questions about
+    // requirements to the owner unless there is a rule for this exact question.
+    const question = source.text?.replace(/\s+/gu, " ") ?? "";
+    const russian = /(?:^|[^\p{L}])(?:критери\p{L}*|требовани\p{L}*|объ[её]м\p{L}* работ|услови\p{L}* при[её]мки)(?!\p{L})/iu;
+    const english = /\b(?:criterion|criteria|requirements?|scope|acceptance conditions?)\b/iu;
+    return !russian.test(question) && !english.test(question);
   }
   return basis === "Менеджер решает: " + source.text || basis === "Delegate to manager: " + source.text;
 }

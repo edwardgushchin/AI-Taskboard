@@ -2810,6 +2810,84 @@ test("a decision turn approves another thread's draft once and releases the writ
   assert.equal(runtimeEntries(f.project).some(entry => entry.task === "manager:context"), false);
 });
 
+test("paused decisions retry only rejected writes after a disk reload", async t => {
+  const { f, id, board, step } = await goalIterationFixture(t, false);
+  const [draft] = board.tasks;
+  const cli = async (args: string[], input = {}) => {
+    const result = await f.cli(args, input);
+    assert.ok(result.ok, JSON.stringify(result));
+    return result.data;
+  };
+  const task = await cli(["create"], plannedDraft({ title: "Questions" }));
+  await cli(["approve", task.id]);
+  await cli(["start", task.id]);
+  const ask = async (to: string, text: string) => (await cli(["expert-message", task.id], {
+    actor: "agent", to, kind: "question", text,
+  })).sequence;
+  const direct = await cli(["message", task.id], { kind: "question", text: "Branch?" });
+  const directAnswer = { id: task.id, replyTo: direct.sequence, kind: "decision", text: "main" };
+  const first = await ask("manager", "Version?");
+  const pending = await ask("manager", "Platform?");
+  const owner = await ask("owner", "When?");
+  const uncertain = await ask("manager", "Other options?");
+  const basis = "Delegate to manager: When?";
+  writeBoardProjectRules(f.project, { revision: readBoardProjectRules(f.project).revision, text: basis });
+  saveIterativeGoal(f.project, {
+    ...step.snapshot, rules: [{ kind: "draft", scope: "board" }, { kind: "question", scope: "board" }],
+  });
+  const loadTurn = async () => {
+    const current = await cli(["list", "--compact"]);
+    const snapshot = readIterativeGoal(f.project, id);
+    const { reasons, decisions } = boardDecisions(snapshot, current, () => false)!;
+    return { current, turn: { ...step, snapshot, reasons, decisions } };
+  };
+  const approval = { id: draft.id, revision: draft.revision };
+  const answer = { id: task.id, to: task.id, kind: "decision", text: "Windows", replyTo: pending };
+  const delegated = { ...answer, text: "Now", replyTo: owner, resolution: "delegated", basis };
+  const initial = await loadTurn();
+  assert.equal(initial.turn.reasons.length, 6);
+  const binding = readJson(f.binding) as { goal: BoardGoal };
+  const paused = await f.iterate(initial.current, initial.turn, async act => {
+    assert.ok((await act("team_message", { ...answer, replyTo: first, text: "1.0" })).ok);
+    f.busyDecisions.set("manager-message " + task.id, 1);
+    assert.equal((await act("task_message", directAnswer)).error?.code, "BOARD_BUSY");
+    await cli(["auto-queue"], { paused: true, revision: 0 });
+    assert.equal((await act("team_message", answer)).error?.code, "AUTO_QUEUE_PAUSED");
+    assert.equal((await act("team_message", delegated)).error?.code, "AUTO_QUEUE_PAUSED");
+    writeJson(f.binding, { ...binding, goal: { ...binding.goal, status: "paused" } });
+    assert.equal((await act("task_approve", approval)).error?.code, "AUTO_QUEUE_PAUSED");
+    return { text: "Paused", goalStatus: "paused" };
+  });
+  assert.ok(paused.ok, JSON.stringify(paused));
+  f.restartReviewRuntime();
+  assert.deepEqual((await loadTurn()).turn.reasons, []);
+  writeJson(f.binding, binding);
+  await cli(["auto-queue"], { paused: false, revision: 1 });
+  const retry = await loadTurn();
+  assert.equal(retry.turn.reasons.length, 4);
+  assert.deepEqual(retry.turn.reasons.flatMap(reason => reason.kind === "question" ? [reason.sequence] : []),
+    [owner, direct.sequence, pending]);
+  const resumed = await f.iterate(retry.current, retry.turn, async act => {
+    assert.deepEqual((await loadTurn()).turn.reasons, []);
+    assert.ok((await act("task_approve", approval)).ok);
+    assert.ok((await act("task_message", directAnswer)).ok);
+    assert.ok((await act("team_message", answer)).ok);
+    assert.ok((await act("team_message", delegated)).ok);
+    return { text: "Done", goalStatus: "active" };
+  });
+  assert.ok(resumed.ok, JSON.stringify(resumed));
+  f.restartReviewRuntime();
+  assert.deepEqual((await loadTurn()).turn.reasons, []);
+  assert.equal((await cli(["show", draft.id])).status, "ready");
+  const saved: Task = await cli(["show", task.id]);
+  assert.equal(saved.history.filter(event => event.replyToMessage === direct.sequence).length, 1);
+  assert.deepEqual(managerInbox([saved]).filter(message => message.kind === "question" &&
+    message.expertMessage?.to === "manager").map(message => message.sequence), [uncertain]);
+  assert.deepEqual(saved.history.filter(event => event.actor === "manager" && event.expertMessage)
+    .map(event => event.expertMessage?.replyTo), [first, pending, owner]);
+  assert.equal(runtimeEntries(f.project).some(entry => entry.task === "manager:context"), false);
+});
+
 test("a busy draft approval wakes once after release across restart", async t => {
   const { f, id, board, step } = await goalIterationFixture(t, false);
   const [draft] = board.tasks;
