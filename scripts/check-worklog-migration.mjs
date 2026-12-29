@@ -662,8 +662,10 @@ function seedChecksumRestore() {
   const independentId = "e".repeat(24);
   const existing = { id: existingId, day: date, text: daily(existingId, "Исходная запись в SQLite") };
   const independent = { id: independentId, day: date, text: daily(independentId, "Независимый источник") };
+  // A clean closing marker now permits both versions. Keep this boundary unresolved.
+  const uncertain = daily(existingId, "Конфликтующий текст") + "Текст после маркера\n";
   const conflict = checksumBackup(conflictBoard,
-    diary(daily(pendingId, "Новая запись того же месяца") + "\n" + daily(existingId, "Конфликтующий текст")));
+    diary(daily(pendingId, "Новая запись того же месяца") + "\n" + uncertain));
   const otherSource = checksumBackup(conflictBoard, diary(independent.text));
   writeWorklogBlocks(join(conflictBoard, ".tasks", "worklog"), [existing]);
   return { restored, clean, confirmed, ambiguous, existing, pendingId, independent, conflict, otherSource };

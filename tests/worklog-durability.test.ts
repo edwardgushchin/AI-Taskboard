@@ -876,30 +876,49 @@ function watchFixture(t: TestContext) {
   return { project, openBoard, cli };
 }
 
-test("reopening a daily conflict preserves both versions and lets the manager record a new turn", async t => {
-  const { project, openBoard, cli } = watchFixture(t);
+function dailyConflict(t: TestContext) {
+  const board = watchFixture(t);
+  const { project } = board;
   const stored = historicalEntry("same-turn", 0);
+  stored.text = stored.text.replace("19:48", "00:47");
+  const before = historicalEntry("before", 0);
   const neighbor = historicalEntry("same-turn", 1);
-  const alternate = stored.text.replace("19:48", "19:51").replace("Body", "Updated body");
+  const alternate = stored.text.replace("00:47", "00:50").replace("Body", "Updated body");
   const journal = join(project, ".tasks", "worklog");
   mkdirSync(journal, { recursive: true });
   writeWorklogBlocks(journal, [stored]);
   const month = join(project, ".dev-diary", "2026", "11");
-  const source = join(month, mixedDay + ".md");
-  mkdirSync(month, { recursive: true });
-  const conflict = mixedHeader + alternate + "\n" + neighbor.text;
-  writeFileSync(source, conflict);
-  const history = () => cli("worklog-read", { month: "2026-11" })
-    .filter((block: { id: string }) => block.id === stored.id || block.id === neighbor.id);
-
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const issue = await openBoard();
-    assert.equal(issue.reason, "conflict");
-    assert.equal(issue.id, stored.id);
-    assert.equal(readFileSync(source, "utf8"), conflict);
-    assert.deepEqual(history(), [stored]);
+  const path = join(".dev-diary", "2026", "11", mixedDay + ".md");
+  const source = join(project, path);
+  const conflict = mixedHeader + [before.text, alternate, neighbor.text].join("\n");
+  function restore(text = conflict) {
+    mkdirSync(month, { recursive: true });
+    writeFileSync(source, text);
   }
+  restore();
+  const variant = {
+    id: "markdown-" + worklogHash([stored.id, mixedDay, alternate].join("\0")),
+    day: mixedDay, text: alternate, originalId: stored.id, source: path,
+  };
+  const expected = [stored, before, neighbor, variant];
+  function checkHistory() {
+    const history = board.cli("worklog-read", { month: "2026-11" });
+    assert.deepEqual(history.filter((row: { id: string }) =>
+      expected.some(entry => entry.id === row.id) || row.id.startsWith("markdown-")), expected);
+    assert.equal(existsSync(source), false);
+    const report = JSON.parse(readFileSync(join(journal, "markdown-migration.json"), "utf8"));
+    assert.equal(report.complete, true);
+    assert.deepEqual(report.issues, []);
+  }
+  return { ...board, checkHistory, conflict, restore, source, stored, journal };
+}
 
+test("first board opening preserves both daily texts and neighbors without a warning", async t => {
+  const { project, openBoard, checkHistory, conflict, restore } = dailyConflict(t);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    assert.equal(await openBoard(), undefined);
+    checkHistory();
+  }
   const manager = boardWorklog(project, "manager", undefined, true);
   manager.start("thread", "new-turn");
   try {
@@ -908,21 +927,71 @@ test("reopening a daily conflict preserves both versions and lets the manager re
     manager.finish("completed");
     await manager.drain();
   }
+  restore(conflict.replaceAll("\n", "\r\n"));
+  assert.equal(await openBoard(), undefined);
+  checkHistory();
   assert.match(read(project), /ai-taskboard-role:manager/);
+});
 
-  // Keep the alternate outside migration roots and retry with the accepted block.
-  const saved = join(project, "original.md");
-  writeFileSync(saved, readFileSync(source));
-  const resolved = mixedHeader + stored.text + "\n" + neighbor.text;
-  for (const copy of [resolved, resolved, resolved.replaceAll("\n", "\r\n")]) {
-    mkdirSync(month, { recursive: true });
-    writeFileSync(source, copy);
-    assert.equal(await openBoard(), undefined);
-    assert.equal(existsSync(source), false);
-    assert.deepEqual(history(), [stored, neighbor]);
-    assert.equal(readFileSync(saved, "utf8"), conflict);
-    assert.match(read(project), /ai-taskboard-role:manager/);
+test("daily migration retains the source when the stored version cannot be verified", t => {
+  const { project, journal, stored, source, conflict, restore, checkHistory } = dailyConflict(t);
+  const path = join(".dev-diary", "2026", "11", mixedDay + ".md");
+  const ambiguous = conflict.replace(identityMarker(stored.id), identityMarker(stored.id) + "Unassigned text\n");
+  restore(ambiguous);
+  const issue = migrateWorklog(project).issues[0]!;
+  assert.deepEqual([issue.source, issue.id, issue.reason], [path, stored.id, "conflict"]);
+  assert.equal(readFileSync(source, "utf8"), ambiguous);
+  restore();
+  const database = join(journal, "2026-11.sqlite");
+  function setText(text: string) {
+    using db = new DatabaseSync(database);
+    db.prepare("UPDATE blocks SET text = ? WHERE id = ?").run(text, stored.id);
   }
+  setText("damaged");
+  const failure = migrateWorklog(project).issues[0]!;
+  assert.deepEqual([failure.source, failure.id, failure.reason], [path, stored.id, "verification"]);
+  assert.equal(readFileSync(source, "utf8"), conflict);
+  setText(stored.text);
+  assert.equal(migrateWorklog(project).complete, true);
+  checkHistory();
+});
+
+test("daily versions survive a stop after commit and concurrent CLI retries", async t => {
+  const { project, source, journal, conflict, cli, checkHistory, restore } = dailyConflict(t);
+  const exec = DatabaseSync.prototype.exec;
+  const hook = t.mock.method(DatabaseSync.prototype, "exec", function (this: DatabaseSync, sql: string) {
+    exec.call(this, sql);
+    if (sql === "COMMIT") {
+      throw new Error("stop after commit");
+    }
+  });
+  const interrupted = migrateWorklog(project);
+  hook.mock.restore();
+  assert.equal(interrupted.complete, false);
+  assert.match(interrupted.issues[0]!.message, /stop after commit/);
+  assert.equal(readFileSync(source, "utf8"), conflict);
+  assert.equal(readFileSync(join(journal, "markdown-backup", worklogHash(conflict) + ".md"), "utf8"), conflict);
+  assert.equal(cli("worklog-migrate", {}).months[0].added, 0);
+  checkHistory();
+  restore(conflict.replace("Updated body", "Another body"));
+  const run = async () => {
+    const child = spawn(process.execPath, ["src/cli/main.ts", "--project", project, "--json", "worklog-migrate"],
+      { windowsHide: true, stdio: ["ignore", "pipe", "inherit"] });
+    let output = "";
+    child.stdout.setEncoding("utf8").on("data", chunk => {
+      output += chunk;
+    });
+    const [code] = await once(child, "close");
+    assert.equal(code, 0);
+    const result = JSON.parse(output).data;
+    assert.equal(result.complete, true);
+    return result.months[0]?.added ?? 0;
+  };
+  assert.deepEqual((await Promise.all([run(), run()])).sort(), [0, 1]);
+  assert.equal(cli("worklog-migrate", {}).complete, true);
+  const variants = readProjectWorklog(project).filter(row => row.originalId);
+  assert.equal(variants.length, 2);
+  assert.equal(variants[1]!.text, variants[0]!.text.replace("Updated body", "Another body"));
 });
 
 test("board snapshots keep cards and verified history while a named session awaits correction", async t => {

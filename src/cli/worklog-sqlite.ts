@@ -174,6 +174,7 @@ type WorklogInsertOptions = {
   supersedes?: readonly string[];
   verifyIntegrity?: boolean;
   allowCheckoutLineEndings?: boolean;
+  dailySource?: string;
   legacyShifts?: readonly LegacyWorklogShift[];
   legacyBoundary?: { id: string; backup: string };
 };
@@ -251,7 +252,7 @@ function insertWorklogBlocks(root: string, incoming: WorklogBlock[], options: Wo
       alternateDigests.set(block.id, previous.exact_digest);
     }
   }
-  const verifyBlock = (block: WorklogBlock, saved: Record<string, unknown> | undefined) => {
+  const matchesStoredBlock = (block: WorklogBlock, saved: Record<string, unknown> | undefined) => {
     if (typeof saved?.day !== "string" || typeof saved.text !== "string") {
       throw new WorklogVerificationError(block.id);
     }
@@ -259,12 +260,22 @@ function insertWorklogBlocks(root: string, incoming: WorklogBlock[], options: Wo
       if (worklogHash(saved.day + "\0" + saved.text) !== alternateDigests.get(block.id)) {
         throw new WorklogVerificationError(block.id);
       }
-      if (saved.day !== block.day || !sameWorklogMigrationText(saved.text, block.text)) {
+      if (saved.day !== block.day) {
         throw new WorklogConflict(block.id);
+      }
+      if (!sameWorklogMigrationText(saved.text, block.text)) {
+        const closingMarker = "<!-- codex-worklog-entry:" + block.id + " -->";
+        if (!options.dailySource || !/^[0-9a-f]{24}$/.test(block.id) ||
+            !block.text.trimEnd().endsWith(closingMarker) ||
+            block.text.match(/^<!-- codex-worklog-entry:/gm)?.length !== 1) {
+          throw new WorklogConflict(block.id);
+        }
+        return false;
       }
     } else if (saved.day !== block.day || saved.text !== block.text) {
       throw new WorklogVerificationError(block.id);
     }
+    return true;
   };
   if (options.replay && missing.length && missing.length !== blocks.length) {
     throw new WorklogConflict(blocks.find(block => find.get(block.id))!.id);
@@ -272,12 +283,15 @@ function insertWorklogBlocks(root: string, incoming: WorklogBlock[], options: Wo
   const destination = paths(root, previousMonth);
   if (!missing.length && !shifts.size) {
     const path = version(destination.live) ? destination.live : destination.archive;
+    let needsVariant = false;
     if (!options.replay) {
       const verify = (image: DatabaseSync) => {
         if (options.verifyIntegrity) verifyIntegrity(image);
         const findBlock = image.prepare("SELECT day, text FROM blocks WHERE id = ?");
         for (const block of blocks) {
-          verifyBlock(block, findBlock.get(block.id));
+          if (!matchesStoredBlock(block, findBlock.get(block.id))) {
+            needsVariant = true;
+          }
         }
       };
       if (path === destination.live) {
@@ -293,7 +307,9 @@ function insertWorklogBlocks(root: string, incoming: WorklogBlock[], options: Wo
         verify(image);
       }
     }
-    return { path, added: 0, recoveredBoundary };
+    if (!needsVariant) {
+      return { path, added: 0, recoveredBoundary };
+    }
   }
   for (const id of options.supersedes ?? []) {
     if (blocks.some(block => block.id === id) || !find.get(id)) {
@@ -350,14 +366,39 @@ function insertWorklogBlocks(root: string, incoming: WorklogBlock[], options: Wo
     db.exec("CREATE TABLE IF NOT EXISTS recovered_boundaries (backup TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (backup, id)) STRICT");
     db.prepare("INSERT OR IGNORE INTO recovered_boundaries (backup, id) VALUES (?, ?)").run(boundary.backup, boundary.id);
   }
+  let added = missing.length;
   if (!options.replay) {
     for (const block of blocks) {
-      verifyBlock(block, stored.get(block.id));
+      if (matchesStoredBlock(block, stored.get(block.id))) {
+        continue;
+      }
+      // Keep the SQLite identity intact. A checkout with different newlines
+      // must find the same Markdown version after an interrupted cleanup.
+      const id = "markdown-" + worklogHash([block.id, block.day, normalizeWorklogLineEndings(block.text)].join("\0"));
+      const previous = find.get(id);
+      db.exec(`CREATE TABLE IF NOT EXISTS journal.markdown_variants (
+        id TEXT PRIMARY KEY, original_id TEXT NOT NULL, source TEXT NOT NULL
+      ) STRICT`);
+      if (!previous) {
+        insert.run(null, id, block.day, block.text);
+        register.run(id, month, identityDigest(block.text), worklogHash(block.day + "\0" + block.text));
+        db.prepare("INSERT INTO journal.markdown_variants VALUES (?, ?, ?)").run(id, block.id, options.dailySource!);
+        added++;
+      }
+      const variant = stored.get(id);
+      const origin = db.prepare("SELECT original_id, source FROM journal.markdown_variants WHERE id = ?").get(id);
+      const identity = find.get(id);
+      if (origin?.original_id !== block.id || !origin.source || identity?.month !== month ||
+          variant?.day !== block.day || typeof variant.text !== "string" ||
+          !sameWorklogMigrationText(variant.text, block.text) ||
+          identity.exact_digest !== worklogHash(block.day + "\0" + variant.text)) {
+        throw new WorklogVerificationError(id);
+      }
     }
   }
   if (options.verifyIntegrity) verifyIntegrity(db, "journal");
   db.exec("COMMIT");
-  return { path: live, added: missing.length, recoveredBoundary: recoveredBoundary || Boolean(confirmedBoundary) };
+  return { path: live, added, recoveredBoundary: recoveredBoundary || Boolean(confirmedBoundary) };
 }
 
 export function writeWorklogBlocks(root: string, blocks: WorklogBlock[], options: WorklogInsertOptions = {}) {
@@ -418,12 +459,17 @@ export function readWorklogBlocks(root: string, options: { month?: string; searc
       return Number((!search || text.toLowerCase().includes(search)) &&
         (!options.taskId || /^<!-- ai-taskboard-role:[^\r\n]+ -->$/m.exec(text)?.[0].endsWith(" " + options.taskId + " -->")));
     });
+    const variants = db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'markdown_variants'").get();
     return db.prepare(`
-      SELECT id, day, text FROM blocks
+      SELECT blocks.id, day, text ${variants ? ", original_id, source" : ""} FROM blocks
+      ${variants ? "LEFT JOIN markdown_variants USING (id)" : ""}
       WHERE worklog_match(text)
       ORDER BY day, sequence
     `).all()
-      .map(row => ({ id: String(row.id), day: String(row.day), text: String(row.text) }));
+      .map(row => ({
+        id: String(row.id), day: String(row.day), text: String(row.text),
+        ...(row.original_id ? { originalId: String(row.original_id), source: String(row.source) } : {}),
+      }));
   };
   return (options.month ? [options.month] : months(root)).flatMap(month => {
     const { live, archive } = paths(root, month);

@@ -527,6 +527,7 @@ function migrateLocked(project: string, root: string, selected?: string[]) {
           const { path: destination, added, recoveredBoundary } = writeWorklogBlocks(root, blocks, {
             verifyIntegrity: true,
             allowCheckoutLineEndings: true,
+            dailySource: source.incomplete || source.session ? undefined : relative(project, source.path),
             legacyShifts: source.legacyShifts?.filter(({ legacy }) => legacy.day.startsWith(month) &&
               (legacy.id !== source.shiftedBoundary || legacy.id === boundary)),
             legacyBoundary: boundary ? { id: boundary, backup: source.sha256 } : undefined,
