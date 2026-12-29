@@ -4,6 +4,7 @@ import { lstat, mkdir, readFile, readlink, rename, rm, symlink, unlink, writeFil
 import { createServer } from "node:net";
 import { once } from "node:events";
 import { join, relative } from "node:path";
+import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { deflateRawSync, inflateRawSync } from "node:zlib";
 
@@ -18,6 +19,12 @@ const files = new Map<string, { bytes: Buffer; stamp: string }>();
 let dependencyTarget: string | undefined;
 let pending: Promise<void> | undefined;
 let previous = Promise.resolve();
+let failed = false;
+let onRecovery: (() => void) | undefined;
+
+export function onCliSnapshotRecovery(notify: () => void) {
+  onRecovery = notify;
+}
 export let snapshotEndpoint: string | undefined;
 
 function stamp(stat: import("node:fs").BigIntStats) {
@@ -143,6 +150,8 @@ export async function captureCliSnapshot() {
   snapshotEndpoint = endpoint;
   return () => {
     server.close();
+    failed = false;
+    onRecovery = undefined;
     files.clear();
     instructions.clear();
     instructionDirs.length = 0;
@@ -184,7 +193,7 @@ async function verifyDependencies() {
   console.warn("Restored missing or changed CLI dependency junction from the running version");
 }
 
-async function verify(retryMissingParent = true): Promise<void> {
+async function verify() {
   for (const dir of directories) {
     const stat = await lstat(join(root, dir));
     if (!stat.isDirectory()) throw new Error("Invalid CLI source directory: " + dir);
@@ -207,18 +216,17 @@ async function verify(retryMissingParent = true): Promise<void> {
         throw new Error("Invalid CLI source directory: " + dir);
       }
     }));
-    let missingParent = false;
+    let missingParent: Error | undefined;
     for (const result of results) {
       if (result.status === "rejected") {
-        if (result.reason?.code !== "ENOENT" || !retryMissingParent) {
+        if (result.reason?.code !== "ENOENT") {
           throw result.reason;
         }
-        missingParent = true;
+        missingParent = result.reason;
       }
     }
     if (missingParent) {
-      // Recheck every ancestor before writing through a recreated path.
-      return verify(false);
+      throw missingParent;
     }
   }
   const changed: string[] = [];
@@ -249,6 +257,28 @@ async function verify(retryMissingParent = true): Promise<void> {
   }
 }
 
+async function checkSnapshot() {
+  // A cleanup can span several directories or reach files after mkdir.
+  // Restart at the root so each retry checks ancestors for junctions again.
+  const delays = [25, 100];
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await verify();
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT" || attempt >= delays.length) {
+        failed = true;
+        throw error;
+      }
+      await wait(delays[attempt]);
+    }
+  }
+  if (failed) {
+    failed = false;
+    onRecovery?.();
+  }
+}
+
 export function ensureCliSnapshot() {
   if (!files.size) return;
   // Only share a scan that has not started yet. A request arriving mid-scan
@@ -256,7 +286,7 @@ export function ensureCliSnapshot() {
   if (!pending) {
     pending = previous.then(() => {
       pending = undefined;
-      return verify();
+      return checkSnapshot();
     });
     // Report failure to this batch, but allow a later batch to check again.
     previous = pending.catch(() => {});

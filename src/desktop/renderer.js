@@ -4397,7 +4397,9 @@ function draftComposer() {
     return entry;
   };
   let reviewErrorTask;
+  let snapshotWarning = false;
   const message = text => {
+    snapshotWarning = false;
     reviewErrorTask = undefined;
     progress.textContent = text;
     progress.hidden = !text;
@@ -4417,12 +4419,24 @@ function draftComposer() {
     }
   };
   editor.reviewError = (error, id, code) => {
+    if (code === "CLI_SNAPSHOT_RESTORED") {
+      if (snapshotWarning) {
+        message("");
+      }
+      return;
+    }
     if (code === "BOARD_BUSY" || (!code && isBusyNotice(error)) || isReassessmentNotice(error, code)) {
       editor.clearTransientReviewNotice();
       return;
     }
     if (error) {
-      message(t("ui.automatic_review_was_interrupted_2fded29c") + "\n" + error);
+      const snapshot = "Cannot verify the running CLI version. ";
+      if (error.includes(snapshot)) {
+        message(t("ui.cli_snapshot_failed") + "\n" + error.replace(snapshot, ""));
+        snapshotWarning = true;
+      } else {
+        message(t("ui.automatic_review_was_interrupted_2fded29c") + "\n" + error);
+      }
       reviewErrorTask = id;
     } else if (id && id === reviewErrorTask) message("");
   };

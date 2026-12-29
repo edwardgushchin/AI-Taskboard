@@ -4554,8 +4554,8 @@ test("CLI expert directory recovery", async t => {
   const { data: board } = await f.cli(["list", "--compact"]);
 
   const root = join(f.folder, "snapshot");
-  const parent = join(root, "src", "experts", "library", "plugins");
-  const child = join(parent, "design");
+  const parent = join(root, "src", "experts", "builtin", "cro-specialist");
+  const child = join(parent, "skills");
   const file = join(child, "SKILL.md");
   const modulePath = join(root, "src", "desktop", "cli-snapshot.ts");
   const outside = join(f.folder, "outside");
@@ -4568,18 +4568,21 @@ test("CLI expert directory recovery", async t => {
   cpSync(new URL("../src/desktop/agent-instructions", import.meta.url),
     join(dirname(modulePath), "agent-instructions"), { recursive: true });
   cpSync(new URL("../src/desktop/cli-snapshot.ts", import.meta.url), modulePath);
+  const clientPath = join(dirname(modulePath), "cli.ts");
+  cpSync(new URL("../src/desktop/cli.ts", import.meta.url), clientPath);
+  const client: typeof import("../src/desktop/cli.ts") = await import(pathToFileURL(clientPath).href);
   const guard: typeof import("../src/desktop/cli-snapshot.ts") = await import(pathToFileURL(modulePath).href);
   const close = await guard.captureCliSnapshot();
   const mkdir = fs.mkdir;
   let attempts = 0;
-  let fault: "once" | "persistent" | "link" = "once";
+  let fault: "twice" | "persistent" | "link" = "twice";
   let queued: Promise<void> | undefined;
   const mock = t.mock.method(fs, "mkdir", async (path: string, options?: import("node:fs").MakeDirectoryOptions) => {
     if (path === child) {
       attempts++;
-      if (fault !== "once" || attempts === 1) {
+      if (fault !== "twice" || attempts <= 2) {
         await rm(parent, { recursive: true });
-        if (fault === "once") {
+        if (fault === "twice" && attempts === 1) {
           queued = guard.ensureCliSnapshot();
         }
         try {
@@ -4611,23 +4614,57 @@ test("CLI expert directory recovery", async t => {
     await queued;
     assert.deepEqual(f.reviewNotices.filter(notice => notice.error), []);
     assert.equal(reviews, 1);
-    assert.equal(attempts, 2);
+    assert.equal(attempts, 3);
     assert.deepEqual(readdirSync(child), ["SKILL.md"]);
     assert.equal((await f.cli(["show", task.id])).data.history.at(-1).action, "review-approve");
 
     fault = "persistent";
     attempts = 0;
     await rm(child, { recursive: true });
+    const renderer = source("renderer.js");
+    const start = renderer.indexOf("let reviewErrorTask;");
+    const progress = { textContent: "", hidden: true };
+    const editor = runInNewContext(renderer.slice(start, renderer.indexOf("const busy = value", start)) + "\neditor", {
+      editor: {}, progress, t: (key: string) => localization.text(key, {}, "ru"),
+    });
+    let recoveries = 0;
+    guard.onCliSnapshotRecovery(() => {
+      recoveries++;
+      editor.reviewError(undefined, undefined, "CLI_SNAPSHOT_RESTORED");
+    });
     const check = guard.ensureCliSnapshot()!;
     assert.equal(guard.ensureCliSnapshot(), check);
+    const list = client.callCli(f.project, ["list", "--compact"]);
     await assert.rejects(check, { code: "ENOENT" });
-    assert.equal(attempts, 2);
+    const reply = await list;
+    assert.equal(reply.ok, false);
+    assert.equal(reply.error.code, "CLI_UNAVAILABLE");
+    editor.reviewError(reply.error.message);
+    editor.clearTransientReviewNotice();
+    assert.match(progress.textContent, /Не удалось проверить временную копию CLI.*\nlist · ENOENT.*cro-specialist/);
+    assert.doesNotMatch(progress.textContent, /Авторевью/);
+    assert.equal(attempts, 3);
+    assert.equal(recoveries, 0);
+
+    fault = "twice";
+    await guard.ensureCliSnapshot();
+    await guard.ensureCliSnapshot();
+    assert.equal(recoveries, 1);
+    assert.equal(progress.hidden, true);
+    assert.deepEqual(readdirSync(child), ["SKILL.md"]);
+    editor.reviewError("Rejected", task.id);
 
     fault = "link";
     attempts = 0;
+    await rm(child, { recursive: true });
     await assert.rejects(guard.ensureCliSnapshot()!, /Invalid CLI source directory/);
     assert.equal(attempts, 1);
     assert.deepEqual(readdirSync(outside), []);
+    await fs.unlink(parent);
+    fault = "twice";
+    await guard.ensureCliSnapshot();
+    assert.equal(recoveries, 2);
+    assert.match(progress.textContent, /Rejected/);
   } finally {
     mock.mock.restore();
     syncBuiltinESMExports();
