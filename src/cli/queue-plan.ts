@@ -3,6 +3,7 @@ import { inspectReviewQueue } from "./acceptance.ts";
 import { autoQueuePaused, earliestOpenRelease, releaseWait } from "./auto-queue.ts";
 import { unfinishedDependencies } from "./dependencies.ts";
 import { resolveCommit } from "./git.ts";
+import { mergeDeferred } from "./merge-waits.ts";
 import { object, requireRevision, requireState, taskReviewMode, TaskboardError } from "./model.ts";
 import type { AgentLimits, Task, TaskEvent } from "./model.ts";
 import type { BoardStore } from "./storage.ts";
@@ -161,6 +162,9 @@ export function planQueue(store: BoardStore, tasks: Task[], entries: RuntimeEntr
       if (approval && approval.targetHead === targetHead) {
         if (mode === "reviewer-human") {
           return wait("human-acceptance");
+        }
+        if (targetHead !== null && mergeDeferred(settings, task.git?.target)) {
+          return wait("merge-deferred");
         }
         return step(1, "integrate", "approved", pair);
       }

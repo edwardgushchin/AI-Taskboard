@@ -543,7 +543,8 @@ export interface BoardSettings {
   autoModeEnabledAt?: number;
   iterativeGoal?: string;
   autoQueue?: { revision: number; paused: boolean; order: string[]; held: string[];
-    manual?: string[]; conditions?: QueueCondition[] };
+    manual?: string[]; conditions?: QueueCondition[];
+    mergeWaits?: { id: string; target: string; reason: string; expiresAt: string }[] };
 }
 
 export const defaultBoardAgents = {

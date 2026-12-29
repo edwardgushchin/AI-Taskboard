@@ -1652,6 +1652,10 @@ pre { max-height: 290px; margin: 0; overflow: auto; background: var(--lane); pad
   position-anchor: --auto-mode;
   inset: auto auto calc(anchor(top) + 8px) clamp(8px, anchor(left), calc(100vw - 398px));
 }
+#merge-task, #merge-reason {
+  max-width: 100%;
+  min-width: 0;
+}
 #auto-mode-panel label {
   display: flex;
   align-items: center;

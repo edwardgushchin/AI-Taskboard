@@ -442,7 +442,7 @@ test("every command exposed by board:command has a documented positional mapping
   const definition = statements.find(statement => statement.startsWith("const commands ="));
   assert.ok(definition);
   const commands = runInNewContext(stripTypeScriptTypes(definition + "\ncommands")) as Map<string, string[]>;
-  const all = [...commands.keys(), "auto-queue-pause", "application-usage"];
+  const all = [...commands.keys(), "auto-queue-pause", "merge-wait", "application-usage"];
   assert.deepEqual(rows("command"), all.sort());
   for (const action of all) {
     const input = { revision: 4, data: null };
@@ -933,6 +933,8 @@ function rendererBindings() {
     ["root", "command git-publish", "status-publish.click"],
     ["root", "command git-push", "status-tracking.click"],
     ["root", "command settings", "autoModeSwitch.change"],
+    ["root", "command merge-wait", "merge-wait-form.submit"],
+    ["renderMergeWaits", "command merge-wait", "cancel.click"],
     ["root", "command auto-queue-pause", "autoQueuePauseSwitch.change"],
     ["root", "view.panel settings-menu", "app-settings.click app-settings.keydown settings-menu.keydown settings-menu.toggle"],
     ["root", "view.panel branches", "git-branches.toggle"],
