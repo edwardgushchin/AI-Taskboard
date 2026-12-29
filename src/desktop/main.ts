@@ -283,7 +283,7 @@ interface BoardWatch {
   shared?: { runtime: string; context?: string; goalRunning: boolean; activity: string; queue: number; history: number;
     binding: number; iteration: number; unread: number };
   reviewReports: Map<string, ReviewedSubmission>;
-  integrationErrors?: Map<string, { revision: number; head?: string | null }>;
+  integrationErrors?: Map<string, { revision: number; head?: string | null; check: boolean }>;
   reviewerRuns: Map<string, Promise<void>>;
 }
 
@@ -3367,9 +3367,13 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
     }
     return result;
   };
-  const failed = (error: string, id?: string, questionRetry = false) => {
+  const failed = (error: string, id?: string, questionRetry = false, check?: unknown) => {
     if (!questionRetry) {
-      broadcastBoardChat(project, "orchestrator-review-error", { error, id });
+      if (check) {
+        broadcastBoardChat(project, "orchestrator-integration-check", { id, check });
+      } else {
+        broadcastBoardChat(project, "orchestrator-review-error", { error, id });
+      }
     }
     boardWorkRequests.get(projectIdentity(project))?.automationEvent?.({ error });
     boardRequests.get(projectIdentity(project))?.automationEvent?.({ error });
@@ -3471,6 +3475,9 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           if (!board.tasks.some(task => task.id === id && task.status === "review" && task.reviewApproved && task.revision === failure.revision &&
               task.reviewTargetHead === failure.head)) {
             watch.integrationErrors.delete(id);
+            if (failure.check) {
+              broadcastBoardChat(project, "orchestrator-integration-check", { id });
+            }
           }
         }
       }
@@ -3592,12 +3599,17 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           }
           const attempt = integrationKey(task, board.settings);
           const busyAttempt = integrationBusyKey(task, board.settings);
-          watch.integrationErrors?.delete(task.id);
-          const integrationFailed = (message: string) => {
+          const previousCheck = watch.integrationErrors?.get(task.id)?.check;
+          if (!previousCheck) {
+            watch.integrationErrors?.delete(task.id);
+          }
+          const integrationFailed = (message: string, check?: unknown) => {
             watch.integrationErrors ??= new Map();
-            watch.integrationErrors.set(task.id, { revision: task.revision, head: task.reviewTargetHead });
+            watch.integrationErrors.set(task.id, {
+              revision: task.revision, head: task.reviewTargetHead, check: Boolean(check || previousCheck),
+            });
             publishReviewActivity(project);
-            failed(message, task.id);
+            failed(message, task.id, false, check);
           };
           const previousRetry = queue.integrations.get(attempt);
           queue.integrations.delete(busyAttempt);
@@ -3672,6 +3684,10 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           }, { retryBusy: false }));
           if (accepted.ok && (accepted.data.status === "done" || accepted.data.status === "in_progress" || accepted.data.acceptanceWait || accepted.data.acceptanceRepair)) {
             queue.integrations.delete(attempt);
+            watch.integrationErrors?.delete(task.id);
+            if (previousCheck) {
+              broadcastBoardChat(project, "orchestrator-integration-check", { id: task.id });
+            }
           } else if (!accepted.ok) {
             if (accepted.error.code === "STALE_SUBMISSION") {
               retryStaleSubmission("accept " + task.id + ": " + accepted.error.message);
@@ -3703,7 +3719,8 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
               postponeBusy(Math.max(now, Date.now()) + boardBusyReviewDelay, "accept");
               continue;
             }
-            integrationFailed("accept " + task.id + ": " + accepted.error.message);
+            integrationFailed("accept " + task.id + ": " + accepted.error.message,
+              accepted.error.code === "INTEGRATION_CHECK_FAILED" ? accepted.error.details : undefined);
           }
           continue;
         }
@@ -4949,7 +4966,7 @@ async function prepareBoardAttachments(files: PastedFile[], scratch: Set<string>
 }
 
 function broadcastBoardChat(project: string, type: string, details: { id?: string; goalId?: string; goal?: BoardGoal | null; goalRunning?: boolean; goalResuming?: boolean; goalResumeWaiting?: boolean; goalRecoveryWaiting?: boolean; goalConflict?: (BoardGoal & { threadId: string; detectedAt: string }) | null; error?: string;
-  timedOutTasks?: string[]; errorCode?: string; question?: ManagerQuestion | null; managerRun?: ManagerRun | null; managerBusy?: boolean;
+  check?: unknown; timedOutTasks?: string[]; errorCode?: string; question?: ManagerQuestion | null; managerRun?: ManagerRun | null; managerBusy?: boolean;
   managerWork?: ManagerRun | null; items?: RunActivity[] } = {}, except?: Electron.WebContents) {
   for (const { window, tabs } of windowStates.values()) {
     if (!window.isDestroyed() && window.webContents !== except && tabs.some(tab => tab.project === project)) {

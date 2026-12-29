@@ -4404,6 +4404,46 @@ function draftComposer() {
     questionWarning.textContent = ids.map(id => t("ui.manager_question_timeout", { id })).join("\n");
     questionWarning.hidden = !ids.length;
   };
+  const checks = element("div", undefined, "draft-progress integration-checks");
+  checks.hidden = true;
+  checks.setAttribute("role", "status");
+  progress.before(checks);
+  editor.integrationCheck = (id, check) => {
+    const previous = Array.from(checks.children).find(item => item.dataset.task === id);
+    previous?.remove();
+    if (check) {
+      const { command, platform, outcome, exitCode } = check;
+      const reason = () => {
+        if (outcome === "timeout") {
+          return t("checks.timeout");
+        }
+        if (outcome === "start-error") {
+          return t("checks.startError");
+        }
+        if (outcome === "failed" && exitCode !== null) {
+          return t("checks.failed", { code: exitCode });
+        }
+        return t("checks.interrupted");
+      };
+      const details = element("details");
+      details.dataset.task = id;
+      const shortCommand = command.length > 80 ? command.slice(0, 79) + "…" : command;
+      details.append(element("summary", () => [
+        id, t("checks.acceptanceStopped"), t("checks.merge"), shortCommand, platform, reason(), t("checks.log"),
+      ].join(" · ")));
+      details.addEventListener("toggle", () => {
+        if (details.open && !details.querySelector("pre")) {
+          details.append(element("pre", [
+            command + " (" + platform + ")", outcome + " exit=" + exitCode,
+            "run=" + check.runId, "target=" + check.targetHead, "submitted=" + check.head,
+            "tree=" + check.tree, check.output,
+          ].join("\n")));
+        }
+      });
+      checks.prepend(details);
+    }
+    checks.hidden = !checks.childElementCount;
+  };
   let reviewErrorTask;
   let snapshotWarning = false;
   const message = text => {
