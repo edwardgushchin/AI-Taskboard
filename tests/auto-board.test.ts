@@ -1,3 +1,4 @@
+import { writeBlocker } from "../src/cli/write-plan.ts";
 import { fixture as integration, skip } from "./fixtures/integration.ts";
 import { isManual } from "../src/cli/manual-board.ts";
 import { autoQueuePaused } from "../src/cli/auto-queue.ts";
@@ -171,7 +172,7 @@ function fixture(mode = "human", readVersion?: () => Promise<string | undefined>
       return versions.get(project);
     },
     backgroundManagerRequests: new Map(), boardGoalResumes: new Map(), chatRuns: new Set(),
-    isManual, autoQueuePaused, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
+    isManual, autoQueuePaused, writeBlocker, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
     taskReviewMode, taskReviewModeVersion, reviewsAcceptanceRepair, usesIndependentReviewer,
     taskAgentSettings, reviewSkillActionIssue,
     currentActiveGoal: () => iterativeGoal?.goalId,
@@ -716,6 +717,41 @@ test("a free executor slot goes to the eligible urgent card across ready and per
     await f.tick();
     assert.deepEqual(f.launches, [urgentReturn ? "T-0001" : "T-0002"]);
   }
+});
+
+test("a late write conflict skips only that launch in the current pass", async () => {
+  const f = fixture();
+  f.add("T-0431", { priority: "urgent" });
+  f.add("T-0432");
+  f.failLaunch("WRITE_AREA_BUSY");
+  await f.tick();
+  assert.deepEqual(f.launchRequests, ["T-0431", "T-0432"]);
+  assert.deepEqual(f.launches, ["T-0432"]);
+  assert.equal(f.board.tasks[0].status, "ready");
+  f.finish("T-0432");
+  await f.tick();
+  assert.deepEqual(f.launches, ["T-0432", "T-0431"]);
+  f.finish("T-0431");
+  assert.deepEqual(f.errors, []);
+});
+
+test("an overlapping restart leaves capacity for independent work until the plan changes", async () => {
+  const f = fixture();
+  const writePlan = { target: "refs/heads/main", files: [{ path: "visual/render.rs", area: "commands" }] };
+  f.add("T-0428", { status: "in_progress", writePlan });
+  f.add("T-0431", { status: "in_progress", priority: "urgent", writePlan });
+  f.queued.push({ id: "restart", kind: "queue", task: "T-0431", owner: 0, revision: 1, resumeOnReopen: true });
+  f.add("T-0432");
+  await f.tick();
+  assert.deepEqual(f.launches, ["T-0432"]);
+  f.finish("T-0432");
+  f.board.tasks[0].writePlan = undefined;
+  f.board.tasks[0].revision++;
+  await f.tick();
+  assert.deepEqual(f.launches, ["T-0432", "T-0431"]);
+  f.finish("T-0431");
+  await f.tick();
+  assert.deepEqual(f.errors, []);
 });
 
 test("the executor active before reopening resumes ahead of older pending requests", async () => {

@@ -76,7 +76,7 @@ function fields(task: Task, input: Record<string, unknown>): Task {
       ...(updated.schedule.paused && !input.schedulePaused ? { nextAt: nextScheduledRun(updated.schedule, new Date()) } : {}) };
   }
   if (input.writePlan !== undefined) {
-    requireState(task, ["draft", "ready"]);
+    requireState(task, activeStates);
     if (input.writePlan === null) {
       delete updated.writePlan;
     } else {

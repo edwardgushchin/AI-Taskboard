@@ -1,3 +1,4 @@
+import { writeBlocker } from "../src/cli/write-plan.ts";
 import { incompleteDraftReply } from "../src/cli/legacy-draft-discussion.ts";
 import { rpcWatchdogFixture, watchdogTransportSource } from "./fixtures/codex-rpc-watchdog.ts";
 import { activeManagerGoal, managerGoalBinding, managerGoalState } from "../src/cli/manager-goal.ts";
@@ -2130,7 +2131,7 @@ describe("acceptance of a converted queue hold dispatches once when a slot opens
           ...dispatcherRecovery,
           quotaWait: undefined, quotaPlanPaused: () => false, boardBudgetFailure: () => undefined, applicationUpdates: { installing: false }, closingProjects: new Set(),
           subscriptions: new Map([[f.project, watch]]), isManual, taskReviewMode, usesIndependentReviewer, reviewSkillActionIssue,
-          launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals, matchesQueuedExecutor,
+          writeBlocker, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals, matchesQueuedExecutor,
           agentSlots: slots, projectIdentity: (project: string) => project,
           currentActiveGoal: activeManagerGoal, readBoardThread: () => goalId ? { id: goalId } : undefined,
           boardThreadPath: managerGoalBinding, goalMessages, goalQueueCondition, readIterativeGoal, intervalDeadline, iterativeEnabled,
@@ -2452,7 +2453,7 @@ test("executor release dispatch latency", { timeout: 60_000 }, async t => {
         applicationUpdates: { installing: false }, closingProjects: new Set(), subscriptions,
         quotaWait: undefined, quotaPlanPaused: () => scenario === "quota", boardBudgetFailure: () => undefined,
         isManual, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer, matchesQueuedExecutor,
-        isManualExecutorRequest, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
+        isManualExecutorRequest, writeBlocker, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
         agentSlots: { ...slots, entries: () => queue }, projectIdentity: (key: string) => key,
         currentActiveGoal: () => undefined, executorBusy: () => false, runtimeLocation: () => project,
         readBoardSettings: () => settings,
@@ -2588,7 +2589,7 @@ test("release dispatch rechecks the queue and milestone under the start lock", {
     ...dispatcherRecovery,
     quotaWait: undefined, quotaPlanPaused: () => false, boardBudgetFailure: () => undefined, applicationUpdates: { installing: false }, closingProjects: new Set(),
     subscriptions: new Map([[f.project, watch]]), isManual, taskReviewMode, usesIndependentReviewer, reviewSkillActionIssue,
-    launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals, matchesQueuedExecutor,
+    writeBlocker, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals, matchesQueuedExecutor,
     agentSlots: slots, projectIdentity: (project: string) => project,
     chatRuns: new Set(),
     currentActiveGoal: () => undefined,
@@ -3034,7 +3035,7 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
       reviewActivity.push(root);
     },
     isManual, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer, reviewSkillActionIssue,
-    launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals, matchesQueuedExecutor,
+    writeBlocker, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals, matchesQueuedExecutor,
     projectIdentity: (key: string) => key,
     runtimeLocation: () => project,
     runtimeEntries: () => watch.runtime ?? [],
@@ -3350,7 +3351,7 @@ async function noChangesReviewFixture(t: TestContext) {
     boardBudgetFailure: () => undefined, chatRuns: new Set(),
     closingProjects: new Set(), subscriptions: new Map([[project, watch]]),
     isManual, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer, reviewsAcceptanceRepair,
-    launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
+    writeBlocker, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
     agentSlots: f.agentSlots, projectIdentity: (key: string) => key,
     currentActiveGoal: () => undefined, executorBusy: () => false,
     launchTask: (_project: string, id: string) => f.cli(["start", id]),
@@ -3461,7 +3462,7 @@ test("BOARD_BUSY reading or writing auto-acceptance defers only the affected car
     boardBudgetFailure: () => undefined,
     closingProjects: new Set(), subscriptions: new Map([[project, watch]]),
     isManual, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer, reviewSkillActionIssue,
-    launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
+    writeBlocker, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
     agentSlots: createAgentSlots(), projectIdentity: (key: string) => key,
     currentActiveGoal: () => undefined, executorBusy: () => false,
     boardRequests: new Map(), boardWorkRequests: new Map(),
@@ -3544,7 +3545,7 @@ for (const modeChange of [false, true]) {
       boardBudgetFailure: () => undefined,
       closingProjects: new Set(), subscriptions: new Map([[project, watch]]),
       isManual, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer, reviewSkillActionIssue,
-      launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
+      writeBlocker, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
       agentSlots: createAgentSlots(), projectIdentity: (key: string) => key,
       currentActiveGoal: () => undefined, executorBusy: () => false,
       boardRequests: new Map(), boardWorkRequests: new Map(),
@@ -3660,7 +3661,7 @@ test("the queue requests one repair and waits for a compatible independent revie
     quotaWait: undefined, quotaPlanPaused: () => false, applicationUpdates: { installing: false }, boardBudgetFailure: () => undefined,
     closingProjects: new Set(), subscriptions: new Map([[project, watch]]),
     isManual, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer, reviewSkillActionIssue, reviewsAcceptanceRepair,
-    launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
+    writeBlocker, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
     autoReviewTab: () => [...watch.tabs][0], currentActiveGoal: () => undefined,
     agentSlots: { entries: () => [], available: () => 1 }, projectIdentity: (key: string) => key,
     boardRequests: new Map(), boardWorkRequests: new Map(), backgroundManagerRequests: new Map(), chatRuns: new Map(),
@@ -3922,6 +3923,7 @@ test("executor access requeue exposes the committed restart and admits it once a
   const slots = createAgentSlots(true, () => snapshot);
   let paused = true;
   const runtime = runInNewContext(dispatcherSource + "\nnextDeferredExecutor", {
+    writeBlocker,
     ...dispatcherRecovery, agentSlots: slots, matchesQueuedExecutor, isManualExecutorRequest,
     quotaWait: undefined, quotaPlanPaused: () => paused, executorBusy: () => false,
   });
@@ -4244,7 +4246,7 @@ test("BOARD_BUSY delays only the affected board and rebuilds manager notices aft
   const runtime = runInNewContext(dispatcherSource + "\n({ scheduleAutoBoard, autoBoards })", {
     ...dispatcherRecovery, subscriptions, closingProjects: new Set(), applicationUpdates: { installing: false },
     quotaWait: undefined, quotaPlanPaused: () => false, boardBudgetFailure: () => undefined,
-    isManual, taskReviewMode, usesIndependentReviewer, launchableTasks, nextReadyTask, pendingReviewApprovals,
+    isManual, taskReviewMode, usesIndependentReviewer, writeBlocker, launchableTasks, nextReadyTask, pendingReviewApprovals,
     agentSlots: { entries: () => [], available: () => 1 }, projectIdentity: (key: string) => key,
     currentActiveGoal: () => undefined, boardWorkRequests: new Map(), backgroundManagerRequests: new Map(),
     boardRequests: new Map(), chatRuns: new Map(), executorBusy: () => false,
@@ -8966,6 +8968,7 @@ test("resume owner question links only the selected answer and dispatches the sa
     const board = await cli(["list", "--compact"]);
     const agentSlots = createAgentSlots(true);
     const runtime = runInNewContext(dispatcherSource + "\n({ nextDeferredExecutor, launchDeferredExecutor })", {
+      writeBlocker,
       ...dispatcherRecovery, agentSlots, matchesQueuedExecutor, isManualExecutorRequest,
       quotaWait: paused, quotaPlanPaused: () => false, executorBusy: () => false,
       launchTask: async (project: string, key: string) => {

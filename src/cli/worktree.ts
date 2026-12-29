@@ -272,6 +272,9 @@ function saveStart(store: BoardStore, task: Task, lockWaitMs: number, prepareMs:
   } : task;
   const updated = record({ ...planned, blocked: undefined, discussionReturn: undefined, expertLaunchRequested: undefined, nextExpertWork: undefined },
     "start", actor, "in_progress");
+  if (task.launchRequested && !task.origin) {
+    delete updated.launchRequested;
+  }
   updated.history.at(-1)!.startTiming = {
     lockWaitMs, prepareMs, ...(gitWorktreeAddMs !== undefined ? { gitWorktreeAddMs } : {}),
   };

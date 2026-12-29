@@ -129,6 +129,7 @@ import { acknowledgeInterval, goalQueueCondition, intervalDeadline, iterativeEna
   goalEventConditions, goalReserveTarget, iterationDirectiveAfterEdit, normalizeGoalRules, readIterativeGoal, saveIterativeGoal,
   type GoalReason, type IterationDirective, type IterativeGoalState } from "./iterative-goal.ts";
 import type { taskActivity } from "../cli/task-activity.ts";
+import { writeBlocker } from "../cli/write-plan.ts";
 import { hasDispatchPlan, launchableTasks, needsExpertReassessment, nextReadyTask } from "./auto-queue.ts";
 import { autoQueuePaused, autoQueueSettings } from "../cli/auto-queue.ts";
 import { allowsSavedEdit, ownerManagerEdit, remainingBoardTagEdits, savedEditTool, type SavedManagerEdit } from "./manager-saved-edit.ts";
@@ -3373,6 +3374,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
         now < idle.until && !agentSlots.entries(project).some(entry => entry.kind === "queue") &&
         !currentActiveGoal(project)) return;
     queue.idle = undefined;
+    const busyAreas = new Set<string>();
     const attemptedDeferred = new Map<string, "reserve" | "skip">();
     const deferredIntegrations = new Set<string>();
     let executorReleased = false;
@@ -3481,7 +3483,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
         }
         const ready = launchable.filter(task =>
           (task.mergeRepair ? available.reviewer : available.executor > reserved) && !executorBusy(project, task.id) &&
-          !queue.launches.has(launchKey(task)));
+          !busyAreas.has(task.id) && !queue.launches.has(launchKey(task)));
         const scheduled = board.settings.autoMode ? [] : ready.filter(task => task.schedule);
         const canRefreshMilestones = decisionTime - queue.milestonesAt >= 60_000;
         const automatic = ready.filter(task => (board.settings.autoMode || !task.schedule) &&
@@ -3516,6 +3518,11 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
         const result = await launchTask(project, task.id, undefined, false, task.revision, undefined, Boolean(task.schedule), false, false,
           Boolean(board.settings.autoMode), false, controls?.revision ?? 0);
         if (!result.ok) {
+          if (result.error.code === "WRITE_AREA_BUSY") {
+            queue.launches.delete(attempt);
+            busyAreas.add(task.id);
+            return true;
+          }
           if (["BOARD_BUSY", "REVISION_CONFLICT", "INVALID_TRANSITION", "PENDING_OPERATION", "LAUNCH_IN_PROGRESS", "CHAT_BUSY", "EXECUTOR_LIMIT", "REVIEWER_LIMIT",
               "PROVIDER_QUOTA", "BOARD_CODEX_BUDGET", "PROJECT_CLOSING", "DEPENDENCIES_INCOMPLETE", "EXPERT_PLAN_REQUIRED", "EXPERT_PLAN_STALE",
               "AUTO_MODE_DISABLED", "AUTO_QUEUE_PAUSED", "AUTO_QUEUE_CHANGED", "AUTO_RELEASE_WAIT"].includes(result.error.code)) {
@@ -4043,7 +4050,7 @@ function nextDeferredExecutor(board: Board, watch: BoardWatch, available: { exec
       candidates.push({ task, entry });
       continue;
     }
-    if (paced(task, entry) ||
+    if (writeBlocker(task, tasks) || paced(task, entry) ||
         task.expertPlanPending || entry.recoveryPlan?.refusal?.revision === task.revision || deferredExecutorGate(settings, id, entry) ||
         (quotaPaused && !entry.kimiRejectedAt && !settings.autoMode && !reviewReturn && !earlyLaunch && !isManualExecutorRequest(entry) &&
         !writeProbeRetry && !routingRetryAt && writerRetryAt === undefined && !entry.confirmPreviousTurn) ||
@@ -4064,7 +4071,7 @@ function nextDeferredExecutor(board: Board, watch: BoardWatch, available: { exec
     for (const task of tasks) {
       const requested = task.expertLaunchRequested && ["ready", "in_progress"].includes(task.status);
       if (task.questionAudience === "owner") continue;
-      if (paced(task) || (!requested && (task.status !== "in_progress" || task.discussionReturn === undefined)) || task.expertPlanPending || attempted.has(task.id) ||
+      if (writeBlocker(task, tasks) || paced(task) || (!requested && (task.status !== "in_progress" || task.discussionReturn === undefined)) || task.expertPlanPending || attempted.has(task.id) ||
           queued.some(entry => matchesQueuedExecutor(entry, task)) || executorBusy(project, task.id) ||
           (watch.failedDiscussionStarts?.get(task.id) ?? -1) >= task.revision) continue;
       candidates.push({ task });
@@ -4095,7 +4102,7 @@ async function launchDeferredExecutor(project: string, { task, entry }: Deferred
   if (result.ok) {
     return entry?.resumeOnReopen;
   }
-  if (result.error.code === "PENDING_OPERATION") return;
+  if (result.error.code === "PENDING_OPERATION" || result.error.code === "WRITE_AREA_BUSY") return;
   if (entry?.resumeOnReopen &&
       ["BOARD_BUSY", "REVISION_CONFLICT", "CODEX_START_UNCONFIRMED", "AUTO_QUEUE_CHANGED"].includes(result.error.code)) {
     return true;
@@ -4406,6 +4413,9 @@ async function continueAcceptance(project: string, task: Board["tasks"][number])
       if (result.ok) broadcastBoardChat(project, "orchestrator-review-error", { id: task.id });
     } else if (task.acceptanceRepair?.phase === "queued") {
       result = await launchTask(project, task.id, undefined, false, task.revision, undefined, false, true);
+      if (!result.ok && result.error.code === "WRITE_AREA_BUSY") {
+        return;
+      }
       if (result.ok) broadcastBoardChat(project, "orchestrator-review-error", { id: task.id });
     } else if (task.acceptanceRepair?.phase === "checking") {
       const review = await callCli<{ targetHead: string; revision: number; reviewMode: ReviewMode; reviewModeVersion?: number;
@@ -10518,7 +10528,7 @@ async function recordRunFailure(project: string, id: string, reason: string, con
   if (!result.ok && result.error.code !== "INVALID_TRANSITION" && result.error.code !== "REVISION_CONFLICT") return result.error.message;
 }
 
-type LaunchState = Pick<Task, "acceptanceRepair" | "discussionReturn" | "reviewReturn" | "execution" | "agents" | "id" | "title" | "status" | "revision" | "createdAt" | "codexThreadId" | "blocked" | "summary" | "nextStep"> & { questionAudience?: "owner" | "manager"; mergeRepair?: true; expertPlanPending?: true };
+type LaunchState = { writeWait?: ReturnType<typeof writeBlocker> } & Pick<Task, "acceptanceRepair" | "discussionReturn" | "reviewReturn" | "execution" | "agents" | "id" | "title" | "status" | "revision" | "createdAt" | "codexThreadId" | "blocked" | "summary" | "nextStep"> & { questionAudience?: "owner" | "manager"; mergeRepair?: true; expertPlanPending?: true };
 
 function launchManagerTask(project: string, id: string, revision: number, newThread = false, resolveConflicts = false) {
   return launchTask(project, id, undefined, newThread ? "manager" : false, revision, undefined, false, resolveConflicts,
@@ -10670,7 +10680,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     // Team mail changes the question state without changing the task revision.
     const known = !revisionRequest && !newThread && !autoMode && !queued && !scheduled && revision !== undefined
       ? subscriptions.get(project)?.board.tasks.find(task => task.id === id && task.revision === revision &&
-        task.questionAudience !== "owner" && (task.status === "ready" || task.status === "in_progress"))
+        !task.writePlan && task.questionAudience !== "owner" && (task.status === "ready" || task.status === "in_progress"))
       : undefined;
     let current: CliReply<LaunchState> = revisionRequest
       ? await callCli<LaunchState>(project, ["request-changes", id, "--compact"], { ...revisionRequest.input, launchDetails: true })
@@ -10810,6 +10820,18 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       if (!pending.ok) return pending;
       scheduleAgentWork();
       return { ok: true, data: { ...pending.data.task, queued: true } };
+    }
+    if (current.data.writeWait) {
+      if (ordinaryManualStart && !queued) {
+        const pending = await callCli<{ task: LaunchState }>(project, ["start", id, "--compact"], {
+          revision: current.data.revision, actor, launchDetails: true, queueExecutor: true,
+        });
+        if (!pending.ok) return pending;
+        scheduleAgentWork();
+        return { ok: true, data: { ...pending.data.task, queued: true } };
+      }
+      const wait = current.data.writeWait;
+      return cliFailure("WRITE_AREA_BUSY", "Waiting for " + wait.id + " at " + wait.path + " / " + wait.area);
     }
     let releaseSlot: ReturnType<typeof reserveAgent>;
     try {
@@ -11067,7 +11089,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     }
     signal.throwIfAborted();
     const launchSlot = !queued && role === "executor" && !current.data.codexThreadId ? releaseSlot.id : undefined;
-    const started = await callCli<{ task: LaunchState & ExecutorTask } & ({ worktree: string } | { cwd: string })>(project, ["start", id, "--compact"],
+    const started = await callCli<{ task: LaunchState & ExecutorTask; queued?: true } & ({ worktree: string } | { cwd: string })>(project, ["start", id, "--compact"],
       { revision: revision ?? current.data.revision, actor, launchDetails: true, ...(scheduled ? { scheduled } : {}),
         ...(queued ? { queuedExecutor: true } : {}),
         ...(launchSlot ? { launchSlot } : {}),
@@ -11076,7 +11098,14 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
           returnTask && autoQueueRevision !== undefined ? { autoQueueRevision } : {}),
         ...(resolveConflicts ? { resolveConflicts } : {}),
         ...(process.platform === "win32" && client?.windowsSandbox === "elevated" ? { isolatedWorktree: true } : {}) });
+    if (started.ok && started.data.queued) {
+      scheduleAgentWork();
+      return { ok: true, data: { ...started.data.task, queued: true } };
+    }
     if (!started.ok) {
+      if (started.error.code === "WRITE_AREA_BUSY") {
+        return revisionRequest ? current : started;
+      }
       if (queued && ["BOARD_BUSY", "REVISION_CONFLICT", "INVALID_TRANSITION", "CHAT_BUSY", "LAUNCH_IN_PROGRESS",
         "PROJECT_CLOSING", "AUTO_MODE_DISABLED", "AUTO_QUEUE_PAUSED", "AUTO_QUEUE_CHANGED"].includes(started.error.code)) return started;
       if (terminalRestart) {
