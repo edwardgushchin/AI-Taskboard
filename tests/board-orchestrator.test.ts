@@ -68,6 +68,7 @@ import { projectRulesTool, appendRuleTool, goalChatTools, goalWorkTools, manager
   migrateRulesTool } from "../src/desktop/manager-request-context.ts";
 import { russianWriting } from "../src/desktop/russian-writing.ts";
 import { mergeDeferred } from "../src/cli/merge-waits.ts";
+import { reviewBoard } from "./fixtures/watch-review.ts";
 import { autoQueuePaused, autoQueueSettings, earliestOpenRelease, releaseWait, updateAutoQueue } from "../src/cli/auto-queue.ts";
 import { recordBoardChange } from "../src/cli/timeline.ts";
 import { LaunchWaits } from "../src/desktop/launch-waits.ts";
@@ -2026,6 +2027,72 @@ test("only the current owner objective authorizes the reserve rule", async t => 
     }, [], true);
     assert.equal(result.data?.answer, "Checked rule authorization.", JSON.stringify(result));
   }
+});
+
+test("a branch wait keeps deferred integration out of both CLI and manager queue choices", async t => {
+  const f = fixture(t);
+  const { location, git, base } = reviewBoard(f.project, 3);
+  const target = "refs/heads/main";
+  git("branch", "other", base);
+  onBoard(location, store => {
+    store.index.settings.reviewMode = "reviewer";
+    store.index.settings.autoMode = true;
+    store.saveIndex();
+    for (const id of ["T-0001", "T-0002"]) {
+      const task = store.card(id);
+      const checkout = task.git;
+      assert.ok(checkout?.worktree && checkout.submission);
+      const path = checkout.worktree;
+      git("-C", path, "-c", "user.name=Test", "-c", "user.email=test@example.org",
+        "commit", "--allow-empty", "-qm", "Submit " + id);
+      checkout.submission.sha = git("-C", path, "rev-parse", "HEAD");
+      if (id === "T-0002") {
+        checkout.target = "refs/heads/other";
+      } else {
+        task.priority = "urgent";
+      }
+      store.save(task);
+    }
+    store.save({
+      ...store.card("T-0003"), status: "in_progress",
+      git: { target, base, branch: "refs/heads/ai-taskboard/T-0003" },
+    });
+  });
+  await f.pushBoard();
+  const result = await f.run("Check branch waits", async act => {
+    const read = async () => {
+      const cli = await f.cli(["auto-queue"]);
+      const manager = await act("board_auto_queue", {});
+      assert.ok(cli.ok && manager.ok, JSON.stringify([cli.error, manager.error]));
+      assert.deepEqual(manager.data.plan, cli.data.plan);
+      return cli.data;
+    };
+    const initial = await read();
+    assert.equal(initial.plan.next.id, "T-0001");
+    assert.equal(initial.plan.next.action, "integrate");
+    const deferMerges = { id: "T-0003", minutes: 30, reason: "Keep main stable" };
+    const deferred = await act("board_auto_queue", { revision: initial.revision, deferMerges });
+    assert.ok(deferred.ok, JSON.stringify(deferred));
+    const during = await read();
+    assert.equal(during.plan.next.id, "T-0002");
+    assert.equal(during.plan.next.action, "integrate");
+    assert.deepEqual(during.plan.alternatives, []);
+    assert.ok(during.plan.waiting.some((item: { id: string; reason: string }) =>
+      item.id === "T-0001" && item.reason === "merge-deferred"));
+    const resumed = await f.cli(["auto-queue"], { revision: during.revision, resumeMerges: target });
+    assert.ok(resumed.ok, JSON.stringify(resumed));
+    const restored = await read();
+    assert.deepEqual(restored.plan, initial.plan);
+    const again = await f.cli(["auto-queue"], { revision: restored.revision, deferMerges });
+    assert.ok(again.ok, JSON.stringify(again));
+    git("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "--allow-empty", "-qm", "Advance main");
+    const changed = await read();
+    assert.equal(changed.plan.next.id, "T-0001");
+    assert.equal(changed.plan.next.action, "review");
+    assert.equal(changed.plan.next.reason, "target-changed");
+    return { text: "Queue restored" };
+  });
+  assert.equal(result.data?.answer, "Queue restored", JSON.stringify(result));
 });
 
 test("a goal controls the persistent automatic queue and receives live board changes", async t => {

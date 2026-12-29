@@ -49,7 +49,7 @@ export function autoQueuePaused(settings: BoardSettings, id: string) {
 export function updateAutoQueue(store: BoardStore, input: Record<string, unknown>) {
   if (isManual(store.index.settings)) throw new TaskboardError("MANUAL_BOARD", "Automatic queues require an agent board.");
   if (Object.keys(input).some(key => !["revision", "paused", "order", "hold", "release", "deferMerges", "resumeMerges", "replaceHold", "waitFor", "confirm", "linkPublication"].includes(key))) {
-    throw new TaskboardError("INVALID_INPUT", "Use revision, paused, order, hold, release, waitFor, confirm, linkPublication deferMerges, resumeMerges or replaceHold for the automatic queue.");
+    throw new TaskboardError("INVALID_INPUT", "Use revision, paused, order, hold, release, waitFor, confirm, linkPublication, deferMerges, resumeMerges or replaceHold for the automatic queue.");
   }
   reconcileMergeWaits(store);
   const previous = autoQueueSettings(store.index.settings);
