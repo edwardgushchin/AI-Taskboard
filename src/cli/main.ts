@@ -86,6 +86,9 @@ const taskActions = new Set(["approve", "return-to-draft", "request-changes", "c
 const help = [
   "Usage: ai-taskboard [--project PATH] [--json] COMMAND [TASK-ID] [--stdin]",
   "  --project PATH rules list | rules add/update/delete --stdin (manager session, revision, authorization, 1-based index for update/delete)",
+  'check-log TASK-ID [last-error|RUN-ID] [--stdin] lists checks or reads output. Examples:',
+  '  ai-taskboard --project . check-log T-0001 last-error',
+  '  ai-taskboard --project . --json check-log T-0001 --stdin  ({"runId":"…","offset":0,"limit":16384})',
   "Commands: init, list, show, timeline [TASK-ID] [--stdin], daily-summary --stdin, create, update, comment, approve, return-to-draft, start, progress,",
   "          pause, block, resume, unblock, build, preview, submit, review, accept, restore-changes, request-changes, cancel, cleanup, cleanup-status, settings, watch, doctor",
   "          defer-owner-question TASK-ID --stdin (actor manager, revision, question, reason; requires --project)",
@@ -2516,15 +2519,15 @@ async function main() {
     if (values.json) send({ ok: true, data: { help } });
     else process.stdout.write(help + "\n");
   } else {
-    const takesExtra = command === "attachment" || (command === "tag" && id === "assign") ||
+    const takesExtra = command === "check-log" || command === "attachment" || (command === "tag" && id === "assign") ||
       (command === "doctor" && id === "stage-journal");
     if (unexpected !== undefined || (extra !== undefined && !takesExtra)) {
       throw new TaskboardError("INVALID_INPUT", "Unexpected positional argument.");
     }
     if (values.archived && command !== "list") throw new TaskboardError("INVALID_INPUT", "Use --archived with list.");
     if (values.tag !== undefined && command !== "list") throw new TaskboardError("INVALID_INPUT", "Use --tag with list.");
-    if (values.profile !== undefined && !["restart", "desktop", "project-checks"].includes(command)) {
-      throw new TaskboardError("INVALID_INPUT", "Use --profile with restart, desktop or project-checks.");
+    if (values.profile !== undefined && !["restart", "desktop", "project-checks", "check-log"].includes(command)) {
+      throw new TaskboardError("INVALID_INPUT", "Use --profile with restart, desktop, check-log or project-checks.");
     }
     if (command === "restart") {
       const profile = values.profile ?? defaultDesktopProfile();
@@ -2536,6 +2539,34 @@ async function main() {
       return;
     }
     const input = readInput(values.stdin, values["input-file"]);
+    if (command === "check-log") {
+      const profile = values.profile ?? checkProfile();
+      if (!id || !values.project || !isAbsolute(profile) || profile.includes("\0") ||
+          (extra !== undefined && (input.runId !== undefined || input.lastError !== undefined))) {
+        throw new TaskboardError("INVALID_INPUT", "Specify --project, a task and at most one check selector.");
+      }
+      const location = locateBoard(values.project);
+      new BoardStore(location).card(id);
+      const { readCheckLog } = await import("./check-log.ts");
+      const query = extra === "last-error" ? { lastError: true } : extra === undefined ? {} : { runId: extra };
+      const data = readCheckLog(profile, location.root, id, { ...input, ...query });
+      if (values.json) {
+        send({ ok: true, data });
+      } else if (data.runs) {
+        const rows = data.runs.map((run: Record<string, unknown>) => [
+          run.runId, new Date(Number(run.started)).toISOString(), run.stage, run.platform, run.command,
+          run.outcome, run.reason, "tree=" + run.tree,
+        ].filter(Boolean).join(" · "));
+        process.stdout.write(rows.join("\n") + (rows.length ? "\n" : "No recorded checks.\n"));
+      } else {
+        const { output, ...info } = data;
+        for (const [key, value] of Object.entries(info)) {
+          process.stdout.write(key + "=" + (typeof value === "object" ? JSON.stringify(value) : value) + "\n");
+        }
+        process.stdout.write("\n" + output);
+      }
+      return;
+    }
     if (command === "project-checks") {
       const profile = values.profile ?? checkProfile();
       if (!values.project || !isAbsolute(profile) || profile.includes("\0") ||

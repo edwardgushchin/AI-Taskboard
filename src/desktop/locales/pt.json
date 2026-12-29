@@ -28,6 +28,8 @@
   "checks.failed": "Falha na verificação, código {code}",
   "checks.startError": "Não foi possível iniciar a verificação",
   "checks.interrupted": "Verificação interrompida",
+  "checks.more": "Ler mais",
+  "checks.lastError": "Último erro",
   "checks.log": "Ver registo",
   "checks.timeout": "Tempo esgotado",
   "checks.no-match": "Nenhum arquivo correspondente",

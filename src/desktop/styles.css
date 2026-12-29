@@ -453,6 +453,21 @@ body:has(> .project-tabs:not([hidden]))::before {
   overflow: auto;
   overscroll-behavior: contain;
 }
+#check-history .integration-checks {
+  max-height: none;
+  padding: 0 12px 12px;
+}
+#check-history select {
+  display: block;
+  width: 100%;
+  margin-bottom: 8px;
+}
+#check-history button + button {
+  margin-left: 8px;
+}
+#check-history pre {
+  max-height: 35vh;
+}
 .integration-checks summary {
   cursor: pointer;
 }

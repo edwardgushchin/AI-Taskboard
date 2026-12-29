@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { saveCheckLog, readCheckLog } from "../src/cli/check-log.ts";
+import { reports } from "../src/desktop/project-check-runner.ts";
 import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
@@ -183,7 +186,7 @@ test("desktop restores binary attachments and rejects malformed samples and enco
     [new Float32Array([-1, 0.5]), "ru"]);
 });
 
-function headlessHandlers() {
+function headlessHandlers(checks?: { project: string; cli: (args: string[], input: unknown) => unknown }) {
   const handlers = new Map<string, Invoke>();
   const selected = statements.filter(statement =>
     statement.startsWith("const commands =") ||
@@ -191,6 +194,7 @@ function headlessHandlers() {
     /^ipcMain\.handle\("(board:command|codex:taskAccess|board:reorderTab)"/.test(statement));
   const tabs = ["a", "b", "c"].map(project => ({ project, window: { webContents: { id: 1 } } }));
   const active = tabs[0];
+  if (checks) active.project = checks.project;
   const changes: string[][] = [];
   const owner = { tabs, active };
   const context = {
@@ -204,9 +208,12 @@ function headlessHandlers() {
     t: (key: string) => key,
     cliFailure: (code: string, message: string) => ({ ok: false, error: { code, message } }),
     executorBusy: () => true,
-    callCli: async (project: string, [action]: string[]) => {
+    callCli: async (project: string, [action, id]: string[], input: unknown) => {
       assert.equal(project, active.project);
       switch (action) {
+        case "check-log":
+          assert.ok(checks);
+          return checks.cli([action, id], input);
         case "settings":
           return { ok: true, data: { reviewMode: "reviewer-human" } };
         case "show":
@@ -414,6 +421,8 @@ function rendererBindings() {
     ["taskEditor", "command update", "scheduleMode.change month.change"],
     ["reviewAttemptsDetails", "reviewerChat", "ui.retry_loading_d44dbc69"],
     ["reviewAttemptsDetails", "command metrics", "details.toggle"],
+    ["checkHistory", "command check-log", "details.toggle checks.log lastError"],
+    ["showCheckLog", "command check-log", "more"],
     ["showTask", "view.task", "retry button task_question.open_dialogue_button"],
     ["showTask", "command milestone", "ui.github_milestone_11d33bfa"],
     ["showTask", "command update", "picker.change ui.resume_schedule ui.edit_c25be9fb"],
@@ -1191,6 +1200,94 @@ test("renderer view actions apply filters, browse results and reject stale reque
 });
 
 const cli = fileURLToPath(new URL("../src/cli/main.ts", import.meta.url));
+
+test("check-log reads the same failed attempt through the card and offline CLI after restart", async t => {
+  const profile = realpathSync(mkdtempSync(join(tmpdir(), "check-history-")));
+  t.after(() => {
+    rmSync(profile, { recursive: true, force: true, maxRetries: 5 });
+    assert.ok(!existsSync(profile));
+  });
+  const [project, other] = ["Проект A", "Проект B"].map(name => {
+    const root = join(profile, name);
+    mkdirSync(root);
+    initializeBoard({ root, directory: join(root, ".tasks"), repository: null }, store =>
+      store.create(createTask(store.allocateId(), { actor: "user", title: "Logs" })));
+    return root;
+  });
+  const id = "T-0001";
+  const dir = reports(profile, project);
+  const boardFile = join(project, ".tasks", "board.json");
+  const before = readFileSync(boardFile);
+  const runId = randomUUID();
+  const failure = {
+    runId, stage: "merge", command: "cargo test", platform: "WSL archlinux", durationMs: 230,
+    environment: { host: "win32", versions: { token: "sensitive" } },
+    passed: false, outcome: "failed", exitCode: 101, reason: "StorageFull", truncated: true,
+    targetHead: "a".repeat(40), submitted: "b".repeat(40), tree: "c".repeat(40),
+  };
+  const invoke = (root: string, args: string[], input: unknown, json = true) => {
+    const result = spawnSync(process.execPath, [cli, "--project", root, "--profile", profile,
+      ...(json ? ["--json"] : []), ...args, "--stdin"], {
+      encoding: "utf8", input: JSON.stringify(input), windowsHide: true,
+    });
+    assert.ok(result.stdout, result.stderr);
+    return json ? JSON.parse(result.stdout) : result.stdout;
+  };
+  const api = preload("preload.cjs", headlessHandlers({
+    project, cli: (args, input) => invoke(project, args, input),
+  }).invoke);
+  const ui = (input: unknown) => api.command("check-log", id, input, project);
+  const args = ["check-log", id];
+  for (const outcome of ["timeout", "start-error"]) {
+    saveCheckLog(dir, id, { ...failure, runId: randomUUID(), outcome, reason: outcome, exitCode: null,
+      stage: outcome === "timeout" ? "submit" : "review" }, outcome);
+    const last = invoke(project, [...args, "last-error"], {});
+    assert.equal(last.data.outcome, outcome);
+    assert.deepEqual(await ui({ lastError: true }), last);
+  }
+  const output = "x".repeat(16383) + "🐾\nStorageFull\npassword=sensitive";
+  saveCheckLog(dir, id, failure, output);
+  saveCheckLog(dir, id, { ...failure, runId: randomUUID(), passed: true, outcome: "passed",
+    exitCode: 0, reason: null, truncated: false, tree: "d".repeat(40) }, "OK");
+  const list = invoke(project, args, {});
+  assert.equal(list.data.runs.length, 4);
+  assert.deepEqual(await ui({}), list);
+  assert.doesNotMatch(JSON.stringify(list), /sensitive/);
+  const first = invoke(project, [...args, runId], {});
+  assert.deepEqual(await ui({ lastError: true }), first);
+  assert.equal(first.data.exitCode, 101);
+  assert.equal(first.data.reason, "StorageFull");
+  assert.equal(first.data.truncated, true);
+  const page = { runId, offset: first.data.nextOffset };
+  const second = invoke(project, args, page);
+  assert.deepEqual(await ui(page), second);
+  assert.equal(first.data.output + second.data.output, output.replace("sensitive", "[redacted]"));
+  assert.match(invoke(project, [...args, "last-error"], {}, false), /StorageFull/);
+  const foreign = invoke(other, args, { runId });
+  assert.equal(foreign.error.code, "CHECK_LOG_NOT_FOUND");
+  assert.deepEqual(await ui({ runId: randomUUID() }), foreign);
+  assert.deepEqual(readFileSync(boardFile), before);
+  const otherDir = reports(profile, other);
+  saveCheckLog(otherDir, id, failure, "other board");
+  assert.equal(invoke(other, args, { runId }).data.output, "other board");
+  assert.deepEqual(await ui({ runId }), first);
+  for (const offset of ["1a", "1e2", -1, 16384]) {
+    assert.throws(() => readCheckLog(profile, project, id, { runId, offset }), { code: "INVALID_INPUT" });
+  }
+  for (let i = 0; i < 128; i++) {
+    saveCheckLog(dir, id, { runId: randomUUID(), passed: true, truncated: false }, "");
+  }
+  assert.throws(() => readCheckLog(profile, project, id, { runId }), { code: "CHECK_LOG_EXPIRED" });
+  const broken = new DatabaseSync(join(dir, "history.sqlite"));
+  try {
+    broken.exec("DROP TABLE runs");
+  } finally {
+    broken.close();
+  }
+  const unavailable = invoke(project, args, { runId });
+  assert.equal(unavailable.error.code, "CHECK_LOG_UNAVAILABLE");
+  assert.deepEqual(await ui({ runId }), unavailable);
+});
 
 function desktopWindows(projects: (string | undefined)[]) {
   const html = { href: "file:///index.html" };

@@ -4461,11 +4461,7 @@ function draftComposer() {
       ].join(" · ")));
       details.addEventListener("toggle", () => {
         if (details.open && !details.querySelector("pre")) {
-          details.append(element("pre", [
-            command + " (" + platform + ")", outcome + " exit=" + exitCode,
-            "run=" + check.runId, "target=" + check.targetHead, "submitted=" + check.head,
-            "tree=" + check.tree, check.output,
-          ].join("\n")));
+          showCheckLog(details, project, id, { runId: check.runId }, check);
         }
       });
       checks.prepend(details);
@@ -6469,6 +6465,9 @@ async function showTask(id, dialogue = false, source, retryStale = true, approva
     body.append(explanation);
   }
   savedChangesSection(task, task.savedChanges);
+  if (!manualBoard()) {
+    body.append(checkHistory(project, id, openDetails.has("check-history")));
+  }
   if (task.tags.length) {
     const tags = element("div", undefined, "task-tags");
     tags.id = "task-sheet-tags";
@@ -6655,6 +6654,85 @@ async function showTask(id, dialogue = false, source, retryStale = true, approva
     byId("task-chat-input").focus({ preventScroll: true });
     byId("task-chat-input").setSelectionRange(focusedChat.selectionStart, focusedChat.selectionEnd);
   }
+}
+
+async function showCheckLog(container, project, id, query, fallback) {
+  const log = element("pre");
+  container.append(log);
+  const load = async () => {
+    const result = await api.command("check-log", id, query, project);
+    if (!result.ok) {
+      log.append(result.error.code + " · " + result.error.message);
+      if (fallback && !query.offset) {
+        log.append("\n" + fallback.output);
+      }
+      return;
+    }
+    const { output, offset, nextOffset, ...info } = result.data;
+    if (!offset) {
+      const { command, platform, stage, durationMs, outcome, exitCode, reason, ...metadata } = info;
+      log.append(command + " · " + platform + "\n");
+      const status = [stage, durationMs + " ms", outcome];
+      if (exitCode !== null) status.push("exit=" + exitCode);
+      if (reason && reason !== outcome && reason !== outcome + " exit=" + exitCode) status.push(reason);
+      log.append(status.join(" · ") + "\n");
+      for (const [key, value] of Object.entries(metadata)) {
+        log.append(key + "=" + (typeof value === "object" ? JSON.stringify(value) : value) + "\n");
+      }
+      log.append("\n");
+    }
+    log.append(output);
+    if (nextOffset !== undefined) {
+      query = { runId: info.runId, offset: nextOffset };
+      const more = button(() => t("checks.more"), () => {
+        more.remove();
+        return load();
+      }, "quiet");
+      container.append(more);
+    }
+  };
+  await load();
+}
+
+function checkHistory(project, id, open) {
+  const details = taskDetails("check-history", () => t("checks.title"), () => t("checks.log"), open);
+  const content = element("div", undefined, "integration-checks");
+  details.append(content);
+  details.addEventListener("toggle", async () => {
+    content.replaceChildren();
+    if (!details.open) {
+      return;
+    }
+    const list = element("div");
+    content.append(list);
+    const result = await api.command("check-log", id, {}, project);
+    if (!result.ok) {
+      list.append(result.error.code + " · " + result.error.message);
+      return;
+    }
+    const view = element("div");
+    const display = query => {
+      const page = element("div");
+      view.replaceChildren(page);
+      return showCheckLog(page, project, id, query);
+    };
+    const lastError = button(() => t("checks.lastError"), () => display({ lastError: true }), "quiet");
+    if (!result.data.runs.length) {
+      list.append(element("p", () => t("server.history_empty")));
+      list.append(lastError, view);
+      return;
+    }
+    const select = element("select");
+    select.setAttribute("aria-label", t("checks.title"));
+    for (const run of result.data.runs) {
+      const label = [new Date(run.started).toLocaleString(), run.stage, run.name, run.outcome, run.runId].join(" · ");
+      const option = element("option", label);
+      option.value = run.runId;
+      select.append(option);
+    }
+    list.append(select, button(() => t("checks.log"), () => display({ runId: select.value }), "quiet"), lastError, view);
+  });
+  return details;
 }
 
 function taskDetails(id, title, hint, open) {

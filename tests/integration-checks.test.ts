@@ -33,6 +33,13 @@ test("approved merge failure returns once, respects holds, preserves local state
   const manual = await cli(accept, { ...input, autoMode: false }, "INTEGRATION_CHECK_FAILED");
   assert.equal(manual.details.tree, tree);
   assert.equal(manual.details.command, "deslop-please");
+  const log = await cli(["check-log", id, "last-error"], { limit: 65536 });
+  assert.equal(log.runId, manual.details.runId);
+  assert.equal(log.stage, "merge");
+  assert.equal(log.submitted, submitted);
+  assert.equal(log.targetHead, targetHead);
+  assert.equal(log.tree, tree);
+  assert.equal(log.output, manual.details.output);
   assert.match(manual.details.output, /long-file/);
   assert.ok(!manual.message.includes(tree));
   assert.doesNotMatch(manual.message, /long-file|run=/);
