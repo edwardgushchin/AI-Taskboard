@@ -1558,6 +1558,8 @@
   "autoMode.waitingOrInterval": "Cel oczekiwania na wydarzenie lub do {time}",
   "autoMode.event.status": "Zmiana statusu",
   "autoMode.event.blocked": "zablokowane",
+  "autoMode.event.draft": "szkic do zatwierdzenia",
+  "autoMode.event.question": "pytanie oczekujące na odpowiedź",
   "autoMode.event.submitted": "wysłane lub zakończone",
   "autoMode.event.idle": "Żadnej aktywności pracy dla",
   "autoMode.event.interval": "Interfejs wyczerpany",

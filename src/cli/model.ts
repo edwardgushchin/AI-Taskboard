@@ -217,7 +217,7 @@ export interface TaskEvent {
   draftDependencySource?: { id: string; question: number };
   draftDependencyId?: string;
   draftDependencyRequiresChoice?: true;
-  expertMessage?: { from: string; to: string; replyTo?: number; ownerAnswerSequence?: number; ownerConfirmationSequence?: number; targetHead?: string };
+  expertMessage?: { from: string; to: string; technical?: true; replyTo?: number; ownerAnswerSequence?: number; ownerConfirmationSequence?: number; targetHead?: string };
   targetChanged?: true;
   targetReplyHead?: string;
   readyToSubmit?: { revision: number; head: string | null };

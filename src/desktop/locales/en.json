@@ -195,6 +195,8 @@
   "autoMode.waitingOrInterval": "Goal waiting for an event or until {time}",
   "autoMode.event.status": "status change",
   "autoMode.event.blocked": "blocked",
+  "autoMode.event.draft": "draft awaiting approval",
+  "autoMode.event.question": "question awaiting an answer",
   "autoMode.event.submitted": "submitted or completed",
   "autoMode.event.idle": "no work activity for",
   "autoMode.event.interval": "interval elapsed",

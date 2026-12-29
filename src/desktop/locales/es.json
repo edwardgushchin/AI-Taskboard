@@ -1542,6 +1542,8 @@
   "autoMode.waitingOrInterval": "El objetivo espera un evento o hasta {time}",
   "autoMode.event.status": "Cambios de estatus",
   "autoMode.event.blocked": "obstruido",
+  "autoMode.event.draft": "borrador pendiente de aprobación",
+  "autoMode.event.question": "pregunta pendiente de respuesta",
   "autoMode.event.submitted": "Enviado o completado",
   "autoMode.event.idle": "No hay actividad laboral para",
   "autoMode.event.interval": "Intervalo de desplazamiento",
