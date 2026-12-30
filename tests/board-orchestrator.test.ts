@@ -11377,13 +11377,21 @@ test("skill command recovery requires a matching repair and fresh proof", async 
         calls++;
         assert.equal(actual, command);
         assert.equal(limit, calls === 1 ? 120_000 : 600_000);
+        onBoard(location, store => {
+          const current = store.card(task.id);
+          store.save(changeTask(current, "progress", { revision: current.revision, summary: "Check in progress" }));
+        });
         const timedOut = 150_000 > limit! || expired;
         return { exitCode: timedOut ? 124 : 0, stdout: "", stderr: "diagnostic", timedOut };
       };
       const first = await attempt().runCommand(input, execute);
       assert.ok(!first.ok);
       assert.match(first.error.message, /120 с.*Длительность.*cli-parity/);
-      assert.equal((await attempt().runCommand(input, execute)).ok, false);
+      assert.ok(first.error.details);
+      const afterProgress = onBoard(location, store => store.card(task.id));
+      assert.equal(afterProgress.revision, input.revision + 1);
+      assert.equal(afterProgress.skillTimeouts?.[0].state, "waiting");
+      assert.equal((await attempt().runCommand({ ...input, revision: afterProgress.revision }, execute)).ok, false);
       assert.equal(calls, 1);
       const { block } = first.error.details as { block: { reason: string; condition: string } };
       const blocked = onBoard(location, store => store.save(changeTask(store.card(task.id), "block", block)));
@@ -11427,7 +11435,7 @@ test("skill command recovery requires a matching repair and fresh proof", async 
       assert.equal(next.ok, !expired);
       if (!next.ok) {
         assert.match(next.error.message, /600 с.*\nПовтор исчерпан.*\ndiagnostic/);
-        assert.equal((await attempt().runCommand(input, execute)).ok, false);
+        assert.equal((await attempt().runCommand({ ...input, revision: resumed.revision + 1 }, execute)).ok, false);
       }
       assert.equal(calls, 2);
       const saved = onBoard(location, store => store.card(task.id));
@@ -11437,12 +11445,40 @@ test("skill command recovery requires a matching repair and fresh proof", async 
         method: "item/completed",
         params: { threadId: thread, item: { ...item, status: "completed", result: { isError: !next.ok } } },
       }, thread);
-      assert.equal((await fresh.verify(input)).ok, !expired);
+      assert.equal(saved.revision, resumed.revision + 1);
+      assert.equal((await fresh.verify(input)).ok, false);
+      assert.equal((await fresh.verify({ revision: saved.revision })).ok, !expired);
       if (!expired) {
         onBoard(location, store => requireExpertResults(store.card(task.id), "work"));
       }
     });
   }
+  await t.test("a replaced assignment rejects the old timeout and success", async () => {
+    const command = "node --test";
+    const original = onBoard(location, store => {
+      const created = store.create({
+        ...createTask(store.allocateId(), { actor: "user", title: "Changed assignment" }),
+        status: "in_progress", workingDirectory: f.project,
+      });
+      return createExpertPlan(store, created.id, { ...plan(command), revision: created.revision }).parent;
+    });
+    const evidence = skillEvidence(f.project, "work", randomUUID(), original.id);
+    evidence.bind(undefined, randomUUID());
+    for (const timedOut of [true, false]) {
+      const current = onBoard(location, store => store.card(original.id));
+      const check = current.expertTeam!.work!.skillChecks!.workflow;
+      assert.ok("command" in check);
+      const result = await evidence.runCommand({ revision: current.revision, command: check.command }, async () => {
+        onBoard(location, store => createExpertPlan(store, current.id, {
+          ...plan(timedOut ? corrected : command), revision: current.revision,
+        }));
+        return { exitCode: timedOut ? 124 : 0, timedOut, stdout: "", stderr: "" };
+      });
+      assert.ok(!result.ok);
+      assert.equal(result.error.code, "REVISION_CONFLICT", JSON.stringify(result));
+      assert.equal(onBoard(location, store => store.card(current.id)).skillTimeouts, undefined);
+    }
+  });
   const timeouts = new Map([
     ["timeout", corrected],
     ["spaces", "node  --test"],

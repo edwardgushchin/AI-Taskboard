@@ -2,7 +2,7 @@ import { compareDocument } from "./document-scan.ts";
 import type { DocumentScan } from "../cli/model.ts";
 import { scansStdin } from "./skill-command.ts";
 import { isDeepStrictEqual } from "node:util";
-import { locateBoard, onBoard } from "../cli/storage.ts";
+import { type BoardStore, locateBoard, onBoard } from "../cli/storage.ts";
 import { requireRevision, requireState, TaskboardError } from "../cli/model.ts";
 import type { ReviewSkillAttempt, SkillCheck, Task, TaskEvent } from "../cli/model.ts";
 import { reviewSkillBinding, reviewSkillTools, requireReviewSkillActions, skillCommandArgs, skillProofScope, stageEpoch } from "../cli/expert-team.ts";
@@ -107,12 +107,13 @@ export function skillEvidence(project: string, phase: "work" | "review", session
   };
   const documents = new Map<string, DocumentScan>();
   const running = new Set<string>();
+  const completedAcrossRevisions = new Map<string, { started: number; finished: number }>();
   const runCommand = async (input: Record<string, unknown>, execute: (command: string, stdin?: string, argv?: string[], timeoutMs?: number) => Promise<{
     exitCode: number; stdout: string; stderr: string; timedOut?: boolean;
   }>) => {
     const { key, command, revision } = input ?? {};
     if (!assignedTask || phase !== "work" || !lead || typeof command !== "string" ||
-        !Number.isSafeInteger(revision) || (key !== undefined && (typeof key !== "string" || !key))) {
+        typeof revision !== "number" || !Number.isSafeInteger(revision) || (key !== undefined && (typeof key !== "string" || !key))) {
       return cliFailure("INVALID_INPUT", "Supply the current revision and exact command in the assigned executor run.");
     }
     const scan = scansStdin(command);
@@ -163,7 +164,10 @@ export function skillEvidence(project: string, phase: "work" | "review", session
               ? { ...item, state: "spent", condition: "Повтор уже назначен. Проверьте результат запуска." }
               : item) });
         }
-        return { skills: matches, context: task.git, policy: [...policies][0], retry: !!timeout };
+        return {
+          skills: matches, context: task.git, policy: [...policies][0], retry: !!timeout,
+          scope, createdAt: task.createdAt, historyLength: task.history.length, thread: lead,
+        };
       });
       if (assignment.blocked) {
         const reply = cliFailure("SKILL_COMMAND_FAILED", assignment.blocked.reason + "\n" + assignment.blocked.condition);
@@ -178,6 +182,21 @@ export function skillEvidence(project: string, phase: "work" | "review", session
         documents.set(identity, data.document);
         return { ok: true as const, data };
       }
+      const currentAttempt = (store: BoardStore) => {
+        const task = store.card(assignedTask);
+        requireState(task, ["in_progress"]);
+        // Progress may advance the revision without replacing the assignment or the running stage.
+        if (task.createdAt !== assignment.createdAt || task.revision < revision ||
+            lead !== assignment.thread || task.history.length < assignment.historyLength ||
+            stageEpoch(task, phase) >= assignment.historyLength ||
+            task.history.slice(assignment.historyLength).some(event => event.to ||
+              (key && event.expertStageRun?.phase === phase && event.expertStageRun.key === key)) ||
+            !isDeepStrictEqual(skillProofScope(store, task, phase, key), assignment.scope)) {
+          throw new TaskboardError("REVISION_CONFLICT", "The skill assignment or attempt changed during execution.");
+        }
+        return task;
+      };
+      completedAcrossRevisions.delete(identity);
       const timeoutMs = retry ? 600_000 : 120_000;
       const started = performance.now();
       const result = await execute(command, scan ? input.stdin as string : undefined, undefined, timeoutMs);
@@ -208,10 +227,7 @@ export function skillEvidence(project: string, phase: "work" | "review", session
             reply.error.message = block.reason + "\n" + block.condition + "\n" + (result.stderr || result.stdout).slice(-4000);
           }
           onBoard(locateBoard(project), store => {
-            const task = store.card(assignedTask);
-            if (task.status !== "in_progress" || task.revision !== revision) {
-              return;
-            }
+            const task = currentAttempt(store);
             const skillTimeouts = task.skillTimeouts?.filter(item => item.command !== command || item.key !== key) ?? [];
             if (result.timedOut) {
               skillTimeouts.push({ ...block, command, key, state: retry ? "spent" : "waiting" });
@@ -225,14 +241,21 @@ export function skillEvidence(project: string, phase: "work" | "review", session
         }
         return reply;
       }
-      if (retry) {
-        onBoard(locateBoard(project), store => {
-          const task = store.card(assignedTask);
-          requireState(task, ["in_progress"]);
-          requireRevision(task, revision, true);
+      const finished = onBoard(locateBoard(project), store => {
+        const task = currentAttempt(store);
+        if (retry) {
           const remaining = task.skillTimeouts?.filter(item => item.key !== key || item.command !== command);
-          store.save({ ...task, skillTimeouts: remaining?.length ? remaining : undefined });
-        });
+          const failure = task.skillCommandFailure;
+          store.save({
+            ...task,
+            skillTimeouts: remaining?.length ? remaining : undefined,
+            skillCommandFailure: failure?.command === command && failure.key === key ? undefined : failure,
+          });
+        }
+        return task.revision;
+      });
+      if (finished !== revision) {
+        completedAcrossRevisions.set(identity, { started: revision, finished });
       }
       return { ok: true as const, data: result };
     } catch (error) {
@@ -370,9 +393,11 @@ export function skillEvidence(project: string, phase: "work" | "review", session
       const failures: string[] = [];
       const reports: Record<string, DocumentScan> = {};
       const items = Object.fromEntries(Object.entries(scope.skillChecks).flatMap(([skill, check]) => {
+        // Only a successful command observed here can bridge its exact start and finish revisions.
+        const completed = "command" in check && completedAcrossRevisions.get(JSON.stringify([key, check.command]));
         const routed = "command" in check && assignedTask && phase === "work" ? {
           server: "ai_taskboard", tool: skillCommandTool.name,
-          arguments: { command: check.command, revision },
+          arguments: { command: check.command, revision: completed && completed.finished === revision ? completed.started : revision },
         } : undefined;
         const scopedRead = assignedTask && phase === "review" && "tool" in check &&
           reviewSkillTools.some(tool => tool === check.tool);

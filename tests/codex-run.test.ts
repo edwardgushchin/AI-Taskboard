@@ -1650,6 +1650,8 @@ async function codexLaunchFixture(t: TestContext) {
     '};',
     'const requests = [];',
     'let timedOutDiscovery;',
+    'let pendingSkill;',
+    'let nextCancellation;',
     'const send = value => console.log(JSON.stringify(value));',
     'require("node:readline").createInterface({ input: process.stdin }).on("line", async line => {',
     '  const { id, method, params } = JSON.parse(line);',
@@ -1669,7 +1671,26 @@ async function codexLaunchFixture(t: TestContext) {
     '    return;',
     '  }',
     '  let result = {};',
-    '  if (method === "command/exec" && params.command.at(-1).includes("TaskboardWindowStation")) {',
+    '  if (method === "command/exec/terminate") {',
+    '    if (!params.processId || params.processId !== pendingSkill?.processId) throw Error("Wrong command");',
+    '    pendingSkill.child.stdin.end();',
+    '  } else if (method === "command/exec" && nextCancellation && params.command.at(-1) === skillCommand) {',
+    '    const ready = nextCancellation;',
+    '    nextCancellation = undefined;',
+    '    const script = [',
+    '      "const child = require(\\"node:child_process\\").spawn(process.execPath, [\\"-e\\", \\"process.stdin.resume()\\"],",',
+    '      "  { stdio: \\"inherit\\", windowsHide: true });",',
+    '      "console.log(child.pid);",',
+    '    ].join("\\n");',
+    '    const child = require("node:child_process").spawn(process.execPath, ["-e", script], { windowsHide: true });',
+    '    pendingSkill = { child, processId: params.processId };',
+    '    child.stdout.once("data", data => ready([child.pid, Number(data)]));',
+    '    child.once("close", () => {',
+    '      pendingSkill = undefined;',
+    '      send({ id, result: { exitCode: 0, stdout: "", stderr: "" } });',
+    '    });',
+    '    return;',
+    '  } else if (method === "command/exec" && params.command.at(-1).includes("TaskboardWindowStation")) {',
     '    result = { exitCode: 0, stdout: params.permissionProfile === ":danger-full-access" ? "0" : "5" };',
     '  } else if (method === "command/exec" && (params.env?.AI_TASKBOARD_CHECKS || params.command.at(-1) === skillCommand ||',
     '      (outcome === "editing" && params.command.at(-1).startsWith("node -e ")))) {',
@@ -1968,14 +1989,18 @@ async function codexLaunchFixture(t: TestContext) {
     '        }',
     '      });',
     '    }',
-    '    if (outcome === "assigned-command") {',
+    '    if (outcome === "assigned-command" || outcome === "cancel-command") {',
     '      try {',
     '        const assert = require("node:assert/strict");',
     '        const url = flags.find(flag => flag.startsWith("mcp_servers.ai_taskboard=")).match(/http[^"]+/)[0];',
     '        const headers = { authorization: "Bearer " + process.env.AI_TASKBOARD_MCP_TOKEN };',
-    '        const call = async (name, args) => {',
-    '          const response = await fetch(url, { method: "POST", headers, body: JSON.stringify({',
-    '            jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args },',
+    '        let requestId = 0;',
+    '        if (outcome === "cancel-command") {',
+    '          headers.connection = "close";',
+    '        }',
+    '        const call = async (name, args, signal) => {',
+    '          const response = await fetch(url, { method: "POST", headers, signal, body: JSON.stringify({',
+    '            jsonrpc: "2.0", id: ++requestId, method: "tools/call", params: { name, arguments: args },',
     '          }) });',
     '          return (await response.json()).result;',
     '        };',
@@ -1984,6 +2009,36 @@ async function codexLaunchFixture(t: TestContext) {
     '        const { cwd } = requests.find(request => request.method === "thread/start").params;',
     '        const { revision, token, retry } = JSON.parse(fs.readFileSync(require("node:path").join(cwd, "fixture.json"), "utf8"));',
     '        const args = { revision, command: skillCommand };',
+    '        if (outcome === "cancel-command") {',
+    '          for (const disconnect of [false, true]) {',
+    '            const controller = new AbortController();',
+    '            const ready = new Promise(resolve => { nextCancellation = resolve; });',
+    '            const pending = call(route, args, controller.signal);',
+    '            const pids = await ready;',
+    '            const child = pendingSkill.child;',
+    '            const closed = require("node:events").once(child, "close", { signal: AbortSignal.timeout(10000) });',
+    '            try {',
+    '              if (disconnect) {',
+    '                controller.abort();',
+    '                await assert.rejects(pending, { name: "AbortError" });',
+    '              } else {',
+    '                const cancelled = await fetch(url, { method: "POST", headers, body: JSON.stringify({',
+    '                  jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId },',
+    '                }) });',
+    '                assert.equal(cancelled.status, 202);',
+    '              }',
+    '              await closed;',
+    '              if (!disconnect) {',
+    '                assert.equal((await pending).isError, true);',
+    '              }',
+    '              for (const pid of pids) {',
+    '                assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });',
+    '              }',
+    '            } finally {',
+    '              child.stdin.end();',
+    '            }',
+    '          }',
+    '        }',
     '        const verify = () => call("expert_verify_skills", { revision }).then(reply);',
     '        const submit = () => call("task_record_result", { action: "submit", input: { token, noChanges: true,',
     '          summary: "Checked", checks: ["Matched both sections"], artifacts: ["fixture.json"],',
@@ -2044,7 +2099,7 @@ async function codexLaunchFixture(t: TestContext) {
     '        }',
     '        assert.equal((await submit()).data.status, "review");',
     '      } catch (error) {',
-    '        fs.writeFileSync(capture + ".skill-error", error.stack);',
+    '        fs.writeFileSync(capture + ".skill-error", error.stack + "\\n" + (error.cause?.code ?? ""));',
     '        throw error;',
     '      }',
     '    }',
@@ -3494,7 +3549,10 @@ test("assigned rg command can recover verification and submit in the same turn",
 test("Codex retries the original skill after manager approval in the same directory",
   { skip: rgUnavailable }, t => checkAssignedCommand(t, true));
 
-async function checkAssignedCommand(t: TestContext, retry: boolean) {
+test("Codex stops skill descendants on MCP cancellation and disconnect",
+  { skip: rgUnavailable, timeout: 180_000 }, t => checkAssignedCommand(t, false, true));
+
+async function checkAssignedCommand(t: TestContext, retry: boolean, cancel = false) {
   const { folder, capture, client, skillCommand } = await codexLaunchFixture(t);
   const directory = join(folder, "skill task");
   mkdirSync(join(directory, "docs", "discharge-fieldwork"), { recursive: true });
@@ -3545,7 +3603,7 @@ async function checkAssignedCommand(t: TestContext, retry: boolean) {
   writeFileSync(join(directory, "fixture.json"), JSON.stringify({
     revision: started.data.task.revision, token: preview.data.token, retry,
   }));
-  const checked = await startCodexRun(client("assigned-command"), folder, directory, started.data.task, item => {
+  const checked = await startCodexRun(client(cancel ? "cancel-command" : "assigned-command"), folder, directory, started.data.task, item => {
     if (item.id.startsWith("observed-")) writeFileSync(capture + "." + item.id, "");
   });
   assert.equal(await checked.completion, undefined,
@@ -3555,6 +3613,11 @@ async function checkAssignedCommand(t: TestContext, retry: boolean) {
   assert.equal(starts.length, 1);
   const routed = requests.find(({ method, params }: { method: string; params: { command: string[] } }) =>
     method === "command/exec" && params.command.at(-1) === skillCommand);
+  if (cancel) {
+    const terminated = requests.filter((request: { method: string }) => request.method === "command/exec/terminate");
+    assert.equal(terminated.length, 2);
+    assert.notEqual(terminated[0].params.processId, terminated[1].params.processId);
+  }
   assert.equal(routed.params.timeoutMs, retry ? 600_000 : 120_000);
   assert.equal(routed.params.cwd, directory);
   assert.equal(routed.params.permissionProfile, "ai-taskboard");
