@@ -339,12 +339,14 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     if (name === "expert_stage") return worklog.remind(await stages.report(args));
     if (name === "expert_verify_skills") return worklog.remind(await stages.verify(args));
     if (name === skillCommandTool.name && hasSkillCommand) {
-      return worklog.remind(await stages.runCommand(args as Record<string, unknown>, (command, stdin, direct) => {
+      const commandSignal = signal ? AbortSignal.any([signal, requestSignal]) : requestSignal;
+      commandSignal.throwIfAborted();
+      return worklog.remind(await stages.runCommand(args as Record<string, unknown>, (command, stdin, direct, timeoutMs) => {
         if (direct) {
-          return executeSkill(direct, { PYTHONIOENCODING: "utf-8" });
+          return executeSkill(direct, { PYTHONIOENCODING: "utf-8" }, timeoutMs, commandSignal);
         }
         const { argv, env } = skillShell(command, stdin);
-        return executeSkill(argv, env);
+        return executeSkill(argv, env, timeoutMs, commandSignal);
       }));
     }
     if (Object.hasOwn(expertCommands, name)) {
@@ -596,18 +598,39 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     }
   });
   const { send } = rpc;
-  async function executeSkill(command: string[], variables: Record<string, string>) {
-    const timeoutMs = 120_000;
-    const started = performance.now();
-    const result = await withSkillCommandTemp(runTemp?.path, env =>
-      request<{ exitCode: number; stdout: string; stderr: string }>("command/exec", {
-        cwd: runDirectory, permissionProfile: profile, timeoutMs,
-        env: { ...env, ...variables }, command,
-      }));
-    if (result.exitCode === 124 && performance.now() - started >= timeoutMs) {
-      return { ...result, timedOut: true };
-    }
-    return result;
+  async function executeSkill(command: string[], variables: Record<string, string>,
+    timeoutMs = 120_000, commandSignal = signal) {
+    return withSkillCommandTemp(runTemp?.path, async env => {
+      commandSignal?.throwIfAborted();
+      const processId = randomUUID();
+      let deadline: NodeJS.Timeout | undefined;
+      const terminate = () => {
+        // Keep the command directory until command/exec settles. Older servers may reject termination.
+        deadline = setTimeout(() => {
+          rpc.fail(new Error("Codex did not stop the cancelled skill command."));
+          void stop();
+        }, 5000);
+        void rpc.request("command/exec/terminate", { processId }, undefined, 5000).catch(() => {
+          // The command can already have exited. Its own reply or the deadline settles the call.
+        });
+      };
+      commandSignal?.addEventListener("abort", terminate, { once: true });
+      try {
+        const started = performance.now();
+        const result = await request<{ exitCode: number; stdout: string; stderr: string }>("command/exec", {
+          cwd: runDirectory, permissionProfile: profile, timeoutMs, processId,
+          env: { ...env, ...variables }, command,
+        });
+        commandSignal?.throwIfAborted();
+        if (result.exitCode === 124 && performance.now() - started >= timeoutMs) {
+          return { ...result, timedOut: true };
+        }
+        return result;
+      } finally {
+        clearTimeout(deadline);
+        commandSignal?.removeEventListener("abort", terminate);
+      }
+    });
   }
 
   async function request<R>(method: string, params: object, timeoutMs?: number): Promise<R> {

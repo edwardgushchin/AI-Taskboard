@@ -439,6 +439,15 @@ test("routed command evidence follows the bound stage attempt", async t => {
   };
   assert.equal(failure(await evidence.runCommand(args, execute)).code, "EXPERT_STAGE_NOT_RUNNING");
   stage("running");
+  for (const timedOut of [true, false]) {
+    const interrupted = await evidence.runCommand(args, async () => {
+      stage("blocked");
+      stage("running");
+      return { timedOut, exitCode: timedOut ? 124 : 0, stdout: "", stderr: "" };
+    });
+    assert.equal(failure(interrupted).code, "REVISION_CONFLICT");
+    assert.equal(f.run(store => store.card(id).skillTimeouts), undefined);
+  }
   assert.ok((await evidence.runCommand(args, execute)).ok);
   observe(child, "item/started", item);
   observe(child, "item/completed", item);

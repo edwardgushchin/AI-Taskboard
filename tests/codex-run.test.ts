@@ -1650,6 +1650,8 @@ async function codexLaunchFixture(t: TestContext) {
     '};',
     'const requests = [];',
     'let timedOutDiscovery;',
+    'let pendingSkill;',
+    'let nextCancellation;',
     'const send = value => console.log(JSON.stringify(value));',
     'require("node:readline").createInterface({ input: process.stdin }).on("line", async line => {',
     '  const { id, method, params } = JSON.parse(line);',
@@ -1669,7 +1671,26 @@ async function codexLaunchFixture(t: TestContext) {
     '    return;',
     '  }',
     '  let result = {};',
-    '  if (method === "command/exec" && params.command.at(-1).includes("TaskboardWindowStation")) {',
+    '  if (method === "command/exec/terminate") {',
+    '    if (!params.processId || params.processId !== pendingSkill?.processId) throw Error("Wrong command");',
+    '    pendingSkill.child.stdin.end();',
+    '  } else if (method === "command/exec" && nextCancellation && params.command.at(-1) === skillCommand) {',
+    '    const ready = nextCancellation;',
+    '    nextCancellation = undefined;',
+    '    const script = [',
+    '      "const child = require(\\"node:child_process\\").spawn(process.execPath, [\\"-e\\", \\"process.stdin.resume()\\"],",',
+    '      "  { stdio: \\"inherit\\", windowsHide: true });",',
+    '      "console.log(child.pid);",',
+    '    ].join("\\n");',
+    '    const child = require("node:child_process").spawn(process.execPath, ["-e", script], { windowsHide: true });',
+    '    pendingSkill = { child, processId: params.processId };',
+    '    child.stdout.once("data", data => ready([child.pid, Number(data)]));',
+    '    child.once("close", () => {',
+    '      pendingSkill = undefined;',
+    '      send({ id, result: { exitCode: 0, stdout: "", stderr: "" } });',
+    '    });',
+    '    return;',
+    '  } else if (method === "command/exec" && params.command.at(-1).includes("TaskboardWindowStation")) {',
     '    result = { exitCode: 0, stdout: params.permissionProfile === ":danger-full-access" ? "0" : "5" };',
     '  } else if (method === "command/exec" && (params.env?.AI_TASKBOARD_CHECKS || params.command.at(-1) === skillCommand ||',
     '      (outcome === "editing" && params.command.at(-1).startsWith("node -e ")))) {',
@@ -1970,22 +1991,56 @@ async function codexLaunchFixture(t: TestContext) {
     '        }',
     '      });',
     '    }',
-    '    if (outcome === "assigned-command") {',
+    '    if (outcome === "assigned-command" || outcome === "cancel-command") {',
     '      try {',
     '        const assert = require("node:assert/strict");',
     '        const url = flags.find(flag => flag.startsWith("mcp_servers.ai_taskboard=")).match(/http[^"]+/)[0];',
     '        const headers = { authorization: "Bearer " + process.env.AI_TASKBOARD_MCP_TOKEN };',
-    '        const call = async (name, args) => {',
-    '          const response = await fetch(url, { method: "POST", headers, body: JSON.stringify({',
-    '            jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args },',
+    '        let requestId = 0;',
+    '        if (outcome === "cancel-command") {',
+    '          headers.connection = "close";',
+    '        }',
+    '        const call = async (name, args, signal) => {',
+    '          const response = await fetch(url, { method: "POST", headers, signal, body: JSON.stringify({',
+    '            jsonrpc: "2.0", id: ++requestId, method: "tools/call", params: { name, arguments: args },',
     '          }) });',
     '          return (await response.json()).result;',
     '        };',
     '        const reply = result => JSON.parse(result.content[0].text);',
     '        const route = "expert_run_skill_command";',
     '        const { cwd } = requests.find(request => request.method === "thread/start").params;',
-    '        const { revision, token } = JSON.parse(fs.readFileSync(require("node:path").join(cwd, "fixture.json"), "utf8"));',
+    '        const { revision, token, retry } = JSON.parse(fs.readFileSync(require("node:path").join(cwd, "fixture.json"), "utf8"));',
     '        const args = { revision, command: skillCommand };',
+    '        if (outcome === "cancel-command") {',
+    '          for (const disconnect of [false, true]) {',
+    '            const controller = new AbortController();',
+    '            const ready = new Promise(resolve => { nextCancellation = resolve; });',
+    '            const pending = call(route, args, controller.signal);',
+    '            const pids = await ready;',
+    '            const child = pendingSkill.child;',
+    '            const closed = require("node:events").once(child, "close", { signal: AbortSignal.timeout(10000) });',
+    '            try {',
+    '              if (disconnect) {',
+    '                controller.abort();',
+    '                await assert.rejects(pending, { name: "AbortError" });',
+    '              } else {',
+    '                const cancelled = await fetch(url, { method: "POST", headers, body: JSON.stringify({',
+    '                  jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId },',
+    '                }) });',
+    '                assert.equal(cancelled.status, 202);',
+    '              }',
+    '              await closed;',
+    '              if (!disconnect) {',
+    '                assert.equal((await pending).isError, true);',
+    '              }',
+    '              for (const pid of pids) {',
+    '                assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });',
+    '              }',
+    '            } finally {',
+    '              child.stdin.end();',
+    '            }',
+    '          }',
+    '        }',
     '        const verify = () => call("expert_verify_skills", { revision }).then(reply);',
     '        const submit = () => call("task_record_result", { action: "submit", input: { token, noChanges: true,',
     '          summary: "Checked", checks: ["Matched both sections"], artifacts: ["fixture.json"],',
@@ -2000,24 +2055,27 @@ async function codexLaunchFixture(t: TestContext) {
     '        itemEvent("started", { turnId, item: wrapper });',
     '        itemEvent("completed", { turnId, item: wrapper });',
     '        itemEvent("completed", { turnId, item: { id: "claim", type: "agentMessage", text: JSON.stringify(wrapped) } });',
-    '        assert.match((await verify()).error.message, /no matching command execution event/);',
+    '        assert.match((await verify()).error.message, retry ? /timed-out skill command/ : /no matching command execution event/);',
     '        assert.equal((await submit()).error.code, "SKILL_USE_REQUIRED");',
     '        assert.equal(reply(await call(route, { ...args, command: "echo fake" })).error.code, "SKILL_COMMAND_NOT_ASSIGNED");',
     '        assert.equal(reply(await call(route, { ...args, revision: revision - 1 })).error.code, "REVISION_CONFLICT");',
     '        const base = { type: "mcpToolCall", server: "ai_taskboard", tool: route, arguments: args };',
     '        const file = require("node:path").join(cwd, "docs/discharge-fieldwork/gosuslugi-requests.md");',
-    '        const original = fs.readFileSync(file);',
-    '        fs.writeFileSync(file, "No matching headings");',
-    '        const failed = await call(route, args);',
-    '        assert.equal(reply(failed).error.code, "SKILL_COMMAND_FAILED");',
-    '        fs.writeFileSync(file, original);',
+    '        let failed;',
+    '        if (!retry) {',
+    '          const original = fs.readFileSync(file);',
+    '          fs.writeFileSync(file, "No matching headings");',
+    '          failed = await call(route, args);',
+    '          assert.equal(reply(failed).error.code, "SKILL_COMMAND_FAILED");',
+    '          fs.writeFileSync(file, original);',
+    '        }',
     '        const actual = await call(route, args);',
     '        assert.equal(reply(actual).data.stdout, wrapped.stdout);',
     '        for (const event of [',
     '          { id: "foreign", threadId: "unrelated", result: actual, reason: /another agent/ },',
     '          { id: "missing-start", result: actual, reason: /did not confirm the command start/ },',
     '          { id: "stale", arguments: { ...args, revision: revision - 1 }, result: actual, reason: /different card revision/ },',
-    '          { id: "failed", result: failed, reason: /command failed/ },',
+    '          ...(failed ? [{ id: "failed", result: failed, reason: /command failed/ }] : []),',
     '          { id: "routed", result: actual },',
     '        ]) {',
     '          const { threadId = thread, result, reason, ...details } = event;',
@@ -2043,7 +2101,7 @@ async function codexLaunchFixture(t: TestContext) {
     '        }',
     '        assert.equal((await submit()).data.status, "review");',
     '      } catch (error) {',
-    '        fs.writeFileSync(capture + ".skill-error", error.stack);',
+    '        fs.writeFileSync(capture + ".skill-error", error.stack + "\\n" + (error.cause?.code ?? ""));',
     '        throw error;',
     '      }',
     '    }',
@@ -3599,9 +3657,18 @@ test("the Codex launch applies settings, and monitors the turn", async t => {
   assert.deepEqual(readProjectWorklog(folder, { taskId: "T-0001", search: "Исполнитель записал результат" }), authored);
 });
 
-test("assigned rg command can recover verification and submit in the same turn", {
-  skip: childProcess.spawnSync("rg", ["--version"], { windowsHide: true }).status !== 0,
-}, async t => {
+const rgUnavailable = childProcess.spawnSync("rg", ["--version"], { windowsHide: true }).status !== 0;
+
+test("assigned rg command can recover verification and submit in the same turn",
+  { skip: rgUnavailable }, t => checkAssignedCommand(t, false));
+
+test("Codex retries the original skill after manager approval in the same directory",
+  { skip: rgUnavailable }, t => checkAssignedCommand(t, true));
+
+test("Codex stops skill descendants on MCP cancellation and disconnect",
+  { skip: rgUnavailable, timeout: 180_000 }, t => checkAssignedCommand(t, false, true));
+
+async function checkAssignedCommand(t: TestContext, retry: boolean, cancel = false) {
   const { folder, capture, client, skillCommand } = await codexLaunchFixture(t);
   const directory = join(folder, "skill task");
   mkdirSync(join(directory, "docs", "discharge-fieldwork"), { recursive: true });
@@ -3628,14 +3695,31 @@ test("assigned rg command can recover verification and submit in the same turn",
   const { id } = draft.data;
   confirmFixtureDraft(folder, id);
   assert.ok((await callCli(folder, ["approve", id])).ok);
-  const started = await callCli<{ task: Task }>(folder, ["start", id]);
+  let started = await callCli<{ task: Task }>(folder, ["start", id]);
   assert.ok(started.ok);
+  if (retry) {
+    const { skillEvidence } = await import("../src/desktop/skill-evidence.ts");
+    const first = skillEvidence(folder, "work", randomUUID(), id);
+    first.bind(undefined, randomUUID());
+    const failed = await first.runCommand({ revision: started.data.task.revision, command: skillCommand },
+      async () => ({ timedOut: true, exitCode: 124, stdout: "", stderr: "" }));
+    assert.ok(!failed.ok);
+    const { block } = failed.error.details as { block: object };
+    const blocked = await callCli<Task>(folder, ["block", id], block);
+    assert.ok(blocked.ok);
+    const ready = await callCli<Task>(folder, ["unblock", id], {
+      actor: "manager", reason: "Read-only check", revision: blocked.data.revision, retrySkillCommand: true,
+    });
+    assert.ok(ready.ok, JSON.stringify(ready));
+    started = await callCli<{ task: Task }>(folder, ["start", id], { revision: ready.data.revision });
+    assert.ok(started.ok);
+  }
   const preview = await callCli<{ token: string }>(folder, ["preview", id]);
   assert.ok(preview.ok);
   writeFileSync(join(directory, "fixture.json"), JSON.stringify({
-    revision: started.data.task.revision, token: preview.data.token,
+    revision: started.data.task.revision, token: preview.data.token, retry,
   }));
-  const checked = await startCodexRun(client("assigned-command"), folder, directory, started.data.task, item => {
+  const checked = await startCodexRun(client(cancel ? "cancel-command" : "assigned-command"), folder, directory, started.data.task, item => {
     if (item.id.startsWith("observed-")) writeFileSync(capture + "." + item.id, "");
   });
   assert.equal(await checked.completion, undefined,
@@ -3645,6 +3729,12 @@ test("assigned rg command can recover verification and submit in the same turn",
   assert.equal(starts.length, 1);
   const routed = requests.find(({ method, params }: { method: string; params: { command: string[] } }) =>
     method === "command/exec" && params.command.at(-1) === skillCommand);
+  if (cancel) {
+    const terminated = requests.filter((request: { method: string }) => request.method === "command/exec/terminate");
+    assert.equal(terminated.length, 2);
+    assert.notEqual(terminated[0].params.processId, terminated[1].params.processId);
+  }
+  assert.equal(routed.params.timeoutMs, retry ? 600_000 : 120_000);
   assert.equal(routed.params.cwd, directory);
   assert.equal(routed.params.permissionProfile, "ai-taskboard");
   if (process.platform === "win32") {
@@ -3664,7 +3754,7 @@ test("assigned rg command can recover verification and submit in the same turn",
   const submitted = await callCli<Task>(folder, ["show", id]);
   assert.ok(submitted.ok);
   assert.equal(submitted.data.history.filter(event => event.action === "submit").length, 1);
-});
+}
 
 test("Codex loads project editing skills from the work plan", async t => {
   const { folder, worktree, capture, client, task } = await codexLaunchFixture(t);
