@@ -1,3 +1,4 @@
+import { chatFixture } from "./fixtures/chat-activity.ts";
 import assert from "node:assert/strict";
 import { execFile, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -10,7 +11,7 @@ import { stripTypeScriptTypes } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { test } from "node:test";
+import { after, describe, test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import { MessageChannel, type MessagePort } from "node:worker_threads";
@@ -264,7 +265,7 @@ test("project operations send the selected target and display the actual command
   assert.throws(() => broken.choose("recover-test-data"), /Missing UI action/);
 });
 
-test("recovery checks the exact manifest before applying and preserves the project on refusal", async t => {
+async function checkRecovery(t: TestContext) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "recovery-parity-")));
   t.after(() => {
     rmSync(root, { recursive: true, force: true });
@@ -331,7 +332,7 @@ test("recovery checks the exact manifest before applying and preserves the proje
     assert.equal(existsSync(join(root, card.path)), false);
   }
   assert.equal((await callCli(root, ["recover-test-data"], { manifest })).ok, false);
-});
+}
 
 function detailSources(file: string, text: string) {
   const tree = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, false, ts.ScriptKind.JS);
@@ -438,11 +439,35 @@ test("dynamic details and event subscriptions have documented data sources", t =
   t.diagnostic(`${sources.length} dynamic sections and subscriptions`);
 });
 
+test("each command displays its own output even when other rows use the same fields", () => {
+  const script = source("src/desktop/chat.js");
+  function verify(chat: string) {
+    const view = chatFixture(false, chat);
+    const first = { id: "a", type: "commandExecution", title: "first", status: "completed", text: "first output" };
+    const second = { ...first, id: "b", title: "second", status: "failed", text: "second output" };
+    for (const text of ["first output", "updated", "", "first output"]) {
+      view.render([{ ...first, text }, second]);
+      for (const [id, output] of [["a", text || "No output."], ["b", second.text]]) {
+        const row = view.row(id);
+        assert.ok(row.matches(".chat-run-item"));
+        assert.equal(row.querySelector(".chat-run-output")?.textContent, output, "Missing output for " + id);
+      }
+    }
+  }
+  verify(script);
+  const missing = script.replace(/^ +detail\.insertBefore\(element\("pre".*"chat-run-output".*$/m, "");
+  assert.notEqual(missing, script);
+  assert.ok(missing.includes("item.text"));
+  assert.throws(() => verify(missing), /Missing output for a/);
+});
+
+const extraCommands = ["auto-queue-pause", "merge-wait", "application-usage"];
+
 test("every command exposed by board:command has a documented positional mapping", async t => {
   const definition = statements.find(statement => statement.startsWith("const commands ="));
   assert.ok(definition);
   const commands = runInNewContext(stripTypeScriptTypes(definition + "\ncommands")) as Map<string, string[]>;
-  const all = [...commands.keys(), "auto-queue-pause", "merge-wait", "application-usage"];
+  const all = [...commands.keys(), ...extraCommands];
   assert.deepEqual(rows("command"), all.sort());
   for (const action of all) {
     const input = { revision: 4, data: null };
@@ -512,7 +537,15 @@ test("standalone CLI branches belong to a documented board or role workflow", t 
       covered.add(name);
     }
   }
-  verifyRoutes(workflows, rows("workflow").flatMap(group => group.split(" ")));
+  verifyRoutes(workflows, rows("workflow"));
+  for (const row of source("docs/reference/desktop-cli.md").split(/\r?\n/)) {
+    if (row.startsWith("| `workflow ")) {
+      const [, label, invocation, role, input, effect] = row.split("|").map(cell => cell.trim());
+      const command = label.slice(10, -1);
+      assert.equal(invocation.slice(1, -1).split(" ")[0], command);
+      assert.ok(role && input && effect, row);
+    }
+  }
   function rendererCommands(text: string) {
     const actions = new Set(operationsWindow("project", callCli).options);
     const tree = ts.createSourceFile("renderer.js", text, ts.ScriptTarget.Latest);
@@ -543,7 +576,7 @@ test("standalone CLI branches belong to a documented board or role workflow", t 
         }
       }
     }
-    verifyRoutes([...actions], [...commands.keys(), "application-usage", "auto-queue-pause"]);
+    verifyRoutes([...actions], [...commands.keys(), ...extraCommands]);
   }
   rendererCommands(renderer);
   assert.throws(() => rendererCommands(renderer.replace('api.command("metrics"', 'api.command("show"')), /operations differ/);
@@ -1708,6 +1741,12 @@ test("reviewer output is readable beyond the preview without opening a save dial
   assert.equal((await read({ ...selector, position: 2 })).error.code, "REVIEWER_CHAT_FAILED");
 });
 
+const compileCache = mkdtempSync(join(tmpdir(), "parity-compile-"));
+after(() => {
+  rmSync(compileCache, { recursive: true, force: true });
+  assert.equal(existsSync(compileCache), false);
+});
+
 test("check-log reads the same failed attempt through the card and offline CLI after restart", async t => {
   const profile = realpathSync(mkdtempSync(join(tmpdir(), "check-history-")));
   t.after(() => {
@@ -1737,7 +1776,7 @@ test("check-log reads the same failed attempt through the card and offline CLI a
     const result = spawnSync(process.execPath, [cli, "--project", root, "--profile", profile,
       ...(json ? ["--json"] : []), ...args, "--stdin"], {
       encoding: "utf8", input: JSON.stringify(input), windowsHide: true,
-      env: { ...process.env, NODE_COMPILE_CACHE: join(profile, "cache") },
+      env: { ...process.env, NODE_COMPILE_CACHE: compileCache },
     });
     assert.ok(result.stdout, result.stderr);
     return json ? JSON.parse(result.stdout) : result.stdout;
@@ -2494,7 +2533,13 @@ function desktopCli(project: string, profile: string, name: string, input: unkno
 
 function runCli(project: string, argv: string[], input: unknown, expectedExit: number, onReply?: () => void) {
   return new Promise<unknown>((resolve, reject) => {
-    const options = { cwd: project, windowsHide: true, timeout: 30_000, maxBuffer: 2 * 1024 * 1024 };
+    const options = {
+      cwd: project,
+      env: { ...process.env, NODE_COMPILE_CACHE: compileCache },
+      windowsHide: true,
+      timeout: 30_000,
+      maxBuffer: 2 * 1024 * 1024,
+    };
     const child = execFile(process.execPath, argv, options, (error, stdout, stderr) => {
       try {
         assert.equal(error?.code ?? 0, expectedExit, stderr + stdout.slice(0, 500));
@@ -2565,7 +2610,7 @@ async function statisticsPanel(api: Api, project: string) {
   return { calculate, history };
 }
 
-test("manual moves persist across both interfaces and stale writes fail in both", async t => {
+async function checkManualMoves(t: TestContext) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "manual-parity-")));
   t.after(() => {
     rmSync(root, { recursive: true, force: true, maxRetries: 5 });
@@ -2600,9 +2645,9 @@ test("manual moves persist across both interfaces and stale writes fail in both"
   assert.ok(closed.ok && closed.data.closedAt);
   assert.equal(closed.data.status, finish.to);
   assert.partialDeepStrictEqual(structuredClone(await api.command("show", id, {}, root)), closed);
-});
+}
 
-test("daily summary, timeline and worklog agree on data, errors and project selection", async t => {
+async function checkDailySummary(t: TestContext) {
   const profile = realpathSync(mkdtempSync(join(tmpdir(), "daily-parity-")));
   t.after(() => {
     rmSync(profile, { recursive: true, force: true, maxRetries: 5 });
@@ -2714,8 +2759,9 @@ test("daily summary, timeline and worklog agree on data, errors and project sele
       assert.deepEqual(desktopIdError, idError);
     }
   }
-});
+}
 
+// Keep the real-time deadline isolated from concurrent CLI process startup.
 test("desktop launch reconciles BOARD_BUSY with one executor and one deadline", async t => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "launch-busy-")));
   const profile = join(root, "profile");
@@ -2845,7 +2891,7 @@ test("desktop launch reconciles BOARD_BUSY with one executor and one deadline", 
   }
 });
 
-test("desktop CLI isolates simultaneous projects, rejects malformed input and reconnects after restart", async t => {
+async function checkDesktopIsolation(t: TestContext) {
   const parent = realpathSync(tmpdir());
   const profile = mkdtempSync(join(parent, "cli-parity-"));
   t.after(() => {
@@ -2915,4 +2961,11 @@ test("desktop CLI isolates simultaneous projects, rejects malformed input and re
   } finally {
     restarted.close();
   }
+}
+
+describe("independent CLI projects", { concurrency: 3 }, () => {
+  test("daily summary, timeline and worklog agree on data, errors and project selection", checkDailySummary);
+  test("recovery checks the exact manifest before applying and preserves the project on refusal", checkRecovery);
+  test("manual moves persist across both interfaces and stale writes fail in both", checkManualMoves);
+  test("desktop CLI isolates simultaneous projects, rejects malformed input and reconnects after restart", checkDesktopIsolation);
 });

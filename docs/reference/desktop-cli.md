@@ -51,19 +51,69 @@ ai-taskboard --project . --json check-log T-0001 last-error
 
 Прямые вызовы из окна перечислены в таблице «Действия доски». Здесь сгруппированы также служебные операции. Их выполняет приложение или агент с указанной ролью. Права на чтение результата в карточке сами по себе не дают права действовать от имени исполнителя или ревьюера. Параметры и ограничения приведены в [справочнике доски](board.md) и [руководстве для агентов](agents.md).
 
-| Команды | Окно и участник | Что сверять |
-| --- | --- | --- |
-| `workflow desktop watch restart` | Окно приложения, пользователь профиля | После открытия или перезапуска проверить проект, вкладки и состояние через bootstrap |
-| `workflow auto-queue start resume unblock pause block progress checklist` | Колонки и карточка, менеджер и исполнитель | По ID сверить status, revision, dependencies, blocked, subtasks и историю после перехода |
-| `workflow chat draft-discussion defer-owner-question draft-dependency draft-release-dependency spawn-child` | Черновик и диалог менеджера | Проверить вопрос, ответ, зависимость и ID дочерней карточки |
-| `workflow message manager-inbox manager-ack manager-message sync-notices` | Уведомления и диалог, менеджер и исполнитель | Сверить sequence, текст и отметку о прочтении |
-| `workflow expert-context expert-message expert-notify expert-notify-result expert-reassess expert-skills expert-stage findings` | Карточка → команда, назначенные эксперты | Сверить план, сообщения, результаты этапов и выводы |
-| `workflow tool-request tool-grant tool-revoke rules` | Диалог менеджера, владелец и менеджер | Проверить разрешение и его действие после перезапуска, для правил сверить ревизию |
-| `workflow preview submit project-checks` | Проверки проекта и сдача, исполнитель | Сверить снимок, команду и исход по runId, после сдачи проверить коммит |
-| `workflow retry-review review-approve review-artifact review-note` | Карточка → ревью, ревьюер | Сверить попытку, материалы, решение и замечания |
-| `workflow run-log token-usage manager-usage` | Работа и статистика проекта, приложение | Сверить длительность, команды и расход по запуску |
-| `workflow github-read github-milestone-create github-milestone-delete github-milestone-due github-milestone-update milestone-batch` | Диалог менеджера и вехи, менеджер | Сверить репозиторий, номер, дату и состояние через повторное чтение GitHub |
-| `workflow server` | Серверная доска, участник с правами сервера | Проверить ID доски, владельца, переписку и завершение через serverBoards.refresh |
+Вместо ID подставьте номер карточки. Для вызова укажите корень через `--project`, для машинного ответа добавьте `--json`. Именованные поля передавайте объектом JSON через `--stdin` или `--input-file`. Для служебных операций указан момент вызова приложением. Проверяйте запись на тестовой доске в соответствующей роли. Не подтверждайте реальную доставку почты ради проверки.
+
+| Команда | Вызов CLI | Место запуска и права | Ввод | Как проверить результат |
+| --- | --- | --- | --- | --- |
+| `workflow desktop` | `desktop ACTION` | Окно профиля, пользователь с доступом к проекту | args по таблице действий, при необходимости --profile | Сравнить view.state с активной вкладкой |
+| `workflow watch` | `watch` | Открытая доска, подписка приложения | --compact по выбору, без JSON | После изменения сверить следующий снимок и revision, завершить SIGINT |
+| `workflow restart` | `restart` | Перезапуск приложения, пользователь профиля | --profile с абсолютным путём либо профиль по умолчанию | После переподключения сверить проекты через bootstrap |
+| `workflow auto-queue` | `auto-queue` | Доска → очередь, владелец или менеджер | revision и paused, hold, deferMerges или resumeMerges | Перечитать очередь, сверить held, paused и mergeWaits |
+| `workflow start` | `start ID` | Карточка → запуск, менеджер | revision, при автоматическом запуске autoQueueRevision | Сверить status, рабочую папку или признак queued |
+| `workflow resume` | `resume ID` | Менеджер → продолжить исполнителя | revision, actor manager, для ответа replyTo или ownerAnswerSequence | Проверить связь ответа и состояние запуска |
+| `workflow unblock` | `unblock ID` | Менеджер → снять блокировку | revision, reason, при замене dependencies | Проверить status и список зависимостей без запуска |
+| `workflow pause` | `pause ID` | Исполнитель → task_record_result | revision, dependencies, reason | Сверить возвращение в очередь и ожидание зависимостей |
+| `workflow block` | `block ID` | Исполнитель → task_record_result | revision, reason, condition | Сверить blocked и условие продолжения |
+| `workflow progress` | `progress ID` | Исполнитель → task_record_result | summary, nextStep | Проверить сохранённый шаг и статус, у периодической задачи следующую дату |
+| `workflow checklist` | `checklist ID` | Исполнитель → task_record_result | revision, index с единицы, done | Сверить соответствующий элемент subtasks |
+| `workflow chat` | `chat ID` | Карточка → диалог, автор сообщения | revision, actor, text, model, effort и при наличии files | Проверить сообщение и файлы в history |
+| `workflow draft-discussion` | `draft-discussion ID` | Обсуждение черновика, диспетчер приложения | phase по текущему состоянию, для привязки хода clientId и turnId | Перечитать draftDiscussion и событие перехода |
+| `workflow defer-owner-question` | `defer-owner-question ID` | Диалог менеджера → task_defer_owner_question | actor manager, revision, question, reason | Сверить deferredOwnerQuestions без ответа владельца |
+| `workflow draft-dependency` | `draft-dependency ID` | Менеджер → вопрос черновика | replyTo, revision, ownerSequence, ownerText, existingId или draft, reviewedMatches | Сверить dependencyId и sequence либо запрос выбора |
+| `workflow draft-release-dependency` | `draft-release-dependency ID` | Менеджер → исправление зависимости выпуска | replyTo, revision, releaseRevision | Сверить зависимость черновика и веху выпуска |
+| `workflow spawn-child` | `spawn-child ID` | Исполнитель периодической задачи → дочерняя работа | key, basis и existingId либо данные новой карточки | Повтор с тем же key возвращает прежний ID |
+| `workflow message` | `message ID` | Исполнитель → сообщение менеджеру | kind, text, при ответе replyTo | Сверить sequence в manager-inbox |
+| `workflow manager-inbox` | `manager-inbox` | Менеджер → уведомления | Без аргументов | Сопоставить ID и sequence непрочитанных уведомлений |
+| `workflow manager-ack` | `manager-ack ID` | Менеджер → подтверждение уведомления | through, для пакета без ID массив messages из id и through | Перечитать manager-inbox и проверить исчезновение подтверждённых записей |
+| `workflow manager-message` | `manager-message ID` | Менеджер → task_message | kind, text, при ответе replyTo | Проверить sequence и текст через messages |
+| `workflow sync-notices` | `sync-notices` | Обновление доски, приложение | language, при необходимости profile | Сверить changed и уведомления после смены статуса |
+| `workflow expert-context` | `expert-context` | Запуск чата или исполнителя, приложение | ids специализаций, includeLibrary | Проверить состав пакетов и ревизии |
+| `workflow expert-message` | `expert-message ID` | Команда → team_message, участник этапа | actor, to, kind, text, при ответе replyTo | Сверить адресата и sequence через expert-inbox |
+| `workflow expert-notify` | `expert-notify ID` | Доставка почты в чат, приложение от имени agent или reviewer | actor, afterSequence, reserve true для резервирования, includeMailbox для сведений о ящике | Проверить sequence, при резервировании token или busy, при отсутствии письма sequence равен null |
+| `workflow expert-notify-result` | `expert-notify-result ID` | Завершение доставки в чат, тот же agent или reviewer | actor, token из expert-notify, outcome confirmed либо retry | Повторить expert-notify с прежним afterSequence. confirmed закрывает сигнал до его номера, retry разрешает повторную доставку |
+| `workflow expert-reassess` | `expert-reassess ID` | Менеджер → повторная оценка плана | revision, reason, outcome editorial, reviewed или missing, при замене work и review | Проверить состояние expertPlanReview и план после оценки |
+| `workflow expert-skills` | `expert-skills ID` | Загрузка плана перед работой или ревью, приложение | actor agent или reviewer, expertId, skillIds | Сверить полученные инструкции и события чтения в истории |
+| `workflow expert-stage` | `expert-stage ID` | Ведущий этапа → expert_stage | actor, phase, revision, key, state, при делегировании agentId, при завершении summary и outputs | Проверить состояние попытки и все заявленные выходы |
+| `workflow findings` | `findings [ID]` | Команда → team_findings, участник с доступом к карточке | query для поиска либо ID, actor и finding с symptom, environment, cause, verification | Найти запись по симптому и сверить источник и среду |
+| `workflow tool-request` | `tool-request ID` | Исполнитель → запрос инструмента | server, tool, reason | Сверить запрос в уведомлениях менеджера |
+| `workflow tool-grant` | `tool-grant ID` | Менеджер → назначение инструмента | revision, server, tool | Проверить назначение и доступность после перезапуска исполнителя |
+| `workflow tool-revoke` | `tool-revoke ID` | Менеджер → отзыв инструмента | revision, server, tool | После перезапуска проверить отсутствие назначения |
+| `workflow rules` | `rules ACTION` | Настройки проекта → правила, владелец | list без ввода. Для add, update и delete нужна сессия приложения, revision и authorization с текстом поручения владельца. Для update и delete укажите index | Перечитать list и сверить текст и версию |
+| `workflow preview` | `preview ID` | Исполнитель → подготовка сдачи | --compact для снимка, token, paths и offset для страницы diff | Сверить head, tree, пути и следующую позицию |
+| `workflow submit` | `submit ID` | Исполнитель → task_record_result | token, summary, checks, для Git message, для внешнего результата noChanges | Проверить статус review, результат и SHA при наличии коммита |
+| `workflow project-checks` | `project-checks ACTION` | Настройки проекта → проверки, владелец профиля | show, preview или apply с --input-file для применения, см. ниже | Сверить версию и правила повторным show |
+| `workflow retry-review` | `retry-review ID` | Карточка → повтор ревью, пользователь | Без ввода для чтения, revision и submission для повтора | Сверить reason и missingStages, затем состояние заявки |
+| `workflow review-approve` | `review-approve ID` | Завершение независимого ревью, ревьюер | actor reviewer, revision, targetHead, reviewModeVersion, summary и evidence текущей сдачи | Проверить решение в истории либо reviewStagePause |
+| `workflow review-artifact` | `review-artifact ID` | Менеджер или ревьюер → материалы сдачи | revision, source, sha256, при чтении частями offset, format | Сверить материал с контрольной суммой из review |
+| `workflow review-note` | `review-note ID` | Ревью → запрос решения, ревьюер | actor reviewer, revision, targetHead, reviewModeVersion, summary, при необходимости ownerQuestion и evidence | Проверить событие review-note и причину ожидания |
+| `workflow run-log` | `run-log ID` | Карточка → Работа, приложение при сохранении запуска исполнителя | entries с id, type, title, text и status, при наличии durationMs, runThreadId, budgetInterrupted | В --compact для новой записи сверить runLogSequence и history по этому номеру. Сравнить run с entries и выводом команды |
+| `workflow token-usage` | `token-usage ID` | Статистика карточки, приложение после отчёта агента | id, sequence, records, при необходимости role либо пакет reports | Сверить tokenUsage и итоги metrics без двойного учёта |
+| `workflow manager-usage` | `manager-usage` | Статистика проекта, приложение после хода менеджера | Для записи id запуска (UUID), sequence, records без role, для чтения без ввода | Сверить возвращённую sequence и суммы byModel при повторном чтении |
+| `workflow github-read` | `github-read` | Диалог менеджера или исполнителя → GitHub, учётная запись приложения | view account, repository либо milestone с number | Сверить репозиторий или номер, состояние и срок вехи |
+| `workflow github-milestone-create` | `github-milestone-create` | Менеджер или уполномоченный исполнитель → GitHub, право записи | repository, title, необязательная dueDate | Перечитать номер и заголовок вехи |
+| `workflow github-milestone-delete` | `github-milestone-delete` | Диалог менеджера → GitHub, явное поручение владельца | repository, number для просмотра связей, удаление подтверждает владелец в окне | Сверить linkedCards и snapshot, после подтверждения проверить отсутствие вехи |
+| `workflow github-milestone-due` | `github-milestone-due` | Менеджер или уполномоченный исполнитель → GitHub, право записи | repository, number, dueDate в формате YYYY-MM-DD | Перечитать due_on через github-read |
+| `workflow github-milestone-update` | `github-milestone-update` | Менеджер → GitHub, право записи | repository, number и изменяемые title, description или state | Перечитать изменённые поля вехи |
+| `workflow milestone-batch` | `milestone-batch` | Менеджер → назначить веху группе карточек | tasks из id и revision, milestone с repository и number или null | Сверить результат каждой карточки и её milestone |
+| `workflow server` | `server ROUTE` | Серверное окно → действие участника с правом на маршрут | Маршрут API, объект запроса, для изменения карточки id и revision | Сверить ответ с serverBoards.refresh или ошибку прав и ревизии |
+
+В отчётах `token-usage` и `manager-usage` каждая запись `records` содержит `threadId`, `turnId`, `model`, признак `incomplete` и счётчики `totalTokens`, `inputTokens`, `cachedInputTokens`, `cacheWriteInputTokens`, `outputTokens`, `reasoningOutputTokens`. Для неизвестного счётчика передайте `null`.
+
+Для проверки `run-log` на незавершённой тестовой карточке передайте следующий объект. В разделе «Работа» раскройте команду и сравните её заголовок и вывод с записью в истории.
+
+```json
+{"entries":[{"id":"example","type":"commandExecution","title":"node --version","status":"completed","text":"v24.14.0"}]}
+```
 
 ### Операции проекта
 
