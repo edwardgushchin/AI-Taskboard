@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fixtureCli } from "./fixtures/compiled-cli.ts";
 import { managerGoalBinding } from "../src/cli/manager-goal.ts";
 import { randomUUID } from "node:crypto";
 import { locateBoard, onBoard, writeJson } from "../src/cli/storage.ts";
@@ -158,15 +159,17 @@ test("late launches keep their phase, resume starts a full interval and missed d
   assert.equal(intervalDeadline({ ...state, intervalMs: undefined }, 0), undefined);
 });
 
-test("board decisions follow current recipients and project delegation on an isolated board", t => {
+test("board decisions follow current recipients and project delegation on an isolated board", async t => {
   const project = mkdtempSync(join(tmpdir(), "board-decisions-"));
   t.after(() => {
     rmSync(project, { recursive: true, force: true });
     assert.equal(existsSync(project), false);
   });
+  const executable = await fixtureCli();
+  const env = { ...process.env, NODE_COMPILE_CACHE: join(dirname(executable), "cache") };
   const cli = (args: string[], input = {}) => JSON.parse(execFileSync(process.execPath,
-    ["src/cli/main.ts", "--project", project, "--json", ...args, "--stdin"],
-    { input: JSON.stringify(input), encoding: "utf8", windowsHide: true })).data;
+    [executable, "--project", project, "--json", ...args, "--stdin"],
+    { input: JSON.stringify(input), encoding: "utf8", windowsHide: true, env })).data;
   cli(["init"]);
   cli(["settings"], { autoMode: true, reviewMode: "human" });
   const draft = cli(["create"], plannedDraft({ title: "Another thread" }));
@@ -270,9 +273,11 @@ test("a goal rechecks CLI cards, profile and capacity before recording a wait or
   const profile = join(root, "profile");
   const project = join(root, "first board");
   const other = join(root, "second board");
+  const executable = await fixtureCli();
+  const env = { ...process.env, NODE_COMPILE_CACHE: join(dirname(executable), "cache") };
   const cli = (path: string, args: string[], input = {}) => {
-    const result = execFileSync(process.execPath, ["src/cli/main.ts", "--project", path, "--json", ...args, "--stdin"],
-      { input: JSON.stringify(input), encoding: "utf8", windowsHide: true });
+    const result = execFileSync(process.execPath, [executable, "--project", path, "--json", ...args, "--stdin"],
+      { input: JSON.stringify(input), encoding: "utf8", windowsHide: true, env });
     return JSON.parse(result).data;
   };
   mkdirSync(profile);

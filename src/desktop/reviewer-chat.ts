@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { gzipSync, gunzipSync } from "node:zlib";
 import type { RunActivity } from "../cli/model.ts";
+import { redactSecrets } from "../cli/redact.ts";
 import { directory, exists, readJson } from "../cli/storage.ts";
 import { maxPackedReviewerEntryBytes, packedReviewerItem, readLegacyReviewerJson } from "./reviewer-chat-legacy.ts";
 export { maxPackedReviewerEntryBytes };
@@ -30,10 +31,13 @@ function previewItem(item: RunActivity, position: number): RunActivity {
   if (item.type !== "commandExecution" || item.text.length <= previewLength) {
     return item;
   }
+  // Redact before truncation so the tail cannot detach a value from its key.
+  const text = redactSecrets(item.text);
   return {
     ...item,
     // Copy the short string so V8 slices cannot keep the original output alive.
-    text: Buffer.from(item.text.slice(0, previewLength - 64) + omittedOutput + item.text.slice(-64)).toString(),
+    text: text.length <= previewLength ? text
+      : Buffer.from(text.slice(0, previewLength - 64) + omittedOutput + text.slice(-64)).toString(),
     reviewerOutputPosition: position,
   };
 }
@@ -251,7 +255,16 @@ export function readReviewerChat(project: string, id: string) {
 }
 
 export function readReviewerChatPage(project: string, id: string, before?: string) {
-  return readHistory(project, id, before, 10);
+  const page = readHistory(project, id, before, 10);
+  // Short commands and older saved previews may still contain raw output.
+  // Keep the live attempt intact for updates and explicit file export.
+  page.attempts = page.attempts.map(attempt => ({
+    ...attempt,
+    items: attempt.items.map(item => item.type === "commandExecution"
+      ? { ...item, title: redactSecrets(item.title), text: redactSecrets(item.text) }
+      : item),
+  }));
+  return page;
 }
 
 // Only unflushed output is kept here. A live preview can read flushed output from SQLite.

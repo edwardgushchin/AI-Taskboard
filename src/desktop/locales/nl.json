@@ -1,5 +1,10 @@
 {
+  "backup.operations": "Projectbewerkingen",
+  "backup.removeTestCards": "Gecontroleerde testkaarten verwijderen",
+  "backup.checkManifest": "Manifest controleren",
   "ui.cli_snapshot_failed": "De tijdelijke CLI-kopie kon niet worden gecontroleerd. De opdracht is niet gestart.",
+  "statistics.timeline": "Tijdlijn",
+  "statistics.worklog": "Werklogboek",
   "daily.title": "Dagoverzicht",
   "daily.date": "Datum",
   "daily.zone": "IANA-tijdzone",

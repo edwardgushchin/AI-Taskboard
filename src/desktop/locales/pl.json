@@ -1,5 +1,10 @@
 {
+  "backup.operations": "Operacje projektu",
+  "backup.removeTestCards": "Usuń zweryfikowane karty testowe",
+  "backup.checkManifest": "Sprawdź manifest",
   "ui.cli_snapshot_failed": "Nie udało się zweryfikować tymczasowej kopii CLI. Polecenie nie zostało uruchomione.",
+  "statistics.timeline": "Oś czasu",
+  "statistics.worklog": "Dziennik pracy",
   "daily.title": "Podsumowanie dnia",
   "daily.date": "Data",
   "daily.zone": "Strefa czasowa IANA",

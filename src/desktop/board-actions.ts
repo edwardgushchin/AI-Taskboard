@@ -182,6 +182,11 @@ const actions = {
     properties: taskReference, required: ["id", "revision"] },
   task_block: { description: "Block a draft, ready, or in-progress task. Record the obstacle and how it can be resolved.",
     properties: { ...taskReference, reason, condition: reason }, required: ["id", "revision", "reason", "condition"] },
+  task_defer_owner_question: {
+    description: "Defer an unanswered owner question in a held draft. Give its history sequence and reason. This does not answer the question or release the hold.",
+    properties: { ...taskReference, question: { type: "integer", minimum: 1 }, reason },
+    required: ["id", "revision", "question", "reason"],
+  },
   task_unblock: { description: "Remove a resolved blocker, or replace a blocker that only needs another card to be accepted with task dependencies. Restore a draft or return the task to ready without starting work. If supplied, dependencies replaces the full list.",
     properties: { ...taskReference, reason, dependencies: managerTaskFields.dependencies }, required: ["id", "revision", "reason"] },
   task_start: { description: "Start or resume an executor. If its slot is occupied, the board saves the request and returns queued: true. The same queue handles blocked tasks with retryExecutor permission. For 'no rollout found for thread id', pass only id and revision to recover in the same worktree. For an active writer, keep the original chat and wait for the board to confirm the previous turn. For a conflicting Git submission in review, pass resolveConflicts: true with its current revision to reopen the same card and worktree for repair and resubmission using a reviewer slot and its provider/model/effort. A persisted acceptanceRepair stays in review and is dispatched once through the same executor. Do not launch another context or repeat acceptance.",
@@ -263,6 +268,7 @@ mcpNames.add("board_auto_queue");
 mcpNames.add("board_set_auto_mode");
 mcpNames.add("board_archive_cancelled");
 mcpNames.add("task_return_to_draft");
+mcpNames.add("task_defer_owner_question");
 mcpNames.add("expert_reassess");
 Object.keys(expertActions).forEach(name => mcpNames.add(name));
 export const boardTools = tools.filter(tool => !mcpNames.has(tool.name));

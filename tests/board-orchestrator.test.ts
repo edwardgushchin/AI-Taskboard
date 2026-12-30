@@ -22,13 +22,13 @@ import { createAttachmentScratch, removeAttachmentScratch } from "../src/desktop
 import { stripTypeScriptTypes, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, extname, join } from "node:path";
-import { after, describe, test } from "node:test";
+import { describe, test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import type { TestContext } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
-import { build, stop as stopEsbuild } from "esbuild";
+import { fixtureCli } from "./fixtures/compiled-cli.ts";
 import MarkdownIt from "markdown-it";
 import { kimiFiveHourMessage, KimiQuotaRejection, KimiRpcRejection } from "../src/desktop/kimi-acp.ts";
 import { waitingForKimi } from "../src/desktop/kimi-limits.ts";
@@ -153,24 +153,6 @@ const handlerSource = stripTypeScriptTypes(main.statements.map(node => node.getT
   text.startsWith('ipcMain.handle("board:retryReview",') ||
   text.startsWith("function interruptedForLimit(") || text.startsWith("function dailyBudgetFailure(") ||
   /^(?:(?:async )?function (?:frame|boardUnread|publishManagerUnread|managerQuestion|publishReviewActivity|isPastedFile|readBoardThread|saveBoardGoal|goalAccess|syncBoardGoal|recordDialogueGoalConflict|parseOwnerGoalEdit|addToGoalPoint|goalDirectionTerms|goalDirectionClauses|goalDirectionSubject|namesGoalDirection|contextualGoalEdit|objectiveForGoalDirection|goalIterationAuthority|changeBoardGoal|resumeBoardGoal|boardThreadPath|broadcastBoardChat|prepareBoardAttachments|runBoardRequest|executorBusy|canScheduleAutoReview|reviewQuotaProvider|dailyShareReview|reviewTaskPaused|autoReviewTab|availableReviewSlots|reviewAttempt|readyReviews|scheduleAutoReview|reviewSubmission|saveTaskTokenUsage|reserveAgent|scheduleReleaseMaintenance|scheduleAgentWork|continueAcceptance|returnTaskToDraft|scheduleMaintenance|scheduleRecurringTasks|taskRunLimit|readQueuedMessage|queuedFiles|listQueuedMessages)\(|const (?:imageExtensions|imageTypes|boardRequests|boardGoalClears|boardGoalResumes|boardWorkRequests|backgroundManagerRequests|maintenanceRequests|goalReadTool|goalChatTools|goalWorkTools|deferredExecutors|acceptanceWork|maintenanceWork|releaseMaintenance|returningDrafts|reviewOperations|managerReviewOperations|taskOperations|steeringOperations) =|let schedulingAgentWork =|imageTypes\.set\(|ipcMain\.handle\("board:(?:queue|request|stopOrchestrator|answerQuestion|goal|history|readManagerMessages)",)/.test(text)).join("\n"));
-const cliSource = fileURLToPath(new URL("../src/cli/main.ts", import.meta.url));
-let cliDirectory: string | undefined;
-let cliEntry: Promise<string> | undefined;
-function fixtureCli() {
-  if (cliEntry) return cliEntry;
-  cliDirectory ??= mkdtempSync(join(realpathSync(tmpdir()), "taskboard-orchestrator-cli-"));
-  const entry = join(cliDirectory, "cli", "main.mjs");
-  cpSync(fileURLToPath(new URL("../src/experts/", import.meta.url)), join(cliDirectory, "experts"), { recursive: true });
-  cliEntry = build({
-    entryPoints: [cliSource], outfile: entry, platform: "node", target: "node24", format: "esm", bundle: true,
-    banner: { js: 'import { createRequire as setupRequire } from "node:module"; const require = setupRequire(import.meta.url);' },
-  }).then(() => entry).finally(stopEsbuild);
-  return cliEntry;
-}
-
-after(() => {
-  if (cliDirectory) rmSync(cliDirectory, { recursive: true, force: true, maxRetries: 5 });
-});
 const cliFailure = (code: string, message: string) => ({ ok: false as const, error: { code, message } });
 
 function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-chat.ts").replyToBoard) {
@@ -578,7 +560,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
         "expert_list", "expert_context", "expert_skill", "team_inbox", "team_message", "team_findings",
         "task_review", "task_review_diff", "task_review_artifact", "task_accept", "task_request_changes", "project_git", "project_path", "project_sha256",
       ] : [
-        "expert_list", "expert_context", "expert_skill", "expert_plan", "expert_reassess",
+        "expert_list", "expert_context", "expert_skill", "expert_plan", "expert_reassess", "task_defer_owner_question",
         "team_inbox", "team_message", "team_findings",
         "board_archive_cancelled", "board_auto_queue", "task_cancel", "provider_tools", "task_tool_grant", "task_tool_revoke", "task_set_executor_access", "ask_user", "manager_inbox", "manager_ack", "task_message", "task_start", "task_start_batch", "task_approve", "task_wait", "task_review_queue", "task_review", "task_review_diff",
         "task_review_artifact", "task_accept", "task_request_changes",
@@ -2922,6 +2904,137 @@ test("a decision turn approves another thread's draft once and releases the writ
   assert.equal(runtimeEntries(f.project).some(entry => entry.task === "manager:context"), false);
 });
 
+test("accepted dependencies reopen an unanswered manager question once", async t => {
+  const { f, id, draft, step } = await goalIterationFixture(t);
+  const cli = async (args: string[], input = {}) => {
+    const result = await f.cli(args, input);
+    assert.ok(result.ok, JSON.stringify(result.error));
+    return result.data;
+  };
+  saveIterativeGoal(f.project, { ...step.snapshot, rules: [{ kind: "question", scope: "board" }] });
+  const load = async () => {
+    const current = await cli(["list", "--compact"]);
+    const snapshot = readIterativeGoal(f.project, id);
+    const { reasons, decisions } = boardDecisions(snapshot, current, () => false)!;
+    return { current, turn: { ...step, snapshot, reasons, decisions } };
+  };
+  await cli(["start", draft.id]);
+  const { sequence } = await cli(["message", draft.id], { kind: "question", text: "Is revision A approved?" });
+  const initial = await load();
+  assert.equal(initial.turn.reasons.length, 1);
+  const first = await f.iterate(initial.current, initial.turn, async () => {
+    return { text: "Independent review needed.", goalStatus: "active" };
+  });
+  assert.ok(first.ok, JSON.stringify(first.error));
+  const blocked = await cli(["block", draft.id], { reason: "Review", condition: "Read findings" });
+  const create = async (title: string) => {
+    const task = await cli(["create"], plannedDraft({ title }));
+    await cli(["approve", task.id]);
+    await cli(["start", task.id]);
+    return task.id;
+  };
+  const review = await create("Review A");
+  const check = await create("Check A");
+  const dependencies = [review, check];
+  const ready = await cli(["unblock", draft.id], {
+    actor: "manager", revision: blocked.revision, reason: "Await reports", dependencies,
+  });
+  const finish = async (task: string, summary = "Approved revision A") => {
+    await cli(["progress", task], { summary: "Checking", nextStep: "Report" });
+    assert.deepEqual((await load()).turn.reasons, []);
+    const { token } = await cli(["preview", task]);
+    const { revision } = await cli(["submit", task], {
+      token, noChanges: true, summary, checks: ["Verified A"],
+    });
+    assert.deepEqual((await load()).turn.reasons, []);
+    await cli(["accept", task], { actor: "user", revision });
+  };
+  await finish(await create("Unrelated"));
+  await finish(review);
+  assert.deepEqual((await load()).turn.reasons, []);
+  const plan = async () => (await cli(["auto-queue"])).plan;
+  assert.equal((await plan()).next, null);
+  await finish(check);
+  f.restartReviewRuntime();
+  const retry = await load();
+  assert.deepEqual(retry.turn.reasons, [
+    { kind: "question", id: draft.id, revision: ready.revision, sequence, dependencies },
+  ]);
+  assert.equal((await plan()).waiting[0].reason, "answer-required");
+  const waits = new LaunchWaits(f.project);
+  waits.update(retry.current.tasks, retry.current.settings, Date.now(), () => undefined);
+  assert.equal(waits.current.get(draft.id)?.reason, "manager");
+  assert.equal(retry.current.tasks.find((task: Task) => task.id === draft.id).questionAudience, "manager");
+  assert.equal(nextReadyTask(retry.current.tasks, new Map(), () => false), undefined);
+  const answer = { id: draft.id, replyTo: sequence, kind: "decision", text: "Proceed with reviewed A" };
+  const stale = await f.iterate(retry.current, retry.turn, async act => {
+    assert.deepEqual((await load()).turn.reasons, []);
+    await cli(["update", draft.id], { revision: ready.revision, priority: "high" });
+    const rejected = await act("task_message", answer);
+    assert.equal(rejected.error?.code, "REVISION_CONFLICT", JSON.stringify(rejected));
+    return { text: "Recheck the changed card", goalStatus: "active" };
+  });
+  assert.ok(stale.ok, JSON.stringify(stale.error));
+  const fresh = await load();
+  assert.equal(fresh.turn.reasons.length, 1);
+  const resumed = await f.iterate(fresh.current, fresh.turn, async act => {
+    const source = await act("task_show", { id: draft.id });
+    assert.deepEqual(source.data.dependencies, dependencies);
+    assert.equal(source.data.revision, ready.revision + 1);
+    for (const dependency of dependencies) {
+      const report = await act("task_show", { id: dependency });
+      assert.equal(report.data.result.summary, "Approved revision A");
+    }
+    const sent = await act("task_message", answer);
+    assert.ok(sent.ok, JSON.stringify(sent.error));
+    return { text: "Answered", goalStatus: "active" };
+  });
+  assert.ok(resumed.ok, JSON.stringify(resumed.error));
+  const after = await load();
+  assert.deepEqual(after.turn.reasons, []);
+  const inbox = await cli(["manager-inbox"]);
+  assert.equal(inbox.some((m: { id: string; kind: string }) => m.id === draft.id && m.kind === "question"), false);
+  assert.equal((await plan()).next.id, draft.id);
+  waits.update(after.current.tasks, after.current.settings, Date.now(), () => undefined);
+  assert.equal(waits.current.get(draft.id)?.result, "eligible");
+  const next = nextReadyTask<Task>(after.current.tasks, new Map(), () => false);
+  assert.equal(next?.id, draft.id);
+  await cli(["start", draft.id], { autoMode: true, autoQueueRevision: 0, revision: next?.revision });
+  assert.equal((await cli(["show", draft.id])).status, "in_progress");
+  assert.equal((await plan()).next, null);
+  assert.deepEqual((await load()).turn.reasons, []);
+  const history = (await cli(["show", draft.id])).history as Task["history"];
+  assert.equal(history.filter(event => event.replyToMessage === sequence).length, 1);
+
+  const changed = await cli(["message", draft.id], { kind: "question", text: "Can B ship?" });
+  const question = await load();
+  const waiting = await f.iterate(question.current, question.turn, async () => {
+    return { text: "A does not cover B. Recheck B.", goalStatus: "active" };
+  });
+  assert.ok(waiting.ok, JSON.stringify(waiting.error));
+  const stop = await cli(["block", draft.id], { reason: "Changed revision", condition: "Review B" });
+  const recheck = await create("Review B");
+  await cli(["unblock", draft.id], {
+    actor: "manager", revision: stop.revision, reason: "Await review B", dependencies: [...dependencies, recheck],
+  });
+  await finish(recheck, "B loses edits");
+  const findings = await load();
+  assert.equal(findings.turn.reasons.length, 1);
+  const fix = "Fix lost edits on B and request independent review of the new revision.";
+  const correction = await f.iterate(findings.current, findings.turn, async act => {
+    const report = await act("task_show", { id: recheck });
+    assert.equal(report.data.result.summary, "B loses edits");
+    const decision = await act("task_message", { ...answer, replyTo: changed.sequence, text: fix });
+    assert.ok(decision.ok, JSON.stringify(decision.error));
+    return { text: "Changes required", goalStatus: "active" };
+  });
+  assert.ok(correction.ok, JSON.stringify(correction.error));
+  const events = (await cli(["show", draft.id])).history as Task["history"];
+  const replies = events.filter(event => event.replyToMessage === changed.sequence);
+  assert.deepEqual(replies.map(event => event.text), [fix]);
+  assert.deepEqual((await load()).turn.reasons, []);
+});
+
 test("paused decisions retry only rejected writes after a disk reload", async t => {
   const { f, id, board, step } = await goalIterationFixture(t, false);
   const [draft] = board.tasks;
@@ -3647,6 +3760,11 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
       }
       const prompt = String(args[2]);
       const { ready, target, freeExecutorSlots, reasons } = JSON.parse(prompt.slice(prompt.indexOf("{")));
+      if (reasons.some((reason: { dependencies?: string[] }) => reason.dependencies)) {
+        assert.match(prompt, /Acceptance alone is not review approval/);
+        assert.match(prompt, /findings specify required fixes/);
+        assert.match(prompt, /changed revision or missing verdict require independent recheck/);
+      }
       const preparesReserve = reasons.some((reason: { kind: string }) => reason.kind === "reserve");
       if (preparesReserve) {
         assert.match(prompt, /desired reserve/);
@@ -3922,6 +4040,24 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
   await tick();
   assert.equal(turns.length, count + 2);
   assert.deepEqual(turnReasons.at(-1), [{ kind: "question", id: foreign.id, revision: 8, sequence: 14 }]);
+  const dependencies = ["T-0019"];
+  Object.assign(foreign, { dependencies, unfinishedDependencies: dependencies });
+  await tick();
+  Object.assign(foreign, { unfinishedDependencies: [] });
+  goalWork.set(project, {});
+  await tick();
+  goalWork.delete(project);
+  board.settings.autoQueue.paused = true;
+  await tick();
+  assert.equal(turns.length, count + 2);
+  board.settings.autoQueue.paused = false;
+  await tick();
+  assert.deepEqual(turnReasons.at(-1), [{ kind: "question", id: foreign.id, revision: 8, sequence: 14, dependencies }]);
+  foreign.revision++;
+  await tick();
+  messages.length = 0;
+  await tick();
+  assert.equal(turns.length, count + 3);
 });
 
 async function noChangesReviewFixture(t: TestContext) {
