@@ -407,6 +407,13 @@ export interface Task {
   draftManagerReplyThrough?: number;
   expertId?: string;
   expertTeam?: { work?: ExpertPhase; review?: ExpertPhase };
+  skillTimeouts?: {
+    command: string;
+    key?: string;
+    state: "waiting" | "approved" | "spent";
+    reason: string;
+    condition: string;
+  }[];
   skillCommandFailure?: {
     key?: string;
     skill: string;

@@ -106,7 +106,8 @@ export function skillEvidence(project: string, phase: "work" | "review", session
     lead = threadId;
   };
   const documents = new Map<string, DocumentScan>();
-  const runCommand = async (input: Record<string, unknown>, execute: (command: string, stdin?: string, argv?: string[]) => Promise<{
+  const running = new Set<string>();
+  const runCommand = async (input: Record<string, unknown>, execute: (command: string, stdin?: string, argv?: string[], timeoutMs?: number) => Promise<{
     exitCode: number; stdout: string; stderr: string; timedOut?: boolean;
   }>) => {
     const { key, command, revision } = input ?? {};
@@ -114,8 +115,14 @@ export function skillEvidence(project: string, phase: "work" | "review", session
         !Number.isSafeInteger(revision) || (key !== undefined && (typeof key !== "string" || !key))) {
       return cliFailure("INVALID_INPUT", "Supply the current revision and exact command in the assigned executor run.");
     }
+    const scan = scansStdin(command);
+    const identity = JSON.stringify([key, command]);
+    if (running.has(identity)) {
+      return cliFailure("SKILL_COMMAND_BUSY", "The assigned command is still running.");
+    }
+    running.add(identity);
     try {
-      const { skills, context, policy } = onBoard(locateBoard(project), store => {
+      const assignment = onBoard(locateBoard(project), store => {
         const task = store.card(assignedTask);
         requireState(task, ["in_progress"]);
         requireRevision(task, revision, true);
@@ -132,9 +139,6 @@ export function skillEvidence(project: string, phase: "work" | "review", session
             throw new TaskboardError("EXPERT_STAGE_NOT_RUNNING", "Bind the responsible agent to the current stage before running the command.");
           }
         }
-        if (task.skillCommandFailure) {
-          store.save({ ...task, skillCommandFailure: undefined });
-        }
         const policies = new Set(matches.map(id => {
           const check = scope!.skillChecks[id];
           return "command" in check ? check.documentPolicy : undefined;
@@ -142,8 +146,31 @@ export function skillEvidence(project: string, phase: "work" | "review", session
         if (policies.size > 1) {
           throw new TaskboardError("INVALID_INPUT", "Assign one policy per command.");
         }
-        return { skills: matches, context: task.git, policy: [...policies][0] };
+        if (scan && (typeof input.stdin !== "string" || !input.stdin.trim() || input.stdin.includes("\0"))) {
+          throw new TaskboardError("INVALID_INPUT", "Supply the nonempty summary in stdin for scan.py -.");
+        }
+        const timeout = task.skillTimeouts?.find(item => item.command === command && item.key === key);
+        if (timeout && timeout.state !== "approved") {
+          const { reason, condition } = timeout;
+          const block = { reason, condition };
+          store.save({ ...task, skillCommandFailure: { ...block, key, command, skill: matches[0] } });
+          return { blocked: block };
+        }
+        if (timeout || task.skillCommandFailure) {
+          // Spend approval under the board lock before dispatch, even if the host restarts.
+          store.save({ ...task, skillCommandFailure: undefined,
+            skillTimeouts: task.skillTimeouts?.map(item => item === timeout
+              ? { ...item, state: "spent", condition: "Повтор уже назначен. Проверьте результат запуска." }
+              : item) });
+        }
+        return { skills: matches, context: task.git, policy: [...policies][0], retry: !!timeout };
       });
+      if (assignment.blocked) {
+        const reply = cliFailure("SKILL_COMMAND_FAILED", assignment.blocked.reason + "\n" + assignment.blocked.condition);
+        reply.error.details = { block: assignment.blocked };
+        return reply;
+      }
+      const { skills, context, policy, retry } = assignment;
       if (policy) {
         const identity = JSON.stringify([revision, key, command]);
         documents.delete(identity);
@@ -151,33 +178,45 @@ export function skillEvidence(project: string, phase: "work" | "review", session
         documents.set(identity, data.document);
         return { ok: true as const, data };
       }
-      const scan = scansStdin(command);
-      if (scan && (typeof input.stdin !== "string" || !input.stdin.trim() || input.stdin.includes("\0"))) {
-        return cliFailure("INVALID_INPUT", "Supply the nonempty summary in stdin for scan.py -.");
-      }
-      const result = await execute(command, scan ? input.stdin as string : undefined);
-      if (scan && (/^\s*Текст пуст(?:,|\s*$)/im.test(result.stdout + "\n" + result.stderr) ||
+      const timeoutMs = retry ? 600_000 : 120_000;
+      const started = performance.now();
+      const result = await execute(command, scan ? input.stdin as string : undefined, undefined, timeoutMs);
+      const durationMs = Math.round(performance.now() - started);
+      if (!result.timedOut && scan && (/^\s*Текст пуст(?:,|\s*$)/im.test(result.stdout + "\n" + result.stderr) ||
           /^\s*\{\s*"empty"\s*:\s*true\s*\}\s*$/.test(result.stdout))) {
         return cliFailure("SKILL_COMMAND_FAILED", "scan.py received empty input. Retry with the summary in stdin.");
       }
-      if (result.exitCode !== 0) {
+      if (result.timedOut || result.exitCode !== 0) {
         const reply = cliFailure("SKILL_COMMAND_FAILED", "The assigned command exited with code " + result.exitCode +
           ". Correct the command's execution conditions and retry only the check.\n" + result.stderr.slice(-4000));
         // Exit status alone cannot distinguish a broken invocation from a failed test.
-        const invalidOption = rejectedOption(command, result);
-        if (skills.length === 1 && (result.timedOut || invalidOption)) {
+        const invalidOption = result.timedOut ? undefined : rejectedOption(command, result);
+        if (result.timedOut || (skills.length === 1 && invalidOption)) {
           const name = key ? key + "/" + skills[0] : skills[0];
           const block = {
-            reason: result.timedOut ? "Команда навыка " + name + " превысила лимит времени."
+            reason: result.timedOut
+              ? "Команда навыка " + name + " превысила лимит времени " + timeoutMs / 1000 +
+                " с. Длительность " + durationMs + " мс. Команда " + command
               : "Команда навыка " + name + " содержит недопустимый параметр " + invalidOption + ".",
-            condition: "Менеджер исправляет команду навыка " + name + " в рабочем плане.",
+            condition: result.timedOut
+              ? retry
+                ? "Повтор исчерпан. Проверьте журнал и причину задержки. Сдача заблокирована."
+                : "Проверьте побочные эффекты. Менеджер может снять блокировку с retrySkillCommand: true для одного повтора с лимитом 600 с."
+              : "Менеджер исправляет команду навыка " + name + " в рабочем плане.",
           };
+          if (result.timedOut) {
+            reply.error.message = block.reason + "\n" + block.condition + "\n" + (result.stderr || result.stdout).slice(-4000);
+          }
           onBoard(locateBoard(project), store => {
             const task = store.card(assignedTask);
             if (task.status !== "in_progress" || task.revision !== revision) {
               return;
             }
-            store.save({ ...task, skillCommandFailure: {
+            const skillTimeouts = task.skillTimeouts?.filter(item => item.command !== command || item.key !== key) ?? [];
+            if (result.timedOut) {
+              skillTimeouts.push({ ...block, command, key, state: retry ? "spent" : "waiting" });
+            }
+            store.save({ ...task, skillTimeouts: result.timedOut ? skillTimeouts : task.skillTimeouts, skillCommandFailure: {
               ...block, key, skill: skills[0], command, invalidOption,
             } });
             reply.error.details = { block };
@@ -186,9 +225,20 @@ export function skillEvidence(project: string, phase: "work" | "review", session
         }
         return reply;
       }
+      if (retry) {
+        onBoard(locateBoard(project), store => {
+          const task = store.card(assignedTask);
+          requireState(task, ["in_progress"]);
+          requireRevision(task, revision, true);
+          const remaining = task.skillTimeouts?.filter(item => item.key !== key || item.command !== command);
+          store.save({ ...task, skillTimeouts: remaining?.length ? remaining : undefined });
+        });
+      }
       return { ok: true as const, data: result };
     } catch (error) {
       return cliFailure(error instanceof TaskboardError ? error.code : "SKILL_COMMAND_UNAVAILABLE", (error as Error).message);
+    } finally {
+      running.delete(identity);
     }
   };
   const observe = (event: RpcMessage, leadId: string) => {
@@ -293,6 +343,10 @@ export function skillEvidence(project: string, phase: "work" | "review", session
       const scope = skillProofScope(store, task, phase, key);
       const current = attempt(task);
       const run = current.stageAttempt?.expertStageRun;
+      if (phase === "work" && scope && task.skillTimeouts?.some(item => item.key === key &&
+          Object.values(scope.skillChecks).some(check => "command" in check && check.command === item.command))) {
+        throw new TaskboardError("SKILL_USE_REQUIRED", "The timed-out skill command has not succeeded.");
+      }
       if (scope && key && (run?.state !== "running" || run.sessionId !== sessionId ||
           run.threadId !== lead || run.agentId !== child)) {
         throw new TaskboardError("EXPERT_STAGE_NOT_RUNNING", "Bind the responsible agent to the current stage attempt before verifying its actions.");

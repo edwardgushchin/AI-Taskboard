@@ -61,7 +61,7 @@ ai-taskboard --project . --json check-log T-0001 last-error
 | `workflow auto-queue` | `auto-queue` | Доска → очередь, владелец или менеджер | revision и paused, hold, deferMerges или resumeMerges | Перечитать очередь, сверить held, paused и mergeWaits |
 | `workflow start` | `start ID` | Карточка → запуск, менеджер | revision, при автоматическом запуске autoQueueRevision | Сверить status, рабочую папку или признак queued |
 | `workflow resume` | `resume ID` | Менеджер → продолжить исполнителя | revision, actor manager, для ответа replyTo или ownerAnswerSequence | Проверить связь ответа и состояние запуска |
-| `workflow unblock` | `unblock ID` | Менеджер → снять блокировку | revision, reason, при замене dependencies | Проверить status и список зависимостей без запуска |
+| `workflow unblock` | `unblock ID` | Менеджер → снять блокировку | revision, reason, при замене dependencies, для [одного повтора после тайм-аута](agents.md#эксперты-и-команды) retrySkillCommand | Проверить status и список зависимостей без запуска |
 | `workflow pause` | `pause ID` | Исполнитель → task_record_result | revision, dependencies, reason | Сверить возвращение в очередь и ожидание зависимостей |
 | `workflow block` | `block ID` | Исполнитель → task_record_result | revision, reason, condition | Сверить blocked и условие продолжения |
 | `workflow progress` | `progress ID` | Исполнитель → task_record_result | summary, nextStep | Проверить сохранённый шаг и статус, у периодической задачи следующую дату |

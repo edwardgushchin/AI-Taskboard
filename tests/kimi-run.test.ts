@@ -24,7 +24,7 @@ import { createTask } from "../src/cli/tasks.ts";
 import { configuredKimi, kimiCandidatePaths, kimiStatus, setKimiAuthMode, setKimiExecutable } from "../src/desktop/kimi.ts";
 import localization from "../src/desktop/localization.cjs";
 import { acpNewSession, approvePermissionOptions, KimiAuthRequired, KimiMalformedMessage, kimiAcp } from "../src/desktop/kimi-acp.ts";
-import { startKimiRun } from "../src/desktop/kimi-run.ts";
+import { runKimiSkill, startKimiRun } from "../src/desktop/kimi-run.ts";
 import { replyToBoardWithKimi } from "../src/desktop/kimi-chat.ts";
 import { listKimiModels } from "../src/desktop/kimi-models.ts";
 import { universalConversationHistory, universalSessionHistory, withUniversalHistory } from "../src/desktop/universal-session.ts";
@@ -38,6 +38,39 @@ process.env.GIT_CEILING_DIRECTORIES = realpathSync(tmpdir());
 
 const fixture = fileURLToPath(new URL("./fixtures/fake-kimi.mjs", import.meta.url));
 const sessionPattern = /^(?:[0-9][0-9A-HJ-NP-TV-Z]{25}|session_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i;
+
+test("Kimi skill distinguishes exit 124 and releases children on timeout and cancellation", async t => {
+  const cwd = mkdtempSync(join(tmpdir(), "kimi skill "));
+  t.after(async () => {
+    await rm(cwd, { recursive: true, force: true });
+    assert.equal(existsSync(cwd), false);
+  });
+  const run = (script: string, limit: number, signal?: AbortSignal) =>
+    runKimiSkill([process.execPath, "-e", script], cwd, {}, limit, signal);
+  const fast = await run("process.exit(124)", 5000);
+  assert.equal(fast.exitCode, 124);
+  assert.equal(fast.timedOut, false);
+  const slow = await run("setTimeout(() => console.log('ok'), 100)", 5000);
+  assert.equal(slow.exitCode, 0);
+  assert.equal(slow.stdout.trim(), "ok");
+  for (const cancel of [false, true]) {
+    const file = cancel ? "cancel" : "timeout";
+    const script = [
+      "const child = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'],",
+      "  { stdio: 'inherit', windowsHide: true });",
+      "require('node:fs').writeFileSync('" + file + "', String(child.pid));",
+    ].join("\n");
+    const signal = cancel ? AbortSignal.timeout(1500) : undefined;
+    const pending = run(script, cancel ? 5000 : 1500, signal);
+    if (cancel) {
+      await assert.rejects(pending, { name: "TimeoutError" });
+    } else {
+      assert.equal((await pending).timedOut, true);
+    }
+    const pid = Number(await readFile(join(cwd, file), "utf8"));
+    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+  }
+});
 
 function fakeChild() {
   const stdin = new PassThrough();

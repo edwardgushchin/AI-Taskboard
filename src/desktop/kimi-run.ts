@@ -1,9 +1,9 @@
 import { previewCheckTool, previewChecks } from "./project-check-runner.ts";
 import { checkSkillEnvironment, skillCommands, skillShell } from "./skill-command.ts";
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
-import { promisify } from "node:util";
+import { stopChildProcess } from "./stop-child-process.ts";
 import { boardProjectRulesPrompt } from "../cli/board-agents.ts";
 import { boardReviewMode, kimiSessionPattern, TaskboardError } from "../cli/model.ts";
 import type { BoardSettings, RunActivity } from "../cli/model.ts";
@@ -29,7 +29,63 @@ import type { AgentControl } from "./codex-rpc.ts";
 import { stopCodexProcess } from "./codex-rpc.ts";
 import { callCli } from "./cli.ts";
 
-const runExec = promisify(execFile);
+export async function runKimiSkill(argv: string[], cwd: string, variables: Record<string, string>,
+  timeoutMs: number, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  const grouped = process.platform !== "win32";
+  const child = spawn(argv[0], argv.slice(1), {
+    cwd, env: { ...process.env, ...variables }, windowsHide: true, detached: grouped,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const stopTree = stopChildProcess(child);
+  let stopping: Promise<void> | undefined;
+  let timedOut = false;
+  let overflow = false;
+  const stop = () => {
+    if (stopping) return;
+    if (grouped && child.pid) {
+      try {
+        process.kill(-child.pid, "SIGKILL");
+      } catch {
+        child.kill("SIGKILL");
+      }
+      stopping = Promise.resolve();
+    } else {
+      stopping = stopTree();
+    }
+  };
+  const timer = setTimeout(() => {
+    timedOut = true;
+    stop();
+  }, timeoutMs);
+  signal?.addEventListener("abort", stop, { once: true });
+  const output = { stdout: "", stderr: "" };
+  for (const stream of ["stdout", "stderr"] as const) {
+    child[stream].setEncoding("utf8").on("data", (chunk: string) => {
+      if (output[stream].length + chunk.length > 10 * 1024 * 1024) {
+        overflow = true;
+        stop();
+      } else {
+        output[stream] += chunk;
+      }
+    });
+  }
+  try {
+    const exitCode = await new Promise<number>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", code => resolve(code ?? 1));
+    });
+    await stopping;
+    signal?.throwIfAborted();
+    if (overflow) {
+      throw new Error("Skill command output exceeded the buffer limit.");
+    }
+    return { ...output, exitCode: timedOut ? 124 : exitCode, timedOut };
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", stop);
+  }
+}
 
 export type KimiRun = AgentControl & { threadId: string; completion: Promise<KimiRunFailure | undefined>; recovered?: true };
 export type KimiRunFailure = { reason: string; kimiQuota?: true; disconnected?: boolean; interrupted?: boolean; unconfirmed?: true;
@@ -108,21 +164,8 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
   const plan = task.expertTeam?.work;
   const commands = skillCommands(plan);
   const hasSkillCommand = commands.length > 0;
-  async function executeSkill(argv: string[], variables: Record<string, string>) {
-    try {
-      const result = await runExec(argv[0], argv.slice(1), {
-        cwd: runDirectory, env: { ...process.env, ...variables },
-        timeout: 120_000, windowsHide: true, maxBuffer: 10 * 1024 * 1024,
-      });
-      return { exitCode: 0, stdout: result.stdout, stderr: result.stderr };
-    } catch (error) {
-      const failure = error as Error & { code?: number; stdout?: string; stderr?: string; killed?: boolean };
-      return {
-        timedOut: failure.killed && failure.code == null,
-        exitCode: typeof failure.code === "number" ? failure.code : 1,
-        stdout: failure.stdout ?? "", stderr: failure.stderr ?? failure.message,
-      };
-    }
+  function executeSkill(argv: string[], variables: Record<string, string>, timeoutMs = 120_000) {
+    return runKimiSkill(argv, runDirectory, variables, timeoutMs, signal);
   }
   await checkSkillEnvironment(commands, executeSkill);
   const stages = phaseStageReporter(project, "work", task.id);
@@ -155,12 +198,13 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
       // ACP does not provide Codex item events. Observe the board's own MCP execution.
       const item = { id: randomUUID(), type: "mcpToolCall", server: "ai_taskboard", tool: name, arguments: args };
       stages.observe({ method: "item/started", params: { threadId: sessionId, item } }, sessionId);
-      const reply = await stages.runCommand(args as Record<string, unknown>, (command, stdin, direct) => {
+      const commandSignal = signal ? AbortSignal.any([signal, requestSignal]) : requestSignal;
+      const reply = await stages.runCommand(args as Record<string, unknown>, (command, stdin, direct, timeoutMs) => {
         if (direct) {
           return executeSkill(direct, { PYTHONIOENCODING: "utf-8" });
         }
         const { argv, env } = skillShell(command, stdin);
-        return executeSkill(argv, env);
+        return runKimiSkill(argv, runDirectory, env, timeoutMs ?? 120_000, commandSignal);
       });
       stages.observe({
         method: "item/completed",

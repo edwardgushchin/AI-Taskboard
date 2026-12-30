@@ -93,6 +93,7 @@ const help = [
   '  ai-taskboard --project . --json check-log T-0001 --stdin  ({"runId":"…","offset":0,"limit":16384})',
   "Commands: init, list, show, timeline [TASK-ID] [--stdin], daily-summary --stdin, create, update, comment, approve, return-to-draft, start, progress,",
   "          pause, block, resume, unblock, build, preview, submit, review, accept, restore-changes, request-changes, cancel, cleanup, cleanup-status, settings, watch, doctor",
+  "unblock <id> --stdin: manager only, after checking side effects: {actor: manager, revision, reason, retrySkillCommand: true} permits one 10-minute retry after a skill timeout.",
   "          defer-owner-question TASK-ID --stdin (actor manager, revision, question, reason; requires --project)",
   "          auto-queue (read controls), auto-queue --stdin (revision, paused, order, hold, release, replaceHold, waitFor, confirm, linkPublication, deferMerges {id, minutes: 1-1440, reason} until submission/block/cancellation, resumeMerges: target ref)",
   "          project-checks [show|preview|request|apply|fulfill] --project PATH [--profile ABSOLUTE_PATH]",

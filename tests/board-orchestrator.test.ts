@@ -11353,6 +11353,96 @@ test("skill command recovery requires a matching repair and fresh proof", async 
     }] : [],
     skillChecks: { workflow: { command } },
   });
+  for (const expired of [false, true]) {
+    await t.test("manager authorizes one unchanged retry, expired=" + expired, async () => {
+      const command = "node --test tests/cli-parity.test.ts";
+      const thread = randomUUID();
+      const task = onBoard(location, store => {
+        store.index.settings.reviewMode = "human";
+        store.saveIndex();
+        const created = store.create({
+          ...createTask(store.allocateId(), { actor: "user", title: "Long skill check" }),
+          status: "in_progress", workingDirectory: f.project, codexThreadId: thread,
+        });
+        return createExpertPlan(store, created.id, { ...plan(command), revision: created.revision }).parent;
+      });
+      const attempt = () => {
+        const evidence = skillEvidence(f.project, "work", randomUUID(), task.id);
+        evidence.bind(async <T>() => ({ data: [], nextCursor: null }) as T, thread);
+        return evidence;
+      };
+      const input = { command, revision: task.revision };
+      let calls = 0;
+      const execute = async (actual: string, stdin?: string, argv?: string[], limit?: number) => {
+        calls++;
+        assert.equal(actual, command);
+        assert.equal(limit, calls === 1 ? 120_000 : 600_000);
+        const timedOut = 150_000 > limit! || expired;
+        return { exitCode: timedOut ? 124 : 0, stdout: "", stderr: "diagnostic", timedOut };
+      };
+      const first = await attempt().runCommand(input, execute);
+      assert.ok(!first.ok);
+      assert.match(first.error.message, /120 с.*Длительность.*cli-parity/);
+      assert.equal((await attempt().runCommand(input, execute)).ok, false);
+      assert.equal(calls, 1);
+      const { block } = first.error.details as { block: { reason: string; condition: string } };
+      const blocked = onBoard(location, store => store.save(changeTask(store.card(task.id), "block", block)));
+      const approval = { actor: "manager", revision: blocked.revision, reason: "Side effects reviewed", retrySkillCommand: true };
+      assert.throws(() => changeTask(blocked, "unblock", { ...approval, actor: "agent" }));
+      assert.throws(() => changeTask(blocked, "unblock", { ...approval, revision: task.revision }));
+      assert.throws(() => changeTask(blocked, "unblock", { ...approval, retrySkillCommand: "true" }));
+      if (expired) {
+        const approved = await f.cli(["unblock", task.id], approval);
+        assert.ok(approved.ok, JSON.stringify(approved));
+      } else {
+        const approved = await f.run("Разблокируй " + task.id + ".", async act => {
+          const shown = await act("task_show", { id: task.id });
+          assert.equal(shown.data.blocked.reason, block.reason);
+          assert.equal(shown.data.blocked.condition, block.condition);
+          const result = await act("task_unblock", {
+            id: task.id, revision: blocked.revision, reason: approval.reason, retrySkillCommand: true,
+          });
+          assert.ok(result.ok, JSON.stringify(result));
+          return { text: "Повтор разрешён." };
+        });
+        assert.ok(approved.ok, JSON.stringify(approved));
+      }
+      const ready = onBoard(location, store => store.card(task.id));
+      assert.equal(ready.workingDirectory, f.project);
+      const start = await f.cli(["start", task.id], { actor: "manager", revision: ready.revision });
+      assert.ok(start.ok, JSON.stringify(start));
+      const resumed = onBoard(location, store => store.card(task.id));
+      assert.equal(resumed.workingDirectory, f.project);
+      input.revision = resumed.revision;
+      const fresh = attempt();
+      const item = {
+        id: randomUUID(), type: "mcpToolCall", server: "ai_taskboard",
+        tool: "expert_run_skill_command", arguments: input,
+      };
+      fresh.observe({ method: "item/started", params: { threadId: thread, item } }, thread);
+      const next = await fresh.runCommand(input, async (...args) => {
+        assert.equal((await attempt().runCommand(input, execute)).ok, false);
+        return execute(...args);
+      });
+      assert.equal(next.ok, !expired);
+      if (!next.ok) {
+        assert.match(next.error.message, /600 с.*\nПовтор исчерпан.*\ndiagnostic/);
+        assert.equal((await attempt().runCommand(input, execute)).ok, false);
+      }
+      assert.equal(calls, 2);
+      const saved = onBoard(location, store => store.card(task.id));
+      assert.equal(saved.skillTimeouts?.[0].state, expired ? "spent" : undefined);
+      assert.throws(() => requireExpertResults(saved, "work"), { code: "SKILL_USE_REQUIRED" });
+      fresh.observe({
+        method: "item/completed",
+        params: { threadId: thread, item: { ...item, status: "completed", result: { isError: !next.ok } } },
+      }, thread);
+      assert.equal((await fresh.verify(input)).ok, !expired);
+      if (!expired) {
+        onBoard(location, store => requireExpertResults(store.card(task.id), "work"));
+      }
+    });
+  }
   const timeouts = new Map([
     ["timeout", corrected],
     ["spaces", "node  --test"],

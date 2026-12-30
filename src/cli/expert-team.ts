@@ -781,6 +781,10 @@ export function requireSkillProof(task: Task, phase: Phase, key?: string, target
     throw new TaskboardError("SKILL_USE_REQUIRED", "Verify the assigned skill actions before finishing " + (key ?? phase) + ".");
   }
   for (const [id, check] of Object.entries(scope.skillChecks ?? {})) {
+    if (phase === "work" && "command" in check &&
+        task.skillTimeouts?.some(item => item.key === key && item.command === check.command)) {
+      throw new TaskboardError("SKILL_USE_REQUIRED", "The timed-out skill command must succeed before submission.");
+    }
     if ("command" in check && check.documentPolicy &&
         event?.expertSkillProof?.documents?.[id]?.policy !== check.documentPolicy) {
       throw new TaskboardError("SKILL_USE_REQUIRED", "Run the assigned document comparison for " + id + ".");

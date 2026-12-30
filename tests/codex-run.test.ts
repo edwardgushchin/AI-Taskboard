@@ -1982,7 +1982,7 @@ async function codexLaunchFixture(t: TestContext) {
     '        const reply = result => JSON.parse(result.content[0].text);',
     '        const route = "expert_run_skill_command";',
     '        const { cwd } = requests.find(request => request.method === "thread/start").params;',
-    '        const { revision, token } = JSON.parse(fs.readFileSync(require("node:path").join(cwd, "fixture.json"), "utf8"));',
+    '        const { revision, token, retry } = JSON.parse(fs.readFileSync(require("node:path").join(cwd, "fixture.json"), "utf8"));',
     '        const args = { revision, command: skillCommand };',
     '        const verify = () => call("expert_verify_skills", { revision }).then(reply);',
     '        const submit = () => call("task_record_result", { action: "submit", input: { token, noChanges: true,',
@@ -1998,24 +1998,27 @@ async function codexLaunchFixture(t: TestContext) {
     '        itemEvent("started", { turnId, item: wrapper });',
     '        itemEvent("completed", { turnId, item: wrapper });',
     '        itemEvent("completed", { turnId, item: { id: "claim", type: "agentMessage", text: JSON.stringify(wrapped) } });',
-    '        assert.match((await verify()).error.message, /no matching command execution event/);',
+    '        assert.match((await verify()).error.message, retry ? /timed-out skill command/ : /no matching command execution event/);',
     '        assert.equal((await submit()).error.code, "SKILL_USE_REQUIRED");',
     '        assert.equal(reply(await call(route, { ...args, command: "echo fake" })).error.code, "SKILL_COMMAND_NOT_ASSIGNED");',
     '        assert.equal(reply(await call(route, { ...args, revision: revision - 1 })).error.code, "REVISION_CONFLICT");',
     '        const base = { type: "mcpToolCall", server: "ai_taskboard", tool: route, arguments: args };',
     '        const file = require("node:path").join(cwd, "docs/discharge-fieldwork/gosuslugi-requests.md");',
-    '        const original = fs.readFileSync(file);',
-    '        fs.writeFileSync(file, "No matching headings");',
-    '        const failed = await call(route, args);',
-    '        assert.equal(reply(failed).error.code, "SKILL_COMMAND_FAILED");',
-    '        fs.writeFileSync(file, original);',
+    '        let failed;',
+    '        if (!retry) {',
+    '          const original = fs.readFileSync(file);',
+    '          fs.writeFileSync(file, "No matching headings");',
+    '          failed = await call(route, args);',
+    '          assert.equal(reply(failed).error.code, "SKILL_COMMAND_FAILED");',
+    '          fs.writeFileSync(file, original);',
+    '        }',
     '        const actual = await call(route, args);',
     '        assert.equal(reply(actual).data.stdout, wrapped.stdout);',
     '        for (const event of [',
     '          { id: "foreign", threadId: "unrelated", result: actual, reason: /another agent/ },',
     '          { id: "missing-start", result: actual, reason: /did not confirm the command start/ },',
     '          { id: "stale", arguments: { ...args, revision: revision - 1 }, result: actual, reason: /different card revision/ },',
-    '          { id: "failed", result: failed, reason: /command failed/ },',
+    '          ...(failed ? [{ id: "failed", result: failed, reason: /command failed/ }] : []),',
     '          { id: "routed", result: actual },',
     '        ]) {',
     '          const { threadId = thread, result, reason, ...details } = event;',
@@ -3483,9 +3486,15 @@ test("the Codex launch applies settings, and monitors the turn", async t => {
   assert.deepEqual(readProjectWorklog(folder, { taskId: "T-0001", search: "Исполнитель записал результат" }), authored);
 });
 
-test("assigned rg command can recover verification and submit in the same turn", {
-  skip: childProcess.spawnSync("rg", ["--version"], { windowsHide: true }).status !== 0,
-}, async t => {
+const rgUnavailable = childProcess.spawnSync("rg", ["--version"], { windowsHide: true }).status !== 0;
+
+test("assigned rg command can recover verification and submit in the same turn",
+  { skip: rgUnavailable }, t => checkAssignedCommand(t, false));
+
+test("Codex retries the original skill after manager approval in the same directory",
+  { skip: rgUnavailable }, t => checkAssignedCommand(t, true));
+
+async function checkAssignedCommand(t: TestContext, retry: boolean) {
   const { folder, capture, client, skillCommand } = await codexLaunchFixture(t);
   const directory = join(folder, "skill task");
   mkdirSync(join(directory, "docs", "discharge-fieldwork"), { recursive: true });
@@ -3512,12 +3521,29 @@ test("assigned rg command can recover verification and submit in the same turn",
   const { id } = draft.data;
   confirmFixtureDraft(folder, id);
   assert.ok((await callCli(folder, ["approve", id])).ok);
-  const started = await callCli<{ task: Task }>(folder, ["start", id]);
+  let started = await callCli<{ task: Task }>(folder, ["start", id]);
   assert.ok(started.ok);
+  if (retry) {
+    const { skillEvidence } = await import("../src/desktop/skill-evidence.ts");
+    const first = skillEvidence(folder, "work", randomUUID(), id);
+    first.bind(undefined, randomUUID());
+    const failed = await first.runCommand({ revision: started.data.task.revision, command: skillCommand },
+      async () => ({ timedOut: true, exitCode: 124, stdout: "", stderr: "" }));
+    assert.ok(!failed.ok);
+    const { block } = failed.error.details as { block: object };
+    const blocked = await callCli<Task>(folder, ["block", id], block);
+    assert.ok(blocked.ok);
+    const ready = await callCli<Task>(folder, ["unblock", id], {
+      actor: "manager", reason: "Read-only check", revision: blocked.data.revision, retrySkillCommand: true,
+    });
+    assert.ok(ready.ok, JSON.stringify(ready));
+    started = await callCli<{ task: Task }>(folder, ["start", id], { revision: ready.data.revision });
+    assert.ok(started.ok);
+  }
   const preview = await callCli<{ token: string }>(folder, ["preview", id]);
   assert.ok(preview.ok);
   writeFileSync(join(directory, "fixture.json"), JSON.stringify({
-    revision: started.data.task.revision, token: preview.data.token,
+    revision: started.data.task.revision, token: preview.data.token, retry,
   }));
   const checked = await startCodexRun(client("assigned-command"), folder, directory, started.data.task, item => {
     if (item.id.startsWith("observed-")) writeFileSync(capture + "." + item.id, "");
@@ -3529,6 +3555,7 @@ test("assigned rg command can recover verification and submit in the same turn",
   assert.equal(starts.length, 1);
   const routed = requests.find(({ method, params }: { method: string; params: { command: string[] } }) =>
     method === "command/exec" && params.command.at(-1) === skillCommand);
+  assert.equal(routed.params.timeoutMs, retry ? 600_000 : 120_000);
   assert.equal(routed.params.cwd, directory);
   assert.equal(routed.params.permissionProfile, "ai-taskboard");
   if (process.platform === "win32") {
@@ -3548,7 +3575,7 @@ test("assigned rg command can recover verification and submit in the same turn",
   const submitted = await callCli<Task>(folder, ["show", id]);
   assert.ok(submitted.ok);
   assert.equal(submitted.data.history.filter(event => event.action === "submit").length, 1);
-});
+}
 
 test("Codex loads project editing skills from the work plan", async t => {
   const { folder, worktree, capture, client, task } = await codexLaunchFixture(t);

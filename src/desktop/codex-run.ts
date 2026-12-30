@@ -339,12 +339,12 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     if (name === "expert_stage") return worklog.remind(await stages.report(args));
     if (name === "expert_verify_skills") return worklog.remind(await stages.verify(args));
     if (name === skillCommandTool.name && hasSkillCommand) {
-      return worklog.remind(await stages.runCommand(args as Record<string, unknown>, (command, stdin, direct) => {
+      return worklog.remind(await stages.runCommand(args as Record<string, unknown>, (command, stdin, direct, timeoutMs) => {
         if (direct) {
           return executeSkill(direct, { PYTHONIOENCODING: "utf-8" });
         }
         const { argv, env } = skillShell(command, stdin);
-        return executeSkill(argv, env);
+        return executeSkill(argv, env, timeoutMs);
       }));
     }
     if (Object.hasOwn(expertCommands, name)) {
@@ -596,18 +596,20 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     }
   });
   const { send } = rpc;
-  async function executeSkill(command: string[], variables: Record<string, string>) {
-    const timeoutMs = 120_000;
-    const started = performance.now();
-    const result = await withSkillCommandTemp(runTemp?.path, env =>
-      request<{ exitCode: number; stdout: string; stderr: string }>("command/exec", {
+  async function executeSkill(command: string[], variables: Record<string, string>, timeoutMs = 120_000) {
+    return withSkillCommandTemp(runTemp?.path, async env => {
+      signal?.throwIfAborted();
+      const started = performance.now();
+      const result = await request<{ exitCode: number; stdout: string; stderr: string }>("command/exec", {
         cwd: runDirectory, permissionProfile: profile, timeoutMs,
         env: { ...env, ...variables }, command,
-      }));
-    if (result.exitCode === 124 && performance.now() - started >= timeoutMs) {
-      return { ...result, timedOut: true };
-    }
-    return result;
+      });
+      signal?.throwIfAborted();
+      if (result.exitCode === 124 && performance.now() - started >= timeoutMs) {
+        return { ...result, timedOut: true };
+      }
+      return result;
+    });
   }
 
   async function request<R>(method: string, params: object, timeoutMs?: number): Promise<R> {
