@@ -2301,10 +2301,10 @@ describe("acceptance of a converted queue hold dispatches once when a slot opens
   }
 });
 
-test("the card and task sheet show the current dispatch reason and its timestamp", () => {
+test("the compact card avoids duplicate dependency waits and the task sheet keeps the timestamp", () => {
   const renderer = source("renderer.js");
   const status = renderer.slice(renderer.indexOf("function renderAgentRunStatus("), renderer.indexOf("function taskIndicator("));
-  const task = { id: "T-0499", status: "ready" };
+  const task = { id: "T-0547", status: "ready", unfinishedDependencies: [] as string[] };
   const wait = { reason: "queue-paused", at: "10:00:00" };
   const frame = { board: { tasks: [task] }, launchWaits: { [task.id]: wait } };
   const render = runInNewContext(status + "\nrenderAgentRunStatus", {
@@ -2312,15 +2312,26 @@ test("the card and task sheet show the current dispatch reason and its timestamp
   });
   for (const compactQueue of [true, false]) {
     const target = { hidden: true, textContent: "" };
+    task.unfinishedDependencies = ["T-0545"];
     Object.assign(wait, { reason: "queue-paused", at: "10:00:00" });
     render(target, task, { compactQueue });
     assert.equal(target.hidden, false);
     assert.equal(target.textContent, "autoMode.queuePaused · 10:00:00");
     Object.assign(wait, { reason: "dependencies", at: "10:00:30" });
+    const timedWait = "ui.blocked_by_dependencies_07f97df3 · 10:00:30";
+    for (const ids of [["T-0545"], ["T-0545", "T-0546"]]) {
+      task.unfinishedDependencies = ids;
+      render(target, task, { compactQueue });
+      assert.equal(target.hidden, compactQueue);
+      assert.equal(target.textContent, compactQueue ? "" : timedWait);
+    }
+    task.unfinishedDependencies = [];
     render(target, task, { compactQueue });
-    assert.equal(target.textContent, "ui.blocked_by_dependencies_07f97df3 · 10:00:30");
+    assert.equal(target.hidden, false);
+    assert.equal(target.textContent, timedWait);
     Object.assign(wait, { reason: "held", at: "10:01:00" });
     render(target, task, { compactQueue });
+    assert.equal(target.hidden, false);
     assert.equal(target.textContent, "autoMode.held · 10:01:00");
   }
 });

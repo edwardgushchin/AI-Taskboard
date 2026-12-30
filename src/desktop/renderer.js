@@ -1597,6 +1597,11 @@ function renderAgentRunStatus(target, task, { compactQueue = false, meta } = {})
   const boardTask = frame.board?.tasks.find(card => card.id === task.id) ?? task;
   const wait = frame.launchWaits?.[task.id];
   if (boardTask.status === "ready" && wait?.reason && !frame.startingTasks?.includes(task.id)) {
+    if (compactQueue && wait.reason === "dependencies" && task.unfinishedDependencies?.length) {
+      target.textContent = "";
+      target.hidden = true;
+      return;
+    }
     const labels = {
       "queue-paused": "autoMode.queuePaused",
       "write-blocked": "autoMode.writeBlocked",
