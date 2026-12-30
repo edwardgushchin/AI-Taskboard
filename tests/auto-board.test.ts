@@ -1,6 +1,7 @@
 import { writeBlocker } from "../src/cli/write-plan.ts";
 import { fixture as integration, skip } from "./fixtures/integration.ts";
 import { isManual } from "../src/cli/manual-board.ts";
+import { mergeDeferred } from "../src/cli/merge-waits.ts";
 import { autoQueuePaused } from "../src/cli/auto-queue.ts";
 import localization from "../src/desktop/localization.cjs";
 import assert from "node:assert/strict";
@@ -30,7 +31,7 @@ import { reviewSkillActionIssue } from "../src/cli/expert-team.ts";
 import { DatabaseSync } from "node:sqlite";
 import { LaunchWaits } from "../src/desktop/launch-waits.ts";
 import { recordAcceptancePhase, recordProvider } from "../src/cli/timeline.ts";
-import { writeJson } from "../src/cli/storage.ts";
+import { initializeBoard, locateBoard, writeJson } from "../src/cli/storage.ts";
 import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
 
 const source = readFileSync(new URL("../src/desktop/main.ts", import.meta.url), "utf8");
@@ -174,6 +175,7 @@ function fixture(mode = "human", readVersion?: () => Promise<string | undefined>
       return versions.get(project);
     },
     backgroundManagerRequests: new Map(), boardGoalResumes: new Map(), chatRuns: new Set(),
+    mergeDeferred,
     isManual, autoQueuePaused, writeBlocker, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
     taskReviewMode, taskReviewModeVersion, reviewsAcceptanceRepair, usesIndependentReviewer,
     taskAgentSettings, reviewSkillActionIssue,
@@ -1286,7 +1288,7 @@ function recordTestLaunch(f: ReturnType<typeof fixture>, project: string, id: st
 test("executor pass records the last dependency before launching during a review read", async t => {
   const project = mkdtempSync(join(tmpdir(), "executor-pass-"));
   t.after(() => rmSync(project, { recursive: true }));
-  mkdirSync(join(project, ".tasks"));
+  initializeBoard(locateBoard(project, true), () => {});
   const f = fixture("reviewer");
   f.watch.launchWaits = new LaunchWaits(project);
   const id = "T-0499";
