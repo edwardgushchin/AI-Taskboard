@@ -28,7 +28,7 @@ export type GoalRule =
 
 export type GoalReason =
   | { kind: "draft"; id: string; revision: number }
-  | { kind: "question"; id: string; revision: number; sequence: number; basis?: string }
+  | { kind: "question"; id: string; revision: number; sequence: number; basis?: string; dependencies?: string[] }
   | { kind: "interval" | "instructions" }
   | { kind: "reserve"; ready: number; target: number; freeExecutorSlots: number; confirmedDrafts?: string[] }
   | { kind: "status" | "blocked" | "submitted" | "idle"; scope: string };
@@ -345,6 +345,8 @@ export function goalReserveTarget(rule: Extract<GoalRule, { kind: "reserve" }>, 
 export function boardDecisions(state: IterativeGoalState, board: {
   settings: BoardSettings;
   tasks: (Pick<Task, "id" | "status" | "revision" | "draftBriefRevision" | "schedule"> & {
+    dependencies?: string[];
+    unfinishedDependencies?: string[];
     managerCanApproveDraft?: true;
     delegated?: { sequence: number; basis: string }[];
   })[];
@@ -386,8 +388,19 @@ export function boardDecisions(state: IterativeGoalState, board: {
           (task.status === "draft" && !message.draftQuestion)) continue;
       const key = id + ":" + sequence;
       routed.add(key);
-      consider("manager:" + key, { kind: "question", id, revision: task.revision, sequence },
-        autoQueuePaused(board.settings, id) || task.schedule?.paused);
+      const receipt = "manager:" + key;
+      const paused = autoQueuePaused(board.settings, id) || task.schedule?.paused;
+      const reason = { kind: "question" as const, id, revision: task.revision, sequence };
+      if (task.status !== "draft" && task.dependencies?.length && task.unfinishedDependencies?.length === 0) {
+        // Keep the initial receipt if the manager adds another prerequisite.
+        const dependencies = [...task.dependencies].sort();
+        if (!paused || handled.has(receipt)) {
+          decisions.push(receipt);
+        }
+        consider(receipt + ":" + dependencies.join(","), { ...reason, dependencies }, paused);
+      } else {
+        consider(receipt, reason, paused);
+      }
     }
   }
   return { decisions, reasons, routed };
