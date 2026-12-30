@@ -155,6 +155,47 @@ test("automatic review cards and sheets distinguish queue, pause, checks, merge 
   }
 });
 
+test("compact acceptance shows an hourglass only during active checks and merge", () => {
+  const task = { id: "T-0545", status: "review", reviewApproved: true };
+  const settings = { autoMode: true, reviewMode: "reviewer", autoQueue: { paused: false } };
+  const reviewingTasks = { [task.id]: "" };
+  const render = runInNewContext(renderStatusSource + "\nrenderAgentRunStatus", {
+    frame: { board: { settings, tasks: [task] }, reviewingTasks },
+    t: russian,
+    element: (_tag: string, textContent: string, className: string) => ({
+      textContent, className, setAttribute(name: string, value: string) { Object.assign(this, { [name]: value }); },
+    }),
+    bindLocalized: (node: object, name: string, label: () => string) => Object.assign(node, { [name]: label() }),
+  });
+  for (const [phase, key] of [
+    ["checking", "ui.approved_checking"],
+    ["merging", "ui.approved_merging"],
+    ["accepting", "ui.accepting_task_39473c27"],
+    ["acceptance-error", "ui.approved_failed"],
+    ["", "ui.approved_queued"],
+    ["", "ui.approved_paused"],
+  ]) {
+    reviewingTasks[task.id] = phase;
+    settings.autoQueue.paused = key === "ui.approved_paused";
+    for (const compactQueue of [true, false]) {
+      const target = { hidden: true, textContent: "", replaceChildren(child: object) { Object.assign(this, { child }); } };
+      render(target, task, { compactQueue });
+      assert.equal(target.hidden, false);
+      if (compactQueue && phase && phase !== "acceptance-error") {
+        assert.equal(target.textContent, "");
+        assert.ok("child" in target);
+        assert.partialDeepStrictEqual(target.child, {
+          className: "task-queue-indicator", textContent: "\u231B\uFE0E", role: "img",
+          title: russian(key), "aria-label": russian(key),
+        });
+      } else {
+        assert.equal("child" in target, false);
+        assert.equal(target.textContent, russian(key));
+      }
+    }
+  }
+});
+
 test("acceptance hourglass follows the last overlapping operation and clears on failure", async () => {
   const { acceptanceActivity, duringAcceptance } = await import("../src/desktop/cli.ts");
   const task = { ...createTask("T-0001", { actor: "user", title: "Merge" }), status: "review" as const };

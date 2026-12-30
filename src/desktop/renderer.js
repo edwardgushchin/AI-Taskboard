@@ -1642,28 +1642,25 @@ function renderAgentRunStatus(target, task, { compactQueue = false, meta } = {})
     return;
   }
   const review = frame.reviewingTasks?.[task.id];
+  if (review === "accepting" || review === "checking" || review === "merging") {
+    const status = boardTask.reviewApproved && review === "checking" ? "ui.approved_checking" :
+      boardTask.reviewApproved && review === "merging" ? "ui.approved_merging" : "ui.accepting_task_39473c27";
+    if (compactQueue) showQueueHourglass(target, () => t(status));
+    else {
+      target.textContent = t(status);
+      target.hidden = false;
+    }
+    return;
+  }
   const settings = frame.board?.settings;
   if (boardTask.status === "review" && boardTask.reviewApproved && settings?.autoMode &&
       (boardTask.reviewModeOverride?.mode ?? settings.reviewMode) === "reviewer" &&
       !boardTask.acceptanceRepair && !boardTask.acceptanceWaitUnchanged) {
     const queue = settings.autoQueue;
     const paused = queue?.paused || queue?.held?.includes(task.id) || boardTask.schedule?.paused;
-    let status = "ui.approved_queued";
-    if (review === "checking") status = "ui.approved_checking";
-    else if (review === "merging") status = "ui.approved_merging";
-    else if (paused) status = "ui.approved_paused";
-    else if (review === "acceptance-error") status = "ui.approved_failed";
-    target.textContent = t(status);
+    target.textContent = t(paused ? "ui.approved_paused" :
+      review === "acceptance-error" ? "ui.approved_failed" : "ui.approved_queued");
     target.hidden = false;
-    return;
-  }
-  if (review === "accepting") {
-    const label = () => t("ui.accepting_task_39473c27");
-    if (compactQueue) showQueueHourglass(target, label);
-    else {
-      target.textContent = label();
-      target.hidden = false;
-    }
     return;
   }
   const stagePause = boardTask?.reviewStagePause;
