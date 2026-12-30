@@ -8,14 +8,14 @@ import { randomUUID } from "node:crypto";
 import { taskReviewMode, taskReviewModeVersion, invalidateDraftDiscussion, member, object, strings, text, number, record, requireRevision, requireState, reviewsAcceptanceRepair, TaskboardError, usesIndependentReviewer } from "./model.ts";
 import type { ArtifactKind, BoardSettings, ExpertPhase, ReviewSkillAttempt, SkillCheck, StageOutputSchema, Task, TaskEvent } from "./model.ts";
 import type { BoardStore } from "./storage.ts";
-import { exists } from "./storage.ts";
+import { exists, taskWorkingDirectory } from "./storage.ts";
 import { git, invokeGit, resolveCommit } from "./git.ts";
 import { readReviewPatch } from "./review-diff.ts";
 import type { ReviewDiffFilter, ReviewDiffSnapshot } from "./review-diff.ts";
 import { isManual } from "./manual-board.ts";
 import { assignedExpertSkills, expertSkill, projectEditingSkills, expertSkillReadEvent, readExpert } from "./experts.ts";
 import { readTask } from "./archive.ts";
-import { artifactSource, canReadReviewArtifact, reviewArtifactFiles } from "./artifacts.ts";
+import { artifactSource, canReadReviewArtifact, inspectRequiredArtifact, reviewArtifactFiles } from "./artifacts.ts";
 import type { ReviewArtifactTask } from "./artifacts.ts";
 import { withDraftQuestionMail, draftCommandSkill, taskMessages, acceptedOwnerAnswer, reviewDecisionSequence, reviewStop, activeManagerQuestion, currentReviewApproval, draftDependencyDecision, draftDependencySubject, draftManagerQuestion, draftManagerReply, linkedDraftManagerReply, matchesOwnerAnswer, ownerRelayQuestion, pendingDraftDependency, taskQuestionAudience } from "./task-messages.ts";
 import { deferExecutor, runtimeEntries } from "../desktop/board-runtime.ts";
@@ -881,6 +881,13 @@ export function updateExpertStage(store: BoardStore, id: string, phase: Phase, i
         if (assigned.has(key)) throw new TaskboardError("ARTIFACT_OUTPUT_CONFLICT", "Use a distinct file for each required stage output.");
         assigned.add(key);
         run.outputs[name] = source;
+      }
+      if (phase === "work" && task.workingDirectory && !task.git) {
+        const path = taskWorkingDirectory(task.workingDirectory, true);
+        const outputs = run.outputs;
+        run.artifactSha256 = Object.fromEntries(Object.entries(stage.artifactOutputs!).map(([name, kind]) => [
+          name, inspectRequiredArtifact(path, outputs[name], kind),
+        ]));
       }
     }
     const ownRole = stage.expertId === task.expertTeam?.[phase]?.lead;

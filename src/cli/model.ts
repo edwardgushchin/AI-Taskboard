@@ -233,6 +233,7 @@ export interface TaskEvent {
   previousStageOutputs?: Record<string, StageOutputSchema>;
   expertStageStart?: { expertName: string; stageTitle: string; outputSchema?: StageOutputSchema };
   expertStageRun?: { phase: "work" | "review"; key: string; state: "running" | "blocked" | "done" | "interrupted";
+    artifactSha256?: Record<string, string>;
     result?: string; outputs?: Record<string, string>; agentId?: string; sessionId?: string; threadId?: string;
     fallback?: string; targetHead?: string | null };
   at: string;

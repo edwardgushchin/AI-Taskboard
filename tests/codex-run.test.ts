@@ -2536,6 +2536,7 @@ test("executor previews a directory report without CLI context and submits after
   for (const [index, mode] of modes.entries()) {
     if (mode === "recover") {
       await cli("block", { reason: "Missing launch", condition: "Recover executor" });
+      writeFileSync(file, "Replaced while blocked");
       await cli("unblock", { reason: "Recover executor" });
       await cli("start");
     }
@@ -2562,6 +2563,14 @@ test("executor previews a directory report without CLI context and submits after
         await cli("expert-stage", { ...args, state: "running" });
         await cli("expert-stage", { ...args, state: "done", result: report, outputs: { Report: source } });
       }
+      if (mode === "recover") {
+        const direct = await callCli(folder, ["preview", task.id, "--compact"]);
+        const refused = await mcp("task_check_preview");
+        assert.ok(!direct.ok && direct.error.code === "ARTIFACT_CHANGED", JSON.stringify(direct));
+        assert.deepEqual(refused.error, direct.error);
+        assert.equal(refused.data, undefined);
+        writeFileSync(file, report);
+      }
       const preview = await mcp("task_check_preview");
       assert.ok(preview.ok, mode + ": " + JSON.stringify(preview.error));
       const { names, ...snapshot } = preview.data;
@@ -2581,7 +2590,7 @@ test("executor previews a directory report without CLI context and submits after
       previous = snapshot.token;
       if (index === modes.length - 1) {
         writeFileSync(file, "Replacement");
-        assert.equal((await submit(snapshot.token)).error.code, "STALE_SNAPSHOT");
+        assert.equal((await submit(snapshot.token)).error.code, "ARTIFACT_CHANGED");
         await fsPromises.unlink(file);
         assert.equal((await submit(snapshot.token)).error.code, "ARTIFACT_NOT_FOUND");
         writeFileSync(file, report);
