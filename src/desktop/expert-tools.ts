@@ -53,6 +53,11 @@ export const expertActions = {
       ...task, to: s, stage: s, text: { ...s, maxLength: 4000 },
       kind: { type: "string", enum: ["update", "question", "decision"] },
       replyTo: { type: "integer", minimum: 1 },
+      reviewClarification: {
+        type: "object", required: ["submitted", "targetHead"], additionalProperties: false,
+        properties: { submitted: { type: ["string", "null"] }, targetHead: { type: ["string", "null"] } },
+        description: "Manager only. Clarify existing criteria in text. Use to reviewer, kind decision, replyTo reviewStop.sequence and the current review commit IDs (null if absent).",
+      },
       reviewEvidence: {
         type: "object", properties: { submitted: s, targetHead: s }, required: ["submitted", "targetHead"],
         additionalProperties: false,

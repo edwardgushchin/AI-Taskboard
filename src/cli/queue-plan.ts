@@ -4,7 +4,7 @@ import { autoQueuePaused, earliestOpenRelease, releaseWait } from "./auto-queue.
 import { unfinishedDependencies } from "./dependencies.ts";
 import { resolveCommit } from "./git.ts";
 import { mergeDeferred } from "./merge-waits.ts";
-import { object, requireRevision, requireState, taskReviewMode, TaskboardError } from "./model.ts";
+import { object, requireRevision, requireState, taskReviewMode, taskReviewModeVersion, TaskboardError } from "./model.ts";
 import type { AgentLimits, Task, TaskEvent } from "./model.ts";
 import type { BoardStore } from "./storage.ts";
 import { isMergeRepair, taskCheckout } from "./submission.ts";
@@ -138,9 +138,6 @@ export function planQueue(store: BoardStore, tasks: Task[], entries: RuntimeEntr
     if (status === "review") {
       const review = byId.get(id)!;
       const mode = taskReviewMode(task, settings);
-      if (reviewStop(task)) {
-        return wait("review-stop");
-      }
       if (mode === "human") {
         return wait("human-decision");
       }
@@ -157,6 +154,12 @@ export function planQueue(store: BoardStore, tasks: Task[], entries: RuntimeEntr
       }
       if (mode === "manager") {
         return step(3, "manager-review", "submitted", pair);
+      }
+      const stop = reviewStop(task);
+      const note = stop && task.history[stop.sequence - 1].reviewNote;
+      if (note && note.targetHead === targetHead && note.reviewMode === mode &&
+          note.reviewModeVersion === taskReviewModeVersion(task, settings)) {
+        return wait("review-stop");
       }
       const approval = currentReviewApproval(task, settings)?.reviewApproval;
       if (approval && approval.targetHead === targetHead) {

@@ -397,6 +397,36 @@ Set-ProjectRustImage $null
 ai-taskboard --project . --json project-checks show
 ```
 
+## Уточнить действующий критерий
+
+Если `retry-review` показывает `decided` и `reviewStop.kind` равен `clarify`, менеджер может пояснить утверждённое требование. Сначала прочитайте текущую сдачу.
+
+```sh
+ai-taskboard --project . --json review T-0352 --compact
+```
+
+В приложении используйте `team_message` от имени менеджера с `id` карточки. Для CLI сохраните в `clarify.json` те же поля без `id` и добавьте `"actor": "manager"`. Замените номер в `replyTo` значением `reviewStop.sequence` и перенесите полные `submitted` и `targetHead` из ответа. Для отсутствующего идентификатора укажите `null`.
+
+```json
+{
+  "actor": "manager",
+  "to": "reviewer",
+  "kind": "decision",
+  "replyTo": 27,
+  "text": "В описании уже указана платформа Windows x64. Проверьте протокол для неё.",
+  "reviewClarification": {
+    "submitted": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "targetHead": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  }
+}
+```
+
+```sh
+ai-taskboard --project . --json expert-message T-0352 --input-file clarify.json
+```
+
+После записи `review` показывает `reviewClarification` с текстом и номером запроса. Остановка снимается, ручная пауза очереди сохраняется. При повторном ответе или смене сдачи, цели либо режима перечитайте `review`. Для `run` нужен протокол в `reviewEvidence`. Вопросы владельцу и изменения требований согласуйте с владельцем.
+
 ## Повтор ревью
 
 Для независимого ревью и режима с последующей приёмкой человеком прочитайте состояние. Окно приложения можно закрыть.

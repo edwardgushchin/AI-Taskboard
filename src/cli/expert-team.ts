@@ -1204,6 +1204,26 @@ export function sendTeamMessage(store: BoardStore, taskId: string, sender: strin
       input.ownerAnswerSequence === undefined || replyTo === undefined || parent.status === "draft")) {
     throw new TaskboardError("INVALID_INPUT", "Only a manager decision can link a saved owner answer.");
   }
+  let reviewClarification: TaskEvent["reviewClarification"];
+  if (input.reviewClarification !== undefined) {
+    const { submitted, targetHead } = object(input.reviewClarification);
+    const settings = store.index.settings;
+    const stop = reviewStop(parent);
+    const note = replyTo && parent.history[replyTo - 1]?.reviewNote;
+    if (sender !== "manager" || to !== "reviewer" || kind !== "decision" || isManual(settings) ||
+        input.reviewEvidence !== undefined || input.targetHead !== undefined || input.resolution !== undefined ||
+        input.basis !== undefined || input.ownerAnswerSequence !== undefined) {
+      throw new TaskboardError("INVALID_INPUT", "Send a separate manager decision to reviewer to clarify an existing criterion.");
+    }
+    if (!note || stop?.kind !== "clarify" || replyTo !== stop.sequence ||
+        !usesIndependentReviewer(note.reviewMode) || note.reviewMode !== taskReviewMode(parent, settings) ||
+        note.reviewModeVersion !== taskReviewModeVersion(parent, settings) ||
+        submitted !== (parent.git?.submission?.sha ?? null) || targetHead !== note.targetHead) {
+      throw new TaskboardError("INVALID_INPUT", "Read review again. Reply only to the current clarify sequence with its submitted and targetHead. For a run supply reviewEvidence. Leave owner questions to the owner.");
+    }
+    verifyReviewDecision(store, parent, targetHead);
+    reviewClarification = { submitted: parent.git?.submission?.sha ?? null, targetHead: note.targetHead };
+  }
   if (input.resolution !== undefined || input.basis !== undefined) {
     if (sender !== "manager" || to !== parent.id || kind !== "decision" || input.ownerAnswerSequence !== undefined ||
         input.reviewEvidence !== undefined || input.targetHead !== undefined || input.expertPlanQuestion !== undefined) {
@@ -1246,7 +1266,7 @@ export function sendTeamMessage(store: BoardStore, taskId: string, sender: strin
       return { parentId: parent.id, sequence: existing.sequence, at: parent.history[existing.sequence - 1].at };
     }
   }
-  if (!targetHead && !reviewEvidence && replyTo !== undefined && !(sender === "owner" || sender === "manager"
+  if (!targetHead && !reviewEvidence && !reviewClarification && replyTo !== undefined && !(sender === "owner" || sender === "manager"
     ? parent.history[replyTo - 1]?.expertMessage
     : teamInbox(store, taskId, sender).messages.some(m => m.sequence === replyTo)))
     throw new TaskboardError("INVALID_INPUT", "Reply to a team message available to you.");
@@ -1344,6 +1364,7 @@ export function sendTeamMessage(store: BoardStore, taskId: string, sender: strin
   const event: Task["history"][number] = { at: new Date().toISOString(), action: "coordination",
     actor: sender === "owner" ? "user" : sender === "manager" || sender === "reviewer" ? sender : "agent", text: message,
     ...(reviewEvidence ? { reviewEvidence } : {}),
+    ...(reviewClarification ? { reviewClarification } : {}),
     messageKind: kind as "update", expertMessage: { from: sender, to, replyTo,
       ...(input.technical ? { technical: true } : {}),
       ...(targetHead ? { targetHead } : {}),

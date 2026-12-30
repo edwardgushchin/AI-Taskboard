@@ -75,7 +75,8 @@ export function retryReview(store: BoardStore, id: string, request?: Record<stri
       (!missingStages || retry.pauseRevision === revision);
     const reason = refused ? "POLICY_REFUSAL" : missingStages ? "MISSING_STAGES" :
       retry?.missingRollout ? "MISSING_ROLLOUT" : retry?.reason;
-    const status = { id, revision, submission, targetHead: head, submitted, missingStages, reason, running };
+    const status = { id, revision, submission, targetHead: head, submitted, missingStages, reason, running,
+      ...(decided && current?.stop ? { reviewStop: current.stop } : {}) };
     if (request && !running && !queued) {
       if (decided || exists(store.pendingPath(id)) || task.expertPlanReview ||
           (!missingStages && !retry?.exhausted) || (stale && (!missingStages || refused))) {

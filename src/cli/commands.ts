@@ -122,6 +122,8 @@ const help = [
   "            ai-taskboard --project . --json desktop taskRunHistory --input-file args.json",
   '            desktop reviewerChat --stdin {"args":["T-0001",{"attempt":"…","position":0,"offset":0}]}',
   "            Use attempts[].id and items[].reviewerOutputPosition. Continue with offset=nextOffset.",
+  "          expert-message TASK-ID --stdin (clarify existing criteria only: actor manager, to reviewer, kind decision,",
+  "            text, replyTo = reviewStop.sequence, reviewClarification = {submitted, targetHead} from review, null for absent IDs)",
   "          retry-review TASK-ID (status), retry-review TASK-ID --stdin (revision, submission)",
   "            ai-taskboard --project . --json retry-review T-0352",
   "            ai-taskboard --project . --json retry-review T-0352 --input-file retry.json (revision 12, submission 24)",
@@ -233,11 +235,13 @@ function compactTask(task: Task, settings: BoardSettings) {
     draftDiscussion = { ...draftDiscussion, legacyTurn: true, reason: "unconfirmed" };
   }
   const ownerNoticeHistory = taskNoticeHistory(task);
+  const reviewDecision = task.status === "review" ? reviewDecisionSequence(task) : undefined;
   const policyNotice = task.status === "review" && task.history.findLast(event => event.reviewPolicySubmission);
   const { id, title, description, status, revision, tags, priority, attachments, coverAttachment, codexThreadId,
     createdAt, updatedAt, blocked, subtasks, goalThreadId, managerGoalId, summary, nextStep, dependencies, milestone, workingDirectory, schedule, origin, launchRequested } = task;
   return { keepSeparate: task.keepSeparate, reviewModeOverride: task.reviewModeOverride, expertId: task.expertId, expertTeam: task.expertTeam, expertStage: task.expertStage, expertStages: task.expertStages,
-    reviewDecision: status === "review" ? reviewDecisionSequence(task) : undefined,
+    reviewDecision,
+    ...(reviewDecision && task.history[reviewDecision - 1].reviewClarification ? { reviewClarified: true } : {}),
     reviewPolicyNotified: policyNotice
       ? policyNotice.reviewPolicySubmission === task.history.findLastIndex(event => event.action === "submit") + 1
       : undefined,
@@ -404,7 +408,13 @@ function reviewWithSettings(store: BoardStore, task: Task, review: ReturnType<ty
   const submission = task.history.findLastIndex(event => event.action === "submit");
   const evidence = task.history.findLast((event, index) => index > submission && event.reviewEvidence &&
     event.reviewEvidence.submitted === task.git?.submission?.sha && event.reviewEvidence.targetHead === review.targetHead);
+  const clarification = task.history.findLast((event, index) => index > submission && event.reviewClarification &&
+    event.reviewClarification.submitted === (task.git?.submission?.sha ?? null) &&
+    event.reviewClarification.targetHead === review.targetHead);
   const details = { ...review,
+    ...(clarification ? { reviewClarification: {
+      ...clarification.reviewClarification, text: clarification.text, replyTo: clarification.expertMessage?.replyTo,
+    } } : {}),
     questionAudience: taskQuestionState(task, current).questionAudience,
     ...(current?.responsible && currentReviewApproval(task)?.reviewApproval?.targetHead !== review.targetHead
       ? { reviewHandoff: current } : {}),
@@ -1717,7 +1727,7 @@ function run(
       requireRevision(task, input.revision, true);
       const decision = reviewDecisionSequence(task);
       if (actor === "reviewer" && input.reviewDecision !== undefined && input.reviewDecision !== decision) {
-        throw new TaskboardError("REVISION_CONFLICT", "The owner provided a decision. Review the submission again.");
+        throw new TaskboardError("REVISION_CONFLICT", "The review context changed. Review the submission again.");
       }
       const verificationStarted = performance.now();
       const targetHead = staleSubmissionReturn

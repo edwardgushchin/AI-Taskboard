@@ -251,6 +251,7 @@ export interface TaskEvent {
     reviewModeVersion?: number; revision: number; targetHead: string | null; evidence: string[] };
   repairTarget?: { submitted: string; previousHead: string; targetHead: string; result: "waiting" | "checked" | "conflict" };
   reviewEvidence?: { submitted: string; targetHead: string };
+  reviewClarification?: { submitted: string | null; targetHead: string | null };
   reviewNote?: {
     evidence?: (string | null)[];
     reviewMode: ReviewMode;
