@@ -232,7 +232,7 @@ export function skillEvidence(project: string, phase: "work" | "review", session
             const task = currentAttempt(store);
             const skillTimeouts = task.skillTimeouts?.filter(item => item.command !== command || item.key !== key) ?? [];
             if (result.timedOut) {
-              skillTimeouts.push({ ...block, command, key, state: retry ? "spent" : "waiting" });
+              skillTimeouts.push({ ...block, command, key, skill: skills[0], state: retry ? "spent" : "waiting" });
             }
             store.save({ ...task, skillTimeouts: result.timedOut ? skillTimeouts : task.skillTimeouts, skillCommandFailure: {
               ...block, key, skill: skills[0], command, invalidOption,

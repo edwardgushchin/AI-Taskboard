@@ -11770,7 +11770,12 @@ test("skill command recovery requires a matching repair and fresh proof", async 
       assert.equal((await attempt().runCommand({ ...input, revision: afterProgress.revision }, execute)).ok, false);
       assert.equal(calls, 1);
       const { block } = first.error.details as { block: { reason: string; condition: string } };
-      const blocked = onBoard(location, store => store.save(changeTask(store.card(task.id), "block", block)));
+      // An executor can report progress after the tool returns, before it files the block.
+      const blocked = onBoard(location, store => {
+        let current = store.card(task.id);
+        if (!expired) current = store.save(changeTask(current, "progress", { summary: "QA timed out" }));
+        return store.save(changeTask(current, "block", block));
+      });
       const approval = { actor: "manager", revision: blocked.revision, reason: "Side effects reviewed", retrySkillCommand: true };
       assert.throws(() => changeTask(blocked, "unblock", { ...approval, actor: "agent" }));
       assert.throws(() => changeTask(blocked, "unblock", { ...approval, revision: task.revision }));
@@ -11829,6 +11834,39 @@ test("skill command recovery requires a matching repair and fresh proof", async 
       }
     });
   }
+  await t.test("CLI recovers a legacy stage timeout after progress without trusting the block alone", async () => {
+    const command = "node --test";
+    const timeout = {
+      command, key: "inspect", state: "waiting" as const, condition: "Review side effects",
+      reason: "Команда навыка inspect/workflow превысила лимит времени 120 с. Длительность 120586 мс. Команда " + command,
+    };
+    const blocked = onBoard(location, store => {
+      const created = store.create({
+        ...createTask(store.allocateId(), { actor: "user", title: "Legacy stage timeout" }),
+        status: "in_progress", workingDirectory: f.project,
+      });
+      const current = createExpertPlan(store, created.id, { ...plan(corrected, command), revision: created.revision }).parent;
+      const progress = changeTask({ ...current, skillTimeouts: [timeout] }, "progress", { summary: "QA timed out" });
+      return store.save(changeTask(progress, "block", { reason: timeout.reason, condition: timeout.condition }));
+    });
+    assert.equal(blocked.blocked?.skillCommand, undefined);
+    const approval = { actor: "manager", revision: blocked.revision, reason: "Checked", retrySkillCommand: true };
+    const deny = (fields: Partial<Task>) => assert.throws(() => changeTask({ ...blocked, ...fields }, "unblock", approval),
+      { code: "INVALID_INPUT" });
+    deny({ skillTimeouts: undefined });
+    deny({ skillTimeouts: [timeout, timeout] });
+    deny({ skillTimeouts: [{ ...timeout, state: "spent" }] });
+    deny({ skillTimeouts: [{ ...timeout, key: undefined }] });
+    deny({ skillTimeouts: [{ ...timeout, command: corrected }] });
+    deny({ blocked: { ...blocked.blocked!, condition: "Check other blockers too" } });
+    deny({ history: blocked.history.map(event => event.action === "block" ? { ...event, actor: "user" } : event) });
+    const changed = structuredClone(blocked.expertTeam!);
+    changed.work!.stages[0].skillChecks = { different: { command } };
+    deny({ expertTeam: changed });
+    const approved = await f.cli(["unblock", blocked.id], approval);
+    assert.ok(approved.ok, JSON.stringify(approved));
+    assert.equal(approved.data.skillTimeouts[0].state, "approved");
+  });
   await t.test("a replaced assignment rejects the old timeout and success", async () => {
     const command = "node --test";
     const original = onBoard(location, store => {

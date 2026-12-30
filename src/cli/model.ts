@@ -412,6 +412,7 @@ export interface Task {
   skillTimeouts?: {
     command: string;
     key?: string;
+    skill?: string;
     state: "waiting" | "approved" | "spent";
     reason: string;
     condition: string;

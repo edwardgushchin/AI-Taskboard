@@ -325,6 +325,35 @@ export function requireTaskApproval(task: Task, actor: Task["history"][number]["
   }
 }
 
+function retryableSkillTimeout(task: Task) {
+  const { blocked } = task;
+  if (!blocked || blocked.executorStopped || blocked.unconfirmedTurn || blocked.retryExecutor || blocked.previousStatus) return;
+  const matches = task.skillTimeouts?.filter(item => item.reason === blocked.reason && item.condition === blocked.condition);
+  if (matches?.length !== 1 || matches[0].state !== "waiting") return;
+  const timeout = matches[0];
+  const failure = blocked.skillCommand;
+  if (failure) {
+    if (failure.key !== timeout.key || failure.command !== timeout.command ||
+        (timeout.skill && failure.skill !== timeout.skill)) return;
+  } else {
+    // Progress clears the transient failure before block. Require the executor's original transition.
+    const event = task.history.findLast(entry => entry.to);
+    if (event?.action !== "block" || event.actor !== "agent" || event.from !== "in_progress" ||
+        event.to !== "blocked" || event.text !== timeout.reason) return;
+  }
+  const plan = task.expertTeam?.work;
+  const scope = timeout.key ? plan?.stages.find(stage => stage.key === timeout.key) : plan;
+  const skill = timeout.skill ?? failure?.skill;
+  const assigned = Object.entries(scope?.skillChecks ?? {}).some(([id, check]) => {
+    if (!("command" in check) || check.command !== timeout.command) return false;
+    if (skill) return id === skill;
+    // Older persisted timeouts identify the skill only in the tool-generated reason.
+    const name = timeout.key ? timeout.key + "/" + id : id;
+    return timeout.reason.startsWith("Команда навыка " + name + " превысила лимит времени 120 с.");
+  });
+  return assigned ? timeout : undefined;
+}
+
 export function changeTask(task: Task, action: string, input: Record<string, unknown>): Task {
   const unblockRequest = action === "unblock" && input.actor === "manager" &&
     typeof input.managerRequestId === "string" && codexThreadPattern.test(input.managerRequestId)
@@ -457,16 +486,8 @@ export function changeTask(task: Task, action: string, input: Record<string, unk
       const changed = record({ ...updated, status: task.status }, action, boardActor(input), status, text(input.reason, "reason", true));
       if (input.retrySkillCommand !== undefined) {
         requireRevision(task, input.revision, true);
-        const failure = blocked?.skillCommand;
-        const timeout = task.skillTimeouts?.find(item => item.command === failure?.command &&
-          item.key === failure.key && item.state === "waiting" && item.reason === blocked?.reason);
-        const plan = task.expertTeam?.work;
-        const scope = failure?.key ? plan?.stages.find(stage => stage.key === failure.key) : plan;
-        const check = failure && scope?.skillChecks?.[failure.skill];
-        if (action !== "unblock" || input.actor !== "manager" || input.retrySkillCommand !== true ||
-            !timeout || !check || !("command" in check) || check.command !== timeout.command ||
-            blocked?.condition !== timeout.condition || blocked.executorStopped || blocked.unconfirmedTurn ||
-            blocked.retryExecutor || blocked.previousStatus) {
+        const timeout = retryableSkillTimeout(task);
+        if (action !== "unblock" || input.actor !== "manager" || input.retrySkillCommand !== true || !timeout) {
           throw new TaskboardError("INVALID_INPUT", "Only a manager can approve one retry of the unchanged timed-out skill command.");
         }
         changed.skillTimeouts = task.skillTimeouts?.map(item =>
