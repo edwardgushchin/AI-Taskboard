@@ -1,3 +1,4 @@
+import { dependencyFailure } from "../cli/dependency-failure.ts";
 import { spawn } from "node:child_process";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { setTimeout as wait } from "node:timers/promises";
@@ -250,10 +251,7 @@ async function callCliOnce<T>(project: string, args: string[], input?: unknown, 
     child.once("close", (exitCode, signal) => {
       if (!replied) acceptReply(output);
       if (!replied) {
-        const missing = diagnostic.match(/ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND/);
-        const file = diagnostic.match(/Cannot find module ['"][^'"\r\n]*[\\/]([\w.-]+)['"]/);
-        const message = missing ? "CLI dependency unavailable (" + missing[0] + "): " + (file?.[1] ?? "unknown module")
-          : "The CLI returned no result.";
+        const message = dependencyFailure(diagnostic) ?? "The CLI returned no result. Restore the installation and restart AI Taskboard.";
         resolve({ ok: false, error: { code: "CLI_UNAVAILABLE", message,
           details: { operation: args[0], phase: "reply", exitCode, signal } } });
       }
