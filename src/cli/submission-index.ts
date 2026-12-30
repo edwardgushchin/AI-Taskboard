@@ -1,3 +1,4 @@
+import { dependencyFailure } from "./dependency-failure.ts";
 import { spawnSync } from "node:child_process";
 import type { SpawnSyncOptionsWithStringEncoding } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -303,6 +304,10 @@ export function submissionIndexSnapshot(store: BoardStore, path: string, target:
       ...prefix, "--project", store.location.root, "--json", submissionIndexCommand, "--stdin",
     ], options);
     if (result.error || !result.stdout) {
+      const missing = dependencyFailure(result.stderr ?? "");
+      if (missing) {
+        throw new TaskboardError("CLI_UNAVAILABLE", missing);
+      }
       throw new TaskboardError("GIT_FAILED", "The submission index worker did not return a result.", {
         code: (result.error as NodeJS.ErrnoException | undefined)?.code, exitCode: result.status, signal: result.signal,
       });

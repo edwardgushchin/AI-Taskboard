@@ -1,7 +1,7 @@
 import { app } from "electron";
 import { spawnSync } from "node:child_process";
-import { constants, cpSync, existsSync, mkdtempSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
-import { createRequire } from "node:module";
+import { constants, cpSync, mkdtempSync } from "node:fs";
+import { linkDesktopPackages, removeSourceSnapshot, snapshotDependencies } from "./snapshot-dependencies.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -11,18 +11,11 @@ if (app.isPackaged) {
 } else {
   const root = app.getAppPath();
   const snapshot = mkdtempSync(join(tmpdir(), "ai-taskboard-source-"));
-  const dependencyLink = join(snapshot, "node_modules");
   let closeGuard: (() => void) | undefined;
   const removeSnapshot = () => {
     closeGuard?.();
     try {
-      try {
-        // Remove the junction itself before recursively removing the snapshot on Windows.
-        unlinkSync(dependencyLink);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      }
-      rmSync(snapshot, { recursive: true, force: true, maxRetries: 3 });
+      removeSourceSnapshot(snapshot);
     } catch (error) {
       console.error("Could not remove the desktop source snapshot:", snapshot, error);
     }
@@ -48,11 +41,8 @@ if (app.isPackaged) {
         mode: constants.COPYFILE_FICLONE,
       });
     }
-    const dependencies = createRequire(import.meta.url).resolve.paths("markdown-it")
-      ?.find(path => existsSync(join(path, "markdown-it", "package.json")));
-    if (dependencies) {
-      symlinkSync(dependencies, dependencyLink, "junction");
-    }
+    snapshotDependencies(import.meta.dirname, snapshot);
+    linkDesktopPackages(import.meta.dirname, snapshot);
 
     // Relative URLs in main and its modules must resolve inside this copy, including in fresh workers and CLI processes.
     app.once("quit", removeSnapshot);
