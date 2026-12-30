@@ -1835,13 +1835,15 @@ async function codexLaunchFixture(t: TestContext) {
     '    result = { turn: { id: turnId, status: "inProgress" } };',
     '  }',
     '  if (method === "turn/steer") {',
-    '    if (params.input[0].text === "Read assigned card") {',
+    '    if (params.input[0].text === "Read assigned card" || params.input[0].text.startsWith("MCP ")) {',
     '      const url = flags.find(flag => flag.startsWith("mcp_servers.ai_taskboard=")).match(/http[^"]+/)[0];',
     '      const headers = { authorization: "Bearer " + process.env.AI_TASKBOARD_MCP_TOKEN };',
     '      const replies = [];',
-    '      for (const args of [{ id: "T-0002" }, { project: ".." }, {}]) {',
+    '      const calls = params.input[0].text.startsWith("MCP ") ? [JSON.parse(params.input[0].text.slice(4))] :',
+    '        [{ id: "T-0002" }, { project: ".." }, {}].map(args => ({ name: "task_read_current", arguments: args }));',
+    '      for (const call of calls) {',
     '        const body = JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call",',
-    '          params: { name: "task_read_current", arguments: args } });',
+    '          params: call });',
     '        const response = await fetch(url, { method: "POST", headers, body });',
     '        replies.push(JSON.parse((await response.json()).result.content[0].text));',
     '      }',
@@ -2499,6 +2501,111 @@ test("a review return reports an active saved chat as busy and starts once when 
   assert.equal(await (await start("idle")).completion, undefined);
   assert.equal(starts().length, 1);
   assert.equal(activeRunSummary().total, 0);
+});
+
+test("executor previews a directory report without CLI context and submits after two recoveries", async t => {
+  const { folder, capture, thread, task, client } = await codexLaunchFixture(t);
+  const profile = join(folder, "profile");
+  const cli = async (command: string, input?: object) => {
+    const reply = await callCli<Task>(folder, [command, task.id], input);
+    assert.ok(reply.ok, JSON.stringify(reply));
+    return reply.data;
+  };
+  const stage = {
+    key: "verify", expertId: "qa-engineer", title: "Verify report", criteria: ["Report ready"],
+    outputs: ["Report"], artifactOutputs: { Report: "text" },
+  };
+  const draft = await callCli<Task>(folder, ["create"], plannedDraft({
+    title: "Directory report", workingDirectory: folder,
+    expertTeam: {
+      work: { lead: stage.expertId, reason: "Verify once", stages: [stage] },
+      review: plannedDraft({}).expertTeam.review,
+    },
+  }));
+  assert.ok(draft.ok, JSON.stringify(draft));
+  confirmFixtureDraft(folder, task.id);
+  await cli("approve");
+  await cli("start");
+  const source = "verification.txt";
+  const file = join(folder, source);
+  const report = "Verified once";
+  const sha256 = createHash("sha256").update(report).digest("hex");
+  const input = { noChanges: true, artifacts: [source], summary: "Report ready", checks: ["Passed"], limitations: ["Offline"] };
+  let previous: string | undefined;
+  const modes = ["first", "continue", "recover", "recover"];
+  for (const [index, mode] of modes.entries()) {
+    if (mode === "recover") {
+      await cli("block", { reason: "Missing launch", condition: "Recover executor" });
+      await cli("unblock", { reason: "Recover executor" });
+      await cli("start");
+    }
+    const card = await cli("show");
+    const assigned = { ...card, codexThreadId: mode === "first" ? undefined : thread };
+    const run = await startCodexRun(client(mode === "recover" ? "orphan-live" : "control"), folder, folder, assigned,
+      undefined, undefined, undefined, async () => ({
+        clientId: "orphan-request", recover: mode === "recover", requireCompletion: mode === "recover",
+      }), profile, mode === "recover" ? thread : undefined, mode !== "first", undefined, false, mode === "recover");
+    const mcp = async (name: string, args = {}) => {
+      await run.steer("MCP " + JSON.stringify({ name, arguments: args }), [], randomUUID());
+      return JSON.parse(readFileSync(capture + ".card", "utf8")).replies[0];
+    };
+    const submit = (token: string) => mcp("task_record_result", { action: "submit", input: { ...input, token } });
+    try {
+      if (mode === "first") {
+        writeFileSync(file, report);
+        const initial = await callCli<{ token: string }>(folder, ["preview", task.id]);
+        assert.ok(initial.ok);
+        const incomplete = await callCli(folder, ["submit", task.id], { ...input, token: initial.data.token });
+        assert.ok(!incomplete.ok && incomplete.error.code === "EXPERT_STAGES_INCOMPLETE", JSON.stringify(incomplete));
+        assert.equal((await submit(initial.data.token)).error.code, incomplete.error.code);
+        const args = { revision: card.revision, key: stage.key, phase: "work", actor: "agent" };
+        await cli("expert-stage", { ...args, state: "running" });
+        await cli("expert-stage", { ...args, state: "done", result: report, outputs: { Report: source } });
+      }
+      const preview = await mcp("task_check_preview");
+      assert.ok(preview.ok, mode + ": " + JSON.stringify(preview.error));
+      const { names, ...snapshot } = preview.data;
+      assert.deepEqual(names, []);
+      const direct = await callCli(folder, ["preview", task.id, "--compact"]);
+      assert.ok(direct.ok);
+      assert.deepEqual(direct.data, snapshot);
+      assert.equal(snapshot.noChanges, true);
+      assert.deepEqual(snapshot.paths, []);
+      assert.deepEqual(snapshot.artifactEvidence, [{ stage: "verify", output: "Report", kind: "text", source, sha256 }]);
+      assert.equal((await mcp("task_check_preview", { id: "T-0002" })).error.code, "INVALID_INPUT");
+      if (mode === "recover") {
+        assert.ok(run.recovered);
+        assert.ok(previous);
+        assert.equal((await submit(previous)).error.code, "STALE_SNAPSHOT");
+      }
+      previous = snapshot.token;
+      if (index === modes.length - 1) {
+        writeFileSync(file, "Replacement");
+        assert.equal((await submit(snapshot.token)).error.code, "STALE_SNAPSHOT");
+        await fsPromises.unlink(file);
+        assert.equal((await submit(snapshot.token)).error.code, "ARTIFACT_NOT_FOUND");
+        writeFileSync(file, report);
+        const submitted = await submit(snapshot.token);
+        assert.equal(submitted.data?.status, "review", JSON.stringify(submitted));
+        assert.equal((await submit(snapshot.token)).ok, false);
+      }
+    } finally {
+      await run.interrupt();
+      await run.completion;
+      const { url } = JSON.parse(readFileSync(capture + ".card", "utf8"));
+      await assert.rejects(fetch(url));
+      assert.equal(activeRunSummary().total, 0);
+    }
+  }
+  const saved = await cli("show");
+  assert.equal(saved.history.filter(event => event.expertStageRun?.state === "done").length, 1);
+  assert.equal(saved.history.filter(event => event.action === "submit").length, 1);
+  assert.deepEqual(saved.result?.checks, input.checks);
+  assert.deepEqual(saved.result?.limitations, input.limitations);
+  assert.equal(saved.result?.reviewArtifacts?.length, 1);
+  const opened = await callCli<{ text: string }>(folder, ["review-artifact", task.id], { revision: saved.revision, source, sha256 });
+  assert.ok(opened.ok, JSON.stringify(opened));
+  assert.equal(opened.data.text, report);
 });
 
 test("executor reads the current card without turn context across two CLI snapshot restarts", async t => {

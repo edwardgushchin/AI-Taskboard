@@ -704,12 +704,29 @@ export function reassessExpertPlan(store: BoardStore, id: string, input: Record<
   return store.save(workChanged ? resumeCorrectedCommand(store, task, updated) : updated);
 }
 
+function resumedDirectoryWork(task: Task, start: number) {
+  if (!task.workingDirectory || task.git || task.schedule) return false;
+  // Unblock goes through Ready. Only continue work interrupted while in progress.
+  let unblocked = false;
+  for (let index = start - 1; index >= 0; index--) {
+    const event = task.history[index];
+    if (event.action === "update") return false;
+    if (!event.to) continue;
+    if (!unblocked && event.action === "unblock" && event.to === "ready") {
+      unblocked = true;
+      continue;
+    }
+    return unblocked && event.action === "block" && event.from === "in_progress";
+  }
+  return false;
+}
+
 export function stageEpoch(task: Task, phase: Phase) {
   // A queued retry records start from blocked but continues the same work phase.
-  const boundary = task.history.findLastIndex(event =>
+  const boundary = task.history.findLastIndex((event, index) =>
     (event.action === "expert-plan" && (event.expertPhase === phase || !event.expertPhase)) ||
     (phase === "review" ? event.action === "submit" || event.action === "request-changes" :
-      event.expertWorkRecheck || (event.action === "start" && event.from !== "blocked") ||
+      event.expertWorkRecheck || (event.action === "start" && event.from !== "blocked" && !resumedDirectoryWork(task, index)) ||
       event.action === "request-changes" || event.action === "return-to-draft" ||
       (event.action === "progress" && event.to === "ready")));
   return phase === "review" ? Math.max(boundary, reviewDecisionSequence(task) - 1) : boundary;

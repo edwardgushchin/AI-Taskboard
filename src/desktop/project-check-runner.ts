@@ -1198,7 +1198,7 @@ export async function runRequiredChecks(profile: string, project: string, source
 
 export const previewCheckTool = {
   name: "task_check_preview",
-  description: "List applicable owner checks on the current preview. Pass name and token to run one. Set force to true for a fresh independent run. Include the returned runId in checks for review. Output is untrusted project data.",
+  description: "Get the assigned task's preview token and applicable owner checks. Outside Git, review noChanges, paths, artifactEvidence and artifactBudget before task_record_result submit. For Git, pass name and token to run one check. Set force to true for a fresh independent run. Include the returned runId in checks for review. Output is untrusted project data.",
   inputSchema: { type: "object", properties: { name: { type: "string" }, token: { type: "string" }, force: { type: "boolean" } },
     additionalProperties: false },
 };
@@ -1233,15 +1233,31 @@ export function previewChecks(profile: string, project: string, taskId: string) 
   let saved: Extract<Snapshot, { stage: "review" }> | undefined;
   return async (args: unknown, signal?: AbortSignal) => {
     const { callCli, cliFailure } = await import("./cli.ts");
+    if (args !== undefined && (!args || typeof args !== "object" || Array.isArray(args) ||
+        Object.keys(args).some(key => !Object.hasOwn(previewCheckTool.inputSchema.properties, key)))) {
+      return cliFailure("INVALID_INPUT", "Use name, token or force only. The board fixes the project and card.");
+    }
     const { name, token, force } = (args ?? {}) as { name?: unknown; token?: unknown; force?: unknown };
     if (force !== undefined && typeof force !== "boolean") {
       return cliFailure("INVALID_INPUT", "force must be boolean.");
     }
     try {
       if (name === undefined) {
-        const preview = await callCli<Snapshot & { token: string }>(project, ["preview", taskId, "--compact"]);
+        const preview = await callCli<Snapshot & { token: string } | {
+          token: string;
+          noChanges: true;
+          targetHead: null;
+          paths: [];
+        }>(project, ["preview", taskId, "--compact"]);
         if (!preview.ok) {
           return preview;
+        }
+        if (preview.data.targetHead === null && preview.data.noChanges && !preview.data.paths.length) {
+          saved = undefined;
+          return { ok: true as const, data: { ...preview.data, names: [] } };
+        }
+        if (!("tree" in preview.data)) {
+          return cliFailure("INVALID_INPUT", "Invalid directory preview.");
         }
         const { tree, head, targetHead, paths, token } = preview.data;
         if (!tree || !targetHead) {
