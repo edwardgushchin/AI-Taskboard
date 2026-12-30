@@ -48,6 +48,19 @@ export function saveCheckLog(dir: string, task: string, info: {
   }
 }
 
+export function logPage(raw: string, offset: number, limit = 16384) {
+  // Mask before slicing, including secrets that cross a page boundary.
+  const text = redactSecrets(raw);
+  if (offset > text.length || /[\uDC00-\uDFFF]/.test(text.charAt(offset))) {
+    throw new TaskboardError("INVALID_INPUT", "Use the returned nextOffset.");
+  }
+  let end = offset + limit;
+  if (/[\uDC00-\uDFFF]/.test(text.charAt(end))) {
+    end++;
+  }
+  return { offset, output: text.slice(offset, end), ...(end < text.length && { nextOffset: end }) };
+}
+
 export function readCheckLog(profile: string, project: string, task: string, input: Record<string, unknown>) {
   const { runId, lastError } = input;
   const list = runId === undefined && lastError !== true;
@@ -82,15 +95,7 @@ export function readCheckLog(profile: string, project: string, task: string, inp
     if (row.output === null) {
       throw new TaskboardError("CHECK_LOG_EXPIRED", "Check log exceeded the retention window.");
     }
-    // Apply current masking rules before pagination, including for older reports.
-    const text = redactSecrets(String(row.output));
-    if (offset > text.length || /[\uDC00-\uDFFF]/.test(text.charAt(offset))) {
-      throw new TaskboardError("INVALID_INPUT", "Use the returned nextOffset.");
-    }
-    let end = offset + limit;
-    if (/[\uDC00-\uDFFF]/.test(text.charAt(end))) end++;
-    return { ...JSON.parse(String(row.metadata)), offset, output: text.slice(offset, end),
-      ...(end < text.length && { nextOffset: end }) };
+    return { ...JSON.parse(String(row.metadata)), ...logPage(String(row.output), offset, limit) };
   } catch (error) {
     if (error instanceof TaskboardError && error.code !== "INVALID_STORAGE_PATH") throw error;
     throw new TaskboardError("CHECK_LOG_UNAVAILABLE", "Cannot read check history in this profile.");

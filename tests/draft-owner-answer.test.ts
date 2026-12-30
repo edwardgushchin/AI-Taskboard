@@ -14,6 +14,7 @@ import { type Task, type TaskEvent } from "../src/cli/model.ts";
 import { initializeBoard } from "../src/cli/storage.ts";
 import { changeTask, createTask } from "../src/cli/tasks.ts";
 import { saveManagerHistory } from "../src/desktop/manager-history.ts";
+import { boardActions, boardMcpTools, reviewerTools } from "../src/desktop/board-actions.ts";
 
 const id = "T-0110";
 const question = "Сохранить вариант ПГР, перехватчик, сканер следа и помощь в суперкруизе из T-0060?";
@@ -84,6 +85,27 @@ function fixture(t: TestContext) {
 
 const defer = { actor: "manager", revision: 9, question: 5, reason: "До этапа 10" };
 const resolution = { actor: "manager", kind: "decision", to: id, text: "Нужен ответ владельца." };
+
+test("manager dialogue defers a held question and CLI sees the reason without an owner answer", async t => {
+  const { root, cli } = fixture(t);
+  const name = "task_defer_owner_question";
+  assert.ok(boardMcpTools.some(tool => tool.name === name));
+  assert.ok(!reviewerTools.some(tool => tool.name === name));
+  const signal = new AbortController().signal;
+  const act = boardActions(root, [], [], signal, async () => assert.fail("Unexpected launch"),
+    () => undefined, () => false, () => () => {}, async () => false, undefined, () => signal);
+  const fields = { id, revision: defer.revision, question: defer.question, reason: defer.reason };
+  const denied = await act(name, fields);
+  assert.ok(!denied.ok && denied.error.code === "INVALID_INPUT");
+  cli("auto-queue", { revision: 0, hold: [id] });
+  const result = await act(name, fields);
+  assert.ok(result.ok, JSON.stringify(result));
+  const task = cli("show", {});
+  assert.deepEqual(task.deferredOwnerQuestions, [{ question: defer.question }]);
+  assert.equal(task.history.at(-1)?.text, defer.reason);
+  assert.equal(task.history.at(-1)?.actor, "manager");
+  assert.equal(task.status, "draft");
+});
 
 test("held draft defers one question, persists notices and reopens once after manager review", t => {
   const { cli, root, ask, store, task } = fixture(t);

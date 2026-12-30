@@ -578,7 +578,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
         "expert_list", "expert_context", "expert_skill", "team_inbox", "team_message", "team_findings",
         "task_review", "task_review_diff", "task_review_artifact", "task_accept", "task_request_changes", "project_git", "project_path", "project_sha256",
       ] : [
-        "expert_list", "expert_context", "expert_skill", "expert_plan", "expert_reassess",
+        "expert_list", "expert_context", "expert_skill", "expert_plan", "expert_reassess", "task_defer_owner_question",
         "team_inbox", "team_message", "team_findings",
         "board_archive_cancelled", "board_auto_queue", "task_cancel", "provider_tools", "task_tool_grant", "task_tool_revoke", "task_set_executor_access", "ask_user", "manager_inbox", "manager_ack", "task_message", "task_start", "task_start_batch", "task_approve", "task_wait", "task_review_queue", "task_review", "task_review_diff",
         "task_review_artifact", "task_accept", "task_request_changes",

@@ -87,7 +87,8 @@ const taskActions = new Set(["approve", "return-to-draft", "request-changes", "c
 const help = [
   "Usage: ai-taskboard [--project PATH] [--json] COMMAND [TASK-ID] [--stdin]",
   "  --project PATH rules list | rules add/update/delete --stdin (manager session, revision, authorization, 1-based index for update/delete)",
-  'check-log TASK-ID [last-error|RUN-ID] [--stdin] lists checks or reads output. Examples:',
+  'check-log TASK-ID [last-error|RUN-ID] [--stdin] lists names and outcomes or reads reason, exitCode and output.',
+  '  Continue with the same runId and offset=nextOffset until nextOffset is absent.',
   '  ai-taskboard --project . check-log T-0001 last-error',
   '  ai-taskboard --project . --json check-log T-0001 --stdin  ({"runId":"…","offset":0,"limit":16384})',
   "Commands: init, list, show, timeline [TASK-ID] [--stdin], daily-summary --stdin, create, update, comment, approve, return-to-draft, start, progress,",
@@ -110,7 +111,8 @@ const help = [
   '            Draft examples: {"args":["task","T-0352"]}, {"args":["goal",true]}, {"args":["start"]} (microphone)',
   "            ai-taskboard --json desktop openServerBoards (also from the welcome window)",
   "            ai-taskboard --json desktop backupStatus (also from the welcome window)",
-  "            ai-taskboard --json desktop view.updateDetails (show release notes without downloading)",
+  "            ai-taskboard --json desktop view.updateDetails (version, notes and url without downloading)",
+  "            Use desktop bootstrap for board state, taskRunHistory for activity and reviewerChat for review output.",
   "            ai-taskboard --json desktop view.updateLater",
   "            ai-taskboard --json desktop view.panel --stdin (settings, statistics, backups, updates, settings-menu, limits or notifications without a board)",
   "            Board panels: experts, branches, automation, agents, draft-add. Pass false to close a popover.",
@@ -118,6 +120,8 @@ const help = [
   "            ai-taskboard --json desktop serverBoards.view --stdin (state, select, archive, filter, chat, section, history, edit)",
   "            ai-taskboard --project . --json desktop view.template --stdin (args: [rust], [stellar] or [cancel])",
   "            ai-taskboard --project . --json desktop taskRunHistory --input-file args.json",
+  '            desktop reviewerChat --stdin {"args":["T-0001",{"attempt":"…","position":0,"offset":0}]}',
+  "            Use attempts[].id and items[].reviewerOutputPosition. Continue with offset=nextOffset.",
   "          retry-review TASK-ID (status), retry-review TASK-ID --stdin (revision, submission)",
   "            ai-taskboard --project . --json retry-review T-0352",
   "            ai-taskboard --project . --json retry-review T-0352 --input-file retry.json (revision 12, submission 24)",
@@ -157,8 +161,12 @@ const help = [
   "For init, pass git: true with --stdin to initialize Git in the chosen folder.",
   "worklog-migrate (import, verify and clean up legacy Markdown Worklog)",
   "worklog-read (JSON filters: month YYYY-MM, search, taskId)",
+  "timeline [TASK-ID] --stdin (optional attempt UUID, from/to UTC timestamps, returns events, ranges and gaps)",
+  "  ai-taskboard --project . --json timeline T-0001",
   "findings [TASK-ID] --stdin (query or finding with symptom, environment, cause and verification)",
   "recover-test-data --stdin (manifest, optional apply:true); explicit canonical --project required; defaults to dry-run.",
+  "  Check dryRun, cards, pending and index hashes before applying the same manifest. Desktop: Backups > Project operations.",
+  "maintenance (pending work), maintain --stdin (optional attachmentsOnly:true), messages TASK-ID --stdin (afterSequence)",
   "doctor stage-journal TASK-ID --stdin (phase, file; inspect first, then apply:true with the returned sha256).",
   "Pass one UTF-8 JSON object with --stdin or --input-file PATH.",
 ].join("\n");
@@ -2557,7 +2565,7 @@ async function main() {
         send({ ok: true, data });
       } else if (data.runs) {
         const rows = data.runs.map((run: Record<string, unknown>) => [
-          run.runId, new Date(Number(run.started)).toISOString(), run.stage, run.platform, run.command,
+          run.runId, new Date(Number(run.started)).toISOString(), run.stage, run.name, run.platform, run.command,
           run.outcome, run.reason, "tree=" + run.tree,
         ].filter(Boolean).join(" · "));
         process.stdout.write(rows.join("\n") + (rows.length ? "\n" : "No recorded checks.\n"));

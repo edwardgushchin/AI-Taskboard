@@ -1,5 +1,10 @@
 {
+  "backup.operations": "Operazioni del progetto",
+  "backup.removeTestCards": "Elimina schede di prova verificate",
+  "backup.checkManifest": "Verifica manifesto",
   "ui.cli_snapshot_failed": "Impossibile verificare la copia temporanea della CLI. Il comando non è stato avviato.",
+  "statistics.timeline": "Cronologia",
+  "statistics.worklog": "Registro di lavoro",
   "daily.title": "Riepilogo giornaliero",
   "daily.date": "Data",
   "daily.zone": "Fuso orario IANA",
