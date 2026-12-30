@@ -11664,6 +11664,10 @@ test("Cargo manifest checks agree in the manager and CLI and use the actual work
     await writeFile(join(f.project, dir, "Cargo.toml"), "[workspace]");
   }
   const cli = (value: string) => f.cli(["expert-plan", task.id], plan(value));
+  const listFiles = "cargo package --list";
+  const packageError = await cli(listFiles);
+  assert.equal(packageError.error.code, "SKILL_COMMAND_UNAVAILABLE");
+  assert.match(packageError.error.message, /этап qa.*cargo package --list/);
   const missing = await cli(command);
   assert.equal(missing.error.code, "SKILL_COMMAND_UNAVAILABLE");
   assert.match(missing.error.message, /этап qa.*Cargo\.toml/);
@@ -11683,16 +11687,26 @@ test("Cargo manifest checks agree in the manager and CLI and use the actual work
   const cwd = join(f.folder, "work copy");
   mkdirSync(cwd);
   assert.throws(() => skillCommands(work, cwd), /этап qa/);
-  const check = (value: string) => skillCommands({
+  const check = (value: string, directory = cwd) => skillCommands({
     ...work, stages: [], skillChecks: { workflow: { command: value } },
-  }, cwd);
-  for (const value of ["cargo --version", "cargo new example", "cargo test --help", "cargo help test", "node --version"]) {
+  }, directory);
+  const nested = listFiles + ' --manifest-path "my crate/Cargo.toml"';
+  assert.deepEqual(check(nested, f.project), [nested]);
+  for (const value of [
+    "cargo --version", "cargo new example", "cargo test --help", "cargo help test", "node --version",
+    "cargo --list", "cargo --list package", "cargo package --list --help",
+  ]) {
     assert.deepEqual(check(value), [value]);
+  }
+  for (const value of [listFiles, "cargo package -l", "cargo --color never package --list", "cargo test -- --list"]) {
+    assert.throws(() => check(value), /ведущий.*Cargo\.toml/);
   }
   assert.throws(() => check("cargo +stable --locked check"), /ведущий/);
   const root = join(cwd, "Cargo.toml");
   await writeFile(root, "[workspace]");
   assert.deepEqual(check(command), [command]);
+  assert.deepEqual(check(listFiles), [listFiles]);
+  assert.throws(() => check(listFiles + " --manifest-path missing/Cargo.toml"), /--manifest-path/);
   const absolute = 'cargo test --manifest-path "' + root + '"';
   assert.deepEqual(check(absolute), [absolute]);
   for (const option of ["", "=", " absent/Cargo.toml", "=Cargo.toml.bak", "=Cargo.toml/", " Cargo.toml --manifest-path Cargo.toml"]) {

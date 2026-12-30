@@ -482,11 +482,14 @@ export function cargoManifestIssue(command: string, cwd: string, key?: string) {
   if (separator !== -1) {
     args.length = separator;
   }
-  if (args.some(arg => ["--help", "-h", "--version", "-V", "--list"].includes(arg))) {
+  if (args.some(arg => ["--help", "-h", "--version", "-V"].includes(arg))) {
     return;
   }
   let index = args[0]?.startsWith("+") ? 1 : 0;
   while (args[index]?.startsWith("-")) {
+    if (args[index] === "--list") {
+      return;
+    }
     index += ["--color", "--config", "-Z"].includes(args[index]) ? 2 : 1;
   }
   if (!manifestCommands.has(args[index])) {
