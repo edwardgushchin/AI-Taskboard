@@ -1,10 +1,5 @@
 import { join } from "node:path";
-import { TaskboardError, type ExpertPhase } from "../cli/model.ts";
-
-export function skillCommands(plan?: ExpertPhase) {
-  return plan ? [plan, ...plan.stages].flatMap(scope =>
-    Object.values(scope.skillChecks ?? {}).flatMap(check => "command" in check ? [check.command] : [])) : [];
-}
+import { TaskboardError } from "../cli/model.ts";
 
 export function scansStdin(command: string) {
   return /(?:^|[\\/\s'"])scan\.py['"]?\s+(?:\S+\s+)*?['"]?-['"]?(?=\s|$)/i.test(command);

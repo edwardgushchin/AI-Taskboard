@@ -1,5 +1,6 @@
 import { previewCheckTool, previewChecks } from "./project-check-runner.ts";
-import { checkSkillEnvironment, skillCommands, skillShell } from "./skill-command.ts";
+import { checkSkillEnvironment, skillShell } from "./skill-command.ts";
+import { skillCommands } from "../cli/expert-team.ts";
 import { trackActiveRun, trackProvider } from "./active-runs.ts";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -287,7 +288,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   const settings = await callCli<BoardSettings>(project, ["settings"], undefined, { retryBusy: false });
   if (!settings.ok) throw new TaskboardError(settings.error.code, settings.error.message, settings.error.details);
   const plan = task.expertTeam?.work;
-  const commands = skillCommands(plan);
+  const commands = skillCommands(plan, runDirectory);
   const hasSkillCommand = commands.length > 0;
   const stages = phaseStageReporter(project, "work", task.id);
   const lead = plan?.lead === undefined ? task.expertId : plan.lead;

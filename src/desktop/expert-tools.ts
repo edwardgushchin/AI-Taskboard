@@ -25,7 +25,7 @@ export const expertActions = {
     properties: { ids: { ...list, minItems: 1, maxItems: 6, uniqueItems: true }, includeLibrary: { type: "boolean" } }, required: ["ids"] },
   expert_skill: { description: "Read a recommended, installed or bundled skill by ID with the current expert. Use returned absolute paths. This does not install provider plugins, dependencies or grant tool access.",
     properties: { expertId: s, skillId: s }, required: ["expertId", "skillId"] },
-  expert_plan: { description: "Assign a lead, lead skills and stages, with a rationale for the team. Dependencies reference stable stage keys. For work stages submitted for review, artifactOutputs maps exact output names to png or text so submission requires and saves those files.",
+  expert_plan: { description: "Assign a lead, lead skills and stages, with a rationale for the team. Dependencies reference stable stage keys. For Cargo checks outside the working directory root, specify --manifest-path relative to that root. For work stages submitted for review, artifactOutputs maps exact output names to png or text so submission requires and saves those files.",
     properties: { ...task, revision: { type: "integer", minimum: 1 }, phase: { type: "string", enum: ["work", "review"] },
       reason: { ...s, maxLength: 2000 }, skills: list, skillChecks,
       lead: { type: ["string", "null"] }, replace: { type: "boolean" }, stages: { type: "array", maxItems: 32, items: {

@@ -40,7 +40,7 @@ import { managerInbox, matchesDraftDependency, needsManagerAttention } from "../
 import { changeTask, createTask } from "../src/cli/tasks.ts";
 import { skillEvidence } from "../src/desktop/skill-evidence.ts";
 import { retryReview } from "../src/cli/retry-review.ts";
-import { createExpertPlan, reassessExpertPlan, requireExpertResults, reviewDecisionSequence, reviewSkillActionIssue } from "../src/cli/expert-team.ts";
+import { createExpertPlan, reassessExpertPlan, requireExpertResults, reviewDecisionSequence, reviewSkillActionIssue, skillCommands } from "../src/cli/expert-team.ts";
 import { usageKey } from "../src/cli/token-usage.ts";
 import type { RunActivity, Task } from "../src/cli/model.ts";
 import type { BoardAgentSettings, BoardSettings, ChatSettings } from "../src/cli/model.ts";
@@ -11647,6 +11647,74 @@ test("orchestrator discusses a board, remembers the turn, and cancels the origin
   assert.equal((await f.cli(["show", task.id])).data.closedAt, undefined);
 });
 
+test("Cargo manifest checks agree in the manager and CLI and use the actual work directory", async t => {
+  const f = fixture(t);
+  assert.ok((await f.cli(["init"])).ok);
+  const { data: task } = await f.cli(["create"], plannedDraft({ title: "Check nested workspace" }));
+  const command = "cargo test --locked --offline --workspace";
+  const plan = (value: string) => ({
+    lead: "qa-engineer", reason: "Run workspace tests", replace: true, revision: task.revision,
+    stages: [{
+      key: "qa", expertId: "product-owner", title: "Inspect", criteria: ["Checked"],
+      outputs: ["result"], skills: ["workflow"], skillChecks: { workflow: { command: value } },
+    }],
+  });
+  for (const dir of ["first", "my crate"]) {
+    mkdirSync(join(f.project, dir));
+    await writeFile(join(f.project, dir, "Cargo.toml"), "[workspace]");
+  }
+  const cli = (value: string) => f.cli(["expert-plan", task.id], plan(value));
+  const listFiles = "cargo package --list";
+  const packageError = await cli(listFiles);
+  assert.equal(packageError.error.code, "SKILL_COMMAND_UNAVAILABLE");
+  assert.match(packageError.error.message, /этап qa.*cargo package --list/);
+  const missing = await cli(command);
+  assert.equal(missing.error.code, "SKILL_COMMAND_UNAVAILABLE");
+  assert.match(missing.error.message, /этап qa.*Cargo\.toml/);
+  assert.ok(missing.error.message.includes(f.project));
+  assert.match(missing.error.message, /--manifest-path/);
+  const result = await f.run("Check the QA assignment", async act => {
+    const reply = await act("expert_plan", { id: task.id, ...plan(command) });
+    assert.deepEqual(reply.error, missing.error);
+    return { text: "Checked." };
+  });
+  assert.ok(result.ok, JSON.stringify(result));
+  const corrected = command + ' --manifest-path="my crate/Cargo.toml"';
+  const saved = await cli(corrected);
+  assert.ok(saved.ok, JSON.stringify(saved));
+  const work = saved.data.parent.expertTeam.work;
+  assert.deepEqual(skillCommands(work, f.project), [corrected]);
+  const cwd = join(f.folder, "work copy");
+  mkdirSync(cwd);
+  assert.throws(() => skillCommands(work, cwd), /этап qa/);
+  const check = (value: string, directory = cwd) => skillCommands({
+    ...work, stages: [], skillChecks: { workflow: { command: value } },
+  }, directory);
+  const nested = listFiles + ' --manifest-path "my crate/Cargo.toml"';
+  assert.deepEqual(check(nested, f.project), [nested]);
+  for (const value of [
+    "cargo --version", "cargo new example", "cargo test --help", "cargo help test", "node --version",
+    "cargo --list", "cargo --list package", "cargo package --list --help",
+  ]) {
+    assert.deepEqual(check(value), [value]);
+  }
+  for (const value of [listFiles, "cargo package -l", "cargo --color never package --list", "cargo test -- --list"]) {
+    assert.throws(() => check(value), /ведущий.*Cargo\.toml/);
+  }
+  assert.throws(() => check("cargo +stable --locked check"), /ведущий/);
+  const root = join(cwd, "Cargo.toml");
+  await writeFile(root, "[workspace]");
+  assert.deepEqual(check(command), [command]);
+  assert.deepEqual(check(listFiles), [listFiles]);
+  assert.throws(() => check(listFiles + " --manifest-path missing/Cargo.toml"), /--manifest-path/);
+  const absolute = 'cargo test --manifest-path "' + root + '"';
+  assert.deepEqual(check(absolute), [absolute]);
+  for (const option of ["", "=", " absent/Cargo.toml", "=Cargo.toml.bak", "=Cargo.toml/", " Cargo.toml --manifest-path Cargo.toml"]) {
+    assert.throws(() => check(command + " --manifest-path" + option), /--manifest-path/);
+  }
+  assert.deepEqual(check(command + " -- --manifest-path absent"), [command + " -- --manifest-path absent"]);
+});
+
 test("skill command recovery requires a matching repair and fresh proof", async t => {
   const f = fixture(t);
   assert.ok((await f.cli(["init"])).ok);
@@ -11800,13 +11868,21 @@ test("skill command recovery requires a matching repair and fresh proof", async 
   ]);
   const afterTypo = new Set(["repair quote", "restore failed command", "paused after typo", "repair option", "restore bad option"]);
   const resumes = new Set(["timeout", "option", "reassess", "prefix", "quoted option", "quoted spaces",
-    "second edit", "repair quote", "repair option"]);
+    "second edit", "repair quote", "repair option", "Cargo manifest"]);
   for (const scenario of [...timeouts.keys(), "repair option", "restore bad option",
-    "prefix", "quoted option", "option", "reassess", "test failure", "exit only", "other command",
+    "Cargo manifest", "prefix", "quoted option", "option", "reassess", "test failure", "exit only", "other command",
     "paused", "held", "disabled", "extra blocker", "still invalid", "bare 124", "stale failure"]) {
     await t.test(scenario, async () => {
       let command = "node --bad-flag";
-      if (timeouts.has(scenario)) {
+      const cargo = scenario === "Cargo manifest";
+      const root = join(f.project, "Cargo.toml");
+      const repaired = cargo ? 'cargo locate-project --workspace --manifest-path "my crate/Cargo.toml"' : corrected;
+      if (cargo) {
+        command = "cargo locate-project --workspace";
+        await writeFile(root, "[workspace]");
+        mkdirSync(join(f.project, "my crate"));
+        await writeFile(join(f.project, "my crate", "Cargo.toml"), "[workspace]");
+      } else if (timeouts.has(scenario)) {
         command = scenario === "quoted spaces" ? 'node --test "a b"' : "node --test";
       } else if (scenario === "prefix") {
         command = "node --vers";
@@ -11830,7 +11906,11 @@ test("skill command recovery requires a matching repair and fresh proof", async 
         evidence.bind(async <T>() => ({ data: [], nextCursor: null }) as T, thread);
         return evidence;
       };
+      if (cargo) {
+        await rm(root);
+      }
       const failure = await attempt().runCommand({ revision, command }, async () => {
+        assert.equal(cargo, false, "Cargo must not run after the manifest disappears");
         if (timeouts.has(scenario)) {
           return { exitCode: 124, timedOut: true, stdout: "", stderr: "" };
         }
@@ -11873,7 +11953,7 @@ test("skill command recovery requires a matching repair and fresh proof", async 
             store.saveIndex();
           }
         }
-        let replacement = timeouts.get(scenario) ?? corrected;
+        let replacement = timeouts.get(scenario) ?? repaired;
         if (scenario === "still invalid" || scenario === "restore bad option") {
           replacement = 'node "--bad-flag" --version';
         }
@@ -11917,12 +11997,16 @@ test("skill command recovery requires a matching repair and fresh proof", async 
       assert.equal(readFileSync(file, "utf8"), "unfinished work");
       assert.throws(() => requireExpertResults(updated, "work"));
       const fresh = attempt();
-      const args = { revision: updated.revision, command: timeouts.get(scenario) ?? corrected };
+      const args = { revision: updated.revision, command: timeouts.get(scenario) ?? repaired };
       assert.equal((await fresh.verify(args)).ok, false);
       const item = { id: randomUUID(), type: "mcpToolCall", server: "ai_taskboard",
         tool: "expert_run_skill_command", arguments: args };
       fresh.observe({ method: "item/started", params: { threadId: thread, item } }, thread);
-      const success = await fresh.runCommand(args, async () => {
+      const success = await fresh.runCommand(args, async actual => {
+        if (cargo) {
+          assert.equal(actual, repaired);
+          return { exitCode: 0, stdout: "", stderr: "" };
+        }
         const argv = scenario === "quoted spaces" ? ["--test", "a  b"] : ["--version"];
         if (scenario === "quoted spaces") {
           await writeFile(join(f.project, "a  b"), "");

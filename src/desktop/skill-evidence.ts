@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 import { type BoardStore, locateBoard, onBoard } from "../cli/storage.ts";
 import { requireRevision, requireState, TaskboardError } from "../cli/model.ts";
 import type { ReviewSkillAttempt, SkillCheck, Task, TaskEvent } from "../cli/model.ts";
-import { reviewSkillBinding, reviewSkillTools, requireReviewSkillActions, skillCommandArgs, skillProofScope, stageEpoch } from "../cli/expert-team.ts";
+import { cargoManifestIssue, reviewSkillBinding, reviewSkillTools, requireReviewSkillActions, skillCommandArgs, skillProofScope, stageEpoch } from "../cli/expert-team.ts";
 import { verifyReviewDecision } from "../cli/acceptance.ts";
 import { reviewArtifactFiles } from "../cli/artifacts.ts";
 import { cliFailure } from "./cli.ts";
@@ -151,8 +151,10 @@ export function skillEvidence(project: string, phase: "work" | "review", session
           throw new TaskboardError("INVALID_INPUT", "Supply the nonempty summary in stdin for scan.py -.");
         }
         const timeout = task.skillTimeouts?.find(item => item.command === command && item.key === key);
-        if (timeout && timeout.state !== "approved") {
-          const { reason, condition } = timeout;
+        const issue = cargoManifestIssue(command, task.git?.worktree ?? task.workingDirectory ?? project, key) ??
+          (timeout?.state !== "approved" ? timeout : undefined);
+        if (issue) {
+          const { reason, condition } = issue;
           const block = { reason, condition };
           store.save({ ...task, skillCommandFailure: { ...block, key, command, skill: matches[0] } });
           return { blocked: block };
