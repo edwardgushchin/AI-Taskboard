@@ -752,7 +752,8 @@ test("every desktop HTML popover and details section has a documented CLI action
   const files = readdirSync(root, { recursive: true, encoding: "utf8" }).filter(file => /\.html?$/i.test(file));
   const sheets = ["settings", "experts", "statistics", "backups", "updates"];
   const triggers = panelTriggers.map(([panel]) => panel);
-  assert.deepEqual(rows("view.panel"), [...sheets, ...triggers, "settings-menu", "draft-add"].sort());
+  const boardSections = ["merge-wait-settings"];
+  assert.deepEqual(rows("view.panel"), [...sheets, ...triggers, ...boardSections, "settings-menu", "draft-add"].sort());
   assert.ok(rows("serverBoards.view").includes("section"));
   function verify(file: string, html: string) {
     const targets = [];
@@ -776,7 +777,7 @@ test("every desktop HTML popover and details section has a documented CLI action
     const panels = [...panelTriggers.map(([, , target]) => target), "settings-menu"];
     assert.deepEqual(targets.sort(), mainPage ? buttons.sort() : [], file);
     assert.deepEqual(popovers.sort(), mainPage ? panels.sort() : [], file);
-    assert.deepEqual(sections.sort(), file === "server-boards.html" ? serverSections : [], file);
+    assert.deepEqual(sections.sort(), mainPage ? boardSections : file === "server-boards.html" ? serverSections : [], file);
   }
   assert.ok(files.includes("index.html") && files.includes("server-boards.html"));
   for (const file of files) {
@@ -966,7 +967,7 @@ function rendererBindings() {
     ["root", "command git-publish", "status-publish.click"],
     ["root", "command git-push", "status-tracking.click"],
     ["root", "command settings", "autoModeSwitch.change"],
-    ["root", "command merge-wait", "merge-wait-form.submit"],
+    ["boardSettings", "command merge-wait", "merge-wait-form.submit"],
     ["renderMergeWaits", "command merge-wait", "cancel.click"],
     ["root", "command auto-queue-pause", "autoQueuePauseSwitch.change"],
     ["root", "view.panel settings-menu", "app-settings.click app-settings.keydown settings-menu.keydown settings-menu.toggle"],
@@ -2172,6 +2173,7 @@ test("view.panel uses the same popovers, toggle handlers and Git ref loader as t
   class Item {
     id = "";
     value = "";
+    open = false;
     hidden = false;
     disabled = false;
     dataset: Record<string, string> = {};
@@ -2255,9 +2257,10 @@ test("view.panel uses the same popovers, toggle handlers and Git ref loader as t
     notifications: [{ id: "notice", board: "Board" }],
   };
   const updateDialog = { open: false };
+  const sheet = { open: false };
   const requests: string[] = [];
   const view = runInNewContext([...code, "desktopView"].join("\n"), {
-    frame, byId, document: {}, updateDialog, notificationRenderKey: "",
+    frame, byId, sheet, sheetKind: "board-settings", document: {}, updateDialog, notificationRenderKey: "",
     gitMenuKeys: new AbortController(), AbortController, gitMenuRequest: 0,
     notice() {},
     bindLocalized() {},
@@ -2284,6 +2287,17 @@ test("view.panel uses the same popovers, toggle handlers and Git ref loader as t
     assert.deepEqual(structuredClone(result), { panel: name, open: args[0] ?? true });
   }
   await assert.rejects(panel("branches", "false"), /boolean/i);
+  await assert.rejects(panel("merge-wait-settings"), /unavailable/i);
+  sheet.open = true;
+  const mergeSettings = byId("merge-wait-settings");
+  mergeSettings.hidden = true;
+  await assert.rejects(panel("merge-wait-settings"), /unavailable/i);
+  mergeSettings.hidden = false;
+  await panel("merge-wait-settings");
+  assert.equal(mergeSettings.open, true);
+  await panel("merge-wait-settings", false);
+  assert.equal(mergeSettings.open, false);
+  sheet.open = false;
   await assert.rejects(panel("branches", true, false), /arguments/i);
   updateDialog.open = true;
   await assert.rejects(panel("branches"), /unavailable/i);

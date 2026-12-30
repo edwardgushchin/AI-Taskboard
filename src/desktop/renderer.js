@@ -829,6 +829,14 @@ async function openDesktopPanel(name, open = true) {
   if (typeof name !== "string" || typeof open !== "boolean") {
     throw new Error("Supply a panel name and an optional boolean.");
   }
+  if (name === "merge-wait-settings") {
+    const section = byId(name);
+    if (!sheet.open || sheetKind !== "board-settings" || !section || section.hidden || updateDialog.open) {
+      throw new Error("Panel unavailable.");
+    }
+    section.open = open;
+    return { panel: name, open: section.open };
+  }
   const triggers = {
     "draft-add": "draft-add",
     branches: "status-branch",
@@ -8785,6 +8793,16 @@ function boardSettings() {
     modelStatus.hidden = !modelStatus.textContent;
   });
   body.append(button(() => t("ui.check_archives_now_511c7ff2"), () => command("archive")));
+  const mergeSettings = byId("merge-wait-template").content.cloneNode(true);
+  for (const node of mergeSettings.querySelectorAll("[data-i18n-text]")) {
+    node.textContent = t(node.dataset.i18nText);
+  }
+  body.append(mergeSettings);
+  byId("merge-wait-form").addEventListener("submit", event => {
+    event.preventDefault();
+    void submitMergeWait();
+  });
+  renderMergeWaits();
   appendTagSettings();
 }
 
@@ -9688,37 +9706,49 @@ const goalRule = byId("iterative-goal-rule");
 const goalEvents = byId("iterative-goal-events");
 const goalLastRun = byId("iterative-goal-last-run");
 
+function renderMergeOptions(settings, waits) {
+  const tasks = (frame.board?.tasks ?? []).filter(task =>
+    task.status === "in_progress" && task.gitTarget && !waits.some(wait => wait.target === task.gitTarget));
+  const select = byId("merge-task");
+  const options = tasks.map(task => [task.id, task.gitTarget]);
+  const key = JSON.stringify(options);
+  if (settings.dataset.snapshot === key) {
+    return;
+  }
+  settings.dataset.snapshot = key;
+  settings.hidden = !tasks.length;
+  const previous = select.value;
+  select.replaceChildren(...options.map(([id, target]) => new Option(id + " · " + target, id)));
+  if (previous) {
+    select.value = previous;
+    if (!select.value) {
+      byId("merge-reason").value = "";
+    }
+  }
+}
+
 function renderMergeWaits() {
   const project = frame.project;
   const queue = frame.board?.settings.autoQueue;
   const revision = queue?.revision ?? 0;
   const waits = queue?.mergeWaits ?? [];
-  const tasks = (frame.board?.tasks ?? []).filter(task =>
-    task.status === "in_progress" && task.gitTarget && !waits.some(wait => wait.target === task.gitTarget));
-  const panel = byId("merge-waits");
-  panel.hidden = !tasks.length && !waits.length;
-  const select = byId("merge-task");
-  const form = byId("merge-wait-form");
-  if (form.dataset.project !== project) {
-    form.reset();
-    form.dataset.project = project;
+  const settings = sheet.open && sheetKind === "board-settings" && byId("merge-wait-settings");
+  if (settings) {
+    renderMergeOptions(settings, waits);
   }
-  const options = tasks.map(task => [task.id, task.gitTarget]);
-  const key = JSON.stringify([project, localization.locale, revision, waits, options]);
+  const panel = byId("merge-waits");
+  const key = JSON.stringify([project, localization.locale, revision, waits]);
   if (panel.dataset.snapshot === key) {
     return;
   }
   panel.dataset.snapshot = key;
-  const previous = select.value;
-  select.replaceChildren(...options.map(([id, target]) => new Option(id + " · " + target, id)));
-  if (tasks.some(task => task.id === previous)) {
-    select.value = previous;
-  }
-  form.hidden = !tasks.length;
+  panel.hidden = !waits.length;
   byId("merge-wait-list").replaceChildren(...waits.map(wait => {
     const row = document.createElement("p");
-    const end = new Date(wait.expiresAt).toLocaleString();
-    row.textContent = [wait.id, wait.target, end, wait.reason].join(" · ") + " ";
+    const end = new Date(wait.expiresAt).toLocaleString(localization.locale);
+    row.textContent = t("autoMode.mergeUntil", {
+      task: wait.id, branch: wait.target.replace(/^refs\/heads\//, ""), time: end,
+    }) + " · " + wait.reason + " ";
     const cancel = document.createElement("button");
     cancel.className = "button quiet";
     cancel.textContent = t("tagMerge.cancel");
@@ -9730,25 +9760,16 @@ function renderMergeWaits() {
 }
 
 const submitMergeWait = protect(async () => {
-  const input = byId("merge-minutes");
-  if (!input.checkValidity()) {
-    input.reportValidity();
-    return;
-  }
   const revision = frame.board?.settings.autoQueue?.revision ?? 0;
+  const reason = byId("merge-reason");
   const deferMerges = {
     id: byId("merge-task").value,
-    minutes: Number(input.value),
-    reason: byId("merge-reason").value,
+    minutes: Number(byId("merge-minutes").value),
+    reason: reason.value,
   };
   if (await command("merge-wait", undefined, { project: frame.project, revision, deferMerges })) {
-    byId("merge-reason").value = "";
+    reason.value = "";
   }
-});
-
-byId("merge-wait-form").addEventListener("submit", event => {
-  event.preventDefault();
-  void submitMergeWait();
 });
 
 function renderAutoMode() {
@@ -9779,6 +9800,7 @@ function renderAutoMode() {
   let rule = "";
   let hint;
   const events = [];
+  let waitingForEvent = false;
   let lastRun = "";
   const formatDuration = milliseconds => {
     const seconds = milliseconds / 1000;
@@ -9787,7 +9809,11 @@ function renderAutoMode() {
     return new Intl.NumberFormat(localization.locale, { style: "unit", unit, unitDisplay: "long" })
       .format(seconds / divisor);
   };
-  const scopeLabel = scope => scope === "board" ? t("autoMode.eventBoard") : scope;
+  const eventLabel = event => {
+    const scope = event.scope === "board" ? undefined : event.scope;
+    const label = t("autoMode.event." + event.kind);
+    return scope ? scope + " — " + label : label;
+  };
   const formatTime = value => new Date(value).toLocaleString(localization.locale, {
     ...(new Date(value).toDateString() === new Date().toDateString() ? {} : { dateStyle: "medium" }),
     timeStyle: "medium",
@@ -9802,22 +9828,19 @@ function renderAutoMode() {
       rule += " · " + t("autoMode.queue");
     }
     for (const event of goal.rules ?? []) {
-      const scope = scopeLabel(event.scope);
       if (event.kind === "reserve") {
         const threshold = event.threshold === "multiplier" ? t("autoMode.eventMultiplier", {
           value: event.value, target: event.value * goal.executorLimit,
         }) : event.value;
-        events.push(t("autoMode.eventReserve", { scope, threshold }));
+        events.push(t("autoMode.eventReserve", { threshold }));
       } else {
-        const label = t("autoMode.event." + event.kind);
-        events.push(scope + " — " + label + (event.kind === "idle" ? " " + formatDuration(event.durationMs) : ""));
+        events.push(eventLabel(event) + (event.kind === "idle" ? " " + formatDuration(event.durationMs) : ""));
       }
     }
     if (goal.lastRun?.length) {
       const reasons = goal.lastRun.map(reason => {
         if (reason.kind === "reserve") return t("autoMode.reasonReserve", reason);
-        const label = t("autoMode.event." + reason.kind);
-        return reason.scope ? scopeLabel(reason.scope) + " — " + label : label;
+        return eventLabel(reason);
       });
       lastRun = t("autoMode.lastRun", { reasons: reasons.join(" · ") });
     }
@@ -9845,7 +9868,8 @@ function renderAutoMode() {
     } else if (goal.nextAt > now) {
       hint = t(goal.rules?.length ? "autoMode.waitingOrInterval" : "autoMode.next", { time: formatTime(goal.nextAt) });
     } else {
-      hint = t(goal.intervalMs ? "autoMode.due" : goal.rules?.length ? "autoMode.waitingForEvent" : "autoMode.waitingForWork");
+      waitingForEvent = !goal.intervalMs && events.length > 0;
+      hint = t(goal.intervalMs ? "autoMode.due" : waitingForEvent ? "autoMode.waitingForEvent" : "autoMode.waitingForWork");
     }
   }
   if (goalRule.textContent !== rule) {
@@ -9859,6 +9883,7 @@ function renderAutoMode() {
     }));
   }
   goalEvents.hidden = !events.length;
+  byId("iterative-goal-triggers").hidden = !events.length || waitingForEvent;
   goalLastRun.hidden = !lastRun;
   if (goalLastRun.textContent !== lastRun) goalLastRun.textContent = lastRun;
   if (goalHint.textContent !== hint) {
