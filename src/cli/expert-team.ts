@@ -5,6 +5,8 @@ import { latestTargetResponse, targetChangeQuestion, taskQuestionState, confirme
 import { recordDelivery } from "./timeline.ts";
 import { alive } from "./maintenance-state.ts";
 import { randomUUID } from "node:crypto";
+import { accessSync, constants, statSync } from "node:fs";
+import { basename, resolve } from "node:path";
 import { taskReviewMode, taskReviewModeVersion, invalidateDraftDiscussion, member, object, strings, text, number, record, requireRevision, requireState, reviewsAcceptanceRepair, TaskboardError, usesIndependentReviewer } from "./model.ts";
 import type { ArtifactKind, BoardSettings, ExpertPhase, ReviewSkillAttempt, SkillCheck, StageOutputSchema, Task, TaskEvent } from "./model.ts";
 import type { BoardStore } from "./storage.ts";
@@ -414,6 +416,8 @@ function parseExpertPlan(store: BoardStore, task: Task, phase: Phase, input: Rec
   if (phase === "review") {
     requireReviewSkillActions(store, { ...task, expertTeam: { review: plan } });
     checkReviewPlan(task, store.index.settings, plan);
+  } else {
+    skillCommands(plan, task.git?.worktree ?? task.workingDirectory ?? store.location.root);
   }
   return plan;
 }
@@ -454,6 +458,84 @@ export function skillCommandArgs(command: string) {
     args.push(word);
   }
   return args;
+}
+
+const manifestCommands = new Set([
+  "build", "b", "check", "c", "test", "t", "bench", "run", "r", "rustc", "rustdoc", "doc", "d",
+  "clean", "clippy", "fmt", "fix", "fetch", "generate-lockfile", "locate-project", "metadata",
+  "package", "pkgid", "publish", "read-manifest", "tree", "update", "verify-project", "vendor",
+  "add", "remove", "rm",
+]);
+
+export function cargoManifestIssue(command: string, cwd: string, key?: string) {
+  const args = skillCommandArgs(command);
+  if (!args) {
+    return;
+  }
+  if (process.platform === "win32" && args[0] === "&") {
+    args.shift();
+  }
+  if (!/^cargo(?:\.exe)?$/i.test(basename(args.shift() ?? ""))) {
+    return;
+  }
+  const separator = args.indexOf("--");
+  if (separator !== -1) {
+    args.length = separator;
+  }
+  if (args.some(arg => ["--help", "-h", "--version", "-V", "--list"].includes(arg))) {
+    return;
+  }
+  let index = args[0]?.startsWith("+") ? 1 : 0;
+  while (args[index]?.startsWith("-")) {
+    index += ["--color", "--config", "-Z"].includes(args[index]) ? 2 : 1;
+  }
+  if (!manifestCommands.has(args[index])) {
+    return;
+  }
+  const flags = args.filter(arg => arg === "--manifest-path" || arg.startsWith("--manifest-path="));
+  const flag = flags[0];
+  let path = "Cargo.toml";
+  if (flag === "--manifest-path") {
+    path = args[args.indexOf(flag) + 1];
+  } else if (flag) {
+    path = flag.slice("--manifest-path=".length);
+  }
+  if (flags.length <= 1 && path?.endsWith("Cargo.toml") && basename(path) === "Cargo.toml") {
+    const file = resolve(cwd, path);
+    try {
+      if (statSync(file).isFile()) {
+        accessSync(file, constants.R_OK);
+        return;
+      }
+    } catch {
+      // A missing or unreadable manifest needs the same plan correction.
+    }
+  }
+  return {
+    reason: "Проверка Cargo (" + (key ? "этап " + key : "ведущий") + "). Папка запуска — " + cwd +
+      ". Не удалось определить доступный Cargo.toml для команды " + command,
+    condition: 'Исправьте план проверки. Укажите один путь к файлу, например --manifest-path "libs/my crate/Cargo.toml".',
+  };
+}
+
+export function skillCommands(plan: ExpertPhase | undefined, cwd: string) {
+  const commands: string[] = [];
+  if (!plan) {
+    return commands;
+  }
+  for (const scope of [plan, ...plan.stages]) {
+    for (const check of Object.values(scope.skillChecks ?? {})) {
+      if (!("command" in check)) {
+        continue;
+      }
+      const issue = cargoManifestIssue(check.command, cwd, "key" in scope ? scope.key : undefined);
+      if (issue) {
+        throw new TaskboardError("SKILL_COMMAND_UNAVAILABLE", issue.reason + "\n" + issue.condition);
+      }
+      commands.push(check.command);
+    }
+  }
+  return commands;
 }
 
 function resumeCorrectedCommand(store: BoardStore, task: Task, updated: Task) {

@@ -1,5 +1,6 @@
 import { previewCheckTool, previewChecks } from "./project-check-runner.ts";
-import { checkSkillEnvironment, skillCommands, skillShell } from "./skill-command.ts";
+import { checkSkillEnvironment, skillShell } from "./skill-command.ts";
+import { skillCommands } from "../cli/expert-team.ts";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
@@ -162,7 +163,7 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
   const settings = await callCli<BoardSettings>(project, ["settings"], undefined, { retryBusy: false });
   if (!settings.ok) throw new TaskboardError(settings.error.code, settings.error.message, settings.error.details);
   const plan = task.expertTeam?.work;
-  const commands = skillCommands(plan);
+  const commands = skillCommands(plan, runDirectory);
   const hasSkillCommand = commands.length > 0;
   function executeSkill(argv: string[], variables: Record<string, string>, timeoutMs = 120_000) {
     return runKimiSkill(argv, runDirectory, variables, timeoutMs, signal);
