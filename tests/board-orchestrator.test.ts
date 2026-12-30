@@ -2336,6 +2336,104 @@ test("the compact card avoids duplicate dependency waits and the task sheet keep
   }
 });
 
+test("auto mode separates manager triggers from active merge waits and manual controls", () => {
+  const html = source("index.html");
+  const panel = html.slice(html.indexOf('<section id="auto-mode-panel"'), html.indexOf('<section id="git-branches"'));
+  assert.ok(panel.includes('id="merge-wait-list"'));
+  assert.ok(!panel.includes('id="merge-wait-form"'));
+  const pattern = html.match(/id="merge-minutes"[^>]*pattern="([^"]+)"/)?.[1];
+  assert.ok(pattern);
+  const minutes = new RegExp("^(?:" + pattern + ")$");
+  for (const value of ["0", "1441", "3x", "1e2", "30.0", "+30", " 30", "0x10"]) {
+    assert.equal(minutes.test(value), false, value);
+  }
+  for (const value of ["1", "30", "999", "1000", "1439", "1440"]) {
+    assert.ok(minutes.test(value), value);
+  }
+  const renderer = source("renderer.js");
+  const code = renderer.slice(renderer.indexOf("let savingAutoMode ="), renderer.indexOf("async function saveAutoMode("));
+  const nodes = new Map<string, any>();
+  const byId = (id: string) => {
+    if (!nodes.has(id)) {
+      nodes.set(id, {
+        children: [],
+        dataset: {},
+        querySelector: () => ({}),
+        removeAttribute() {},
+        replaceChildren(...children: object[]) {
+          this.children = children;
+        },
+      });
+    }
+    return nodes.get(id);
+  };
+  const task = { id: "T-0545", gitTarget: "refs/heads/develop2", status: "in_progress" };
+  const wait = { id: task.id, target: task.gitTarget, expiresAt: "2026-12-30T10:00:00Z", reason: "Стабилизация" };
+  const queue = { revision: 1, mergeWaits: [] as typeof wait[] };
+  const goal = {
+    status: "active", enabled: true,
+    rules: [{ scope: "board", kind: "blocked" }, { scope: task.id, kind: "submitted" },
+      { scope: "board", kind: "reserve", threshold: "fixed", value: 4 }],
+    lastRun: [{ scope: "board", kind: "submitted" }],
+  };
+  const sheet = { open: false };
+  const render = runInNewContext(code + "\nrenderAutoMode", {
+    frame: { project: "p", board: { settings: { autoMode: true, autoQueue: queue }, tasks: [task] }, goalIteration: goal },
+    byId, sheet, sheetKind: "board-settings",
+    Option: class {
+      constructor(publicText: string, value: string) {
+        Object.assign(this, { text: publicText, value });
+      }
+    },
+    document: { createElement: () => ({ append() {}, addEventListener() {} }) },
+    protect: (fn: unknown) => fn, manualBoard: () => false, boardPausedByLimit: () => false, quotaPlanPauseLabel: () => "",
+    localization: { locale: "ru" }, t: (key: string, args = {}) => localization.text(key, args, "ru"),
+  });
+  render();
+  assert.equal(byId("merge-waits").hidden, true);
+  assert.equal(byId("iterative-goal-hint").textContent, "Менеджер ждёт одного из событий");
+  assert.equal(byId("iterative-goal-triggers").hidden, true);
+  assert.deepEqual(byId("iterative-goal-events").children.map((node: { textContent: string }) => node.textContent),
+    ["задачу заблокировали", "T-0545 — задачу сдали на проверку или завершили", "готовых к запуску задач меньше 4"]);
+  assert.match(byId("iterative-goal-last-run").textContent, /Последний запуск — задачу сдали/);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    sheet.open = true;
+    render();
+    assert.equal(byId("merge-wait-settings").hidden, false);
+    assert.equal(byId("merge-task").children[0].value, task.id);
+    sheet.open = false;
+    nodes.delete("merge-wait-settings");
+    nodes.delete("merge-task");
+  }
+  sheet.open = true;
+  queue.mergeWaits.push(wait);
+  goal.status = "paused";
+  render();
+  assert.equal(byId("iterative-goal-triggers").hidden, false);
+  assert.equal(byId("merge-waits").hidden, false);
+  assert.match(byId("merge-wait-list").children[0].textContent, /develop2 · до .+ · задача T-0545 · Стабилизация/);
+  assert.equal(byId("merge-wait-settings").hidden, true);
+  queue.mergeWaits.push({ ...wait, id: "T-0546", target: "refs/heads/main" });
+  Object.assign(goal, { status: "active", intervalMs: 60000, nextAt: Date.now() + 60000 });
+  render();
+  assert.match(byId("iterative-goal-rule").textContent, /1 минут/);
+  assert.match(byId("iterative-goal-hint").textContent, /запуска в/);
+  assert.equal(byId("merge-wait-list").children.length, 2);
+  queue.mergeWaits.shift();
+  render();
+  assert.equal(byId("merge-wait-settings").hidden, false);
+  assert.equal(byId("merge-wait-list").children.length, 1);
+  assert.match(byId("merge-wait-list").children[0].textContent, /main .*T-0546/);
+  queue.mergeWaits.length = 0;
+  goal.rules.length = 0;
+  goal.lastRun.length = 0;
+  render();
+  assert.equal(byId("merge-waits").hidden, true);
+  assert.equal(byId("merge-wait-list").children.length, 0);
+  assert.equal(byId("iterative-goal-triggers").hidden, true);
+  assert.equal(byId("iterative-goal-last-run").hidden, true);
+});
+
 test("submit handoff isolates two boards and admits each review once without a polling tick", async t => {
   const functions = [
     "subscribe", "scheduleAgentWork", "scheduleAutoReview", "canScheduleAutoReview", "readyReviews",

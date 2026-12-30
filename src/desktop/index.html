@@ -103,30 +103,21 @@
         <input id="auto-queue-pause-switch" type="checkbox" role="switch">
         <span data-i18n-text="autoMode.pauseQueue"></span>
       </label>
-      <section id="merge-waits" hidden>
-        <strong data-i18n-text="autoMode.mergeWait"></strong>
-        <div id="merge-wait-list" role="status"></div>
-        <form id="merge-wait-form">
-          <select id="merge-task" required data-i18n-aria-label="autoMode.mergeWait"></select>
-          <label>
-            <span data-i18n-text="autoMode.minutes"></span>
-            <input id="merge-minutes" inputmode="numeric" pattern="[1-9][0-9]{0,3}" value="30" required size="4">
-          </label>
-          <label>
-            <span data-i18n-text="ui.reason_927778b8"></span>
-            <input id="merge-reason" required>
-          </label>
-          <button type="submit" class="button" data-i18n-text="autoMode.defer"></button>
-        </form>
-      </section>
       <section aria-labelledby="iterative-goal-title">
-        <strong id="iterative-goal-title" data-i18n-text="autoMode.iterative"></strong>
+        <div class="goal-mode-heading">
+          <strong id="iterative-goal-title" data-i18n-text="autoMode.iterative"></strong>
+          <span id="iterative-goal-rule"></span>
+        </div>
         <div role="status">
-          <div id="iterative-goal-rule"></div>
+          <p id="iterative-goal-hint"></p>
+          <div id="iterative-goal-triggers" data-i18n-text="autoMode.triggers" hidden></div>
           <ul id="iterative-goal-events" hidden></ul>
           <div id="iterative-goal-last-run" hidden></div>
-          <p id="iterative-goal-hint"></p>
         </div>
+      </section>
+      <section id="merge-waits" hidden>
+        <strong data-i18n-text="autoMode.mergesDeferred"></strong>
+        <div id="merge-wait-list" role="status"></div>
       </section>
     </section>
     <section id="git-branches" class="git-branches" popover aria-label="Branches and tags" data-i18n-aria-label="ui.branches_and_tags_c785cf53"></section>
@@ -148,6 +139,26 @@
     </div>
     <section id="notifications" class="notifications" popover aria-label="Notifications"></section>
   </footer>
+  <template id="merge-wait-template">
+    <details id="merge-wait-settings" hidden>
+      <summary data-i18n-text="autoMode.defer"></summary>
+      <form id="merge-wait-form" class="form">
+        <label>
+          <span data-i18n-text="autoMode.mergeWait"></span>
+          <select id="merge-task" required></select>
+        </label>
+        <label>
+          <span data-i18n-text="autoMode.minutes"></span>
+          <input id="merge-minutes" inputmode="numeric" pattern="[1-9][0-9]{0,2}|1[0-3][0-9]{2}|14[0-3][0-9]|1440" value="30" required>
+        </label>
+        <label>
+          <span data-i18n-text="ui.reason_927778b8"></span>
+          <input id="merge-reason" required>
+        </label>
+        <button type="submit" class="button" data-i18n-text="autoMode.defer"></button>
+      </form>
+    </details>
+  </template>
   <dialog id="sheet" class="sheet" aria-labelledby="sheet-title" closedby="closerequest">
     <div class="sheet-header">
       <h2 id="sheet-title"></h2>
