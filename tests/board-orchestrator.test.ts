@@ -2301,15 +2301,79 @@ describe("acceptance of a converted queue hold dispatches once when a slot opens
   }
 });
 
-test("the compact card avoids duplicate dependency waits and the task sheet keeps the timestamp", () => {
+function launchWaitRenderer<T extends { id: string }>(task: T, wait: { reason: string; at: string }) {
   const renderer = source("renderer.js");
   const status = renderer.slice(renderer.indexOf("function renderAgentRunStatus("), renderer.indexOf("function taskIndicator("));
-  const task = { id: "T-0547", status: "ready", unfinishedDependencies: [] as string[] };
-  const wait = { reason: "queue-paused", at: "10:00:00" };
   const frame = { board: { tasks: [task] }, launchWaits: { [task.id]: wait } };
-  const render = runInNewContext(status + "\nrenderAgentRunStatus", {
+  return runInNewContext(status + "\nrenderAgentRunStatus", {
     frame, shortDate: String, t: (key: string) => key,
   });
+}
+
+test("compact cards keep manager and schedule badges without duplicate wait lines", () => {
+  const daily = { id: "T-0002", status: "ready", questionAudience: "manager", schedule: { time: "09:15" } };
+  const weekly = { id: "T-0022", status: "ready", schedule: { time: "10:15", weekday: 1, nextAt: "04.01.2027, 10:15" } };
+  const manager = "task_question.waiting_for_manager";
+  const scheduled = "ui.next_run_c1b8ce6d 04.01.2027, 10:15";
+  for (const [task, reason, label, duplicate] of [
+    [daily, "manager", manager, true],
+    [weekly, "scheduled", scheduled, true],
+    [weekly, "manager", manager, false],
+    [{ ...daily, questionAudience: "owner" }, "manager", manager, false],
+    [{ ...weekly, schedule: undefined }, "scheduled", "ui.next_run_c1b8ce6d", false],
+    [daily, "queue-paused", "autoMode.queuePaused", false],
+    [{ ...weekly, schedule: { ...weekly.schedule, paused: true } }, "scheduled", scheduled, false],
+    [{ ...weekly, schedule: { ...weekly.schedule, paused: true } }, "schedule-paused", "ui.schedule_paused", false],
+  ] as const) {
+    const render = launchWaitRenderer(task, { reason, at: "02:58:19" });
+    const target = { hidden: false, textContent: "previous wait" };
+    const full = label + " · 02:58:19";
+    render(target, task, { compactQueue: true });
+    assert.equal(target.hidden, duplicate, task.id + " " + reason);
+    assert.equal(target.textContent, duplicate ? "" : full);
+    render(target, task);
+    assert.equal(target.hidden, false);
+    assert.equal(target.textContent, full);
+  }
+});
+
+test("compact cards keep the next run in the clock title and accessible name only while scheduled", () => {
+  const renderer = source("renderer.js");
+  const start = renderer.indexOf("  if (task.schedule) {", renderer.indexOf("function card(task)"));
+  const clock = renderer.slice(start, renderer.indexOf("  if (task.dueDate)", start));
+  const schedule = { time: "10:15", nextAt: "04.01.2027, 10:15", paused: false };
+  const task = { id: "T-0022", status: "ready", schedule };
+  const wait = { reason: "scheduled", at: "02:58:19" };
+  const render = launchWaitRenderer(task, wait);
+  const target = { hidden: false, textContent: "" };
+  const badge = () => ({
+    classList: { add() {} },
+    append() {},
+    setAttribute(name: string, value: string) {
+      Object.assign(this, { [name]: value });
+    },
+  });
+  for (const reason of ["scheduled", "queue-paused", "schedule-paused", "scheduled"]) {
+    wait.reason = reason;
+    schedule.paused = reason === "schedule-paused";
+    render(target, task, { compactQueue: true });
+    assert.equal(target.hidden, reason === "scheduled");
+    const result = runInNewContext(clock, {
+      task, obstacle: reason, element: badge, schedulePauseIndicator: badge,
+      icon: String, shortDate: String, scheduleLabel: () => "Пн · 10:15",
+      t: (key: string) => localization.text(key, {}, "ru"),
+      meta: { append: (node: object) => node },
+    });
+    assert.equal(result["aria-label"], result.title);
+    assert.equal(result.title.includes("Следующий запуск · " + schedule.nextAt), reason === "scheduled");
+    assert.ok(result.title.includes("Пн · 10:15"));
+  }
+});
+
+test("the compact card avoids duplicate dependency waits and the task sheet keeps the timestamp", () => {
+  const task = { id: "T-0547", status: "ready", unfinishedDependencies: [] as string[] };
+  const wait = { reason: "queue-paused", at: "10:00:00" };
+  const render = launchWaitRenderer(task, wait);
   for (const compactQueue of [true, false]) {
     const target = { hidden: true, textContent: "" };
     task.unfinishedDependencies = ["T-0545"];

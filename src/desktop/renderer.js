@@ -1597,7 +1597,10 @@ function renderAgentRunStatus(target, task, { compactQueue = false, meta } = {})
   const boardTask = frame.board?.tasks.find(card => card.id === task.id) ?? task;
   const wait = frame.launchWaits?.[task.id];
   if (boardTask.status === "ready" && wait?.reason && !frame.startingTasks?.includes(task.id)) {
-    if (compactQueue && wait.reason === "dependencies" && task.unfinishedDependencies?.length) {
+    const shownByBadge = (wait.reason === "dependencies" && task.unfinishedDependencies?.length) ||
+      (wait.reason === "manager" && task.questionAudience === "manager") ||
+      (wait.reason === "scheduled" && task.schedule && !task.schedule.paused);
+    if (compactQueue && shownByBadge) {
       target.textContent = "";
       target.hidden = true;
       return;
@@ -2024,6 +2027,9 @@ function card(task) {
     }
     badge.classList.add("task-schedule");
     badge.title = (schedule.paused ? t("ui.schedule_paused") + " · " : "") + scheduleLabel(schedule);
+    if (obstacle === "scheduled" && !schedule.paused) {
+      badge.title += "\n" + t("ui.next_run_c1b8ce6d") + " · " + shortDate(schedule.nextAt);
+    }
     badge.setAttribute("aria-label", badge.title);
     meta.append(badge);
   }
