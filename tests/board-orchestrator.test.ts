@@ -6534,7 +6534,7 @@ for (const reviewMode of ["reviewer", "reviewer-human"]) {
   }
 }
 
-test("reviewNoted resumes once per verified run and clarification on the same submission", { timeout: 180_000 }, async t => {
+test("reviewNoted resumes once per verified run and clarification on the same submission", { timeout: 420_000 }, async t => {
   const { f, cli, git, head, tick } = await noChangesReviewFixture(t);
   const criteria = [
     "Изменения локальны", "Платформы указаны", "Логи сохранены",
@@ -6568,6 +6568,11 @@ test("reviewNoted resumes once per verified run and clarification on the same su
       };
     }
     assert.deepEqual(context.reviewEvidence, { submitted, targetHead, text });
+    if (calls === 3) {
+      assert.equal(context.reviewClarification.text, clarification);
+      assert.equal(context.reviewClarification.submitted, submitted);
+      assert.equal(context.reviewClarification.targetHead, targetHead);
+    }
     if (calls === 2) {
       await cli(["expert-message", id], {
         actor: "reviewer", to: "manager", kind: "update",
@@ -6576,7 +6581,7 @@ test("reviewNoted resumes once per verified run and clarification on the same su
     }
     return {
       summary: "Сдача одобрена", findings: [], needsHuman: false,
-      evidence: [...evidence, calls === 2 ? null : "План проверен по уточнению владельца"],
+      evidence: [...evidence, calls < 4 ? null : "План проверен по уточнению владельца"],
     };
   });
   const reopen = async () => {
@@ -6611,6 +6616,10 @@ test("reviewNoted resumes once per verified run and clarification on the same su
   };
 
   const replyTo = await checkStop("run", request, 1);
+  const decision = { actor: "manager", to: "reviewer", kind: "decision", text: clarification };
+  const answer = { ...decision, replyTo, reviewClarification: { submitted, targetHead } };
+  const send = (input: unknown) => f.cli(["expert-message", id], input);
+  assert.equal((await send(answer)).error?.code, "INVALID_INPUT");
   const update = { actor: "manager", to: "reviewer", kind: "update", text };
   await cli(["expert-message", id], update);
   for (const reviewEvidence of [{ submitted: head, targetHead }, { submitted, targetHead: submitted }]) {
@@ -6628,6 +6637,40 @@ test("reviewNoted resumes once per verified run and clarification on the same su
   assert.equal(stopped.history.some(event => ["accept", "review-approve"].includes(event.action)), false);
   assert.equal(stopped.history.some(event => event.expertMessage?.from === "owner"), false);
 
+  await cli(["expert-message", id], decision);
+  assert.equal((await cli(["retry-review", id])).state, "decided");
+  assert.equal((await reopen()).tasks[0].reviewStop.sequence, second);
+  const linked = { ...answer, replyTo: second };
+  for (const invalid of [
+    answer, { ...linked, actor: "reviewer" }, { ...linked, actor: "user" }, { ...linked, to: "team" },
+    { ...linked, replyTo: second + "a" }, { ...linked, kind: "update" },
+    { ...linked, reviewClarification: { submitted: head, targetHead } },
+    { ...linked, reviewClarification: { submitted, targetHead: submitted } },
+  ]) {
+    assert.equal((await send(invalid)).error?.code, "INVALID_INPUT");
+  }
+  const pause = await cli(["auto-queue"], { revision: 0, paused: true });
+  const replies = await Promise.all([send(linked), send(linked)]);
+  assert.equal(replies.filter(reply => reply.ok).length, 1);
+  const saved = replies.find(reply => reply.ok)!.data;
+  const duplicate = await send(linked);
+  assert.equal(duplicate.error?.code, "INVALID_INPUT");
+  await reopen();
+  assert.equal(calls, 2);
+  await cli(["auto-queue"], { revision: pause.revision, paused: false });
+  assert.equal((await cli(["retry-review", id])).state, "idle");
+  const resumed = await cli(["review", id, "--compact"]);
+  assert.deepEqual(resumed.reviewClarification, { submitted, targetHead, text: clarification, replyTo: second });
+  assert.equal(resumed.reviewStop, undefined);
+  assert.equal((await list()).tasks[0].reviewDecision, saved.sequence);
+  const third = await checkStop("clarify", "6. " + criteria[5], 3);
+  assert.ok(third > second);
+  assert.equal((await send(linked)).ok, false);
+  const pending: Task = await cli(["show", id]);
+  assert.deepEqual(pending.history[second - 1].reviewNote?.evidence, [...evidence, null]);
+  assert.equal(pending.history.filter(event => event.action === "submit").length, 1);
+  assert.equal(pending.history.filter(event => event.reviewClarification).length, 1);
+  assert.equal(pending.history.some(event => ["accept", "review-approve"].includes(event.action)), false);
   await cli(["expert-message", id], { actor: "user", to: "reviewer", kind: "decision", text: clarification });
   const approved = await reopen();
   assert.equal(approved.tasks[0].reviewApproved, true);
@@ -6636,7 +6679,7 @@ test("reviewNoted resumes once per verified run and clarification on the same su
   await tick();
   const done: Task = await cli(["show", id]);
   assert.equal(done.status, "done");
-  assert.equal(calls, 3);
+  assert.equal(calls, 4);
   assert.deepEqual(done.criteria, criteria);
   assert.ok(done.history.some(event => event.text === clarification));
   const acceptance = (await list()).managerInbox.find((item: { kind: string }) => item.kind === "accept");
@@ -6647,6 +6690,93 @@ test("reviewNoted resumes once per verified run and clarification on the same su
   assert.equal(done.history.filter(event => event.action === "accept").length, 1);
   git("merge-base", "--is-ancestor", submitted, "HEAD");
   t.diagnostic(JSON.stringify({ submitted, targetHead, replyTo, second, calls, accepted: done.git?.accepted }));
+});
+
+test("reviewNoted binds desktop and CLI clarification to the current target, mode and submission", { timeout: 300_000 }, async t => {
+  const { f, cli, git } = await noChangesReviewFixture(t);
+  const { id } = await cli(["create"], plannedDraft({ title: "Clarify existing criterion" }));
+  await cli(["approve", id]);
+  const submit = async (text: string) => {
+    const { worktree } = await cli(["start", id]);
+    await writeFile(join(worktree, "criterion.txt"), text);
+    const { token, commitMessage } = await cli(["preview", id]);
+    await cli(["submit", id], { token, message: commitMessage ?? "test: document criterion", summary: text, checks: [] });
+  };
+  const review = () => cli(["review", id, "--compact"]);
+  const plan = async () => (await cli(["auto-queue"])).plan;
+  const ask = async () => {
+    const { revision, targetHead, submitted, reviewModeVersion } = await review();
+    await cli(["review-note", id], {
+      revision, targetHead, reviewModeVersion, summary: "Which platform?", evidence: [null],
+    });
+    const { reviewStop } = await review();
+    assert.equal(reviewStop.kind, "clarify");
+    assert.deepEqual((await cli(["retry-review", id])).reviewStop, reviewStop);
+    assert.equal((await plan()).waiting[0].reason, "review-stop");
+    return {
+      id, to: "reviewer", kind: "decision", text: "Use the platform in the approved description.",
+      replyTo: reviewStop.sequence, reviewClarification: { submitted, targetHead },
+    };
+  };
+  const send = (input: object) => f.cli(["expert-message", id], { ...input, actor: "manager" });
+  await submit("First");
+  const original = await ask();
+  git("commit", "--allow-empty", "-m", "Advance target");
+  const stale = await send(original);
+  assert.equal(stale.error?.code, "TARGET_CHANGED");
+  assert.equal((await plan()).next.action, "review");
+  const current = await ask();
+  await cli(["settings"], { reviewMode: "manager" });
+  assert.equal((await send(current)).error?.code, "INVALID_INPUT");
+  assert.equal((await plan()).next.action, "manager-review");
+  await cli(["settings"], { reviewMode: "reviewer-human" });
+  assert.equal((await send(current)).error?.code, "INVALID_INPUT");
+  const fresh = await ask();
+  const invalid = { ...fresh, replyTo: original.replyTo };
+  const rejected = await send(invalid);
+  const reply = await f.run("Clarify criterion", async act => {
+    const failure = await act("team_message", invalid);
+    assert.deepEqual(failure.error, rejected.error);
+    const saved = await act("team_message", fresh);
+    assert.ok(saved.ok, JSON.stringify(saved.error));
+    const details = (await act("task_review", { id })).data;
+    assert.deepEqual(details.reviewClarification, (await review()).reviewClarification);
+    assert.equal(details.reviewClarification.replyTo, fresh.replyTo);
+    assert.equal(details.reviewStop, undefined);
+    return { text: "Clarification delivered." };
+  });
+  assert.ok(reply.ok, JSON.stringify(reply.error));
+  assert.equal((await plan()).next.action, "review");
+  const { revision, targetHead } = await review();
+  await cli(["request-changes", id], { actor: "user", revision, targetHead, reason: "Replace submission" });
+  await submit("Second");
+  assert.equal((await review()).reviewClarification, undefined);
+  const replacement = await ask();
+  assert.equal((await send(fresh)).error?.code, "INVALID_INPUT");
+  assert.equal((await send({ ...replacement, reviewClarification: fresh.reviewClarification })).error?.code, "INVALID_INPUT");
+  assert.ok((await send(replacement)).ok);
+});
+
+test("reviewNoted requires explicit null commit IDs for a noChanges clarification", { timeout: 120_000 }, async t => {
+  const { f, cli } = await noChangesReviewFixture(t);
+  const { id } = await cli(["create"], plannedDraft({ title: "Clarify external evidence" }));
+  await cli(["approve", id]);
+  await cli(["start", id]);
+  const { token } = await cli(["preview", id]);
+  const { revision } = await cli(["submit", id], { token, noChanges: true, summary: "Observed", checks: ["Checked"] });
+  await cli(["review-note", id], { revision, targetHead: null, summary: "Which environment?", evidence: [null] });
+  const { reviewStop } = await cli(["retry-review", id]);
+  const answer = {
+    actor: "manager", to: "reviewer", kind: "decision", replyTo: reviewStop.sequence, text: "Use the approved profile.",
+  };
+  const command = ["expert-message", id];
+  const missing = await f.cli(command, { ...answer, reviewClarification: {} });
+  assert.equal(missing.error?.code, "INVALID_INPUT");
+  const reviewClarification = { submitted: null, targetHead: null };
+  await cli(command, { ...answer, reviewClarification });
+  const resumed = await cli(["review", id, "--compact"]);
+  assert.equal(resumed.reviewStop, undefined);
+  assert.deepEqual(resumed.reviewClarification, { ...reviewClarification, replyTo: answer.replyTo, text: answer.text });
 });
 
 test("reviewNoted distinguishes an ordinary update from an owner question after resubmission", { timeout: 150_000 }, async t => {
@@ -6693,6 +6823,11 @@ test("reviewNoted distinguishes an ordinary update from an owner question after 
   await reopen("owner", 2);
   const waiting = await reopen("owner", 2);
   assert.equal(waiting.questionAudience, "owner");
+  const blocked = await f.cli(["expert-message", id], {
+    actor: "manager", to: "reviewer", kind: "decision", text: "Keep the criterion",
+    replyTo: waiting.reviewStop.sequence, reviewClarification: { submitted: second.submitted, targetHead: head },
+  });
+  assert.equal(blocked.error?.code, "INVALID_INPUT");
 });
 
 test("a saved reviewer note prevents duplicate reviews after restart for both submission types", { timeout: 180_000 }, async t => {

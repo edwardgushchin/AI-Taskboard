@@ -152,7 +152,8 @@ interface Board {
   tasks: (Task & { gitTarget?: string; questionAudience?: "owner" | "manager"; activity?: ReturnType<typeof taskActivity>; historyLength?: number; reviewApproved?: boolean; reviewApprovalTargetHead?: string | null; acceptanceWaitUnchanged?: boolean; reviewNoted?: true;
     reviewStagePause?: { targetHead: string | null; missingStages: { key: string; title: string }[]; continueStages?: true };
     reviewPolicyNotified?: boolean;
-    reviewHasCommit?: true; reviewPending?: true; reviewSubmissionSequence?: number; reviewDecision?: number; mergeRepair?: true; unfinishedDependencies?: string[];
+    reviewHasCommit?: true; reviewPending?: true; reviewSubmissionSequence?: number; reviewDecision?: number;
+    reviewClarified?: true; mergeRepair?: true; unfinishedDependencies?: string[];
     reviewSkillActionIssue?: string;
     repairReviewDiff?: true;
     expertWorkPlanned?: boolean; expertReviewPlanned?: boolean; expertPlanPending?: true; expertPlanMissing?: string;
@@ -9140,7 +9141,8 @@ function readyReviews(watch: BoardWatch, display?: (task: Board["tasks"][number]
     if (independent && watch.reviewAdmissionError) return false;
     const pending = independent ? watch.reviewReports.get(task.id)?.pendingDecision : undefined;
     let retry = reviewRetryFor(task, settings, entries);
-    if (task.reviewStagePause?.continueStages && !retry?.manual && autoQueuePaused(settings, task.id)) {
+    if ((task.reviewClarified || task.reviewStagePause?.continueStages) &&
+        !retry?.manual && autoQueuePaused(settings, task.id)) {
       return false;
     }
     if (retry?.policyRefusal && retry.exhausted) {

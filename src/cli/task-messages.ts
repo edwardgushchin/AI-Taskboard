@@ -920,7 +920,7 @@ export function draftDependencyDecision(task: Task, subject: string, legacy = fa
 export function reviewDecisionSequence(task: Task) {
   const submission = task.history.findLastIndex(event => event.action === "submit");
   const latest = task.history.findLastIndex((event, index) =>
-    event.reviewEvidence !== undefined || event.ownerBriefSource !== undefined ||
+    event.reviewEvidence !== undefined || event.reviewClarification !== undefined || event.ownerBriefSource !== undefined ||
     ((event.expertMessage?.to === "reviewer" || event.expertMessage?.to.startsWith("review:")) &&
       confirmedOwnerRelay(task.history, event, index)) ||
     (event.messageKind === "decision" && event.expertMessage &&
