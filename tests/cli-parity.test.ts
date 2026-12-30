@@ -610,7 +610,7 @@ test("standalone CLI branches belong to a documented board or role workflow", t 
     verifyRoutes([...found], covered);
     return found.size;
   }
-  const text = source("src/cli/main.ts") + "\n" + source("src/cli/manual-board.ts");
+  const text = ["src/cli/main.ts", "src/cli/commands.ts", "src/cli/manual-board.ts"].map(path => source(path)).join("\n");
   t.diagnostic(`${verify(text)} standalone CLI commands`);
   assert.throws(() => verify(text + '\nif (command === "cli-only") run();'), /operations differ/);
 });
