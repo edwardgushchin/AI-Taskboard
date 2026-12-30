@@ -8,14 +8,14 @@ import { randomUUID } from "node:crypto";
 import { taskReviewMode, taskReviewModeVersion, invalidateDraftDiscussion, member, object, strings, text, number, record, requireRevision, requireState, reviewsAcceptanceRepair, TaskboardError, usesIndependentReviewer } from "./model.ts";
 import type { ArtifactKind, BoardSettings, ExpertPhase, ReviewSkillAttempt, SkillCheck, StageOutputSchema, Task, TaskEvent } from "./model.ts";
 import type { BoardStore } from "./storage.ts";
-import { exists } from "./storage.ts";
+import { exists, taskWorkingDirectory } from "./storage.ts";
 import { git, invokeGit, resolveCommit } from "./git.ts";
 import { readReviewPatch } from "./review-diff.ts";
 import type { ReviewDiffFilter, ReviewDiffSnapshot } from "./review-diff.ts";
 import { isManual } from "./manual-board.ts";
 import { assignedExpertSkills, expertSkill, projectEditingSkills, expertSkillReadEvent, readExpert } from "./experts.ts";
 import { readTask } from "./archive.ts";
-import { artifactSource, canReadReviewArtifact, reviewArtifactFiles } from "./artifacts.ts";
+import { artifactSource, canReadReviewArtifact, inspectRequiredArtifact, reviewArtifactFiles } from "./artifacts.ts";
 import type { ReviewArtifactTask } from "./artifacts.ts";
 import { withDraftQuestionMail, draftCommandSkill, taskMessages, acceptedOwnerAnswer, reviewDecisionSequence, reviewStop, activeManagerQuestion, currentReviewApproval, draftDependencyDecision, draftDependencySubject, draftManagerQuestion, draftManagerReply, linkedDraftManagerReply, matchesOwnerAnswer, ownerRelayQuestion, pendingDraftDependency, taskQuestionAudience } from "./task-messages.ts";
 import { deferExecutor, runtimeEntries } from "../desktop/board-runtime.ts";
@@ -704,12 +704,29 @@ export function reassessExpertPlan(store: BoardStore, id: string, input: Record<
   return store.save(workChanged ? resumeCorrectedCommand(store, task, updated) : updated);
 }
 
+function resumedDirectoryWork(task: Task, start: number) {
+  if (!task.workingDirectory || task.git || task.schedule) return false;
+  // Unblock goes through Ready. Only continue work interrupted while in progress.
+  let unblocked = false;
+  for (let index = start - 1; index >= 0; index--) {
+    const event = task.history[index];
+    if (event.action === "update") return false;
+    if (!event.to) continue;
+    if (!unblocked && event.action === "unblock" && event.to === "ready") {
+      unblocked = true;
+      continue;
+    }
+    return unblocked && event.action === "block" && event.from === "in_progress";
+  }
+  return false;
+}
+
 export function stageEpoch(task: Task, phase: Phase) {
   // A queued retry records start from blocked but continues the same work phase.
-  const boundary = task.history.findLastIndex(event =>
+  const boundary = task.history.findLastIndex((event, index) =>
     (event.action === "expert-plan" && (event.expertPhase === phase || !event.expertPhase)) ||
     (phase === "review" ? event.action === "submit" || event.action === "request-changes" :
-      event.expertWorkRecheck || (event.action === "start" && event.from !== "blocked") ||
+      event.expertWorkRecheck || (event.action === "start" && event.from !== "blocked" && !resumedDirectoryWork(task, index)) ||
       event.action === "request-changes" || event.action === "return-to-draft" ||
       (event.action === "progress" && event.to === "ready")));
   return phase === "review" ? Math.max(boundary, reviewDecisionSequence(task) - 1) : boundary;
@@ -864,6 +881,13 @@ export function updateExpertStage(store: BoardStore, id: string, phase: Phase, i
         if (assigned.has(key)) throw new TaskboardError("ARTIFACT_OUTPUT_CONFLICT", "Use a distinct file for each required stage output.");
         assigned.add(key);
         run.outputs[name] = source;
+      }
+      if (phase === "work" && task.workingDirectory && !task.git) {
+        const path = taskWorkingDirectory(task.workingDirectory, true);
+        const outputs = run.outputs;
+        run.artifactSha256 = Object.fromEntries(Object.entries(stage.artifactOutputs!).map(([name, kind]) => [
+          name, inspectRequiredArtifact(path, outputs[name], kind),
+        ]));
       }
     }
     const ownRole = stage.expertId === task.expertTeam?.[phase]?.lead;

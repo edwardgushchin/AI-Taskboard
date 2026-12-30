@@ -115,11 +115,19 @@ function captureArtifactEvidence(task: Task, path: string, reuse?: ReadonlyMap<s
     expertStagesStatus(task, "work").filter(stage => stage.state === "done").flatMap(stage =>
       Object.entries(stage.artifactOutputs ?? {}).map(([output, kind]) => ({
         stage: stage.key, output, kind, source: stage.run!.outputs![output],
+        sha256: stage.run!.artifactSha256?.[output],
       })));
   if (!outputs.length) return;
-  return outputs.map(({ stage, output, kind, source }) => ({
-    stage, output, kind, source, sha256: reuse?.get(source) ?? inspectRequiredArtifact(path, source, kind),
-  }));
+  return outputs.map(({ stage, output, kind, source, sha256: expected }) => {
+    const sha256 = reuse?.get(source) ?? inspectRequiredArtifact(path, source, kind);
+    if (task.workingDirectory && !task.git && sha256 !== expected) {
+      const message = expected
+        ? "The file changed after stage completion. Restore the verified file."
+        : "The completed stage has no saved SHA-256. Request a new verification.";
+      throw new TaskboardError("ARTIFACT_CHANGED", message, { stage, output, source });
+    }
+    return { stage, output, kind, source, sha256 };
+  });
 }
 
 export function isMergeRepair(task: Task) {
