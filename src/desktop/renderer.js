@@ -6641,7 +6641,12 @@ async function showTask(id, dialogue = false, source, retryStale = true, approva
   if (!manualBoard()) {
     if (task.expertStage) body.append(button(task.expertStage.parentId, () => showTask(task.expertStage.parentId), "quiet"));
   }
-  if (task.status === "in_progress") section(() => (t("ui.submission_1577a02d")), t("ui.result_not_submitted_61369662"));
+  if (task.submissionRecovery) {
+    const { phase, reason, nextAt } = task.submissionRecovery;
+    section(() => t("ui.submission_1577a02d"), [phase, reason, nextAt].filter(Boolean).join(" · "));
+  } else if (task.status === "in_progress") {
+    section(() => t("ui.submission_1577a02d"), t("ui.result_not_submitted_61369662"));
+  }
   section(() => (t("ui.progress_d4dff843")), task.summary);
   section(() => (t("ui.next_step_09895a4d")), task.nextStep);
   if (task.dependencies?.length) {

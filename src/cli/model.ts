@@ -498,6 +498,19 @@ export interface Task {
   closedAt?: string;
   summary: string;
   nextStep: string;
+  submissionRecovery?: {
+    phase: "waiting" | "stopped" | "review";
+    reason: string;
+    nextAt?: string;
+    attempts: number;
+    revision: number;
+    receipt: string;
+    originalReceipt?: string;
+    turn?: string;
+    intentHash?: string;
+    fingerprint?: string;
+    input?: Record<string, unknown>;
+  };
   writePlan?: { target?: string; files: { path: string; area?: string }[] };
   dependencies?: string[];
   milestone?: GitHubMilestone;
@@ -773,6 +786,15 @@ export function record(
   next: TaskState = task.status,
   message?: string,
 ): Task {
+  const recovery = task.submissionRecovery;
+  if (recovery?.phase === "waiting") {
+    const { attempts, revision, receipt, originalReceipt } = recovery;
+    task = { ...task, submissionRecovery: action === "submit"
+      ? { attempts, revision, receipt, originalReceipt, phase: "review", reason: "Submitted for review" }
+      : { attempts, revision, receipt, originalReceipt, phase: "stopped", reason: "Task changed: " + action } };
+  } else if (recovery && (next !== task.status || action === "submit")) {
+    task = { ...task, submissionRecovery: undefined };
+  }
   if (task.acceptanceWait && (next !== "review" || action === "submit")) {
     task = { ...task, acceptanceWait: undefined };
   }

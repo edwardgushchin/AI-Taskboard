@@ -663,6 +663,10 @@ export function submitTask(store: BoardStore, task: Task, input: Record<string, 
     const verified = withArtifactEvidence(store, task, path, input, result, snapshot.artifactEvidence, reports);
     snapshot.base = git(path, ["merge-base", targetHead, snapshot.head]).trim();
     intent = { action: "submit", revision: task.revision, snapshot, message, result: verified };
+    if (task.submissionRecovery?.phase === "waiting" && task.submissionRecovery.input) {
+      const intentHash = createHash("sha256").update(JSON.stringify(intent)).digest("hex");
+      task = store.save({ ...task, submissionRecovery: { ...task.submissionRecovery, intentHash } });
+    }
     writeJson(pendingPath, intent);
   }
 
