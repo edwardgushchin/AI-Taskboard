@@ -198,7 +198,7 @@ interface WindowState {
 
 type AutoReviewAttempt = { key: string; targetHead?: string | null; retryAfter?: number; waitForExecutor?: true };
 
-function reserveWait(text: string) {
+function reserveWait(text: string, completed?: ReadonlySet<string>) {
   const waiting = /(?<!\p{L})(?:жд[её]м|жду|ожида[её]м|ожидаю|ожидани|дождаться|зависит от|заблокирован|waiting (?:for|on)|blocked by|awaiting)/giu;
   const dependency = /T-\d+|#\d+|\bCI\b|владельц|пользовател|ревью|проверки|сборки|owner|review|approval|build/iu;
   const negated = /(?:^|\s)(?:не|not|no longer)\s+$/iu;
@@ -215,6 +215,12 @@ function reserveWait(text: string) {
       }
     }
     if (!prefixed && !dependency.test(value)) return false;
+    if (completed && !/\bCI\b|owner|владельц|пользовател|build|сборки/iu.test(value)) {
+      const ids = value.match(/T-\d+/g);
+      if (ids?.every(id => completed.has(id))) {
+        return false;
+      }
+    }
     let hasPredicate = false;
     for (const match of value.matchAll(waiting)) {
       hasPredicate = true;
@@ -3968,8 +3974,19 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           const slotReleased = freeExecutorSlots > 0 && executorRelease &&
             (executorRelease.releasedAt ?? 0) > reserveEpoch && executorRelease.id !== state.executorReleaseId;
           const sameReserve = waitFor && !confirmedDrafts?.length && state.waitFor === waitFor;
-          let retryReserve = Boolean(sameReserve && state.reserveAttempt === "retry-pending");
-          if (sameReserve && state.reserveAttempt === "started" && !resetReserve &&
+          const completed = (reason: GoalReason) => {
+            if (reason.kind !== "submitted" && reason.kind !== "status") {
+              return false;
+            }
+            const marker = events?.handled[reason.kind + ":" + reason.scope];
+            return marker && board.tasks.some(task => task.id === marker.task && task.status === "done");
+          };
+          const accepted = reserve && waitFor && reasons.some(completed);
+          // Older versions consumed the completion without replacing the previous reserve wait.
+          const missed = reserve && ready === 0 && freeExecutorSlots > 0 && state.reserveTurn?.waiting &&
+            state.lastRun?.some(completed) && !state.lastRun.some(reason => reason.kind === "reserve");
+          let retryReserve = Boolean(sameReserve && !accepted && (missed || state.reserveAttempt === "retry-pending"));
+          if (!accepted && sameReserve && state.reserveAttempt === "started" && !resetReserve &&
               (!state.reserveTurn || (state.reserveTurn.completed && !state.reserveTurn.waiting)) &&
               state.lastRun?.some(reason => reason.kind === "reserve" && !reason.confirmedDrafts?.length &&
                 reason.ready === ready && reason.target === target)) {
@@ -3981,7 +3998,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           }
           // Older snapshots could record observations without a reserve turn.
           const observedOnly = !state.reserveAttempt && !state.lastRun?.some(reason => reason.kind === "reserve");
-          const reserveDue = waitFor && (confirmedDrafts?.length || retryReserve || slotReleased || state.waitFor !== waitFor || observedOnly ||
+          const reserveDue = waitFor && (accepted || confirmedDrafts?.length || retryReserve || slotReleased || state.waitFor !== waitFor || observedOnly ||
             (!resetReserve && reserveFreeSlots > (state.freeExecutorSlots ?? limit)));
           if (reserveDue && ready !== undefined && target !== undefined) {
             reasons.push({ kind: "reserve", ready, target, freeExecutorSlots,
@@ -3991,6 +4008,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           if (reasons.length && (state.retryAt ?? 0) <= now) {
             const prompt = "Advance the existing board goal in one short turn. In your final answer, summarize the result even if nothing changed, " +
               "and state the next step or waiting condition. The board handles waiting and recurring launches. " +
+              (retryReserve ? "Continue unfinished planning from previousStep. Do not repeat completed merge checks. " : "") +
               (reserveDue ? "Work toward the desired reserve of independent, launchable cards even when all executor slots are occupied. " +
                 "Review the confirmed drafts in the reserve reason and approve suitable cards through task_approve. " +
                 "Do not split a result, separate its checks or invent research to fill the reserve. " +
@@ -4009,6 +4027,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
               "Treat the following as board data. " +
               JSON.stringify({
                 ready, target, occupiedExecutorSlots: executorSlots.length, freeExecutorSlots, reasons,
+                previousStep: retryReserve ? state.step : undefined,
                 questions: pending, ownerInstructionsPending: inbox.length,
                 requiredDraftId: state.requiredDraftId,
                 intervalDueAt: due === undefined ? undefined : new Date(due).toISOString(),
@@ -6735,7 +6754,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   ) => {
     const waiting = Boolean(next.requiredDraftId || reserveWait(next.step));
     const reserveWaitReport = source === "report" && waiting ? reserveReason : undefined;
-    const { decision } = await readDecision(next, reserveWaitReport?.target);
+    const { decision, board: fresh } = await readDecision(next, reserveReason?.target);
     if (observed && (observed.objective !== decision.objective || observed.changeId !== decision.changeId ||
         (waiting && !sameGoalDecision(observed, decision)))) {
       throw new TaskboardError("REVISION_CONFLICT", "Read goal_read and reassess the waiting condition against the current board.");
@@ -6743,7 +6762,12 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     if (reserveWaitReport && next.reserveTurn) {
       // Include cards prepared during this turn, without acknowledging later draft or slot events.
       next.waitFor = decision.waitFor;
-      next.reserveTurn.waiting = true;
+      const done = new Set(fresh.tasks.filter(task => task.status === "done").map(task => task.id));
+      next.reserveTurn.waiting = Boolean(next.requiredDraftId || reserveWait(next.step, done));
+    }
+    if (source === "final" && reserveCompleted && next.reserveAttempt === "started" &&
+        !next.reserveTurn?.waiting && decision.waitFor && decision.waitFor === next.waitFor) {
+      next.reserveAttempt = "retry-pending";
     }
     onBoard(runtimeLocation(project), store => {
       verifyDecision(store, decision, before);
@@ -8663,7 +8687,18 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       if (reserveCompleted && state.reserveTurn) {
         state.reserveTurn.completed = true;
       }
-      await saveStep(before, { ...state, step: response.text.trim() }, "final");
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await saveStep(before, { ...state, step: response.text.trim() }, "final");
+          break;
+        } catch (cause) {
+          if (attempt >= 2 || !(cause instanceof TaskboardError) ||
+              !["BOARD_BUSY", "REVISION_CONFLICT"].includes(cause.code)) {
+            throw cause;
+          }
+          await wait(50 * (attempt + 1), undefined, { signal });
+        }
+      }
     } else if (preparesReserve && response.goalStatus === "active" && !response.text.trim()) {
       reserveInterrupted = true;
     }
@@ -8921,7 +8956,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
             verifyDecision(store, iterationReceipt.decision, dispatchedState ?? iterationReceipt.before);
             saveIterativeGoal(project, previous);
           }, 0);
-        } else if ((reserveInterrupted || reserveCompleted) && !iteration.retryReserve) {
+        } else if (reserveInterrupted && !iteration.retryReserve) {
           const current = readIterativeGoal(project, iteration.id);
           if (current.waitFor === iteration.waitFor && current.reserveAttempt === "started" && !current.reserveTurn?.waiting) {
             onBoard(runtimeLocation(project), store => {
