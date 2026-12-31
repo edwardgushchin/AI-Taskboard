@@ -112,7 +112,8 @@ const dispatcherSource = stripTypeScriptTypes(main.statements.map(node => node.g
   text.startsWith("const autoBoards =") || text.startsWith("const managerNoticeKey =") ||
   text.startsWith("const planNoticeKey =") || text.startsWith("const expertReassessmentRetryDelay =") ||
   text.startsWith("const boardBusyReviewDelay =") ||
-  text.startsWith("function autoBoardState(") ||
+  text.startsWith("function autoBoardState(") || text.startsWith("function completedReserveTurn(") ||
+  text.startsWith("function reserveWait(") ||
   text.startsWith("function managerQuotaPaused(") ||
   text.startsWith("function reviewTaskPaused(") || text.startsWith("function reviewQuotaProvider(") ||
   text.startsWith("const queuedRecoveryDelay =") || text.startsWith("function nextDeferredExecutor(") ||
@@ -122,7 +123,7 @@ const dispatcherSource = stripTypeScriptTypes(main.statements.map(node => node.g
   text.startsWith("function scheduleAutoBoard(")).join("\n"));
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII=", "base64");
 const dispatcherRecovery = { boardDecisions, hasDispatchPlan, executorSnapshot, runtimeEntries, onBoard, runtimeLocation, queueMissingExecutorContinuations, taskWriterId, TaskboardError,
-  mergeDeferred, autoQueuePaused,
+  mergeDeferred, autoQueuePaused, join, readJson, completedManagerAnswer,
   quotaPlanSettings: () => ({ enabled: false }),
   readAutoBoardVersion: async () => undefined,
   availableRoleModel, roleModelChain, taskAgentSettings, taskQuotaProvider: () => "Codex",
@@ -3506,6 +3507,8 @@ test("a goal report rechecks owner edits and a card event during the write", asy
 });
 
 async function reserveDispatcher(f: ReturnType<typeof fixture>, cli: (args: string[], input?: unknown) => Promise<any>) {
+  let clock = Date.now();
+  const observations: number[] = [];
   const list = () => cli(["list", "--compact"]);
   const watch = {
     board: await list(), runtime: [], reviewerRuns: new Map(),
@@ -3522,13 +3525,23 @@ async function reserveDispatcher(f: ReturnType<typeof fixture>, cli: (args: stri
   const slots = createAgentSlots();
   const runtime = runInNewContext(dispatcherSource + "\n({ scheduleAutoBoard, autoBoards })", {
     ...dispatcherRecovery,
+    Date: class extends Date {
+      static now() {
+        return clock;
+      }
+    },
+    goalDecision, verifyGoalDecision, saveIterativeGoal, app: { getPath: () => f.folder },
     quotaWait: undefined, quotaPlanPaused: () => false, boardBudgetFailure: () => undefined,
     applicationUpdates: { installing: false }, closingProjects: new Set(),
     subscriptions: new Map([[f.project, watch]]), isManual, taskReviewMode, usesIndependentReviewer, reviewSkillActionIssue,
     writeBlocker, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals, matchesQueuedExecutor,
     agentSlots: slots, projectIdentity: (project: string) => project,
     currentActiveGoal: activeManagerGoal, readBoardThread: () => readJson(f.binding),
-    boardThreadPath: managerGoalBinding, goalMessages, goalQueueCondition, goalEventConditions, goalReserveTarget, readIterativeGoal, intervalDeadline, iterativeEnabled,
+    boardThreadPath: managerGoalBinding, goalMessages, goalQueueCondition, goalReserveTarget, readIterativeGoal, intervalDeadline, iterativeEnabled,
+    goalEventConditions(...args: Parameters<typeof goalEventConditions>) {
+      observations.push(args[3]);
+      return goalEventConditions(...args);
+    },
     boardWorkRequests: new Map(), boardRequests: new Map(), backgroundManagerRequests: new Map(),
     boardGoalResumes: new Map(), boardGoalClears: new Map(), chatRuns: new Set(), executorBusy: () => false,
     runBoardRequest: async (...args: any[]) => {
@@ -3552,6 +3565,7 @@ async function reserveDispatcher(f: ReturnType<typeof fixture>, cli: (args: stri
     },
   });
   const tick = async (now = Date.now()) => {
+    clock = now;
     watch.board = await list();
     runtime.scheduleAutoBoard(watch, now);
     while (runtime.autoBoards.get(watch)?.running) {
@@ -3559,7 +3573,7 @@ async function reserveDispatcher(f: ReturnType<typeof fixture>, cli: (args: stri
     }
     assert.deepEqual(errors, []);
   };
-  return { tick, watch, notices, launches, turns };
+  return { tick, watch, notices, launches, turns, observations };
 }
 
 test("last merge resumes empty reserve planning once across restart", { timeout: 300_000 }, async t => {
@@ -3618,32 +3632,79 @@ test("last merge resumes empty reserve planning once across restart", { timeout:
   const reasons = (prompt: string) => JSON.parse(prompt.slice(prompt.indexOf("{"))).reasons;
   const reserve = { kind: "reserve", ready: 0, target: 4, freeExecutorSlots: 4 };
   const promise = "Merge verified. I will plan the next slice.";
-  const result = await f.iterate(turn.board, turn.step, async act => {
+  await f.iterate(turn.board, turn.step, async act => {
     assert.ok((await act("goal_report", { text: waiting })).ok);
     assert.equal(state().reserveTurn?.waiting, false);
+    f.busyDecisions.set("list --compact", 3);
+    return { text: promise, goalStatus: "active" };
+  });
+  assert.equal(f.busyDecisions.get("list --compact"), 0);
+  assert.equal(state().reserveAttempt, "started");
+  assert.equal(state().reserveTurn?.completed, undefined);
+  const recovered = await reserveDispatcher(f, cli);
+  await recovered.tick(now + 3000);
+  t.diagnostic(JSON.stringify({ turnsAfterMerge: second.turns.length + recovered.turns.length,
+    reasons: reasons(turn.prompt), step: state().step }));
+  assert.deepEqual(reasons(turn.prompt), [{ kind: "submitted", scope: "board" }, reserve]);
+  assert.equal(state().step, promise);
+  assert.equal(state().reserveAttempt, "retry-pending");
+  assert.equal(second.turns.length, 1);
+  assert.equal(recovered.turns.length, 1);
+  const retry = recovered.turns[0];
+  assert.deepEqual(reasons(retry.prompt), [reserve]);
+  assert.ok(retry.prompt.includes(promise));
+  const done = await f.iterate(retry.board, retry.step, async () => {
     f.busyDecisions.set("list --compact", 1);
     f.afterList(async () => {
       await cli(["update", draft.id], { revision: draft.revision, priority: "high" });
     });
-    return { text: promise, goalStatus: "active" };
+    return { text: "Planning resumed", goalStatus: "active" };
   });
-  await second.tick(now + 3000);
-  t.diagnostic(JSON.stringify({ turnsAfterMerge: second.turns.length, reasons: reasons(turn.prompt), step: state().step }));
-  assert.deepEqual(reasons(turn.prompt), [{ kind: "submitted", scope: "board" }, reserve]);
-  assert.ok(result.ok, JSON.stringify(result));
-  assert.equal(state().step, promise);
-  assert.equal((await cli(["show", draft.id])).priority, "high");
-  assert.equal(second.turns.length, 2);
-  const retry = second.turns[1];
-  assert.deepEqual(reasons(retry.prompt), [reserve]);
-  assert.ok(retry.prompt.includes(promise));
-  const done = await f.iterate(retry.board, retry.step, async () => ({ text: promise, goalStatus: "active" }));
   assert.ok(done.ok, JSON.stringify(done));
+  assert.equal(state().step, "Planning resumed");
+  assert.equal((await cli(["show", draft.id])).priority, "high");
   const restarted = await reserveDispatcher(f, cli);
   await restarted.tick(now + 60000);
+  const times = [first, second, recovered, restarted].flatMap(dispatch => dispatch.observations);
+  assert.deepEqual(times.map(time => time - now), [0, 1000, 2000, 3000, 60000]);
   assert.equal(restarted.turns.length, 0);
   assert.deepEqual(restarted.watch.board.settings.autoQueue.held, [draft.id]);
   assert.equal((await cli(["show", draft.id])).status, "draft");
+});
+
+test("external approval after an accepted card keeps the reserve waiting across restart", async t => {
+  const f = fixture(t);
+  const cli = async (args: string[], input?: unknown) => {
+    const result = await f.cli(args, input);
+    assert.ok(result.ok, JSON.stringify(result));
+    return result.data;
+  };
+  await cli(["init"], { git: false });
+  await cli(["settings"], { autoMode: true, reviewMode: "human" });
+  const { id } = await cli(["create"], plannedDraft({ title: "Delivery", workingDirectory: f.project }));
+  await cli(["approve", id]);
+  await cli(["start", id]);
+  const { token } = await cli(["preview", id]);
+  const review = await cli(["submit", id], {
+    token, noChanges: true, summary: "Delivered", checks: ["Verified delivery"],
+  });
+  await cli(["accept", id], { actor: "user", revision: review.revision });
+  const goalId = randomUUID();
+  const goal = { status: "active", objective: "Plan the next delivery" };
+  writeJson(f.binding, { provider: "codex", id: f.threadId, goalId, goal });
+  saveIterativeGoal(f.project, { goalId, enabled: true, questions: [] });
+  const first = await reserveDispatcher(f, cli);
+  await first.tick();
+  const text = "Waiting for: external approval after " + id;
+  const result = await f.iterate(first.watch.board, first.turns[0].step, async act => {
+    assert.ok((await act("goal_report", { text })).ok);
+    return { text, goalStatus: "active" };
+  });
+  assert.ok(result.ok, JSON.stringify(result));
+  assert.equal(readIterativeGoal(f.project, goalId).reserveTurn?.waiting, true);
+  const restarted = await reserveDispatcher(f, cli);
+  await restarted.tick();
+  assert.equal(restarted.turns.length, 0);
 });
 
 for (const independent of [true, false]) {

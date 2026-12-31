@@ -215,9 +215,14 @@ function reserveWait(text: string, completed?: ReadonlySet<string>) {
       }
     }
     if (!prefixed && !dependency.test(value)) return false;
-    if (completed && !/\bCI\b|owner|владельц|пользовател|build|сборки/iu.test(value)) {
-      const ids = value.match(/T-\d+/g);
-      if (ids?.every(id => completed.has(id))) {
+    if (completed) {
+      // A completed card may only be context for another dependency, such as external approval.
+      const event = value.replace(/^(?:waiting (?:for|on)|awaiting|жд[её]м|жду|ожида[её]м|ожидаю)\s+/iu, "");
+      const card = /^(?:(.+)\s+)?(T-\d+)$/iu.exec(event);
+      const action = card?.[1];
+      const completion = !action || /^(?:the )?(?:review and )?(?:merge|acceptance|completion|review)(?: of)?$/iu.test(action) ||
+        /^(?:при[её]мк[аиу]|слияни[ея]|завершени[ея]|ревью(?: и слияни[ея])?)$/iu.test(action);
+      if (card && completion && completed.has(card[2])) {
         return false;
       }
     }
@@ -231,9 +236,11 @@ function reserveWait(text: string, completed?: ReadonlySet<string>) {
   });
 }
 
-function completedReserveTurn(project: string, state: IterativeGoalState) {
+function completedReserveTurn(project: string, state: IterativeGoalState): string | undefined {
   const receipt = state.reserveTurn;
-  if (!state.step) return false;
+  if (!receipt && !state.step) {
+    return;
+  }
   const folder = join(project, ".tasks", "manager-chat");
   try {
     // Legacy receipts lack a run ID. Their final step was written just before the history file.
@@ -243,20 +250,28 @@ function completedReserveTurn(project: string, state: IterativeGoalState) {
     for (const name of names) {
       if (!/^\d{13}-[\da-f-]+\.json$/i.test(name)) continue;
       const path = join(folder, name);
-      const run = readJson(path) as { goalId?: string; lane: string; items: BoardActivity[]; durationMs?: number };
+      const run = readJson(path) as Parameters<typeof saveManagerHistory>[3];
       if (run.goalId !== state.goalId) continue;
       const start = Number(name.slice(0, 13));
       const answer = completedManagerAnswer(run.items);
       if (run.lane === "notice" && answer && reserveWait(answer.text)) notices.push(start);
       if (run.lane !== "work") continue;
       if (!receipt && (start > savedAt || statSync(path).mtimeMs < savedAt ||
-          notices.some(at => at <= start + (run.durationMs ?? 0)))) return false;
-      return answer?.phase === "final_answer" && answer.text.trim() === state.step;
+          notices.some(at => at <= start + (run.durationMs ?? 0)))) {
+        return;
+      }
+      if (answer?.phase !== "final_answer") {
+        return;
+      }
+      const step = answer.text.trim();
+      if (receipt && !receipt.completed) {
+        return run.pendingReserveStep === true ? step : undefined;
+      }
+      return step === state.step ? step : undefined;
     }
   } catch {
     // Missing or unreadable history cannot establish delivery.
   }
-  return false;
 }
 
 interface BoardWatch {
@@ -3987,14 +4002,33 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
             state.lastRun?.some(completed) && !state.lastRun.some(reason => reason.kind === "reserve");
           let retryReserve = Boolean(sameReserve && !accepted && (missed || state.reserveAttempt === "retry-pending"));
           if (!accepted && sameReserve && state.reserveAttempt === "started" && !resetReserve &&
-              (!state.reserveTurn || (state.reserveTurn.completed && !state.reserveTurn.waiting)) &&
+              !state.reserveTurn?.waiting &&
               state.lastRun?.some(reason => reason.kind === "reserve" && !reason.confirmedDrafts?.length &&
                 reason.ready === ready && reason.target === target)) {
             const key = state.reserveTurn?.file ?? JSON.stringify([state.goalId, waitFor, state.step]);
-            if (watch.reserveRecovery?.key !== key) {
-              watch.reserveRecovery = { key, completed: completedReserveTurn(project, state) };
+            if (state.reserveTurn && !state.reserveTurn.completed) {
+              // Another writer may still be publishing this run. Never cache a missing answer.
+              const step = completedReserveTurn(project, state);
+              if (step) {
+                const decision = goalDecision(board, state, goalThread?.id, app.getPath("userData"), entries, limit);
+                const restored: IterativeGoalState = {
+                  ...state, step, observation: decision.facts, reserveAttempt: "retry-pending",
+                  reserveTurn: { ...state.reserveTurn, completed: true },
+                };
+                onBoard(runtimeLocation(project), store => {
+                  verifyGoalDecision(store, decision, state, currentActiveGoal(project), readBoardThread(boardThreadPath(project))?.id,
+                    runtimeEntries(project), store.index.settings.taskLimits?.executor ?? agentSlots.inherited(project).executor);
+                  saveIterativeGoal(project, restored);
+                }, 0);
+                Object.assign(state, restored);
+                retryReserve = true;
+              }
+            } else {
+              if (watch.reserveRecovery?.key !== key) {
+                watch.reserveRecovery = { key, completed: Boolean(completedReserveTurn(project, state)) };
+              }
+              retryReserve = watch.reserveRecovery.completed;
             }
-            retryReserve = watch.reserveRecovery.completed;
           }
           // Older snapshots could record observations without a reserve turn.
           const observedOnly = !state.reserveAttempt && !state.lastRun?.some(reason => reason.kind === "reserve");
@@ -6782,6 +6816,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   const preparesReserve = Boolean(reserveReason);
   let reserveInterrupted = false;
   let reserveCompleted = false;
+  let pendingReserveStep: true | undefined;
   const scratch = new Set<string>();
   let sendingNow: Promise<void> | undefined;
   const steering = new Map<string, ReturnType<typeof Promise.withResolvers<boolean>>>();
@@ -6852,6 +6887,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         durationMs: Date.now() - startedAt,
         lane,
         goalId: goal ? goalId : undefined,
+        pendingReserveStep,
         background: managerRun.background,
         outcome,
         provider: original ? original.provider : providerTurn,
@@ -8692,6 +8728,10 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
           await saveStep(before, { ...state, step: response.text.trim() }, "final");
           break;
         } catch (cause) {
+          if (attempt >= 2 && reserveCompleted && cause instanceof TaskboardError && cause.code === "BOARD_BUSY") {
+            // Keep the final answer in the history file named by the dispatch receipt.
+            pendingReserveStep = true;
+          }
           if (attempt >= 2 || !(cause instanceof TaskboardError) ||
               !["BOARD_BUSY", "REVISION_CONFLICT"].includes(cause.code)) {
             throw cause;

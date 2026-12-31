@@ -70,6 +70,7 @@ type Message = Omit<NonNullable<BoardActivity["userMessage"]>, "files"> & {
 };
 type ProviderTurn = { threadId: string; clientId: string; turnId?: string };
 type Run = {
+  pendingReserveStep?: true;
   message?: Message;
   steeredGoalEdits?: Record<string, GoalEditSource>;
   items: BoardActivity[];
