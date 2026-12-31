@@ -6985,8 +6985,15 @@ function showAcceptedMaterials(task, target, open) {
 
 function showTaskArtifacts(task, target = body, open = false) {
   if (task.materials?.length) showAcceptedMaterials(task, target, open);
-  if (!task.artifacts?.length) return;
-  const count = () => activityCount(task.artifacts.length, "file");
+  const retention = task.result?.retention;
+  const repair = task.acceptanceRepair;
+  const picking = task.status === "review" && (!repair || repair.phase === "checking" ||
+    (repair.phase === "failed" && retention?.needsConfirmation));
+  const artifacts = task.artifacts ?? [];
+  if (!artifacts.length && !(picking && retention?.needsConfirmation)) {
+    return;
+  }
+  const count = () => activityCount(artifacts.length, "file");
   const area = taskDetails("task-review-files", () => t("ui.review_materials_92f4029c"), count, open);
   const content = element("div", undefined, "task-details-content");
   const groups = [
@@ -6996,10 +7003,8 @@ function showTaskArtifacts(task, target = body, open = false) {
     [/\.(?:sha256|sha512|sha1|md5)$/i, t("ui.checksums_7770b10e")],
     [/.*/, t("ui.other_files_27b7b593")],
   ];
-  const entries = task.artifacts.map(artifact => ({ ...artifact, name: artifact.source.split(/[\\/]/).at(-1) }));
-  const picking = task.status === "review" && !task.acceptanceRepair;
+  const entries = artifacts.map(artifact => ({ ...artifact, name: artifact.source.split(/[\\/]/).at(-1) }));
   const choices = new Map();
-  const retention = task.result?.retention;
   const byName = Map.groupBy(entries, entry => entry.name);
   const byGroup = Map.groupBy(entries, entry => groups.find(([pattern]) => pattern.test(entry.name)));
   const reveal = t("ui.show_in_folder_b28477b9");
@@ -7192,6 +7197,10 @@ async function showReview(task, messageDraft, acceptanceError) {
     retry.hidden = !frame.routingRetries?.[task.id]?.policyRefusal;
     editor.before(status, retry);
     body.append(button(() => t("ui.work_activity_e01957b7"), () => showTask(task.id)));
+    if (task.result?.retention?.needsConfirmation && task.acceptanceRepair.phase === "failed") {
+      showTaskArtifacts(task, body, true);
+      return;
+    }
     if (task.acceptanceRepair.phase !== "failed") {
       return;
     }

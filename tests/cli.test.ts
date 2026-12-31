@@ -7671,7 +7671,15 @@ test("artifact cleanup preserves an old manifest record shared by a new submissi
   assert.ok(archived.artifacts.every((entry: { file: string }) => entry.file === legacyFile));
 });
 
-test("acceptance repair verifies missing QA copies and replaces the outputs of affected checks", t => {
+test("acceptance repair verifies missing QA copies and retains reused files", t => {
+  verifyRepairMaterials(t, false);
+});
+
+test("acceptance repair requires confirmation for changed selected files", t => {
+  verifyRepairMaterials(t, true);
+});
+
+function verifyRepairMaterials(t: TestContext, selectAffected: boolean) {
   const root = fixture(t, true);
   const stable = ".tasks/qa/stable.txt";
   const affected = ".tasks/qa/affected.txt";
@@ -7683,6 +7691,10 @@ test("acceptance repair verifies missing QA copies and replaces the outputs of a
   }, undefined, [stable, affected]);
   const stored = cli(root, ["show", task.id]).artifacts;
   const saved = stored.find((file: { source: string }) => file.source === stable);
+  const select = ["retain-artifacts", task.id];
+  const sources = selectAffected ? [stable, affected] : [stable];
+  const calculation = { generation: 2 };
+  const selected = cli(root, select, { revision: task.revision, sources, calculation });
   assert.equal(existsSync(join(worktree, stable)), false);
   assert.equal(existsSync(join(worktree, affected)), false);
   cli(root, ["settings"], { autoMode: false, reviewMode: "human" });
@@ -7690,7 +7702,7 @@ test("acceptance repair verifies missing QA copies and replaces the outputs of a
   git(root, "commit", "-am", "fix: update target");
   const targetHead = git(root, "rev-parse", "HEAD");
   const queued = cli(root, ["accept", task.id], {
-    actor: "user", revision: task.revision, targetHead, message: "fix: accept checked repair",
+    actor: "user", revision: selected.revision, targetHead, message: "fix: accept checked repair",
   });
   cli(root, ["start", task.id], { revision: queued.revision, resolveConflicts: true });
   assert.throws(() => git(worktree, "merge", "--no-edit", targetHead));
@@ -7719,7 +7731,36 @@ test("acceptance repair verifies missing QA copies and replaces the outputs of a
   const current = cli(root, ["review", task.id, "--compact"]).artifacts;
   assert.equal(current.find((file: { source: string }) => file.source === affected).sha256, refreshed.sha256);
   assert.equal(existsSync(join(worktree, affected)), false);
-});
+  const retained = checked.result.retention;
+  assert.equal(retained.submitted, checked.git.submission.sha);
+  assert.equal(retained.revision, checked.revision);
+  assert.deepEqual(retained.calculation, calculation);
+  assert.deepEqual(retained.files, selected.result.retention.files.slice(0, 1));
+  assert.equal(retained.uniqueBytes, Buffer.byteLength("Stable check"));
+  const resume = { actor: "user", continueRepair: true, targetHead, revision: checked.revision };
+  if (selectAffected) {
+    assert.equal(retained.needsConfirmation, true);
+    cli(root, ["accept", task.id], resume, "REPAIR_UNFINISHED");
+    assert.equal(git(root, "rev-parse", "HEAD"), targetHead);
+    cli(root, select, { sources, revision: selected.revision }, "REVISION_CONFLICT");
+    const confirmed = cli(root, select, { sources, revision: checked.revision, calculation });
+    assert.equal(confirmed.acceptanceRepair.phase, "checking");
+    assert.equal(confirmed.result.retention.needsConfirmation, undefined);
+    resume.revision = confirmed.revision;
+  }
+  const accepted = cli(root, ["accept", task.id], resume);
+  assert.equal(accepted.status, "done");
+  cli(root, ["maintain"]);
+  assert.equal(existsSync(saved.file), false);
+  const done = cli(root, ["show", task.id]);
+  assert.equal(done.result.retention.files.length, sources.length);
+  for (const file of done.result.retention.files) {
+    const restored = cli(root, ["accepted-artifact", task.id], {
+      revision: done.revision, source: file.source, sha256: file.sha256, format: "text",
+    });
+    assert.equal(restored.text, file.source === stable ? "Stable check" : "After repair");
+  }
+}
 
 test("confirmed findings can be reused from another card after archiving the source", t => {
   const root = fixture(t);

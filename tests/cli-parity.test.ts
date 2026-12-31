@@ -399,7 +399,7 @@ test("dynamic details and event subscriptions have documented data sources", t =
     ["reviewAttemptsDetails.task-details", "command metrics", 'api.command("metrics"', "round.reviewerAttempts"],
     ["showTask.task-details", "command show", 'api.command("show"', 'event.action === "manual-move"'],
     ["accepted-materials", "command show", 'api.command("show"', "task.materials.length"],
-    ["task-review-files", "command show", 'api.command("show"', "task.artifacts.map"],
+    ["task-review-files", "command show", 'api.command("show"', "const artifacts = task.artifacts ?? []"],
     ["task-git", "command show", 'api.command("show"', "showTaskGit(task.git"],
     ["acceptance-wait-diagnostics", "command show", 'api.command("show"', "acceptanceWaitDetails(task.acceptanceWait"],
     ["expertTeamSection", "command show", 'api.command("show"', "event.expertMessage"],

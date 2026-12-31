@@ -134,6 +134,7 @@ const help = [
   "            First upgrade: quit an older desktop normally, then install and start the new version.",
   "          list --archived, archive sweep, archive cancelled, chat TASK-ID, attachment add TASK-ID, attachment read TASK-ID",
   "          retain-artifacts TASK-ID --stdin (revision, sources from review, optional calculation object; [] clears selection)",
+  "          After conflict repair, confirm changed materials when result.retention.needsConfirmation is true.",
   "          accepted-artifact TASK-ID --stdin (revision, source, sha256 from show.materials; format text, png or base64 for export)",
   "          review-artifact TASK-ID --stdin (revision, source, sha256 and optional offset)",
   "          review-queue (Git status and submission time for tasks in review)",

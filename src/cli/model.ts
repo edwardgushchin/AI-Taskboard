@@ -526,6 +526,7 @@ export interface Task {
     summary: string; checks: string[]; limitations: string[]; noChanges?: { head: string | null };
     artifactEvidence?: { stage: string; output: string; kind: ArtifactKind; source: string; sha256: string }[];
     retention?: {
+      needsConfirmation?: true;
       project: string;
       task: string;
       revision: number;

@@ -21,7 +21,9 @@ function bytesOf(artifact: Material) {
 export function selectMaterials(store: BoardStore, task: Task, input: Record<string, unknown>) {
   requireState(task, ["review"]);
   requireRevision(task, input.revision, true);
-  if (exists(store.pendingPath(task.id)) || task.acceptanceRepair) {
+  const repair = task.acceptanceRepair;
+  const confirming = repair?.phase === "failed" && task.result?.retention?.needsConfirmation;
+  if (exists(store.pendingPath(task.id)) || (repair && repair.phase !== "checking" && !confirming)) {
     throw new TaskboardError("PENDING_OPERATION", "Finish the pending acceptance first.");
   }
   if (!task.result || !Array.isArray(input.sources) || input.sources.length > 64 ||
@@ -49,7 +51,8 @@ export function selectMaterials(store: BoardStore, task: Task, input: Record<str
     calculation, files, uniqueBytes: [...sizes.values()].reduce((sum, size) => sum + size, 0),
   } : undefined;
   const result = { ...task.result, retention };
-  return store.save(record({ ...task, result }, "retain-artifacts", input.actor === "user" ? "user" : "agent",
+  const acceptanceRepair = confirming ? { ...repair, phase: "checking" as const, reason: undefined } : repair;
+  return store.save(record({ ...task, result, acceptanceRepair }, "retain-artifacts", input.actor === "user" ? "user" : "agent",
     "review", JSON.stringify(input.sources)));
 }
 
@@ -92,7 +95,8 @@ function publish(folder: string, id: string, sha256: string, data: Buffer) {
 export function preserveMaterials(store: BoardStore, task: Task) {
   const selected = task.result?.retention;
   if (!selected) return;
-  if (selected.task !== task.id || selected.submitted !== (task.git?.submission?.sha ?? task.result?.noChanges?.head ?? null)) {
+  if (selected.needsConfirmation || selected.task !== task.id ||
+      selected.submitted !== (task.git?.submission?.sha ?? task.result?.noChanges?.head ?? null)) {
     throw new TaskboardError("ARTIFACT_CHANGED", "Select materials from the current submission.");
   }
   const current = reviewArtifactFiles(store, task);

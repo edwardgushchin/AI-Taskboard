@@ -24,7 +24,7 @@ ai-taskboard --project . --json check-log T-0001 last-error
 | `source reviewAttemptsDetails.task-details` | Карточка → попытки ревью | `command metrics` | reviews, reviewerAttempts, durationMs, tokens | Сравнить две попытки |
 | `source showTask.task-details` | Ручная доска → история перемещений | `command show` | history, action, at, text | Переместить дело и найти manual-move |
 | `source accepted-materials` | Карточка → материалы принятой сдачи | `command show` | materials, result.retention | Проверить происхождение и доступность файлов |
-| `source task-review-files` | Карточка → материалы ревью | `command show` | artifacts | Сверить список сдачи |
+| `source task-review-files` | Карточка → материалы ревью | `command show` | artifacts, result.retention, acceptanceRepair | Сверить список сдачи и подтвердить выбор после изменения файлов при исправлении конфликта |
 | `source task-git` | Карточка → Git | `command show` | git, branch, target, base | Сверить с рабочей копией |
 | `source acceptance-wait-diagnostics` | Приёмка → ожидание | `command show` | acceptanceWait, paths, error | Сверить пути и причину |
 | `source expertTeamSection` | Команда → переписка | `command show` | history, expertMessage | Сверить адресата и ответ |

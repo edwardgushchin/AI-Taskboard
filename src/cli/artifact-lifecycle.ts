@@ -21,7 +21,8 @@ export function reconcileTaskArtifacts(location: BoardLocation, id: string): voi
       const task = store.card(id);
       if (task.status === "done" || task.status === "cancelled") {
         discardClosedArtifacts(store, task);
-      } else if (task.status === "review" && (!task.acceptanceRepair || task.acceptanceRepair.phase === "checking")) {
+      } else if (task.status === "review" && (!task.acceptanceRepair || task.acceptanceRepair.phase === "checking" ||
+          (task.acceptanceRepair.phase === "failed" && task.result?.retention?.needsConfirmation))) {
         removeSubmittedQa(store, task);
       }
     }, 0), 0);
