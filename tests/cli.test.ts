@@ -8031,9 +8031,14 @@ test("Windows cleanup recovers a worktree left unregistered by a directory lock"
     assert.deepEqual(initial.data.cleanedTasks, []);
     assert.equal(readFileSync(local, "utf8"), "local data");
     rmSync(local);
-    const updated = await nextFrame();
-    assert.equal(updated.ok, true);
-    assert.deepEqual(updated.data.cleanedTasks, [task.id]);
+    // Git status can publish snapshots before the next maintenance pass.
+    for (;;) {
+      const updated = await nextFrame();
+      assert.equal(updated.ok, true);
+      if (updated.data.cleanedTasks.length === 0) continue;
+      assert.deepEqual(updated.data.cleanedTasks, [task.id]);
+      break;
+    }
   } finally {
     reader.close();
     watcher.kill();
@@ -8533,9 +8538,10 @@ test("submission checks for conflicts against changes accepted after preview", t
   git(root, "commit", "-am", "fix: edit target independently");
   const targetHead = git(root, "rev-parse", "HEAD");
   const input = { token: preview.token, message: "fix: update source", summary: "Updated", checks: [] };
-  const conflict = cli(worktree, ["submit", task.id], input, "MERGE_CONFLICT");
+  const stale = cli(worktree, ["submit", task.id], input, "STALE_SNAPSHOT");
+  assert.deepEqual(stale.details, { paths: ["source.txt"], targetChanged: true, target: git(root, "symbolic-ref", "HEAD") });
+  const conflict = cli(worktree, ["preview", task.id], undefined, "MERGE_CONFLICT");
   assert.deepEqual(conflict.details, { paths: ["source.txt"], targetHead });
-  assert.deepEqual(cli(worktree, ["preview", task.id], undefined, "MERGE_CONFLICT").details, conflict.details);
   assert.equal(cli(root, ["show", task.id]).status, "in_progress");
   assert.equal(git(worktree, "rev-parse", "HEAD"), preview.head);
   assert.equal(git(worktree, "diff", "--cached", "--name-only"), "");
