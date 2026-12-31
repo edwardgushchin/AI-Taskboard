@@ -1007,7 +1007,7 @@ export function boardActions(project: string, attachments: { path: string; name:
                 submissionChanges: submissionChangesSinceReview,
                 addedArtifacts: artifacts.filter(entry => !prior.artifacts.some(old => old.source === entry.source && old.sha256 === entry.sha256)),
                 removedArtifacts: prior.artifacts.filter(old => !artifacts.some(entry => entry.source === old.source && entry.sha256 === old.sha256)),
-                report: prior.report }
+                version: 1, findings: prior.report.findings }
             : undefined;
           let outdated = false;
           const guardRead = async (pending: Promise<CliReply>) => {
@@ -1028,7 +1028,8 @@ export function boardActions(project: string, attachments: { path: string; name:
             }
             return check;
           });
-          const context = { ...data, previousReview: previous, deslop: summaries.length === 1 ? summaries[0] : summaries,
+          const { reviewerApproval: _approval, ...current } = data;
+          const context = { ...current, previousReview: previous, deslop: summaries.length === 1 ? summaries[0] : summaries,
             ...(data.reviewStagePause?.continueStages && data.reviewStagePause.missingStages.length ? {
               stageContinuation: "Complete the missing stages " +
                 data.reviewStagePause.missingStages.map(stage => "review:" + stage.key).join(", ") +

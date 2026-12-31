@@ -1,3 +1,4 @@
+import { executorScope, executorCardReference, type ExecutorTask } from "../src/desktop/codex-run.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { reviewReportProblem } from "../src/desktop/board-actions.ts";
@@ -29,4 +30,22 @@ test("invalid review fields produce specific format feedback", () => {
   assert.match(reviewReportProblem({ ...report, ownerQuestion: " " }, 3)!, /^ownerQuestion/);
   const problems = reviewReportProblem({ ...report, summary: "", evidence: ["", null, " "] }, 3);
   assert.match(problems!, /^summary.*evidence\[0\].*evidence\[2\]/);
+});
+
+test("T-0911 return context requires the same author, scope, thread and access", () => {
+  const card: ExecutorTask = {
+    id: "T-0911", createdAt: "2026-01-01", revision: 4, title: "Export", description: "CSV",
+    criteria: ["Header"], summary: "", nextStep: "", handoff: { version: 1, submitted: "original" },
+  };
+  const scope = executorScope(card, "executor", "author");
+  assert.equal(executorScope({ ...card, revision: 5 }, "executor", "author"), scope);
+  assert.notEqual(executorScope(card, "reviewer", "author"), scope);
+  assert.notEqual(executorScope(card, "executor", "other"), scope);
+  for (const change of [{ fullAccess: true }, { criteria: ["Rows"] }, { expertId: "other" },
+    { toolGrants: [{ server: "service", tool: "write" }] }]) {
+    assert.notEqual(executorScope({ ...card, ...change }, "executor", "author"), scope);
+  }
+  for (const resumed of [true, false]) {
+    assert.match(executorCardReference(card, resumed), /"submitted":"original"/);
+  }
 });

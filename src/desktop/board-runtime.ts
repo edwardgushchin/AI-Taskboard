@@ -551,6 +551,13 @@ export function linkQueuedExecutor(project: string, task: QueuedTask, updated: Q
     const entry = entries.find(entry => matchesQueuedExecutor(entry, task));
     if (!entry) return false;
     // Publish the chat binding before saving the card, so either snapshot survives a crash.
+    if (entry.reviewReturn && updated.codexThreadId && updated.codexThreadId !== task.codexThreadId &&
+        queuedTurnNotDispatched(entry) && entry.turnRequest?.threadId === task.codexThreadId) {
+      // The old client ID was never dispatched and cannot be reused on another thread.
+      delete entry.turnRequest;
+      delete entry.turnDispatched;
+      clearQueuedTurnRecovery(entry);
+    }
     if (!entry.reviewReturn && updated.revision !== task.revision && updated.codexThreadId) {
       if (task.codexThreadId && task.codexThreadId !== updated.codexThreadId) {
         entry.replacedThread = true;

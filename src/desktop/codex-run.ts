@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { previewCheckTool, previewChecks } from "./project-check-runner.ts";
 import { checkSkillEnvironment, skillShell } from "./skill-command.ts";
 import { skillCommands } from "../cli/expert-team.ts";
@@ -222,6 +223,8 @@ function writeProbeDetail(output: string): string {
 export type ExecutorTask = Pick<Task, "expertId" | "expertTeam" | "expertStage" | "expertStages" | "acceptanceRepair" | "id" | "createdAt" | "revision" | "title" | "description" | "criteria" | "dueDate" | "summary" | "nextStep" | "execution" | "git" | "codexThreadId" | "codexServiceThreads" | "workingDirectory" | "schedule" | "toolGrants"> &
   {
     feedback?: string;
+    executorScope?: string;
+    handoff?: { version: number; submitted?: string | null };
     fullAccess?: boolean;
     requireIdleSavedChat?: boolean | "confirmed";
     confirmLatestTurn?: boolean;
@@ -230,9 +233,20 @@ export type ExecutorTask = Pick<Task, "expertId" | "expertTeam" | "expertStage" 
     fallbackHistory?: string;
   };
 
+export function executorScope(task: ExecutorTask, role: string, threadId: string) {
+  const binding = [task.id, task.createdAt, threadId, role, task.title, task.description, task.criteria,
+    task.expertId, task.expertTeam?.work, task.toolGrants, Boolean(task.fullAccess), task.git?.target,
+    task.git?.worktree ?? task.workingDirectory];
+  return createHash("sha256").update(JSON.stringify(binding)).digest("hex");
+}
+
 export function executorCardReference(task: ExecutorTask, resumed: boolean) {
   const action = resumed ? "Если нет полного снимка этой ревизии, прочитай" : "Прочитай";
-  return `${action} через show ${task.id} --compact (createdAt=${task.createdAt}, revision=${task.revision}).`;
+  const reference = `${action} через show ${task.id} --compact (createdAt=${task.createdAt}, revision=${task.revision}).`;
+  if (!task.handoff) return reference;
+  return [reference, "Данные возврата " + JSON.stringify(task.handoff),
+    "Передай замечания ответственному за этап. Сверь изменения от submitted и текущую цель, проверь всю сдачу. " +
+    "Перечитай новые сообщения и результаты проверок. Выясни исход начатых действий до повтора."].join("\n");
 }
 
 export { missingCodexThread } from "./codex-queued-turn.ts";
