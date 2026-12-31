@@ -2,6 +2,7 @@ import { dispatchDesktopAction } from "../src/desktop/desktop-actions.ts";
 import { writeBlocker } from "../src/cli/write-plan.ts";
 import { incompleteDraftReply } from "../src/cli/legacy-draft-discussion.ts";
 import { rpcWatchdogFixture, watchdogTransportSource } from "./fixtures/codex-rpc-watchdog.ts";
+import { managerStatus } from "../src/desktop/manager-status.ts";
 import { activeManagerGoal, managerGoalBinding, managerGoalState } from "../src/cli/manager-goal.ts";
 import { boardReviewModeTool, reviewModeConfirmation, reviewModeQuestion, reviewModeReceipt,
   reviewModeReply, setReviewModeFromChat, taskFields } from "../src/desktop/chat-actions.ts";
@@ -74,8 +75,8 @@ import { autoQueuePaused, autoQueueSettings, earliestOpenRelease, releaseWait, u
 import { recordBoardChange } from "../src/cli/timeline.ts";
 import { LaunchWaits } from "../src/desktop/launch-waits.ts";
 import { hasDispatchPlan, launchableTasks, needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
-import { planningWait, stillWaiting, finishPlanning, goalDecision, sameGoalDecision, verifyGoalDecision, executorSnapshot, acknowledgeInterval, advanceInterval, goalQueueCondition, intervalDeadline, iterativeEnabled, ownerIterationDirective,
-  boardDecisions, goalEventConditions, goalReserveTarget, iterationDirectiveAfterEdit, normalizeGoalRules,
+import { reserveWait, planningWait, stillWaiting, finishPlanning, goalDecision, sameGoalDecision, verifyGoalDecision, executorSnapshot, acknowledgeInterval, advanceInterval, goalQueueCondition, intervalDeadline, iterativeEnabled, ownerIterationDirective,
+  boardDecisions, goalCardQuestions, pendingGoalInstructions, goalEventConditions, goalReserveTarget, iterationDirectiveAfterEdit, normalizeGoalRules,
   readIterativeGoal, saveIterativeGoal } from "../src/desktop/iterative-goal.ts";
 import { automationDelivery, pendingReviewApprovals } from "../src/desktop/automation-delivery.ts";
 import { createAgentSlots } from "../src/desktop/agent-limits.ts";
@@ -113,7 +114,6 @@ const dispatcherSource = stripTypeScriptTypes(main.statements.map(node => node.g
   text.startsWith("const planNoticeKey =") || text.startsWith("const expertReassessmentRetryDelay =") ||
   text.startsWith("const boardBusyReviewDelay =") ||
   text.startsWith("function autoBoardState(") || text.startsWith("function completedReserveTurn(") ||
-  text.startsWith("function reserveWait(") ||
   text.startsWith("function managerQuotaPaused(") ||
   text.startsWith("function reviewTaskPaused(") || text.startsWith("function reviewQuotaProvider(") ||
   text.startsWith("const queuedRecoveryDelay =") || text.startsWith("function nextDeferredExecutor(") ||
@@ -122,7 +122,7 @@ const dispatcherSource = stripTypeScriptTypes(main.statements.map(node => node.g
   text.startsWith("const projectClosing =") || text.startsWith("let restartQuiescing =") ||
   text.startsWith("function scheduleAutoBoard(")).join("\n"));
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII=", "base64");
-const dispatcherRecovery = { stillWaiting, finishPlanning, boardDecisions, hasDispatchPlan, executorSnapshot, runtimeEntries, onBoard, runtimeLocation, queueMissingExecutorContinuations, taskWriterId, TaskboardError,
+const dispatcherRecovery = { reserveWait, stillWaiting, finishPlanning, boardDecisions, goalCardQuestions, pendingGoalInstructions, hasDispatchPlan, executorSnapshot, runtimeEntries, onBoard, runtimeLocation, queueMissingExecutorContinuations, taskWriterId, TaskboardError,
   mergeDeferred, autoQueuePaused, join, readJson, completedManagerAnswer,
   quotaPlanSettings: () => ({ enabled: false }),
   readAutoBoardVersion: async () => undefined,
@@ -131,7 +131,7 @@ const dispatcherRecovery = { stillWaiting, finishPlanning, boardDecisions, hasDi
 const quotaAdmission = stripTypeScriptTypes(main.statements.map(node => node.getText(main)).filter(text =>
   text.startsWith("function quotaPlanPaused(") || text.startsWith("function taskQuotaProvider(")).join("\n"));
 const handlerDependencies = [
-  "const rendererQueueEvents =", "function reserveWait(",
+  "const rendererQueueEvents =",
   "const boardBusyReviewDelay =",
   "const managerNoticeKey =", "const managerRecoveryDelays =", "function nextQueuedDialogue(",
   "function queuedAttachmentError(", "function queuedAttachmentFailure(", "function storeQueuedFile(",
@@ -268,6 +268,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
   let legacyHistory: (cursor: string | null) => ReturnType<typeof readBoardHistory> = async () => {
     throw new Error("Codex history unavailable.");
   };
+  const launchingTasks = new Set<string>();
   const runningTasks = new Set<string>();
   const boardListeners = new Set<(tasks: Task[]) => void>();
   const subscriptions = new Map();
@@ -350,9 +351,9 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
     dailyBudgetInterruption, DesktopRestartInterruption, isCodexQuotaError, ProjectClosed, routingRetryDelayMs,
     usageWriter: (_project: string, write: UsageWriter) => write,
     quotaInterruption, refreshQuota: async () => [], quotaPlanSettings,
-    currentActiveGoal: activeManagerGoal, currentManagerGoal: managerGoalState, managerGoalBinding,
+    managerStatus, currentActiveGoal: activeManagerGoal, currentManagerGoal: managerGoalState, managerGoalBinding,
     acknowledgeInterval, intervalDeadline, iterativeEnabled, ownerIterationDirective, iterationDirectiveAfterEdit,
-    planningWait, stillWaiting, finishPlanning, boardDecisions, normalizeGoalRules, readIterativeGoal, saveIterativeGoal, goalDecision, sameGoalDecision, verifyGoalDecision, structuredClone,
+    reserveWait, planningWait, stillWaiting, finishPlanning, boardDecisions, goalCardQuestions, pendingGoalInstructions, normalizeGoalRules, readIterativeGoal, saveIterativeGoal, goalDecision, sameGoalDecision, verifyGoalDecision, structuredClone,
     applicationUpdates, applicationUpdateTools, updateOwner: undefined, updateProject: undefined,
     scheduleAutoBoard: () => {}, scheduleDraftDiscussions: () => {}, scheduleLimitChat: () => {},
     scheduleDraftDiscussionChecks: () => {},
@@ -416,7 +417,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
       const owner = windowStates.get(1);
       owner.active = owner.tabs[0];
     },
-    launchingTasks: new Set(), runningTasks, chatRuns: new Map(), activeAgents, managerInbox, needsManagerAttention, subscriptions, reviewerTools,
+    launchingTasks, runningTasks, chatRuns: new Map(), activeAgents, managerInbox, needsManagerAttention, subscriptions, reviewerTools,
     process, closingProjects: new Set(), setImmediate, setTimeout, clearTimeout, performance, console, agentSlots, wait,
     hasPendingMaintenance, Date: class extends Date { static now() { return clock ?? Date.now(); } },
     russianWriting, isManual, manualContext, reviewOutcome, runtimeEntries, runtimeLocation, runtimeTransaction, onBoard, readBoardSettings, TaskboardError,
@@ -654,7 +655,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
   return {
     folder, project, threadId, dialogueId, dialogue, binding, chatBinding, idleGoalActions, cliCalls, repairFeedback,
     boardListeners, executorNotifications, managerNotifications,
-    reviewing, agentSlots, env,
+    reviewing, agentSlots, launchingTasks, env,
     executorFrame: (project: string, task: object) => runtime.frame({
       project, board: { project, settings: {}, tasks: [task] }, window: { webContents: {} },
     }),
@@ -778,6 +779,10 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
       subscriptions.set(project, watch);
       return {
         frame: () => runtime.frame({ project, board: watch.board, window }),
+        runtimeFrame: () => {
+          Object.assign(watch, { openingRuntime: undefined, runtime: runtimeEntries(project) });
+          return runtime.frame({ project, board: watch.board, window });
+        },
         openByLink: (origin: string) => {
           const owner = windowStates.get("scheduled-review");
           owner.active = { project: origin, window };
@@ -13609,6 +13614,136 @@ test("dialogue creates one board goal after completion and preserves its ID acro
   assert.equal(read.ok, true, JSON.stringify(read));
 });
 
+for (const status of ["paused", "complete", "active"] as const) {
+  test("manager diagnostics save the last turn for " + status, async t => {
+    const { f, board, step, id } = await goalIterationFixture(t);
+    const before = Date.now();
+    const result = await f.iterate(board, step, async () => {
+      const binding = readJson(f.binding) as { goal: BoardGoal };
+      writeJson(f.binding, { ...binding, goal: { ...binding.goal, status } });
+      return { text: status === "active" ? "" : "Finished", goalStatus: status };
+    });
+    assert.ok(result.ok, JSON.stringify(result));
+    const saved = readIterativeGoal(f.project, id);
+    assert.ok(saved.lastTurnAt && saved.lastTurnAt >= before && saved.lastTurnAt <= Date.now());
+    assert.equal(saved.step, step.snapshot.step);
+    f.restartReviewRuntime();
+    const frame = f.schedule(board, async () => assert.fail()).frame();
+    assert.equal(frame.managerStatus.lastTurnAt, saved.lastTurnAt);
+    assert.equal(frame.managerStatus.goal, status);
+  });
+}
+
+test("manager diagnostics track owner instructions, thread drafts and goal card questions", async t => {
+  const { f, id } = await goalIterationFixture(t, false);
+  const state = { goalId: id, enabled: true, questions: [] as string[] };
+  saveIterativeGoal(f.project, state);
+  const board = (await f.cli(["list", "--compact"])).data;
+  const watch = f.schedule(board, async () => assert.fail());
+  const panel = goalPanelFixture(f.project);
+  panel.historyGoalUpdater()({ goal: { status: "active", objective: "Review this queue" } });
+  const check = async (kind?: string, event?: string) => {
+    const frame = watch.frame();
+    panel.refresh(frame);
+    const reply = await f.cli(["manager-status"]);
+    assert.ok(reply.ok, JSON.stringify(reply));
+    for (const status of [frame.managerStatus, reply.data]) {
+      assert.equal(status.conditionKind, kind);
+      assert.equal(status.event, event ?? null);
+      assert.equal(status.satisfied, kind ? true : null);
+      assert.equal(status.status === "pending", Boolean(kind));
+      assert.ok(panel.diagnostics.textContent.includes(status.reason));
+      assert.ok(panel.diagnostics.textContent.includes(status.next));
+    }
+  };
+  await check();
+  const message = goalMessages(f.project, id, { text: "Check the release" });
+  await check("instructions", message.id);
+  assert.equal(goalMessages(f.project, id)[0].status, "pending");
+  saveIterativeGoal(f.project, { ...state, rules: [{ kind: "question", scope: "board" }] });
+  await check("instructions", message.id);
+  saveIterativeGoal(f.project, { ...state, questions: [message.id] });
+  await check();
+  goalMessages(f.project, id, { id: message.id, status: "applied", reply: "Checked" });
+  saveIterativeGoal(f.project, state);
+  await check();
+
+  const created = await f.cli(["create"], plannedDraft({
+    actor: "manager", title: "Thread draft", tags: ["goal"], goalThreadId: f.threadId,
+  }));
+  assert.ok(created.ok, JSON.stringify(created));
+  const draft = created.data;
+  assert.equal(draft.managerGoalId, undefined);
+  assert.notEqual(f.threadId, id);
+  confirmFixtureDraft(f.project, draft.id);
+  await watch.refresh();
+  await check("draft", draft.id);
+  const approved = await f.cli(["approve", draft.id]);
+  assert.ok(approved.ok, JSON.stringify(approved));
+  const question = await f.cli(["expert-message", draft.id], {
+    to: "manager", kind: "question", text: "Which platform?",
+  });
+  assert.ok(question.ok, JSON.stringify(question));
+  await watch.refresh();
+  await check("instructions", draft.id);
+  saveIterativeGoal(f.project, { ...state, questions: [draft.id + ":" + question.data.sequence] });
+  await check();
+});
+
+test("manager diagnostics refresh across tabs, executor acquisition and board reopen", async t => {
+  const { f, board, id, draft, step } = await goalIterationFixture(t, false);
+  const neighbor = fixture(t);
+  const slots = createAgentSlots(true);
+  f.agentSlots.entries = slots.entries;
+  const lastTurnAt = Date.now() - 60_000;
+  saveIterativeGoal(f.project, { ...step.snapshot, lastTurnAt });
+  const watch = f.schedule(board, async () => assert.fail());
+  const panel = goalPanelFixture(f.project);
+  panel.historyGoalUpdater()({ goal: { status: "active", objective: "Review this queue" } });
+  panel.refresh(watch.openByLink(neighbor.project));
+  assert.match(panel.diagnostics.textContent, /Свободны — 1/);
+  panel.refresh(neighbor.executorFrame(neighbor.project, draft));
+  assert.equal(panel.diagnostics.hidden, true);
+  assert.equal(panel.diagnostics.textContent, "");
+  const key = f.project + "\0" + draft.id;
+  for (let cycle = 0; cycle < 3; cycle++) {
+    const release = slots.acquire(f.project, "executor", { executor: 1 }, draft.id);
+    if (typeof release !== "function") {
+      assert.fail("Executor could not start");
+    }
+    f.launchingTasks.add(key);
+    try {
+      const busy = watch.runtimeFrame();
+      panel.refresh(busy);
+      const reply = await f.cli(["manager-status"]);
+      assert.ok(reply.ok, JSON.stringify(reply));
+      const cli = reply.data;
+      assert.equal(cli.free, busy.managerStatus.free);
+      assert.equal(cli.occupied, busy.managerStatus.occupied);
+      assert.equal(busy.managerStatus.idleMs, 0);
+      assert.match(panel.diagnostics.textContent, /заняты — 1 · Свободны — 0/);
+    } finally {
+      release();
+      f.launchingTasks.delete(key);
+    }
+    panel.refresh(watch.runtimeFrame());
+    assert.match(panel.diagnostics.textContent, /заняты — 0 · Свободны — 1/);
+  }
+  f.restartReviewRuntime();
+  const reopened = (await f.cli(["list", "--compact"])).data;
+  const restored = f.schedule(reopened, async () => assert.fail()).openByLink(neighbor.project);
+  const freshPanel = goalPanelFixture(f.project);
+  freshPanel.historyGoalUpdater()({ goal: { status: "active", objective: "Review this queue" } });
+  freshPanel.refresh(restored);
+  const cli = (await f.cli(["manager-status"])).data;
+  assert.equal(cli.lastTurnAt, restored.managerStatus.lastTurnAt);
+  assert.equal(cli.free, restored.managerStatus.free);
+  assert.equal(restored.managerStatus.lastTurnAt, lastTurnAt);
+  assert.ok(freshPanel.diagnostics.textContent.includes(new Date(lastTurnAt).toISOString()));
+  assert.equal(readIterativeGoal(f.project, id).lastTurnAt, lastTurnAt);
+  assert.equal(f.launchingTasks.size, 0);
+});
+
 function goalPanelFixture(project: string) {
   const renderer = source("renderer.js");
   const chat = source("chat.js");
@@ -13616,8 +13751,9 @@ function goalPanelFixture(project: string) {
   const element = () => ({ dataset: {}, value: "", append() {}, setAttribute() {} });
   const controls = renderer.slice(renderer.indexOf("  let currentGoal;"), renderer.indexOf('  goalText.addEventListener("input"'));
   const update = chat.slice(chat.indexOf("function updateChat("), chat.indexOf("function legacyTokenUsageFailure("));
-  return runInNewContext(controls + update +
-    "\n({ historyGoalUpdater, updateChat, goalPanel, accessNotice, resumeGoal })", {
+  const diagnostics = renderer.slice(renderer.indexOf("function renderManagerStatus("), renderer.indexOf("function goalReviewStops("));
+  return runInNewContext(diagnostics + controls + update +
+    "\n({ historyGoalUpdater, updateChat, goalPanel, accessNotice, resumeGoal, diagnostics, refresh(next) { frame = next; syncGoal(); } })", {
     project, frame: { project }, editor, element, button: element, icon: element,
     byId: () => ({ firstChild: editor }),
     goalReviewStops: () => "", syncViews() {}, syncPrompt() {},

@@ -1665,6 +1665,15 @@ function acceptanceRepairStatus(task) {
   return t(task.reviewApproved ? "ui.approved_queued" : "ui.review_queue_df5dcbe5");
 }
 
+function renderManagerStatus(node, frame, project) {
+  const lines = frame.project === project ? frame.managerStatus?.lines : undefined;
+  const text = lines?.join("\n") ?? "";
+  if (node.textContent !== text) {
+    node.textContent = text;
+  }
+  node.hidden = !text;
+}
+
 function goalReviewStops(frame, goalId) {
   const stops = [];
   for (const [id, retry] of Object.entries(frame.routingRetries ?? {})) {
@@ -3309,7 +3318,8 @@ function draftComposer() {
   goalActions.append(saveGoal, pauseGoal, resumeGoal, clearGoal);
   const clearDialogueGoal = button("", () => changeGoal("clearDialogue", goalConflict), "quiet danger");
   clearDialogueGoal.hidden = true;
-  goalBody.append(accessNotice, goalConflictNotice, clearDialogueGoal, goalText, goalActions, goalPending, goalError);
+  const diagnostics = element("div", undefined, "manager-status");
+  goalBody.append(diagnostics, accessNotice, goalConflictNotice, clearDialogueGoal, goalText, goalActions, goalPending, goalError);
   goalPanel.append(goalSummary, goalBody);
   const goalLabels = {
     active: ["ui.active_goal_4b86aa5f"], paused: ["ui.goal_paused_9030eeb9"],
@@ -3320,6 +3330,7 @@ function draftComposer() {
   reviewStops.setAttribute("role", "status");
   reviewStops.hidden = true;
   const syncGoal = () => {
+    renderManagerStatus(diagnostics, frame, project);
     if (frame.project === project) {
       const stops = goalReviewStops(frame, goalScope);
       if (reviewStops.textContent !== stops) reviewStops.textContent = stops;

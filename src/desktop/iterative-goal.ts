@@ -1,7 +1,7 @@
 import { readBoardProjectRules } from "../cli/board-agents.ts";
 import { autoQueuePaused } from "../cli/auto-queue.ts";
 import { recordBoardChange } from "../cli/timeline.ts";
-import { createRequire } from "node:module";
+import MarkdownIt from "markdown-it";
 import { basename, join } from "node:path";
 import { taskIdPattern, TaskboardError, type Task, type BoardSettings } from "../cli/model.ts";
 import type { taskActivity } from "../cli/task-activity.ts";
@@ -11,14 +11,7 @@ import { hasDispatchPlan, launchableTasks, type DispatchTask, type QueueTask } f
 import { projectCheckState } from "./project-check-settings.ts";
 import type { RuntimeEntry } from "./board-runtime.ts";
 
-type MarkdownBlock = {
-  type: string;
-  map: [startLine: number, endLine: number] | null;
-};
-
-const createMarkdown = createRequire(import.meta.url)("markdown-it") as
-  (options: { html: boolean }) => { parse(text: string, env: object): MarkdownBlock[] };
-const markdown = createMarkdown({ html: false });
+const markdown = new MarkdownIt({ html: false });
 
 export type GoalRule =
   | { kind: "draft" | "question"; scope: "board" }
@@ -35,6 +28,9 @@ export type GoalReason =
 
 export type IterativeGoalState = {
   goalId: string;
+  lastTurnAt?: number;
+  dispatchPause?: "budget" | "paused";
+  availableSince?: number;
   waitFor?: string;
   questions: string[];
   step?: string;
@@ -254,6 +250,44 @@ export function iterationDirectiveAfterEdit(previous: IterationDirective, reques
   };
 }
 
+export function reserveWait(text: string, completed?: ReadonlySet<string>) {
+  const waiting = /(?<!\p{L})(?:жд[её]м|жду|ожида[её]м|ожидаю|ожидани|дождаться|зависит от|заблокирован|waiting (?:for|on)|blocked by|awaiting)/giu;
+  const dependency = /T-\d+|#\d+|\bCI\b|владельц|пользовател|ревью|проверки|сборки|owner|review|approval|build/iu;
+  const negated = /(?:^|\s)(?:не|not|no longer)\s+$/iu;
+  const prefix = /^(?:ожидание|waiting for)\s*:\s*/iu;
+  const absent = /^(?:нет|никаких|отсутству(?:ет|ют)|не требуется|none|nothing|no|nil|n\/a|not applicable)(?![\p{L}\d])/iu;
+  return text.split(/[.!?;\n]|,\s*(?=но\s|but\s)/iu).some(sentence => {
+    const clause = sentence.trim();
+    const value = clause.replace(prefix, "");
+    const prefixed = value !== clause;
+    if (prefixed) {
+      const subject = value.replace(/^[^\p{L}\d]+/u, "");
+      if (!subject || absent.test(subject) || /(?:^|\s)(?:нет|отсутствует|отсутствуют)$/iu.test(subject)) {
+        return false;
+      }
+    }
+    if (!prefixed && !dependency.test(value)) return false;
+    if (completed) {
+      // A completed card may only be context for another dependency, such as external approval.
+      const event = value.replace(/^(?:waiting (?:for|on)|awaiting|жд[её]м|жду|ожида[её]м|ожидаю)\s+/iu, "");
+      const card = /^(?:(.+?)\s+)?(T-\d+)(?:\s+(?:в|into|to)\s+(?:ветку\s+|branch\s+)?`?[-\w./]+`?)?$/iu.exec(event);
+      const action = card?.[1];
+      const completion = !action || /^(?:the )?(?:review and )?(?:merge|acceptance|completion|review)(?: of)?$/iu.test(action) ||
+        /^(?:при[её]мк[аиу]|слияни[ея]|завершени[ея]|ревью(?: и слияни[ея])?)$/iu.test(action);
+      if (card && completion && completed.has(card[2])) {
+        return false;
+      }
+    }
+    let hasPredicate = false;
+    for (const match of value.matchAll(waiting)) {
+      hasPredicate = true;
+      if (!negated.test(value.slice(0, match.index))) return true;
+    }
+    // A prefix can introduce a dependency directly, but cannot override a negated status.
+    return prefixed && !hasPredicate;
+  });
+}
+
 const conditions = {
   completed: "done",
   accepted: "done",
@@ -429,6 +463,42 @@ export function goalQueueCondition(tasks: ReserveTask[], planned: ReserveTask[],
 
 export function goalReserveTarget(rule: Extract<GoalRule, { kind: "reserve" }>, limit: number) {
   return rule.threshold === "multiplier" ? rule.value * limit : rule.value;
+}
+
+type GoalInbox = NonNullable<Parameters<typeof boardDecisions>[1]["managerInbox"]>;
+
+export function goalCardQuestions(board: {
+  tasks: Pick<Task, "id" | "managerGoalId" | "goalThreadId" | "schedule">[];
+  settings: BoardSettings;
+}, inbox: GoalInbox, goalId: string | undefined, threadId: string | undefined, decisions: boolean,
+  seen: ReadonlySet<string>) {
+  const goalMail = new Set<string>();
+  const pending: GoalInbox = [];
+  const keys: string[] = [];
+  if (!inbox.length) return { goalMail, pending, keys };
+  const cards = new Map(board.tasks.filter(task => task.managerGoalId
+    ? task.managerGoalId === goalId
+    : task.goalThreadId && task.goalThreadId === threadId).map(task => [task.id, task]));
+  for (const message of inbox) {
+    const task = cards.get(message.id);
+    if (!task || message.draftQuestion || message.postMerge || message.targetChanged) {
+      continue;
+    }
+    if (message.kind === "decision" || (!decisions && message.kind === "question")) {
+      const receipt = message.id + ":" + message.sequence + (message.dependencyState ? ":" + message.dependencyState : "");
+      if (!goalMail.has(receipt) && !seen.has(receipt) &&
+          !autoQueuePaused(board.settings, task.id) && !task.schedule?.paused) {
+        pending.push(message);
+        keys.push(receipt);
+      }
+      goalMail.add(receipt);
+    }
+  }
+  return { goalMail, pending, keys };
+}
+
+export function pendingGoalInstructions(inbox: { id: string; status: string }[], seen: ReadonlySet<string>) {
+  return inbox.filter(message => message.status === "pending" && !seen.has(message.id));
 }
 
 export function boardDecisions(state: IterativeGoalState, board: {

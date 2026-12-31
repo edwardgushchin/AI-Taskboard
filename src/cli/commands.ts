@@ -36,7 +36,7 @@ import { planQueue, recordReadiness } from "./queue-plan.ts";
 import { checkPublications, releaseDirective } from "./queue-conditions.ts";
 import { autoQueuePaused, requireAutoQueue, requireReleaseTurn, updateAutoQueue } from "./auto-queue.ts";
 import { recordAcceptancePhase, recordBoardChange } from "./timeline.ts";
-import { BoardStore, type BoardLocation } from "./storage.ts";
+import { BoardStore, withLock, type BoardLocation } from "./storage.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { discoverRepository, invokeGit, localBranch, resolveCommit, scheduleGitMaintenance, useWatchGitInvoker, type GitResult } from "./git.ts";
 import { boardGitInfo, changeRepository, createGitHubMilestone, deleteGitHubMilestone, githubMilestones, githubRepository, inspectRepository, manageRepositoryBranches, publishRepository, pushRepositoryBranch, readGitHub, repositoryRefs, setGitHubMilestoneDueDate, updateGitHubMilestone } from "./repository.ts";
@@ -138,6 +138,7 @@ const help = [
   "            Success returns the ready desktop PID. Errors: DESKTOP_RESTART_UNAVAILABLE,",
   "            DESKTOP_RESTART_REFUSED, DESKTOP_RESTART_RESTORE_FAILED, DESKTOP_RESTART_TIMEOUT.",
   "            First upgrade: quit an older desktop normally, then install and start the new version.",
+  "          manager-status [--json] (read-only manager, wait, slots, reserve and next action. UTC times and durations in ms)",
   "          list (includes planningWait and planningProblem for the current manager goal)",
   "          list --archived, archive sweep, archive cancelled, chat TASK-ID, attachment add TASK-ID, attachment read TASK-ID",
   "          retain-artifacts TASK-ID --stdin (revision, sources from review, optional calculation object; [] clears selection)",
@@ -285,7 +286,7 @@ function compactTask(task: Task, settings: BoardSettings) {
     activity: taskActivity(task),
     expertWorkPlanned: Boolean(task.nextExpertWork?.lead || task.expertTeam?.work?.lead || task.expertStage),
     expertReviewPlanned: Boolean(task.expertTeam?.review?.lead),
-    expertPlanPending: task.expertPlanReview ? true : undefined,
+    expertPlanPending: task.expertPlanReview ? true as const : undefined,
     expertPlanMissing: task.expertPlanReview?.missing,
     expertLaunchRequested: task.expertLaunchRequested,
     ...(status === "review" && task.git?.submission && !task.result?.noChanges
@@ -476,10 +477,12 @@ type CachedCard = {
 };
 
 function snapshotBoard(store: BoardStore, compact = false, cache = new Map<string, CachedCard>(),
-  reviews = new ReviewSnapshot()) {
-  reconcileMergeWaits(store);
-  migrateExperts(store);
-  upgradeTagCatalog(store, false);
+  reviews = new ReviewSnapshot(), readOnly = false) {
+  if (!readOnly) {
+    reconcileMergeWaits(store);
+    migrateExperts(store);
+    upgradeTagCatalog(store, false);
+  }
   const archived = store.archivedCards();
   const header = { project: store.location.root, settings: store.index.settings, tags: store.index.tags ?? [], archived,
     expertCatalogVersion: store.index.expertCatalogVersion };
@@ -2800,6 +2803,31 @@ async function main() {
     if (command !== "init") guardManual(readBoardSettings(location), command, input);
     if (["worklog-migrate", "recover-test-data"].includes(command) && values.project !== location.root) {
       throw new TaskboardError("INVALID_PROJECT", "Recovery requires --project with the exact canonical board root.");
+    }
+    if (command === "manager-status") {
+      const { managerStatus } = await import("../desktop/manager-status.ts");
+      const { readIterativeGoal } = await import("../desktop/iterative-goal.ts");
+      const { managerGoalState } = await import("./manager-goal.ts");
+      // onBoard also finishes pending recovery. Diagnostics must leave that journal untouched.
+      const data = withLock(location.directory, () => {
+        const store = new BoardStore(location);
+        guardManual(store.index.settings, command, input);
+        const goal = managerGoalState(location.root);
+        if (!goal) {
+          return { status: "unknown", lines: ["Нет данных о цели менеджера"] };
+        }
+        const board = snapshotBoard(store, true, undefined, undefined, true);
+        const entries = runtimeEntries(location.root);
+        const limit = board.settings.taskLimits?.executor ??
+          (cachedTaskLimits(entries, readProfileTaskLimits()) ?? inheritedLimits).executor;
+        return managerStatus(board, goal, readIterativeGoal(location.root, goal.id), entries, limit, Date.now());
+      });
+      if (values.json) {
+        send({ ok: true, data });
+      } else {
+        process.stdout.write(data.lines.join("\n") + "\n");
+      }
+      return;
     }
     if (command === "watch") {
       const stop = await watchBoard(location, values.compact === true, snapshot => process.stdout.write(snapshot + "\n"));

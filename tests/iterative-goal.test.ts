@@ -14,8 +14,184 @@ import test from "node:test";
 import { readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-agents.ts";
 import { planningWait, stillWaiting, boardDecisions, goalDecision, sameGoalDecision, verifyGoalDecision, readIterativeGoal, saveIterativeGoal, acknowledgeInterval, advanceInterval, goalEventConditions, goalQueueCondition, goalReserveTarget, intervalDeadline,
   normalizeGoalRules, ownerIterationDirective, type IterativeGoalState } from "../src/desktop/iterative-goal.ts";
+import { managerStatus } from "../src/desktop/manager-status.ts";
 import { taskActivity } from "../src/cli/task-activity.ts";
 import type { TaskEvent } from "../src/cli/model.ts";
+
+test("manager diagnostics distinguish waiting, available time, recovery and stopped attempts", () => {
+  const now = 100_000;
+  const goal = { id: "g", threadId: "thread", status: "active", iterativeGoalId: "g", objective: "Plan" };
+  const settings = { autoMode: true, archiveAfterDays: null, integrationMode: "merge" as const };
+  const task = createTask("T-0566", { actor: "user", title: "Starmorrow" });
+  task.status = "review";
+  const board = { project: "p", settings, tasks: [task] };
+  const wait = planningWait({ kind: "accepted", task: task.id, revision: task.revision },
+    "p", goal.id, "Жду приёмки T-0566", [task]);
+  const state: IterativeGoalState = {
+    goalId: goal.id, enabled: true, questions: [], lastTurnAt: 10_000, planningWait: wait,
+  };
+  const read = (change: Partial<IterativeGoalState> = {}) =>
+    managerStatus(board, goal, { ...state, ...change }, [], 4, now);
+  const waiting = read();
+  assert.deepEqual([waiting.status, waiting.satisfied, waiting.waitingMs, waiting.idleMs],
+    ["waiting", false, 90_000, 0]);
+  assert.equal(read({ planningWait: { ...wait, reason: "" } }).reason, "Причина неизвестна");
+  const missing = read({ planningWait: { ...wait, task: "T-0999" } });
+  assert.deepEqual([missing.status, missing.satisfied, missing.deadline], ["unknown", null, null]);
+  assert.match(missing.next, /не запланировано/);
+  task.status = "done";
+  task.history.push({ ...task.history[0], at: new Date(70_000).toISOString(), action: "accept", to: "done" });
+  Object.assign(task, { activity: taskActivity(task) });
+  const idle = read();
+  assert.deepEqual([idle.status, idle.satisfied, idle.idleMs, idle.waitingMs], ["idle", true, 30_000, 60_000]);
+  const other = createTask("T-0567", { actor: "user", title: "Unrelated" });
+  other.status = "cancelled";
+  other.history.push({ ...other.history[0], action: "cancel", from: "draft", to: "cancelled",
+    at: new Date(90_000).toISOString() });
+  board.tasks.push(Object.assign(other, { activity: taskActivity(other) }));
+  assert.deepEqual(read(), idle);
+  other.history.at(-1)!.from = "in_progress";
+  Object.assign(other, { activity: taskActivity(other) });
+  assert.equal(read().idleMs, 10_000);
+  board.tasks.pop();
+  const blocked = createTask("T-0568", { actor: "user", title: "Draft" });
+  blocked.status = "blocked";
+  board.tasks.push(blocked);
+  const unblocked = planningWait({ kind: "unblocked", task: blocked.id, revision: blocked.revision },
+    "p", goal.id, "Waiting for draft", board.tasks);
+  assert.equal(read({ planningWait: unblocked }).waitingMs, 90_000);
+  blocked.status = "draft";
+  blocked.history.push({ ...blocked.history[0], from: "blocked", to: "draft", action: "unblock",
+    at: new Date(85_000).toISOString() });
+  Object.assign(blocked, { activity: taskActivity(blocked) });
+  const resumed = read({ planningWait: unblocked });
+  assert.deepEqual([resumed.status, resumed.waitingMs, resumed.idleMs], ["idle", 75_000, 15_000]);
+  board.tasks.pop();
+  const legacy = read({
+    planningWait: undefined, step: wait.reason, reserveTurn: { file: "old", waiting: true },
+  });
+  assert.deepEqual([legacy.satisfied, legacy.idleMs, legacy.waitingMs], [true, 30_000, 60_000]);
+  settings.autoMode = false;
+  assert.equal(read().status, "paused");
+  settings.autoMode = true;
+  assert.equal(read({ dispatchPause: "budget" }).status, "budget");
+  assert.equal(read({ availableSince: 95_000 }).idleMs, 5_000);
+  const retry = read({ reserveAttempt: "retry-pending", retryAt: 120_000 });
+  assert.deepEqual([retry.status, retry.deadline], ["recovering", 120_000]);
+  const stopped = read({ reserveAttempt: "stopped", planningProblem: "Нет результата" });
+  assert.equal(stopped.status, "stopped");
+  assert.match(stopped.next, /не запланировано/);
+  const exhausted: IterativeGoalState = {
+    ...state, planningWait: undefined, reserveAttempt: "stopped", planningProblem: "Нет результата",
+    waitFor: goalQueueCondition(board.tasks, [], new Set(), 4, now).waitFor,
+  };
+  assert.equal(read(exhausted).status, "stopped");
+  const release = { kind: "executor-release" as const, id: "release", owner: process.pid, releasedAt: 80_000 };
+  assert.equal(managerStatus(board, goal, exhausted, [release], 4, now).status, "pending");
+  assert.equal(managerStatus(board, goal, { ...exhausted, executorReleaseId: release.id }, [release], 4, now).status, "stopped");
+  const ready = createTask("T-0569", { actor: "user", title: "New work" });
+  ready.status = "ready";
+  board.tasks.push(ready);
+  assert.equal(read(exhausted).status, "pending");
+  board.tasks.pop();
+  assert.equal(read({ ...exhausted, rules: [{ kind: "status", scope: "board" }] }).status, "pending");
+  const manager = { id: "run", owner: process.pid, kind: "task" as const, task: "manager:context" };
+  assert.equal(managerStatus(board, goal, state, [manager], 4, now).status, "running");
+  const recovering = managerStatus(board, goal, { ...state, reserveAttempt: "last-used" }, [manager], 4, now);
+  assert.equal(recovering.status, "recovering");
+  assert.deepEqual(read(), idle);
+});
+
+test("manager diagnostics only reconsider a stopped reserve below its target", () => {
+  const now = 100_000;
+  const goal = { id: "g", threadId: "thread", status: "active", iterativeGoalId: "g", objective: "Plan" };
+  const settings = { autoMode: true, archiveAfterDays: null, integrationMode: "merge" as const };
+  const tasks = ["T-0001", "T-0002", "T-0003"].map(id => ({
+    ...createTask(id, { actor: "user", title: id }),
+    status: "ready" as const,
+    expertWorkPlanned: true,
+    expertReviewPlanned: true,
+  }));
+  const state: IterativeGoalState = {
+    goalId: goal.id, enabled: true, questions: [], reserveAttempt: "stopped",
+    rules: [{ kind: "reserve", scope: "board", threshold: "fixed", value: 2 }],
+    waitFor: goalQueueCondition([], [], new Set(), 4, now, undefined, 2).waitFor,
+  };
+  const release = { kind: "executor-release" as const, id: "release", owner: process.pid, releasedAt: 80_000 };
+  for (const entries of [[], [release]]) {
+    const read = (count: number, snapshot = state) =>
+      managerStatus({ project: "p", settings, tasks: tasks.slice(0, count) }, goal, snapshot, entries, 4, now);
+    const below = read(1);
+    assert.equal(below.status, "pending");
+    for (const count of [2, 3]) {
+      const full = read(count);
+      assert.deepEqual([full.ready, full.target, full.status, full.satisfied], [count, 2, "stopped", null]);
+      assert.equal(full.event, null);
+      assert.match(full.next, /не запланировано/);
+      assert.doesNotMatch(full.lines.join(" "), /Условия резерва изменились/);
+      const due = read(count, { ...state, intervalMs: 60_000, nextAt: now });
+      assert.deepEqual([due.status, due.event, due.satisfied], ["pending", "interval", true]);
+    }
+    assert.deepEqual(read(1), below);
+  }
+});
+
+test("manager diagnostics separate idle time from holds and owner answers without a status change", () => {
+  const goal = { id: "g", threadId: "thread", status: "active", iterativeGoalId: "g", objective: "Plan" };
+  const task = createTask("T-0566", { actor: "user", title: "Draft" });
+  const autoQueue = { revision: 1, paused: false, order: [], held: [task.id] };
+  const settings = { autoMode: true, autoQueue, archiveAfterDays: null, integrationMode: "merge" as const };
+  const board = { project: "p", settings, tasks: [task] };
+  const read = (kind: "owner" | "resumed") => {
+    const wait = planningWait({ kind, task: task.id, revision: task.revision }, "p", goal.id, kind, [task]);
+    Object.assign(task, { activity: taskActivity(task) });
+    return managerStatus(board, goal, {
+      goalId: goal.id, enabled: true, questions: [], lastTurnAt: 10_000, planningWait: wait,
+    }, [], 4, 100_000);
+  };
+  assert.equal(read("resumed").satisfied, false);
+  autoQueue.held = [];
+  const released = read("resumed");
+  assert.deepEqual([released.status, released.satisfied, released.waitingMs, released.idleMs],
+    ["idle", true, null, null]);
+  assert.match(released.lines.join(" "), /Простой .*неизвестно.*Ожидание .*неизвестно/);
+  task.awaitingOwnerAnswer = true;
+  assert.equal(read("owner").satisfied, false);
+  task.awaitingOwnerAnswer = false;
+  assert.equal(read("owner").idleMs, null);
+  task.history.push({ ...task.history[0], action: "chat", actor: "user", from: "draft", to: "draft",
+    expertMessage: { from: "owner", to: "agent", replyTo: 1 }, at: new Date(80_000).toISOString() });
+  const answered = read("owner");
+  assert.deepEqual([answered.status, answered.satisfied, answered.waitingMs, answered.idleMs],
+    ["idle", true, 70_000, 20_000]);
+  task.history.at(-1)!.at = new Date(5_000).toISOString();
+  assert.equal(read("owner").idleMs, null);
+});
+
+test("manager diagnostics follow the same unconsumed status event as dispatch", () => {
+  const goal = { id: "g", threadId: "thread", status: "active", iterativeGoalId: "g", objective: "Watch" };
+  const settings = { autoMode: true, autoModeEnabledAt: 20_000, archiveAfterDays: null, integrationMode: "merge" as const };
+  const task = createTask("T-0566", { actor: "user", title: "Watch" });
+  const board = { project: "p", settings, tasks: [task] };
+  const state: IterativeGoalState = {
+    goalId: goal.id, enabled: true, questions: [], lastTurnAt: 10_000,
+    rules: [{ kind: "status", scope: "board" }], lastRun: [{ kind: "interval" }],
+  };
+  const read = () => managerStatus(board, goal, state, [], 4, 100_000);
+  const before = read();
+  assert.deepEqual([before.status, before.event, before.satisfied], ["waiting", "board", false]);
+  task.status = "done";
+  task.history.push({ ...task.history[0], from: "review", to: "done", action: "accept",
+    at: new Date(70_000).toISOString() });
+  const updated = Object.assign(task, { activity: taskActivity(task) });
+  const after = read();
+  assert.deepEqual([after.status, after.event, after.conditionKind, after.satisfied],
+    ["pending", task.id, "status", true]);
+  assert.match(after.lines.join(" "), /T-0566.*status .*выполнено/);
+  assert.equal(state.handled, undefined);
+  state.handled = goalEventConditions(state, [updated], settings.autoModeEnabledAt, 100_000).handled;
+  assert.deepEqual(read(), before);
+});
 
 test("planning waits track current facts in one project and goal", () => {
   const task = { id: "T-0001", status: "blocked" as const, revision: 3, questionAudience: "owner" };
@@ -277,9 +453,34 @@ test("board decisions follow current recipients and project delegation on an iso
   const state: IterativeGoalState = { enabled: true, goalId, questions: [],
     rules: [{ kind: "draft", scope: "board" }] };
   const read = () => boardDecisions(state, cli(["list", "--compact"]), () => false)!;
+  const checkDecision = (kind: string, pending: boolean) => {
+    saveIterativeGoal(project, state);
+    const report = cli(["manager-status"]);
+    assert.equal(report.conditionKind, kind);
+    assert.equal(report.event, pending ? draft.id : "board");
+    assert.equal(report.satisfied, pending);
+    assert.equal(report.status, pending ? "pending" : "waiting");
+    assert.ok(report.lines.some((line: string) => line.includes(kind)));
+    assert.deepEqual(readIterativeGoal(project, goalId), state);
+  };
+  checkDecision("draft", false);
   assert.deepEqual(read().reasons, []);
+  const required = () => {
+    saveIterativeGoal(project, { ...state, rules: [], requiredDraftId: draft.id });
+    return cli(["manager-status"]);
+  };
+  const waiting = required();
+  assert.deepEqual([waiting.event, waiting.conditionKind, waiting.satisfied, waiting.status],
+    [draft.id, "draft", false, "waiting"]);
   confirmFixtureDraft(project, draft.id);
+  const available = required();
+  assert.deepEqual([available.event, available.conditionKind, available.satisfied, available.status],
+    [draft.id, "draft", true, "pending"]);
+  assert.match(available.next, /утверждения/);
+  assert.ok(available.lines.includes(available.reason));
+  saveIterativeGoal(project, state);
   assert.deepEqual(read().reasons, [{ kind: "draft", id: draft.id, revision: draft.revision }]);
+  checkDecision("draft", true);
   const approval = { actor: "manager", goalDecision: goalId, revision: draft.revision };
   setStatus("paused");
   assert.throws(() => cli(["approve", draft.id], approval),
@@ -287,6 +488,10 @@ test("board decisions follow current recipients and project delegation on an iso
   setStatus("active");
   cli(["approve", draft.id], approval);
   assert.deepEqual(read().reasons, []);
+  checkDecision("draft", false);
+  state.rules = [{ kind: "question", scope: "board" }];
+  checkDecision("question", false);
+  state.rules = [{ kind: "draft", scope: "board" }];
   const text = "Когда запускать проверку?";
   const ask = (to: string) => cli(["expert-message", draft.id], { to, kind: "question", text }).sequence;
   const owner = ask("owner");
@@ -295,7 +500,9 @@ test("board decisions follow current recipients and project delegation on an iso
   state.rules = [{ kind: "question", scope: "board" }];
   const revision = cli(["show", draft.id]).revision;
   assert.deepEqual(read().reasons, [{ kind: "question", id: draft.id, revision, sequence: manager }]);
+  checkDecision("question", true);
   state.decisions = read().decisions;
+  checkDecision("question", false);
   assert.deepEqual(read().reasons, []);
   const basis = "Менеджер решает: " + text;
   writeBoardProjectRules(project, { revision: readBoardProjectRules(project).revision, text: basis });

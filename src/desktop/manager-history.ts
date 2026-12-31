@@ -1,3 +1,4 @@
+import { readGoalMessages } from "../cli/manager-goal.ts";
 import { randomUUID } from "node:crypto";
 import { lstatSync, opendirSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
@@ -984,8 +985,7 @@ export function goalMessages(project: string, goalId: string, change?: { text: s
   directory(lock, true);
   return withRuntimeLock(lock, () => {
     const path = join(board, "goal-messages.json");
-    const previous = exists(path) ? readJson(path) as { goalId: string; messages: GoalMessage[] } : undefined;
-    const messages = previous?.goalId === goalId ? previous.messages : [];
+    const messages = readGoalMessages(project, goalId);
     if (!change) {
       return messages;
     }
