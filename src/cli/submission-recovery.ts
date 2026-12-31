@@ -10,7 +10,13 @@ import { reconcileTaskArtifacts } from "./artifact-lifecycle.ts";
 type Input = Record<string, unknown>;
 
 function digest(value: unknown) {
-  return sha256(Buffer.from(JSON.stringify(value)));
+  const json = JSON.stringify(value, (_key, item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      return item;
+    }
+    return Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]]));
+  });
+  return sha256(Buffer.from(json));
 }
 
 function fingerprint(store: BoardStore, task: Task, input: Input) {
@@ -66,7 +72,9 @@ function requirePendingSubmission(store: BoardStore, task: Task, pending: NonNul
   }
   // An interrupted Git transaction already owns the index. submitTask verifies its signed snapshot.
   if (exists(store.pendingPath(id))) {
-    if (digest(readJson(store.pendingPath(id))) !== pending.intentHash) {
+    // The Git writer signs the serialized intent in its original field order.
+    const intent = readJson(store.pendingPath(id));
+    if (sha256(Buffer.from(JSON.stringify(intent))) !== pending.intentHash) {
       throw new TaskboardError("STALE_SNAPSHOT", "The interrupted Git operation changed.");
     }
   }
@@ -92,14 +100,12 @@ export function prepareSubmission(store: BoardStore, task: Task, input: Input, o
   const originalReceipt = input.token !== original.token ? digest(original)
     : prior?.receipt === receipt ? prior.originalReceipt : undefined;
   if (autoQueuePaused(store.index.settings, task.id)) {
-    // A manual delivery can refresh the token. Keep only the hashes, never a replayable request.
-    if (input.token !== original.token) {
-      return store.save({ ...task, submissionRecovery: {
-        phase: "stopped", reason: "AUTO_QUEUE_PAUSED", attempts: 0,
-        revision: task.revision, receipt, originalReceipt,
-      } });
-    }
-    return task;
+    // Only a token refresh needs to carry the original hash across the desktop/CLI boundary.
+    const manual: Task = { ...task, submissionRecovery: {
+      phase: "stopped", reason: "AUTO_QUEUE_PAUSED", attempts: 0,
+      revision: task.revision, receipt, originalReceipt,
+    } };
+    return input.token === original.token ? manual : store.save(manual);
   }
   return store.save({ ...task, submissionRecovery: {
     phase: "waiting", reason: "Awaiting submission confirmation", revision: task.revision,
@@ -127,7 +133,7 @@ export function confirmedSubmission(store: BoardStore, task: Task, input: Input,
   const prepared = prepareSubmission(store, task, input);
   try {
     const recovery = prepared.submissionRecovery;
-    if (recovery?.phase === "stopped" && recovery.attempts === 0 && recovery.originalReceipt &&
+    if (recovery?.phase === "stopped" && recovery.attempts === 0 && recovery.reason === "AUTO_QUEUE_PAUSED" &&
         recovery.receipt === digest(input) && recovery.revision === prepared.revision) {
       // Use the normal receipt transition without persisting a waiting request.
       const manual: Task = { ...prepared, submissionRecovery: { ...recovery, phase: "waiting" } };

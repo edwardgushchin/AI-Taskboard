@@ -142,20 +142,63 @@ for (const { phase, required } of [
   });
 }
 
+async function directoryTask({ project, cli }: ReturnType<typeof fixture>) {
+  await cli(["init"]);
+  await cli(["settings"], { autoMode: true, reviewMode: "reviewer" });
+  const draft = await cli(["create"], plannedDraft({ title: "Directory", workingDirectory: project }));
+  confirmFixtureDraft(project, draft.id);
+  await cli(["approve", draft.id]);
+  await cli(["start", draft.id, "--compact"], { actor: "user" });
+  return { id: draft.id, worktree: project };
+}
+
 for (const git of [true, false]) {
+  for (const viaApp of [false, true]) {
+    test("manual submission on pause, Git: " + git + ", desktop: " + viaApp, async t => {
+      const board = fixture(t, true);
+      const { project, env, cli } = board;
+      useProfile(t, env.AI_TASKBOARD_CHECK_PROFILE);
+      const { id } = git ? await board.setup() : await directoryTask(board);
+      if (!git) {
+        await cli(["auto-queue"], { revision: 0, paused: true });
+      }
+      const { token } = await cli(["preview", id, "--compact"]);
+      const input = {
+        token,
+        summary: "Manual",
+        checks: ["First", "Second"],
+        ...(git ? { message: "fix: manual delivery" } : { noChanges: true }),
+      };
+      const deliver = (request: Record<string, unknown>) => recordExecutorResult(project, id,
+        { action: "submit", input: request }, undefined, env.AI_TASKBOARD_CHECK_PROFILE);
+      const location = locateBoard(project);
+      const read = () => onBoard(location, store => store.card(id));
+      if (viaApp) {
+        const response = await deliver(input);
+        assert.ok(response.ok, JSON.stringify(response));
+      } else {
+        await cli(["submit", id], input);
+      }
+      const saved = read();
+      assert.equal(saved.submissionRecovery?.phase, "review");
+      assert.equal(saved.submissionRecovery.input, undefined);
+      assert.equal(saved.submissionRecovery.nextAt, undefined);
+      await recoverSubmission(project, id);
+      const reordered = Object.fromEntries(Object.entries(input).reverse());
+      const replay = await deliver(reordered);
+      assert.ok(replay.ok, JSON.stringify(replay));
+      assert.deepEqual(replay.data, { status: "review", revision: saved.revision });
+      assert.equal((await cli(["submit", id, "--compact"], reordered)).revision, saved.revision);
+      assert.equal((await deliver({ ...input, checks: ["Second", "First"] })).ok, false);
+      assert.equal(read().history.filter(event => event.action === "submit").length, 1);
+    });
+  }
+
   test("recover interrupted delivery once, Git: " + git, async t => {
-    const { setup, project, env, cli, rule } = fixture(t, true);
+    const board = fixture(t, true);
+    const { setup, project, env, cli, rule } = board;
     useProfile(t, env.AI_TASKBOARD_CHECK_PROFILE);
-    async function directoryTask() {
-      await cli(["init"]);
-      await cli(["settings"], { autoMode: true, reviewMode: "reviewer" });
-      const draft = await cli(["create"], plannedDraft({ title: "Directory", workingDirectory: project }));
-      confirmFixtureDraft(project, draft.id);
-      await cli(["approve", draft.id]);
-      await cli(["start", draft.id, "--compact"], { actor: "user" });
-      return { id: draft.id, worktree: project };
-    }
-    const { id, worktree } = git ? await setup() : await directoryTask();
+    const { id, worktree } = git ? await setup() : await directoryTask(board);
     if (git) {
       await cli(["auto-queue"], { revision: 1, paused: false, release: [id] });
     }
@@ -179,13 +222,14 @@ for (const git of [true, false]) {
         store.save({ ...task, submissionRecovery: { ...task.submissionRecovery, nextAt: new Date(0).toISOString() } });
       });
     }
-    const deliver = (request = input) => recordExecutorResult(project, id,
+    const reordered = Object.fromEntries(Object.entries(input).reverse());
+    const deliver = (request: Record<string, unknown> = input) => recordExecutorResult(project, id,
       { action: "submit", input: request }, undefined, env.AI_TASKBOARD_CHECK_PROFILE);
     async function verifyStopped() {
       const stopped = read();
       assert.equal(stopped.submissionRecovery?.phase, "stopped");
-      await cli(["submit", id], input, "INVALID_TRANSITION");
-      const refused = await deliver();
+      await cli(["submit", id], reordered, "INVALID_TRANSITION");
+      const refused = await deliver(reordered);
       assert.ok(!refused.ok && refused.error.code === "INVALID_TRANSITION", JSON.stringify(refused));
       assert.deepEqual(read().submissionRecovery, stopped.submissionRecovery);
       assert.equal(read().status, "in_progress");
@@ -272,9 +316,10 @@ for (const git of [true, false]) {
     assert.equal(result.status, "review", JSON.stringify(result.submissionRecovery));
     assert.equal(result.submissionRecovery?.attempts, 1);
     // The caller never received the first reply. Redeliver the same request after restart.
-    const duplicate = await cli(["submit", id, "--compact"], input);
+    const duplicate = await cli(["submit", id, "--compact"], reordered);
     assert.equal(duplicate.revision, result.revision);
     await rule(90, ["review"]);
+    assert.ok((await deliver(reordered)).ok);
     let confirmed: number | undefined;
     const replay = await recordExecutorResult(project, id, { action: "submit", input },
       undefined, env.AI_TASKBOARD_CHECK_PROFILE, undefined, revision => {
