@@ -333,6 +333,7 @@
   "backup.retention": "Backups expire 24 hours after creation. Restoring opens a copy in a new folder with automatic mode off.",
   "backup.confirm": "Restore the board at {project} from the backup created on {date}?",
   "task_question.approval_blocked": "You can approve the draft once the agent closes the question in the task dialogue.",
+  "task_question.resume_review": "Review requires a reply to each question in the dialogue.",
   "task_question.open_dialogue_button": "Open dialogue",
   "task_question.needs_answer": "Open question",
   "task_question.waiting_for_manager": "Waiting for manager",

@@ -192,6 +192,7 @@
   "backup.retention": "Las copias caducan 24 horas después de su creación. La copia restaurada se abre en una carpeta nueva con el modo automático desactivado.",
   "backup.confirm": "¿Restaurar el tablero de {project} desde la copia del {date}?",
   "task_question.approval_blocked": "Podrás aprobar el borrador cuando el agente cierre la pregunta en el diálogo de la tarea.",
+  "task_question.resume_review": "Para continuar la revisión se necesita una respuesta a cada pregunta del diálogo.",
   "task_question.open_dialogue_button": "Abrir diálogo",
   "task_question.needs_answer": "Pregunta pendiente",
   "task_question.open_dialogue": "Pregunta pendiente. Abrir diálogo de la tarea",

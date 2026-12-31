@@ -192,6 +192,7 @@
   "backup.retention": "バックアップは作成から24時間で期限切れになります。復元されたボードは自動モードが無効の状態で新しいフォルダーから開きます。",
   "backup.confirm": "{project} のボードを {date} のバックアップから復元しますか？",
   "task_question.approval_blocked": "エージェントがタスクの対話で質問を閉じると、下書きを承認できます。",
+  "task_question.resume_review": "レビューの続行には対話内の各質問への回答が必要です。",
   "task_question.open_dialogue_button": "対話を開く",
   "task_question.needs_answer": "質問あり",
   "task_question.open_dialogue": "質問あり。タスクの対話を開く",

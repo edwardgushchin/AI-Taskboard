@@ -36,7 +36,7 @@ import { missingCodexThread } from "../src/desktop/codex-queued-turn.ts";
 import { boardReviewMode, taskReviewMode, taskReviewModeVersion, codexThreadPattern, defaultBoardAgents, hexTagColor, isAgentProvider, kimiSessionPattern, maxAttachmentBytes, reviewVerifier, TaskboardError, taskAgentSettings, taskIdPattern, threadAgentProvider, advancedRepairFailure, reviewsAcceptanceRepair, usesIndependentReviewer } from "../src/cli/model.ts";
 import { availableRoleModel, managerModelChain, roleModelChain } from "../src/desktop/agent-settings.ts";
 import { universalConversationHistory, universalSessionHistory } from "../src/desktop/universal-session.ts";
-import { managerInbox, matchesDraftDependency, needsManagerAttention } from "../src/cli/task-messages.ts";
+import { managerInbox, matchesDraftDependency, needsManagerAttention, taskQuestionState } from "../src/cli/task-messages.ts";
 import { changeTask, createTask } from "../src/cli/tasks.ts";
 import { skillEvidence } from "../src/desktop/skill-evidence.ts";
 import { retryReview } from "../src/cli/retry-review.ts";
@@ -14741,7 +14741,58 @@ for (const advance of ["clean", "conflict"] as const) {
     { timeout: 180_000 }, t => checkAcceptanceConflict(t, true, false, advance));
 }
 
-async function checkAcceptanceConflict(t: TestContext, autoMode: boolean, refusal = false, advance?: "clean" | "conflict") {
+test("repair owner wait tracks linked answers before showing the manager and queue pause", () => {
+  const renderer = source("renderer.js");
+  const status = renderer.slice(renderer.indexOf("function queuePauseLabel("), renderer.indexOf("function taskIndicator("));
+  const id = "T-0001";
+  const frame = {
+    board: { tasks: [] as object[], settings: { reviewMode: "reviewer" } },
+    budgetPausedTasks: [id],
+    reviewingTasks: { [id]: "checking" } as Record<string, string>,
+  };
+  const ui = runInNewContext(status + "\n({ renderAgentRunStatus, acceptanceRepairStatus })", {
+    frame, t: (key: string) => localization.text(key, {}, "ru"),
+  });
+  const at = new Date().toISOString();
+  const question = (to: string) => ({
+    at, action: "coordination", actor: "reviewer", messageKind: "question",
+    expertMessage: { from: "reviewer", to }, text: "Which mode?",
+  } as const);
+  const task = {
+    id, status: "review", acceptanceRepair: { phase: "checking" },
+    history: [question("owner"), question("manager"), question("owner")],
+  } as Task;
+  const target = { textContent: "", childNodes: [1] };
+  const update = () => {
+    const current = { ...task, ...taskQuestionState(task) };
+    frame.board.tasks = [current];
+    ui.renderAgentRunStatus(target, task);
+    assert.equal(target.textContent, ui.acceptanceRepairStatus(current));
+    return target.textContent;
+  };
+  assert.match(update(), /владельца · #3, #1/);
+  delete frame.reviewingTasks[id];
+  for (const replyTo of [1, 1, 3]) {
+    task.history.push({
+      at, action: "chat", actor: "user", text: "First",
+      expertMessage: { from: "owner", to: "reviewer", replyTo },
+    });
+    if (replyTo === 1) {
+      assert.match(update(), /владельца · #3\./);
+    }
+  }
+  assert.match(update(), /Ждёт менеджера · #2/);
+  task.history.push({
+    at, action: "coordination", actor: "manager", messageKind: "decision", text: "First",
+    expertMessage: { from: "manager", to: "reviewer", replyTo: 2 },
+  });
+  assert.equal(update(), localization.text("ui.waiting_to_resume", {}, "ru"));
+});
+
+test("repair owner wait survives a clean target recheck and restart", { timeout: 300_000 }, t =>
+  checkAcceptanceConflict(t, true, false, "question"));
+
+async function checkAcceptanceConflict(t: TestContext, autoMode: boolean, refusal = false, advance?: "clean" | "conflict" | "question") {
   const f = fixture(t);
   f.agentSlots.configure({ ...f.agentSlots.limits, executor: 1, reviewer: 1 });
   const git = (...args: string[]) => {
@@ -14825,6 +14876,92 @@ async function checkAcceptanceConflict(t: TestContext, autoMode: boolean, refusa
   assert.equal(repaired.data.acceptanceRepair.phase, "checking");
   f.setRunning(card.id, false);
   await scheduler.refresh();
+  if (advance === "question") {
+    const { id } = card;
+    let calls = 0;
+    f.setReviewer(async () => {
+      calls++;
+      return { summary: "Decision needed", needsHuman: true, findings: [], evidence: ["Checked"], ownerQuestion: "Which mode?" };
+    });
+    scheduler.tick();
+    await scheduler.done();
+    const list = async () => (await f.cli(["list", "--compact"])).data;
+    const before = (await list()).tasks[0];
+    assert.equal(before.questionAudience, "owner");
+    git("commit", "--allow-empty", "-m", "fix: advance during question");
+    const head = git("rev-parse", "HEAD");
+    const tick = async () => {
+      await scheduler.refresh();
+      scheduler.acceptanceTick();
+      scheduler.tick();
+      await scheduler.done();
+      return (await list()).tasks[0];
+    };
+    const waiting = await tick();
+    assert.equal(waiting.acceptanceRepair.waitingTarget?.head, head);
+    await wait(Math.max(0, waiting.acceptanceRepair.waitingTarget.notBefore - Date.now()));
+    const checked = await tick();
+    assert.equal(checked.acceptanceRepair.targetHead, head);
+    assert.equal(checked.acceptanceRepair.phase, "checking");
+    assert.equal(checked.questionAudience, "owner");
+    assert.equal(f.activeOperations(), 0);
+    const renderer = source("renderer.js");
+    const status = renderer.slice(renderer.indexOf("function queuePauseLabel("), renderer.indexOf("function taskIndicator("));
+    const frame = { board: await list(), reviewingTasks: { [id]: "checking" } };
+    const actions = new Map<string, () => void>();
+    const node = { before() {}, append() {} };
+    let opened = "";
+    const review = renderer.slice(renderer.indexOf("async function showReview("), renderer.indexOf("function providerAuthSettings("));
+    const ui = runInNewContext(status + review + "\n({ renderAgentRunStatus, acceptanceRepairStatus, showReview })", {
+      frame, t: (key: string) => localization.text(key, {}, "ru"),
+      form: () => node, body: node, taskInSheet: undefined,
+      element: (_tag: string, text: string) => ({ textContent: text }),
+      button: (label: () => string, action: () => void) => {
+        actions.set(label(), action);
+        return {};
+      },
+      showTask: (taskId: string, dialogue: boolean) => {
+        if (dialogue) opened = taskId;
+      },
+    });
+    const target = { textContent: "", childNodes: [1], hidden: false };
+    const [sequence] = checked.openOwnerQuestionSequences;
+    for (const command of ["show", "review"]) {
+      const { data } = await f.cli([command, id, "--compact"]);
+      assert.equal(data.questionAudience, "owner");
+      assert.deepEqual(data.openOwnerQuestionSequences, [sequence]);
+      assert.equal(data.acceptanceRepair.phase, "checking");
+    }
+    delete frame.reviewingTasks[id];
+    ui.renderAgentRunStatus(target, before);
+    assert.ok(target.textContent.includes("Нужно решение владельца · #" + sequence), target.textContent);
+    assert.equal(ui.acceptanceRepairStatus(checked), target.textContent);
+    await ui.showReview(checked);
+    actions.get("Открыть диалог")!();
+    assert.equal(opened, id);
+    ui.renderAgentRunStatus(target, checked, { compactQueue: true });
+    assert.equal(target.hidden, true);
+    f.restartReviewRuntime();
+    scheduler = f.schedule(await list(), noManagerTurn);
+    assert.equal((await tick()).revision, checked.revision);
+    assert.equal(calls, 1);
+    frame.board = await list();
+    ui.renderAgentRunStatus(target, checked);
+    assert.match(target.textContent, /владельца/);
+    const answer = await f.cli(["chat", id], {
+      text: "Use the first mode", model: "fixture", effort: "low", ownerQuestionSequence: sequence,
+    });
+    assert.equal(answer.ok, true, JSON.stringify(answer.error));
+    frame.board = await list();
+    assert.equal(frame.board.tasks[0].questionAudience, undefined);
+    ui.renderAgentRunStatus(target, checked);
+    assert.equal(target.textContent, "Ожидает одобрения ревьюера");
+    frame.reviewingTasks[id] = "accepting";
+    ui.renderAgentRunStatus(target, checked);
+    assert.equal(target.textContent, "Приёмка задачи");
+    assert.equal(f.cliCalls.filter(args => args[0] === "start" && args[1] === id).length, startsBeforeRepair + 1);
+    return;
+  }
   if (refusal) {
     const raw = "Invalid prompt: your prompt was flagged as potentially violating our usage policy. Private diagnostic";
     let calls = 0;
@@ -15023,13 +15160,18 @@ async function checkAcceptanceConflict(t: TestContext, autoMode: boolean, refusa
     await tick();
     const waiting = await show();
     assert.equal(waiting.acceptanceRepair.waitingTarget.head, target);
+    // Reading the board after restart can outlast the target stabilization delay.
+    const { notBefore } = waiting.acceptanceRepair.waitingTarget;
+    f.setClock(notBefore - 1);
     f.restartReviewRuntime();
     scheduler = f.schedule(await list(), noManagerTurn);
     await tick();
     assert.equal((await show()).revision, waiting.revision);
     assert.equal(calls, 0);
     f.waitForPlan(true);
-    await new Promise(resolve => setTimeout(resolve, waiting.acceptanceRepair.waitingTarget.notBefore - Date.now() + 10));
+    // The CLI runs in a separate process and checks the real deadline too.
+    await wait(Math.max(0, notBefore - Date.now()));
+    f.setClock(Date.now());
     await tick();
     assert.equal((await show()).revision, waiting.revision);
     f.waitForPlan(false);

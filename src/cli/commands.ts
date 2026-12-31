@@ -140,6 +140,8 @@ const help = [
   "          list --archived, archive sweep, archive cancelled, chat TASK-ID, attachment add TASK-ID, attachment read TASK-ID",
   "          chat TASK-ID --stdin (owner answer in ready, in_progress, blocked or review: text, model, effort,",
   "            ownerQuestionSequence from show.openOwnerQuestionSequences, optional revision and stable requestId UUID)",
+  "          After conflict repair, checking is a saved phase. See show or review for questionAudience.",
+  "            Read show history. Link each owner answer via chat or manager reply via expert-message replyTo.",
   "          review-artifact TASK-ID --stdin (revision, source, sha256 and optional offset)",
   "          review-queue (Git status and submission time for tasks in review)",
   "          attachment cover TASK-ID --stdin (file and revision)",
@@ -427,7 +429,8 @@ function reviewWithSettings(store: BoardStore, task: Task, review: ReturnType<ty
     ...(clarification ? { reviewClarification: {
       ...clarification.reviewClarification, text: clarification.text, replyTo: clarification.expertMessage?.replyTo,
     } } : {}),
-    questionAudience: taskQuestionState(task, current).questionAudience,
+    ...taskQuestionState(task, current),
+    acceptanceRepair: task.acceptanceRepair,
     ...(current?.responsible && currentReviewApproval(task)?.reviewApproval?.targetHead !== review.targetHead
       ? { reviewHandoff: current } : {}),
     ...(currentNote?.stop ? { reviewStop: currentNote.stop } : {}),
@@ -464,7 +467,7 @@ type CachedCard = {
   acceptedSummary?: string;
   response?: ReturnType<typeof latestTargetResponse>;
   pendingHandoff?: { targetHead: string; previous?: number };
-  remainingAudience?: ReturnType<typeof taskQuestionAudience>;
+  remainingQuestions?: ReturnType<typeof taskQuestionState>;
 };
 
 function snapshotBoard(store: BoardStore, compact = false, cache = new Map<string, CachedCard>(),
@@ -503,7 +506,7 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
           targetHead: pending.targetHead,
           previous: latestTargetResponse(task, true, pending.sequence - 1)?.sequence,
         },
-        remainingAudience: response && taskQuestionState(task, response).questionAudience,
+        remainingQuestions: response && taskQuestionState(task, response),
         file: { mtimeMs, ctimeMs, ino, size },
         task: compactTask(task, header.settings),
         approvalMode,
@@ -531,7 +534,7 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
     const acceptanceWaits = reviews.waits;
     const inbox: ReturnType<typeof managerInbox> = [];
     let delegation: ReturnType<typeof readBoardProjectRules> | undefined;
-    const tasks = cards.map(({ task, review, target, approval, note, inbox: messages, response, pendingHandoff, remainingAudience }) => {
+    const tasks = cards.map(({ task, review, target, approval, note, inbox: messages, response, pendingHandoff, remainingQuestions }) => {
       let reviewTargetHead: string | null | undefined;
       const mode = taskReviewMode(task, header.settings);
       const reviewPending = task.status === "review" && exists(store.pendingPath(task.id)) ? true as const : undefined;
@@ -566,8 +569,8 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
       const reviewNoted = currentNote && !currentNote.missingStages && currentNote.targetHead === reviewTargetHead;
       // The branch can advance without changing the cached card file.
       const current = response && response.targetHead === reviewTargetHead ? response : undefined;
-      if (current) {
-        task = { ...task, questionAudience: remainingAudience };
+      if (current && remainingQuestions) {
+        task = { ...task, ...remainingQuestions, questionAudience: remainingQuestions.questionAudience };
       }
       for (const message of messages) {
         if (message.draftQuestion && task.dependencies?.length && !message.draftCommandSkill &&

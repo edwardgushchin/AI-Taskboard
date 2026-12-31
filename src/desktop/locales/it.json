@@ -192,6 +192,7 @@
   "backup.retention": "I backup scadono 24 ore dopo la creazione. La copia ripristinata si apre in una nuova cartella con la modalità automatica disattivata.",
   "backup.confirm": "Ripristinare la bacheca in {project} dal backup del {date}?",
   "task_question.approval_blocked": "Potrai approvare la bozza quando l’agente chiuderà la domanda nel dialogo della scheda.",
+  "task_question.resume_review": "Per proseguire la revisione serve una risposta a ogni domanda nel dialogo.",
   "task_question.open_dialogue_button": "Apri il dialogo",
   "task_question.needs_answer": "Domanda aperta",
   "task_question.open_dialogue": "Domanda aperta. Apri il dialogo della scheda",

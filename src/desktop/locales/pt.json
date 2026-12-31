@@ -192,6 +192,7 @@
   "backup.retention": "As cópias expiram 24 horas após a criação. A cópia restaurada abre numa nova pasta com o modo automático desativado.",
   "backup.confirm": "Restaurar o quadro em {project} a partir da cópia de {date}?",
   "task_question.approval_blocked": "Poderá aprovar o rascunho quando o agente fechar a pergunta no diálogo da tarefa.",
+  "task_question.resume_review": "Para continuar a revisão, é preciso responder a cada pergunta no diálogo.",
   "task_question.open_dialogue_button": "Abrir diálogo",
   "task_question.needs_answer": "Pergunta pendente",
   "task_question.open_dialogue": "Pergunta pendente. Abrir diálogo da tarefa",

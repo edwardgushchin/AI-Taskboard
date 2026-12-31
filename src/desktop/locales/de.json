@@ -192,6 +192,7 @@
   "backup.retention": "Sicherungen laufen 24 Stunden nach der Erstellung ab. Die wiederhergestellte Kopie öffnet sich in einem neuen Ordner mit deaktiviertem Automatikmodus.",
   "backup.confirm": "Board unter {project} aus der Sicherung vom {date} wiederherstellen?",
   "task_question.approval_blocked": "Der Entwurf kann freigegeben werden, sobald der Agent die Frage im Aufgabendialog schließt.",
+  "task_question.resume_review": "Für die weitere Prüfung ist eine Antwort auf jede Frage im Dialog erforderlich.",
   "task_question.open_dialogue_button": "Dialog öffnen",
   "task_question.needs_answer": "Offene Frage",
   "task_question.open_dialogue": "Offene Frage. Aufgabendialog öffnen",
