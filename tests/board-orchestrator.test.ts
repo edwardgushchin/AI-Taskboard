@@ -5957,6 +5957,7 @@ test("CLI expert directory recovery", async t => {
     join(dirname(modulePath), "agent-instructions"), { recursive: true });
   cpSync(new URL("../src/desktop/cli-snapshot.ts", import.meta.url), modulePath);
   const clientPath = join(dirname(modulePath), "cli.ts");
+  cpSync(new URL("../src/cli/dependency-failure.ts", import.meta.url), join(root, "src", "cli", "dependency-failure.ts"));
   cpSync(new URL("../src/desktop/cli.ts", import.meta.url), clientPath);
   const client: typeof import("../src/desktop/cli.ts") = await import(pathToFileURL(clientPath).href);
   const guard: typeof import("../src/desktop/cli-snapshot.ts") = await import(pathToFileURL(modulePath).href);
@@ -6115,9 +6116,20 @@ test("a board snapshot with auto-review on wakes the manager once per submitted 
     const entry = entries.find(entry => entry.owner === process.pid && entry.task === task && entry.kind === "task");
     if (entry) entry.state = state;
   });
-  await f.cli(["init"]);
+  await f.cli(["init"], { git: false });
+  await f.cli(["settings"], { reviewMode: "human", autoMode: false });
   const { data: card } = await f.cli(["create"], plannedDraft({ title: "Review target" }));
   assert.equal(card.id, "T-0001");
+  assert.equal((await f.cli(["approve", card.id])).ok, true);
+  assert.equal((await f.cli(["start", card.id])).ok, true);
+  const submit = async () => {
+    const { data: preview } = await f.cli(["preview", card.id]);
+    const result = await f.cli(["submit", card.id], {
+      token: preview.token, noChanges: true, summary: "Review target", checks: ["Verified"],
+    });
+    assert.equal(result.ok, true, JSON.stringify(result.error));
+  };
+  await submit();
   const goalBinding = { provider: "codex", id: f.threadId, goal: { objective: "Saved goal", status: "active" } };
   writeJson(f.binding, goalBinding);
   let calls = 0;
@@ -6138,8 +6150,7 @@ test("a board snapshot with auto-review on wakes the manager once per submitted 
     }
     return { text: "Waiting for human judgment." };
   };
-  const board = { project: join(f.folder, "project"), settings: { reviewMode: "human", autoMode: false },
-    tasks: [{ id: "T-0001", status: "review", revision: 7, expertReviewPlanned: true }] };
+  const { data: board } = await f.cli(["list", "--compact"]);
   const watch = f.schedule(board, respond);
   activity = watch.reviewing;
   watch.tick();
@@ -6177,7 +6188,13 @@ test("a board snapshot with auto-review on wakes the manager once per submitted 
   assert.deepEqual(Object.keys(watch.reviewing()), []);
   watch.tick();
   assert.equal(calls, 1);
-  board.tasks[0].revision++;
+  const returned = await f.cli(["request-changes", card.id], {
+    actor: "manager", reviewMode: "manager", revision: board.tasks[0].revision, targetHead: null,
+    reason: "Clarify the verification report.",
+  });
+  assert.equal(returned.ok, true, JSON.stringify(returned.error));
+  await submit();
+  await watch.refresh();
   watch.tick();
   await watch.done();
   assert.equal(calls, 2);
@@ -6314,7 +6331,16 @@ test("automatic manager review reconciles terminal history against the current s
           scenario === "closed after acceptance" ? "closed-review" : "first-review");
         await tick(2_000);
       }
-      assert.deepEqual(f.managerTurnReads, [scenario === "closed after acceptance" ? "closed-review" : "first-review"]);
+      if (scenario === "completed with decision") {
+        // The persisted decision makes the previous snapshot stale before a slot can be reserved.
+        const { data } = await f.cli(["timeline", task.id]);
+        assert.ok(data.events.some((event: { reason?: string }) => event.reason?.endsWith(" stale")));
+        await watch.refresh();
+        await tick(20_000);
+        assert.deepEqual(f.managerTurnReads, []);
+      } else {
+        assert.deepEqual(f.managerTurnReads, [scenario === "closed after acceptance" ? "closed-review" : "first-review"]);
+      }
       assert.equal(starts, scenario === "completed with decision" ? 1 : 2);
       const reviewed = (await f.cli(["show", task.id])).data;
       assert.equal(reviewed.status, "done");
