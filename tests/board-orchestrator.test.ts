@@ -1300,7 +1300,10 @@ test("late draft manager reply checks the release again before confirming the cu
     awaitingAnswer: false, awaitingOwnerAnswer: false, dialogueAudience: "owner", text: "Задача готова к утверждению.",
   };
   await cli(["chat", id], { ...ready, revision: review.revision });
-  assert.equal((await show()).draftConfirmed, true);
+  const waiting = await show();
+  assert.equal(waiting.draftConfirmed, false);
+  assert.equal(waiting.awaitingAnswer, true);
+  assert.deepEqual((await cli(["manager-inbox"])).map((item: { sequence: number }) => item.sequence), [question.sequence]);
   const mail = {
     actor: "manager", to: id, replyTo: question.sequence, kind: "update",
     text: `Веха ${milestone.title} назначена. Проверить зависимости ${release.id} не удалось. Доступен только назначенный черновик.`,
