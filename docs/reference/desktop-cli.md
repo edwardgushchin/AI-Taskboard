@@ -36,7 +36,7 @@ ai-taskboard --project . --json check-log T-0001 last-error
 | `source foldTechnicalDetails.chat-report-details` | Диалог → технические детали | `boardHistory` | Текст сообщения | Сверить блок под заголовком |
 | `source renderCardHistory` | Сервер → история карточки | `serverBoards.action` | history с id, after, latest | Сравнить время, действие и ревизию, импортированную историю взять из refresh |
 | `source renderCard` | Сервер → правка карточки | `serverBoards.refresh` | Карточки и права | Сравнить ревизию до и после edit |
-| `source subscribe` | Доска → карточки | `bootstrap` | board, tasks, archived | Архивировать и перечитать |
+| `source subscribe` | Доска → карточки | `bootstrap` | board, tasks, archived, `launchWaits[ID].reason` и `at` | Архивировать и перечитать. Сверить ожидание с подсказкой на готовой карточке. Песочные часы при `executor-busy` и `reviewer-busy`, пауза при `quota` |
 | `source onDesktopView` | Окно → представление | `view.state` | project, sheet, task | Открыть и закрыть карточку |
 | `source serverBoards.onDesktopView` | Сервер → представление | `serverBoards.view` | board, visible, ready | Вызвать state после фильтра |
 | `source onNotificationSource` | Уведомления → источник | `openNotification` | ID уведомления | Сверить проект и карточку через view.state |
@@ -69,7 +69,7 @@ ai-taskboard --project . --json check-log T-0001 last-error
 | `workflow chat` | `chat ID` | Карточка → диалог, автор сообщения | revision, actor, text, model, effort и при наличии files | Проверить сообщение и файлы в history |
 | `workflow draft-discussion` | `draft-discussion ID` | Обсуждение черновика, диспетчер приложения | phase по текущему состоянию, для привязки хода clientId и turnId | Перечитать draftDiscussion и событие перехода |
 | `workflow defer-owner-question` | `defer-owner-question ID` | Диалог менеджера → task_defer_owner_question | actor manager, revision, question, reason | Сверить deferredOwnerQuestions без ответа владельца |
-| `workflow draft-dependency` | `draft-dependency ID` | Менеджер → вопрос черновика | replyTo, revision, ownerSequence, ownerText, existingId или draft, reviewedMatches | Сверить dependencyId и sequence либо запрос выбора |
+| `workflow draft-dependency` | `draft-dependency ID` | Менеджер → вопрос черновика | replyTo, revision, ownerSequence, ownerText, existingId или draft, reviewedMatches | Для «Да» на вопрос об одном ID сверить `subject` при `authorizeOnly: true` с `existingId`. Проверить dependencyId и sequence либо запрос выбора |
 | `workflow draft-release-dependency` | `draft-release-dependency ID` | Менеджер → исправление зависимости выпуска | replyTo, revision, releaseRevision | Сверить зависимость черновика и веху выпуска |
 | `workflow spawn-child` | `spawn-child ID` | Исполнитель периодической задачи → дочерняя работа | key, basis и existingId либо данные новой карточки | Повтор с тем же key возвращает прежний ID |
 | `workflow message` | `message ID` | Исполнитель → сообщение менеджеру | kind, text, при ответе replyTo | Сверить sequence в manager-inbox |

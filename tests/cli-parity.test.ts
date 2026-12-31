@@ -2983,7 +2983,11 @@ async function checkDesktopIsolation(t: TestContext) {
   const restarted = await start();
   try {
     assert.deepEqual(await run(projects[0]), expected[0]);
-    assert.equal(received.length, 5);
+    const wait = { task: "T-0902", event: "dispatch", result: "waiting", reason: "executor-busy", at: "2026-12-31T11:24:48.924Z" };
+    handlers.set("board:bootstrap", () => ({ launchWaits: { [wait.task]: wait } }));
+    const snapshot = await desktopCli(projects[0], profile, "bootstrap", { args: [] });
+    assert.deepEqual(snapshot, { ok: true, data: { launchWaits: { [wait.task]: wait } } });
+    assert.equal(received.length, 6);
   } finally {
     restarted.close();
   }

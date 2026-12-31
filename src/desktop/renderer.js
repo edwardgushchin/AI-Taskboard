@@ -1682,15 +1682,19 @@ function renderAgentRunStatus(target, task, { compactQueue = false, meta } = {})
       "reviewer-busy": "ui.waiting_for_a_reviewer_slot_8918dd95",
       milestones: "ui.could_not_load_github_milestones_check_your_conn_1a4e6e9b",
     };
-    const label = wait.reason === "scheduled" && boardTask.schedule
-      ? t(labels.scheduled) + " " + shortDate(boardTask.schedule.nextAt)
-      : t(labels[wait.reason]);
-    const detail = label + " · " + shortDate(wait.at);
-    if (compactQueue && wait.reason === "quota") {
-      showQueuePause(target, detail);
+    const label = labels[wait.reason];
+    const nextRun = wait.reason === "scheduled" && boardTask.schedule
+      ? " " + shortDate(boardTask.schedule.nextAt) : "";
+    const detail = () => t(label) + nextRun + " · " + shortDate(wait.at);
+    if (compactQueue && (wait.reason === "executor-busy" || wait.reason === "reviewer-busy")) {
+      showQueueHourglass(target, detail);
       return;
     }
-    target.textContent = detail;
+    if (compactQueue && wait.reason === "quota") {
+      showQueuePause(target, detail());
+      return;
+    }
+    target.textContent = detail();
     target.hidden = false;
     return;
   }
