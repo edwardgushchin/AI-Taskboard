@@ -35,6 +35,20 @@ test("manager diagnostics distinguish waiting, available time, recovery and stop
   const waiting = read();
   assert.deepEqual([waiting.status, waiting.satisfied, waiting.waitingMs, waiting.idleMs],
     ["waiting", false, 90_000, 0]);
+  assert.match(waiting.capacityReason, /без готовой разовой работы — 4/);
+  const blockedReady = createTask("T-0567", { actor: "user", title: "Blocked by first" });
+  blockedReady.status = "ready";
+  Object.assign(blockedReady, { unfinishedDependencies: [task.id] });
+  board.tasks.push(blockedReady);
+  assert.match(read().capacityReason, /T-0567 — ожидает T-0566/);
+  const snapshot = { ...state, waitFor: goalQueueCondition(board.tasks, [], new Set(), 4, now).waitFor };
+  const signal = { kind: "executor-release" as const, id: "r", owner: 0, releasedAt: 80_000, releasedTask: blockedReady.id };
+  const pending = managerStatus(board, goal, snapshot, [signal], 4, now);
+  assert.deepEqual([pending.status, pending.event, pending.wait?.task], ["pending", "executor-release", task.id]);
+  assert.equal(managerStatus(board, goal, snapshot, [{ ...signal, releasedTask: task.id }], 4, now).status, "waiting");
+  assert.equal(managerStatus(board, goal, { ...snapshot, executorReleaseId: signal.id }, [signal], 4, now).status, "waiting");
+  assert.equal(managerStatus(board, goal, { ...snapshot, dispatchPause: "budget" }, [signal], 4, now).status, "budget");
+  board.tasks.pop();
   assert.equal(read({ planningWait: { ...wait, reason: "" } }).reason, "Причина неизвестна");
   const missing = read({ planningWait: { ...wait, task: "T-0999" } });
   assert.deepEqual([missing.status, missing.satisfied, missing.deadline], ["unknown", null, null]);

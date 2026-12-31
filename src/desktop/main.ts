@@ -128,7 +128,7 @@ import { readManagerImage, saveManagerImage } from "./manager-images.ts";
 import { createAgentSlots, desktopAppName, parseAgentLimits, readProfileTaskLimits } from "./agent-limits.ts";
 import { acknowledgeInterval, goalQueueCondition, intervalDeadline, iterativeEnabled, ownerIterationDirective,
   executorSnapshot, goalDecision, sameGoalDecision, verifyGoalDecision,
-  reserveWait, planningWait, stillWaiting, finishPlanning, boardDecisions, goalCardQuestions, pendingGoalInstructions, goalEventConditions, goalReserveTarget, iterationDirectiveAfterEdit, normalizeGoalRules, readIterativeGoal, saveIterativeGoal,
+  reserveWait, planningWait, stillWaiting, finishPlanning, boardDecisions, goalCardQuestions, reserveWhileWaiting, pendingGoalInstructions, goalEventConditions, goalReserveTarget, iterationDirectiveAfterEdit, normalizeGoalRules, readIterativeGoal, saveIterativeGoal,
   type GoalReason, type IterationDirective, type IterativeGoalState } from "./iterative-goal.ts";
 import type { taskActivity } from "../cli/task-activity.ts";
 import { LaunchWaits } from "./launch-waits.ts";
@@ -4052,11 +4052,13 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
             !board.tasks.some(task => task.status === "in_progress" || task.status === "review");
           const stopped = sameReserve && state.reserveAttempt === "stopped" && !accepted && !slotReleased &&
             !reasons.some(reason => reason.kind === "status" || reason.kind === "submitted" || reason.kind === "blocked");
-          const reserveDue = waitFor && !pendingWait && !stopped && (resolved || idle || accepted ||
+          const waitingFor = pendingWait ? reserveWhileWaiting(state, waitFor, confirmedDrafts,
+            Boolean(slotReleased && executorRelease?.releasedTask !== state.planningWait?.task), Boolean(accepted)) : undefined;
+          const reserveDue = waitFor && (!pendingWait || waitingFor) && !stopped && (resolved || idle || accepted ||
             confirmedDrafts?.length || retryReserve || slotReleased || state.waitFor !== waitFor || observedOnly ||
             (!resetReserve && reserveFreeSlots > (state.freeExecutorSlots ?? limit)));
           if (reserveDue && ready !== undefined && target !== undefined) {
-            reasons.push({ kind: "reserve", ready, target, freeExecutorSlots,
+            reasons.push({ kind: "reserve", ready, target, freeExecutorSlots, ...(waitingFor ? { waitingFor } : {}),
               ...(confirmedDrafts?.length ? { confirmedDrafts } : {}) });
           }
           if (questionKeys.length) reasons.push({ kind: "instructions" });
@@ -4073,6 +4075,9 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
                 "with `Waiting for:` followed by the exact event that allows more work. Explain the shortfall in the same report. " +
                 "For a board event supply wait with kind, task and current revision (budget needs only kind). " +
                 "If progress requires one specific draft, pass its ID as requiredDraftId. " : "") +
+              (waitingFor ? "The existing card wait remains active. Plan independent work only. " : "") +
+              (pending.some(message => message.postMerge) ?
+                "Handle post-merge instructions once. Check existing assignments before creating follow-up work. " : "") +
               (instructions.length ? "Read new owner instructions via goal_inbox. " : "") +
               (decisions?.reasons.length ? "Handle only listed decisions. Read task_show first. Approve eligible drafts via task_approve. " +
                 "For questions use replyTo=sequence with task_message or team_message per manager_inbox. " +
@@ -6853,7 +6858,15 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         (waiting && !sameGoalDecision(observed, decision)))) {
       throw new TaskboardError("REVISION_CONFLICT", "Read goal_read and reassess the waiting condition against the current board.");
     }
-    if (source === "report" && reserveReason && next.reserveTurn) {
+    if (reserveReason?.waitingFor && next.planningWait && next.reserveTurn) {
+      if (stillWaiting(next.planningWait, project, before.goalId, fresh.tasks, fresh.settings.autoQueue, false)) {
+        next.reserveTurn.waiting = true;
+      } else {
+        next.planningWait = undefined;
+      }
+    }
+    if (source === "report" && reserveReason && next.reserveTurn &&
+        (!reserveReason.waitingFor || waitInput !== undefined || next.requiredDraftId)) {
       next.planningWait = undefined;
       next.reserveTurn.waiting = false;
       if (waitInput !== undefined) {
@@ -6869,7 +6882,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       next.waitFor = decision.waitFor;
       const done = new Set(fresh.tasks.filter(task => task.status === "done").map(task => task.id));
       next.reserveTurn.waiting = waitInput === undefined ?
-        Boolean(next.requiredDraftId || reserveWait(next.step, done)) : Boolean(next.planningWait);
+        Boolean(next.planningWait || next.requiredDraftId || reserveWait(next.step, done)) : Boolean(next.planningWait);
     }
     if (source === "final" && reserveCompleted &&
         !next.reserveTurn?.waiting && decision.waitFor && decision.waitFor === next.waitFor) {
@@ -8377,7 +8390,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
               ...before, observation: decision.facts, waitFor: preparesReserve ? iteration.waitFor : before.waitFor,
               reserveDrafts: preparesReserve ? iteration.reserveDrafts : before.reserveDrafts,
               reserveTurn: preparesReserve ? { file: managerHistoryFile(startedAt, runId) } : before.reserveTurn,
-              planningWait: preparesReserve ? undefined : before.planningWait,
+              planningWait: preparesReserve && !reserveReason?.waitingFor ? undefined : before.planningWait,
               planningProblem: preparesReserve ? undefined : before.planningProblem,
               reserveAttempt: !preparesReserve ? before.reserveAttempt : !iteration.retryReserve ? "started" :
                 before.reserveAttempt === "last-pending" ? "last-used" : "retry-used",

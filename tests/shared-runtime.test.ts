@@ -235,7 +235,9 @@ test("unconfirmed recovery backs off, releases the executor slot and rechecks ne
     assert.ok(other);
     other.run(() => rememberExecutorTurn(project, "T-0002", { threadId, clientId: "other-request", turnId: "other-turn" }));
     other();
-    assert.equal(runtimeEntries(project).find(entry => entry.kind === "executor-release")?.id, "executor-release:" + other.id);
+    const released = runtimeEntries(project).find(entry => entry.kind === "executor-release");
+    assert.equal(released?.id, "executor-release:" + other.id);
+    assert.equal(released?.releasedTask, "T-0002");
     now += pause ?? 0;
   }
   assert.equal(turnRecoveryExhausted(pending()), true);

@@ -76,7 +76,7 @@ import { recordBoardChange } from "../src/cli/timeline.ts";
 import { LaunchWaits } from "../src/desktop/launch-waits.ts";
 import { hasDispatchPlan, launchableTasks, needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
 import { reserveWait, planningWait, stillWaiting, finishPlanning, goalDecision, sameGoalDecision, verifyGoalDecision, executorSnapshot, acknowledgeInterval, advanceInterval, goalQueueCondition, intervalDeadline, iterativeEnabled, ownerIterationDirective,
-  boardDecisions, goalCardQuestions, pendingGoalInstructions, goalEventConditions, goalReserveTarget, iterationDirectiveAfterEdit, normalizeGoalRules,
+  boardDecisions, goalCardQuestions, reserveWhileWaiting, pendingGoalInstructions, goalEventConditions, goalReserveTarget, iterationDirectiveAfterEdit, normalizeGoalRules,
   readIterativeGoal, saveIterativeGoal } from "../src/desktop/iterative-goal.ts";
 import { automationDelivery, pendingReviewApprovals } from "../src/desktop/automation-delivery.ts";
 import { createAgentSlots } from "../src/desktop/agent-limits.ts";
@@ -122,7 +122,7 @@ const dispatcherSource = stripTypeScriptTypes(main.statements.map(node => node.g
   text.startsWith("const projectClosing =") || text.startsWith("let restartQuiescing =") ||
   text.startsWith("function scheduleAutoBoard(")).join("\n"));
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII=", "base64");
-const dispatcherRecovery = { reserveWait, stillWaiting, finishPlanning, boardDecisions, goalCardQuestions, pendingGoalInstructions, hasDispatchPlan, executorSnapshot, runtimeEntries, onBoard, runtimeLocation, queueMissingExecutorContinuations, taskWriterId, TaskboardError,
+const dispatcherRecovery = { reserveWait, stillWaiting, finishPlanning, boardDecisions, goalCardQuestions, reserveWhileWaiting, pendingGoalInstructions, hasDispatchPlan, executorSnapshot, runtimeEntries, onBoard, runtimeLocation, queueMissingExecutorContinuations, taskWriterId, TaskboardError,
   mergeDeferred, autoQueuePaused, join, readJson, completedManagerAnswer,
   quotaPlanSettings: () => ({ enabled: false }),
   readAutoBoardVersion: async () => undefined,
@@ -353,7 +353,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
     quotaInterruption, refreshQuota: async () => [], quotaPlanSettings,
     managerStatus, currentActiveGoal: activeManagerGoal, currentManagerGoal: managerGoalState, managerGoalBinding,
     acknowledgeInterval, intervalDeadline, iterativeEnabled, ownerIterationDirective, iterationDirectiveAfterEdit,
-    reserveWait, planningWait, stillWaiting, finishPlanning, boardDecisions, goalCardQuestions, pendingGoalInstructions, normalizeGoalRules, readIterativeGoal, saveIterativeGoal, goalDecision, sameGoalDecision, verifyGoalDecision, structuredClone,
+    reserveWait, planningWait, stillWaiting, finishPlanning, boardDecisions, goalCardQuestions, reserveWhileWaiting, pendingGoalInstructions, normalizeGoalRules, readIterativeGoal, saveIterativeGoal, goalDecision, sameGoalDecision, verifyGoalDecision, structuredClone,
     applicationUpdates, applicationUpdateTools, updateOwner: undefined, updateProject: undefined,
     scheduleAutoBoard: () => {}, scheduleDraftDiscussions: () => {}, scheduleLimitChat: () => {},
     scheduleDraftDiscussionChecks: () => {},
@@ -4268,7 +4268,7 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
     })[],
   };
   let slots: { kind: string; role: string; task: string; turnRequest?: { clientId?: string; turnId?: string } }[] | undefined;
-  let executorRelease: { kind: string; id: string; releasedAt: number } | undefined;
+  let executorRelease: { kind: string; id: string; releasedAt: number; releasedTask?: string } | undefined;
   const watch = {
     board,
     get runtime() { return slots && (executorRelease ? [...slots, executorRelease] : slots); },
@@ -4379,7 +4379,8 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
         ...state, waitFor: receipt.waitFor, handled: receipt.handled, decisions: receipt.decisions,
         questions: [...state.questions, ...receipt.questions], reserveDrafts: receipt.reserveDrafts,
         reserveAttempt: preparesReserve ? "started" : state.reserveAttempt,
-        planningWait: preparesReserve ? undefined : state.planningWait,
+        planningWait: preparesReserve && !reasons.some((reason: { waitingFor?: string }) => reason.waitingFor) ?
+          undefined : state.planningWait,
         freeExecutorSlots: receipt.freeExecutorSlots, reserveEpoch: receipt.reserveEpoch,
         executorReleaseId: receipt.executorReleaseId,
       };
@@ -4694,6 +4695,44 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
     { kind: "instructions" },
   ]);
   assert.deepEqual(state.questions, ["answer"]);
+
+  waiting.awaitingOwnerAnswer = true;
+  board.tasks = [waiting];
+  const originalWait = planningWait({ kind: "owner", task: waiting.id, revision: waiting.revision },
+    project, goalId, "Waiting for owner", [waiting]);
+  state = { ...state, planningWait: originalWait, waitFor: JSON.stringify([4, [], []]),
+    reserveTurn: { file: "turn.json", waiting: true, completed: true } };
+  const previousCount = turns.length;
+  await tick();
+  assert.equal(turns.length, previousCount);
+  board.tasks.push({ ...confirmed, managerGoalId: goalId } as typeof confirmed);
+  await tick();
+  assert.equal(turns.length, previousCount + 1, "An independent draft can fill the reserve during a card wait.");
+  assert.equal(turnReasons.at(-1)?.[0].kind, "reserve");
+  assert.deepEqual(state.planningWait, originalWait);
+  await tick();
+  assert.equal(turns.length, previousCount + 1);
+  executorRelease = { kind: "executor-release", id: "same", releasedTask: waiting.id, releasedAt: Date.now() };
+  await tick();
+  assert.equal(turns.length, previousCount + 1);
+  executorRelease = { kind: "executor-release", id: "another", releasedTask: confirmed.id, releasedAt: Date.now() };
+  await tick();
+  await tick();
+  assert.equal(turns.length, previousCount + 2);
+  assert.deepEqual(state.planningWait, originalWait);
+
+  ownerMessages.length = 0;
+  const merged = { ...cards[1], status: "done", managerGoalId: goalId };
+  board.tasks = [merged];
+  state = { goalId, questions: [], rules: [{ kind: "submitted", scope: "board" }] };
+  Object.assign(merged, { activity: { submitted: { at: new Date().toISOString(), sequence: 100 } } });
+  const mail = { kind: "accept", id: merged.id, sequence: 100, postMerge: "Update the integration report" };
+  messages.push(mail);
+  await tick();
+  await tick();
+  assert.equal(turns.length, previousCount + 3);
+  assert.deepEqual(turnReasons.at(-1)?.map(reason => reason.kind), ["submitted", "instructions"]);
+  assert.deepEqual(state.questions, [merged.id + ":100"]);
 });
 
 async function noChangesReviewFixture(t: TestContext) {
@@ -13654,6 +13693,9 @@ test("manager diagnostics track owner instructions, thread drafts and goal card 
       assert.equal(status.status === "pending", Boolean(kind));
       assert.ok(panel.diagnostics.textContent.includes(status.reason));
       assert.ok(panel.diagnostics.textContent.includes(status.next));
+      assert.ok(status.capacityReason);
+      assert.ok(panel.diagnostics.textContent.includes(status.capacityReason));
+      assert.equal(status.capacityReason, reply.data.capacityReason);
     }
   };
   await check();

@@ -23,7 +23,7 @@ export type GoalReason =
   | { kind: "draft"; id: string; revision: number }
   | { kind: "question"; id: string; revision: number; sequence: number; basis?: string; dependencies?: string[] }
   | { kind: "interval" | "instructions" }
-  | { kind: "reserve"; ready: number; target: number; freeExecutorSlots: number; confirmedDrafts?: string[] }
+  | { kind: "reserve"; ready: number; target: number; freeExecutorSlots: number; confirmedDrafts?: string[]; waitingFor?: string }
   | { kind: "status" | "blocked" | "submitted" | "idle"; scope: string };
 
 export type IterativeGoalState = {
@@ -461,6 +461,16 @@ export function goalQueueCondition(tasks: ReserveTask[], planned: ReserveTask[],
     confirmedDrafts, reserveDrafts: reserveDrafts.sort((left, right) => left.id.localeCompare(right.id)) };
 }
 
+// A card wait suppresses retries of the same plan, not new work elsewhere on the board.
+export function reserveWhileWaiting(state: IterativeGoalState, waitFor: string | undefined,
+  drafts: string[] | undefined, released: boolean, accepted: boolean) {
+  const wait = state.planningWait;
+  if (!waitFor || !wait?.task || wait.kind === "budget" || state.requiredDraftId) return;
+  const newDraft = drafts?.some(id => id !== wait.task);
+  const observed = state.waitFor !== undefined && (state.waitFor !== waitFor || released);
+  return newDraft || observed || accepted ? wait.task : undefined;
+}
+
 export function goalReserveTarget(rule: Extract<GoalRule, { kind: "reserve" }>, limit: number) {
   return rule.threshold === "multiplier" ? rule.value * limit : rule.value;
 }
@@ -481,10 +491,10 @@ export function goalCardQuestions(board: {
     : task.goalThreadId && task.goalThreadId === threadId).map(task => [task.id, task]));
   for (const message of inbox) {
     const task = cards.get(message.id);
-    if (!task || message.draftQuestion || message.postMerge || message.targetChanged) {
+    if (!task || message.draftQuestion || message.targetChanged) {
       continue;
     }
-    if (message.kind === "decision" || (!decisions && message.kind === "question")) {
+    if (message.postMerge || message.kind === "decision" || (!decisions && message.kind === "question")) {
       const receipt = message.id + ":" + message.sequence + (message.dependencyState ? ":" + message.dependencyState : "");
       if (!goalMail.has(receipt) && !seen.has(receipt) &&
           !autoQueuePaused(board.settings, task.id) && !task.schedule?.paused) {

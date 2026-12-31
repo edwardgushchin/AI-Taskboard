@@ -104,6 +104,7 @@ export interface RuntimeEntry {
   };
   startedAt?: number;
   releasedAt?: number;
+  releasedTask?: string;
 }
 
 export type ExecutorFollowUp = Pick<RuntimeEntry, "continuation" | "automaticContinuation"> & {
@@ -862,7 +863,8 @@ export function registerRuntime(project: string, value: Omit<RuntimeEntry, "id" 
         // An admission or recovery probe alone is not a completed executor run.
         const previous = entries.findIndex(candidate => candidate.kind === "executor-release");
         if (previous >= 0) entries.splice(previous, 1);
-        entries.push({ id: "executor-release:" + entry.id, owner: 0, kind: "executor-release", releasedAt: Date.now() });
+        entries.push({ id: "executor-release:" + entry.id, owner: 0, kind: "executor-release", releasedAt: Date.now(),
+          releasedTask: entry.task });
       }
       const reason = typeof restart === "string" ? restart : undefined;
       if (restart || followUp) queueRestart(entries, entry, reason, budgetPaused, turnSettled, followUp);

@@ -1,6 +1,7 @@
-import { hasDispatchPlan, type DispatchTask } from "./auto-queue.ts";
+import { earliestOpenRelease } from "../cli/auto-queue.ts";
+import { hasDispatchPlan, launchObstacle, type DispatchTask } from "./auto-queue.ts";
 import type { RuntimeEntry } from "./board-runtime.ts";
-import { boardDecisions, goalCardQuestions, pendingGoalInstructions, goalQueueCondition, goalEventConditions, reserveWait, goalReserveTarget, intervalDeadline, iterativeEnabled, stillWaiting, type IterativeGoalState } from "./iterative-goal.ts";
+import { boardDecisions, goalCardQuestions, reserveWhileWaiting, pendingGoalInstructions, goalQueueCondition, goalEventConditions, reserveWait, goalReserveTarget, intervalDeadline, iterativeEnabled, stillWaiting, type IterativeGoalState } from "./iterative-goal.ts";
 import type { BoardSettings } from "../cli/model.ts";
 import { readGoalMessages, type managerGoalState } from "../cli/manager-goal.ts";
 import type { taskActivity } from "../cli/task-activity.ts";
@@ -66,8 +67,11 @@ export function managerStatus(board: { project: string; settings: BoardSettings;
   const released = free > 0 && release && (release.releasedAt ?? 0) > epoch && release.id !== state.executorReleaseId;
   const stopped = Boolean(state.planningProblem || state.reserveAttempt === "stopped");
   const changed = state.waitFor !== undefined && state.waitFor !== waitFor;
-  const draft = target !== null && (!wait || satisfied) ? confirmedDrafts?.[0] : undefined;
-  const reconsider = stopped && Boolean(waitFor) && (!wait || satisfied) && (changed || released);
+  const parallel = satisfied === false && reserveWhileWaiting(state, waitFor, confirmedDrafts,
+    Boolean(released && release?.releasedTask !== wait?.task), false);
+  const draft = target !== null && (!wait || satisfied || parallel) ?
+    confirmedDrafts?.find(id => !parallel || id !== parallel) : undefined;
+  const reconsider = parallel || (stopped && Boolean(waitFor) && (!wait || satisfied) && (changed || released));
   const pendingAction = decision || trigger || due || draft || instruction || reconsider;
   if (decision) {
     conditionKind = decision.kind;
@@ -215,12 +219,14 @@ export function managerStatus(board: { project: string; settings: BoardSettings;
     unknown, pending: "условие выполнено", running: "работает", paused: "пауза", idle: "простой", stopped: "повторы остановлены",
     budget: "лимит", recovering: "восстановление", waiting: "ожидание",
   };
+  const capacityReason = describeCapacity(tasks, planned, occupied, controls, now, free, ready, status);
   const lines = [
     `Цель — ${goal.status ?? unknown} · Менеджер — ${labels[status]}`,
     reason,
     `Наблюдение — ${time(now)} · Последний ход завершён — ${time(last)}`,
     `Простой (мс) — ${idleMs ?? unknown} · Ожидание (мс) — ${waitingMs ?? unknown}`,
     `Места заняты — ${slots.length} · Свободны — ${free} · Резерв — ${ready} / ${target ?? "не задан"}`,
+    capacityReason,
     `Карточка или событие — ${event ?? unknown} · Условие — ${conditionKind ?? unknown} (${condition})`,
   ];
   const waitingReason = wait?.reason ?? legacy;
@@ -229,5 +235,28 @@ export function managerStatus(board: { project: string; settings: BoardSettings;
   }
   lines.push(`Далее — ${next} · Срок — ${time(deadline)}`);
   return { observedAt: now, goal: goal.status, status, reason, lastTurnAt: last, idleMs, waitingMs,
-    occupied: slots.length, free, ready, target, event: event ?? null, conditionKind, wait, satisfied, next, deadline, lines };
+    occupied: slots.length, free, ready, target, capacityReason, event: event ?? null, conditionKind, wait, satisfied, next, deadline, lines };
+}
+
+function describeCapacity(tasks: Card[], planned: Card[], occupied: Set<string>, controls: BoardSettings["autoQueue"],
+  now: number, free: number, ready: number, status: string) {
+  if (!free) return "Все места исполнителей заняты.";
+  if (controls?.paused) return "Автозапуск очереди приостановлен.";
+  if (ready >= free) return "В очереди достаточно карточек для свободных мест.";
+  const release = earliestOpenRelease(tasks);
+  const eligible = new Set(planned);
+  const reasons: string[] = [];
+  for (const card of tasks) {
+    if (card.schedule || occupied.has(card.id) || card.status !== "ready") continue;
+    const obstacle = launchObstacle(card, now, controls, release, tasks);
+    const why = obstacle === "dependencies" ? "ожидает " + card.unfinishedDependencies?.join(", ") :
+      obstacle === "held" ? "ручная пауза" : obstacle === "write-blocked" ? "конфликт записи" :
+      obstacle === "owner" ? "вопрос владельцу" : obstacle === "manager" ? "вопрос менеджеру" :
+      obstacle === "earlier-release" ? "более ранняя веха" :
+      card.mergeRepair ? "восстановление слияния" : !eligible.has(card) ? "нет плана запуска" : "";
+    if (why) reasons.push(card.id + " — " + why);
+  }
+  const deficit = "Свободных мест без готовой разовой работы — " + (free - ready) + ".";
+  if (reasons.length) return deficit + " " + reasons.join(". ");
+  return deficit + (status === "budget" ? " Действует лимит менеджера." : "");
 }
