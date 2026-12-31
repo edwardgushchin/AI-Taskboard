@@ -3,9 +3,9 @@ import type { DocumentScan } from "../cli/model.ts";
 import { scansStdin } from "./skill-command.ts";
 import { isDeepStrictEqual } from "node:util";
 import { type BoardStore, locateBoard, onBoard } from "../cli/storage.ts";
-import { requireRevision, requireState, TaskboardError } from "../cli/model.ts";
+import { matchesTimeoutSkill, requireRevision, requireState, TaskboardError } from "../cli/model.ts";
 import type { ReviewSkillAttempt, SkillCheck, Task, TaskEvent } from "../cli/model.ts";
-import { cargoManifestIssue, reviewSkillBinding, reviewSkillTools, requireReviewSkillActions, skillCommandArgs, skillProofScope, stageEpoch } from "../cli/expert-team.ts";
+import { cargoManifestIssue, reviewSkillBinding, reviewSkillTools, requireReviewSkillActions, skillCommandArgs, skillCommandSeconds, skillProofScope, stageEpoch } from "../cli/expert-team.ts";
 import { verifyReviewDecision } from "../cli/acceptance.ts";
 import { reviewArtifactFiles } from "../cli/artifacts.ts";
 import { cliFailure } from "./cli.ts";
@@ -150,7 +150,12 @@ export function skillEvidence(project: string, phase: "work" | "review", session
         if (scan && (typeof input.stdin !== "string" || !input.stdin.trim() || input.stdin.includes("\0"))) {
           throw new TaskboardError("INVALID_INPUT", "Supply the nonempty summary in stdin for scan.py -.");
         }
-        const timeout = task.skillTimeouts?.find(item => item.command === command && item.key === key);
+        const timeouts = task.skillTimeouts?.filter(item => item.command === command && item.key === key);
+        const timeout = timeouts?.[0];
+        if (timeouts && (timeouts.length > 1 ||
+            (timeout?.state === "approved" && !matches.some(id => matchesTimeoutSkill(timeout, id))))) {
+          throw new TaskboardError("INVALID_INPUT", "The timeout does not uniquely match the assigned skill command.");
+        }
         const issue = cargoManifestIssue(command, task.git?.worktree ?? task.workingDirectory ?? project, key) ??
           (timeout?.state !== "approved" ? timeout : undefined);
         if (issue) {
@@ -167,6 +172,7 @@ export function skillEvidence(project: string, phase: "work" | "review", session
               : item) });
         }
         return {
+          seconds: skillCommandSeconds(scope!.skillChecks[matches[0]]),
           skills: matches, context: task.git, policy: [...policies][0], retry: !!timeout,
           scope, createdAt: task.createdAt, historyLength: task.history.length, thread: lead,
         };
@@ -199,7 +205,7 @@ export function skillEvidence(project: string, phase: "work" | "review", session
         return task;
       };
       completedAcrossRevisions.delete(identity);
-      const timeoutMs = retry ? 600_000 : 120_000;
+      const timeoutMs = retry ? 600_000 : assignment.seconds * 1000;
       const started = performance.now();
       const result = await execute(command, scan ? input.stdin as string : undefined, undefined, timeoutMs);
       const durationMs = Math.round(performance.now() - started);

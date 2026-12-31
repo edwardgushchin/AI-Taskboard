@@ -3662,13 +3662,16 @@ const rgUnavailable = childProcess.spawnSync("rg", ["--version"], { windowsHide:
 test("assigned rg command can recover verification and submit in the same turn",
   { skip: rgUnavailable }, t => checkAssignedCommand(t, false));
 
+test("Codex applies the planned skill command timeout before the first run",
+  { skip: rgUnavailable }, t => checkAssignedCommand(t, false, false, true));
+
 test("Codex retries the original skill after manager approval in the same directory",
   { skip: rgUnavailable }, t => checkAssignedCommand(t, true));
 
 test("Codex stops skill descendants on MCP cancellation and disconnect",
   { skip: rgUnavailable, timeout: 180_000 }, t => checkAssignedCommand(t, false, true));
 
-async function checkAssignedCommand(t: TestContext, retry: boolean, cancel = false) {
+async function checkAssignedCommand(t: TestContext, retry: boolean, cancel = false, long = false) {
   const { folder, capture, client, skillCommand } = await codexLaunchFixture(t);
   const directory = join(folder, "skill task");
   mkdirSync(join(directory, "docs", "discharge-fieldwork"), { recursive: true });
@@ -3687,7 +3690,10 @@ async function checkAssignedCommand(t: TestContext, retry: boolean, cancel = fal
         reason: "Check the command.",
         stages: [],
         skills: [skill],
-        skillChecks: { [skill]: { command: skillCommand } },
+        skillChecks: {
+          [skill]: long ? { command: skillCommand, timeoutSeconds: 600, timeoutReason: "225 seconds measured" }
+            : { command: skillCommand },
+        },
       },
     },
   });
@@ -3734,7 +3740,7 @@ async function checkAssignedCommand(t: TestContext, retry: boolean, cancel = fal
     assert.equal(terminated.length, 2);
     assert.notEqual(terminated[0].params.processId, terminated[1].params.processId);
   }
-  assert.equal(routed.params.timeoutMs, retry ? 600_000 : 120_000);
+  assert.equal(routed.params.timeoutMs, retry || long ? 600_000 : 120_000);
   assert.equal(routed.params.cwd, directory);
   assert.equal(routed.params.permissionProfile, "ai-taskboard");
   if (process.platform === "win32") {

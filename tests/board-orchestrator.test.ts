@@ -40,7 +40,7 @@ import { managerInbox, matchesDraftDependency, needsManagerAttention } from "../
 import { changeTask, createTask } from "../src/cli/tasks.ts";
 import { skillEvidence } from "../src/desktop/skill-evidence.ts";
 import { retryReview } from "../src/cli/retry-review.ts";
-import { createExpertPlan, reassessExpertPlan, requireExpertResults, reviewDecisionSequence, reviewSkillActionIssue, skillCommands } from "../src/cli/expert-team.ts";
+import { createExpertPlan, reassessExpertPlan, requireExpertResults, reviewDecisionSequence, reviewSkillActionIssue, skillCommands, updateExpertStage } from "../src/cli/expert-team.ts";
 import { usageKey } from "../src/cli/token-usage.ts";
 import type { RunActivity, Task } from "../src/cli/model.ts";
 import type { BoardAgentSettings, BoardSettings, ChatSettings } from "../src/cli/model.ts";
@@ -11798,6 +11798,93 @@ test("skill command recovery requires a matching repair and fresh proof", async 
     }] : [],
     skillChecks: { workflow: { command } },
   });
+  await t.test("skill command timeout follows the work assignment across CLI, UI and Kimi", async t => {
+    const { runKimiSkill } = await import("../src/desktop/kimi-run.ts");
+    const { skillShell } = await import("../src/desktop/skill-command.ts");
+    const command = "node --version";
+    const timeoutReason = "Full suite took 225 seconds";
+    const created = onBoard(location, store => {
+      store.index.settings.reviewMode = "human";
+      store.saveIndex();
+      return store.create({
+        ...createTask(store.allocateId(), { actor: "user", title: "Planned duration" }),
+        status: "in_progress", workingDirectory: f.project,
+      });
+    });
+    const assign = (revision: number, options: object) => f.cli(["expert-plan", created.id], {
+      ...plan(command, command), revision, phase: "work",
+      skillChecks: { workflow: { command, ...options } },
+    });
+    for (const options of [
+      { timeoutSeconds: 600 }, { timeoutSeconds: 600, timeoutReason: " " },
+      { timeoutReason }, { timeoutSeconds: "600s", timeoutReason },
+      { timeoutSeconds: "6e2", timeoutReason }, { timeoutSeconds: 601, timeoutReason },
+    ]) {
+      const invalid = await assign(created.revision, options);
+      assert.equal(invalid.error?.code, "INVALID_INPUT", JSON.stringify(invalid));
+    }
+    const assigned = await assign(created.revision, { timeoutSeconds: 600, timeoutReason });
+    assert.ok(assigned.ok, JSON.stringify(assigned));
+    const shown = await f.cli(["show", created.id, "--compact"]);
+    assert.deepEqual(shown.data.skillCommandLimits, [
+      { skill: "workflow", timeoutSeconds: 600, timeoutReason },
+      { key: "inspect", skill: "workflow", timeoutSeconds: 120, timeoutReason: "default" },
+    ]);
+    const other = fixture(t);
+    assert.ok((await other.cli(["init"])).ok);
+    const separate = onBoard(locateBoard(other.project), store => {
+      const task = store.create({
+        ...createTask(store.allocateId(), { actor: "user", title: "Independent check" }),
+        status: "in_progress", workingDirectory: other.project,
+      });
+      return createExpertPlan(store, task.id, { ...plan(command), revision: task.revision }).parent;
+    });
+    const independent = skillEvidence(other.project, "work", randomUUID(), separate.id);
+    independent.bind(undefined, randomUUID());
+    const failed = await independent.runCommand({ command, revision: separate.revision }, async (actual, _stdin, _argv, limit) => {
+      assert.equal(actual, command);
+      assert.equal(limit, 120_000);
+      return { exitCode: 1, stdout: "", stderr: "Test failed", timedOut: false };
+    });
+    assert.ok(!failed.ok);
+    assert.match(failed.error.message, /Test failed/);
+    assert.equal(onBoard(locateBoard(other.project), store => store.card(separate.id)).skillTimeouts, undefined);
+    const renderer = source("renderer.js");
+    const render = renderer.slice(renderer.indexOf("function appendCommandLimits("), renderer.indexOf("    appendCommandLimits(plan);"));
+    const lines: string[] = [];
+    const work = shown.data.expertTeam.work;
+    runInNewContext(render + "\nappendCommandLimits(work);\nappendCommandLimits(work.stages[0], 'inspect');", {
+      phase: "work", task: shown.data, work, t: (key: string) => key,
+      phaseArea: { append: (line: string) => lines.push(line) },
+      element: (_tag: string, value: () => string) => value(),
+    });
+    assert.match(lines[0], /node --version.*600.*225 seconds/);
+    assert.match(lines[1], /120.*board_default/);
+    const evidence = skillEvidence(f.project, "work", randomUUID(), created.id);
+    evidence.bind(undefined, randomUUID());
+    const input = { command, revision: shown.data.revision };
+    assert.equal((await evidence.verify(input)).ok, false);
+    const result = await evidence.runCommand(input, async (actual, stdin, _argv, limit) => {
+      assert.equal(actual, command);
+      assert.equal(limit, 600_000);
+      const { argv, env } = skillShell(actual, stdin);
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      try {
+        const running = runKimiSkill(argv, f.project, env, limit);
+        t.mock.timers.tick(225_000);
+        return await running;
+      } finally {
+        t.mock.timers.reset();
+      }
+    });
+    assert.ok(result.ok, JSON.stringify(result));
+    const replaced = await assign(input.revision, {});
+    assert.ok(replaced.ok, JSON.stringify(replaced));
+    const current = await f.cli(["show", created.id]);
+    assert.equal(current.data.skillCommandLimits[0].timeoutSeconds, 120);
+    assert.equal(current.data.skillCommandLimits[0].timeoutReason, "default");
+    assert.equal((await evidence.verify({ revision: current.data.revision })).ok, false);
+  });
   for (const expired of [false, true]) {
     await t.test("manager authorizes one unchanged retry, expired=" + expired, async () => {
       const command = "node --test tests/cli-parity.test.ts";
@@ -11809,7 +11896,11 @@ test("skill command recovery requires a matching repair and fresh proof", async 
           ...createTask(store.allocateId(), { actor: "user", title: "Long skill check" }),
           status: "in_progress", workingDirectory: f.project, codexThreadId: thread,
         });
-        return createExpertPlan(store, created.id, { ...plan(command), revision: created.revision }).parent;
+        const assignment = plan(command);
+        if (expired) {
+          Object.assign(assignment.skillChecks.workflow, { timeoutSeconds: 600, timeoutReason: "Full run" });
+        }
+        return createExpertPlan(store, created.id, { ...assignment, revision: created.revision }).parent;
       });
       const attempt = () => {
         const evidence = skillEvidence(f.project, "work", randomUUID(), task.id);
@@ -11821,7 +11912,7 @@ test("skill command recovery requires a matching repair and fresh proof", async 
       const execute = async (actual: string, stdin?: string, argv?: string[], limit?: number) => {
         calls++;
         assert.equal(actual, command);
-        assert.equal(limit, calls === 1 ? 120_000 : 600_000);
+        assert.equal(limit, calls === 1 && !expired ? 120_000 : 600_000);
         onBoard(location, store => {
           const current = store.card(task.id);
           store.save(changeTask(current, "progress", { revision: current.revision, summary: "Check in progress" }));
@@ -11831,7 +11922,7 @@ test("skill command recovery requires a matching repair and fresh proof", async 
       };
       const first = await attempt().runCommand(input, execute);
       assert.ok(!first.ok);
-      assert.match(first.error.message, /120 с.*Длительность.*cli-parity/);
+      assert.match(first.error.message, expired ? /600 с.*Длительность.*cli-parity/ : /120 с.*Длительность.*cli-parity/);
       assert.ok(first.error.details);
       const afterProgress = onBoard(location, store => store.card(task.id));
       assert.equal(afterProgress.revision, input.revision + 1);
@@ -11903,6 +11994,74 @@ test("skill command recovery requires a matching repair and fresh proof", async 
       }
     });
   }
+  await t.test("stage retry stays bound to the timed-out skill after progress and manager approval", async () => {
+    const command = "node --test";
+    const key = "inspect";
+    const threadId = randomUUID();
+    const task = onBoard(location, store => {
+      const created = store.create({
+        ...createTask(store.allocateId(), { actor: "user", title: "Stage timeout" }),
+        status: "in_progress", workingDirectory: f.project, codexThreadId: threadId,
+      });
+      return createExpertPlan(store, created.id, { ...plan(corrected, command), revision: created.revision }).parent;
+    });
+    const bind = (revision: number) => {
+      const sessionId = randomUUID();
+      onBoard(location, store => updateExpertStage(store, task.id, "work", {
+        revision, key, state: "running", sessionId, threadId, agentId: randomUUID(),
+      }));
+      const evidence = skillEvidence(f.project, "work", sessionId, task.id);
+      evidence.bind(undefined, threadId);
+      return evidence;
+    };
+    const first = await bind(task.revision).runCommand({ command, key, revision: task.revision }, async (_, _stdin, _argv, limit) => {
+      assert.equal(limit, 120_000);
+      return { exitCode: 124, timedOut: true, stdout: "", stderr: "" };
+    });
+    assert.ok(!first.ok && first.error.details, JSON.stringify(first));
+    const { block } = first.error.details as { block: { reason: string; condition: string } };
+    const progress = await f.cli(["progress", task.id], { summary: "QA timed out" });
+    assert.ok(progress.ok, JSON.stringify(progress));
+    const blocked = await f.cli(["block", task.id], { ...block, revision: progress.data.revision });
+    assert.ok(blocked.ok, JSON.stringify(blocked));
+    const shown = await f.cli(["show", task.id, "--compact"]);
+    assert.equal(shown.data.blocked.reason, block.reason);
+    assert.equal(shown.data.blocked.condition, block.condition);
+    const approval = await f.run("Разблокируй " + task.id + ".", async act => {
+      const result = await act("task_unblock", {
+        id: task.id, revision: shown.data.revision, reason: "Checked side effects", retrySkillCommand: true,
+      });
+      assert.ok(result.ok, JSON.stringify(result));
+      return { text: "Повтор разрешён." };
+    });
+    assert.ok(approval.ok, JSON.stringify(approval));
+    const ready = onBoard(location, store => store.card(task.id));
+    const start = await f.cli(["start", task.id], { actor: "manager", revision: ready.revision });
+    assert.ok(start.ok, JSON.stringify(start));
+    const revision = onBoard(location, store => store.card(task.id)).revision;
+    const fresh = bind(revision);
+    const input = { command, key, revision };
+    const setSkill = (skill: string) => onBoard(location, store => {
+      const current = store.card(task.id);
+      store.save({ ...current, skillTimeouts: current.skillTimeouts?.map(item => ({ ...item, skill })) });
+    });
+    setSkill("different");
+    let calls = 0;
+    const execute = async (_command: string, _stdin?: string, _argv?: string[], limit?: number) => {
+      calls++;
+      assert.equal(limit, 600_000);
+      return { exitCode: 0, stdout: "", stderr: "" };
+    };
+    assert.equal((await fresh.runCommand(input, execute)).ok, false);
+    assert.equal(calls, 0);
+    setSkill("workflow");
+    const retry = await fresh.runCommand(input, execute);
+    assert.ok(retry.ok, JSON.stringify(retry));
+    assert.equal(calls, 1);
+    const saved = onBoard(location, store => store.card(task.id));
+    assert.equal(saved.skillTimeouts, undefined);
+    assert.throws(() => requireExpertResults(saved, "work"));
+  });
   await t.test("CLI recovers a legacy stage timeout after progress without trusting the block alone", async () => {
     const command = "node --test";
     const timeout = {
@@ -11924,6 +12083,8 @@ test("skill command recovery requires a matching repair and fresh proof", async 
       { code: "INVALID_INPUT" });
     deny({ skillTimeouts: undefined });
     deny({ skillTimeouts: [timeout, timeout] });
+    deny({ skillTimeouts: [timeout, { ...timeout, condition: "Other blocker" }] });
+    deny({ blocked: { ...blocked.blocked!, skillCommand: { ...timeout, skill: "workflow", reason: "Other failure" } } });
     deny({ skillTimeouts: [{ ...timeout, state: "spent" }] });
     deny({ skillTimeouts: [{ ...timeout, key: undefined }] });
     deny({ skillTimeouts: [{ ...timeout, command: corrected }] });

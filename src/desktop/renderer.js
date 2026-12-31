@@ -426,6 +426,119 @@ async function checkUpdates() {
   await run();
 }
 
+function dailySection(current, taskId) {
+  const daily = element("details", undefined, "sheet-section");
+  daily.id = "daily-summary";
+  const date = element("input");
+  date.type = "date";
+  date.value = new Intl.DateTimeFormat("sv-SE").format(new Date());
+  const zone = element("input");
+  zone.value = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const output = element("div");
+  output.setAttribute("aria-live", "polite");
+  const show = button(() => t("daily.show"), loadDay);
+  show.id = "daily-show";
+  daily.append(element("summary", () => taskId ? t("checks.title") + " · " + t("daily.title") : t("daily.title")));
+  for (const [field, key] of [[date, "daily.date"], [zone, "daily.zone"]]) {
+    const label = element("label");
+    label.append(element("span", () => t(key)), field);
+    field.oninput = clearDay;
+    daily.append(label);
+  }
+  daily.append(show, output);
+  let dayRequest = 0;
+  function clearDay() {
+    dayRequest++;
+    releaseLocalizedTree(output);
+    output.replaceChildren();
+    show.disabled = false;
+  }
+  function displayMetrics(target, values) {
+    const list = element("dl", undefined, "statistics-counts");
+    for (const [key, value] of Object.entries(values)) {
+      list.append(element("dt", () => t("daily." + key)), element("dd", () => value == null
+        ? t("ui.no_data_24fdb418") : value.toLocaleString(localization.locale, { maximumFractionDigits: 4 })));
+    }
+    target.append(list);
+  }
+  function displayChecks(target, report, title) {
+    const { runs, repeats, reused, executionMs, waitingMs, attempts, waits, byReasonMs } = report;
+    const ms = value => value == null ? t("ui.no_data_24fdb418") : value + " ms";
+    target.append(element("h4", () => t(title)));
+    displayMetrics(target, { runs, repeats, reused, executionMs, waitingMs });
+    for (const [key, value] of Object.entries(byReasonMs)) {
+      target.append(element("p", () => t("wait." + key) + " · " + ms(value)));
+    }
+    for (const item of attempts) {
+      target.append(element("p", () => [
+        item.command ?? t("ui.no_data_24fdb418"), item.result, item.repeat && t("daily.repeats"), ms(item.executionMs),
+        t("daily.before") + " " + ms(item.beforeStartMs), new Date(item.at).toISOString(), item.event, item.runId,
+      ].filter(Boolean).join(" · "), "task-details-content"));
+    }
+    for (const item of waits) {
+      target.append(element("p", () => [
+        t("wait." + item.reason), item.cause, ms(item.durationMs), new Date(item.start).toISOString(),
+        item.end === null ? "…" : new Date(item.end).toISOString(), ...item.events,
+      ].join(" · "), "task-details-content"));
+    }
+  }
+  async function loadDay() {
+    clearDay();
+    const sequence = dayRequest;
+    show.disabled = true;
+    output.append(element("p", () => t("ui.loading_2ad65fd8")));
+    try {
+      const response = await api.command("daily-summary", undefined, { date: date.value, timeZone: zone.value });
+      if (sequence !== dayRequest || !current()) {
+        return;
+      }
+      if (!response.ok) {
+        throw response.error;
+      }
+      const { totals, tasks, gaps, workCalendar, activeCalendar, idle, empty, paused, unknown } = response.data;
+      clearDay();
+      if (gaps.length) {
+        output.append(element("p", () => t("daily.partial") + " · " + gaps.join(", "), "muted"));
+      }
+      const { checkDetails, projectIdle } = response.data;
+      if (!taskId) {
+        displayMetrics(output, { workCalendar, activeCalendar, projectIdle, idle, empty, paused, unknown, ...totals });
+      }
+      const ids = taskId ? [taskId] : new Set([...Object.keys(tasks), ...Object.keys(checkDetails)]);
+      for (const id of ids) {
+        const values = tasks[id] ?? {};
+        const details = element("details");
+        details.append(element("summary", id));
+        displayMetrics(details, Object.fromEntries(Object.entries(values).filter(([, value]) => value)));
+        const report = checkDetails[id];
+        if (report) {
+          displayChecks(details, report.day, "daily.title");
+          displayChecks(details, report.lifetime, "daily.lifetime");
+          details.append(element("p", () => t("daily.cost") + " · " + t("ui.no_data_24fdb418")));
+        } else if (taskId) {
+          details.append(element("p", () => t("ui.no_data_24fdb418")));
+        }
+        details.open = Boolean(taskId);
+        output.append(details);
+      }
+    } catch (error) {
+      if (sequence !== dayRequest || !current()) {
+        return;
+      }
+      clearDay();
+      output.append(element("p", () => t("ui.could_not_load_statistics_f6605b49") + boardError(error)));
+    }
+  }
+  daily.ontoggle = () => {
+    if (daily.open && !daily.hidden) {
+      loadDay();
+    } else {
+      clearDay();
+    }
+  };
+  return { daily, clearDay };
+}
+
 async function projectStatistics() {
   const hasProject = Boolean(frame.board);
   let scope = hasProject ? "project" : "application";
@@ -461,80 +574,7 @@ async function projectStatistics() {
     body.replaceChildren();
     disposeStatistics = undefined;
   };
-  const daily = element("details", undefined, "sheet-section");
-  daily.id = "daily-summary";
-  const date = element("input");
-  date.type = "date";
-  date.value = new Intl.DateTimeFormat("sv-SE").format(new Date());
-  const zone = element("input");
-  zone.value = Intl.DateTimeFormat().resolvedOptions().timeZone;
-  const output = element("div");
-  output.setAttribute("aria-live", "polite");
-  const show = button(() => t("daily.show"), loadDay);
-  show.id = "daily-show";
-  daily.append(element("summary", () => t("daily.title")));
-  for (const [field, key] of [[date, "daily.date"], [zone, "daily.zone"]]) {
-    const label = element("label");
-    label.append(element("span", () => t(key)), field);
-    field.oninput = clearDay;
-    daily.append(label);
-  }
-  daily.append(show, output);
-  let dayRequest = 0;
-  function clearDay() {
-    dayRequest++;
-    releaseLocalizedTree(output);
-    output.replaceChildren();
-    show.disabled = false;
-  }
-  function displayMetrics(target, values) {
-    const list = element("dl", undefined, "statistics-counts");
-    for (const [key, value] of Object.entries(values)) {
-      list.append(element("dt", () => t("daily." + key)), element("dd", () => value == null
-        ? t("ui.no_data_24fdb418") : value.toLocaleString(localization.locale, { maximumFractionDigits: 4 })));
-    }
-    target.append(list);
-  }
-  async function loadDay() {
-    clearDay();
-    const sequence = dayRequest;
-    show.disabled = true;
-    output.append(element("p", () => t("ui.loading_2ad65fd8")));
-    try {
-      const response = await api.command("daily-summary", undefined, { date: date.value, timeZone: zone.value });
-      if (sequence !== dayRequest || !current()) {
-        return;
-      }
-      if (!response.ok) {
-        throw response.error;
-      }
-      const { totals, tasks, gaps, workCalendar, activeCalendar, idle, empty, paused, unknown } = response.data;
-      clearDay();
-      if (gaps.length) {
-        output.append(element("p", () => t("daily.partial") + " · " + gaps.join(", "), "muted"));
-      }
-      displayMetrics(output, { workCalendar, activeCalendar, idle, empty, paused, unknown, ...totals });
-      for (const [id, values] of Object.entries(tasks)) {
-        const details = element("details");
-        details.append(element("summary", id));
-        displayMetrics(details, Object.fromEntries(Object.entries(values).filter(([, value]) => value)));
-        output.append(details);
-      }
-    } catch (error) {
-      if (sequence !== dayRequest || !current()) {
-        return;
-      }
-      clearDay();
-      output.append(element("p", () => t("ui.could_not_load_statistics_f6605b49") + boardError(error)));
-    }
-  }
-  daily.ontoggle = () => {
-    if (daily.open && !daily.hidden) {
-      loadDay();
-    } else {
-      clearDay();
-    }
-  };
+  const { daily, clearDay } = dailySection(current);
   function historySection(action, titleKey, filters) {
     const section = element("details", undefined, "sheet-section");
     section.id = action;
@@ -6574,7 +6614,9 @@ async function showTask(id, dialogue = false, source, retryStale = true, approva
   }
   savedChangesSection(task, task.savedChanges);
   if (!manualBoard()) {
-    body.append(checkHistory(project, id, openDetails.has("check-history")));
+    const { daily } = dailySection(() => daily.isConnected, id);
+    daily.open = openDetails.has(daily.id);
+    body.append(checkHistory(project, id, openDetails.has("check-history")), daily);
   }
   if (task.tags.length) {
     const tags = element("div", undefined, "task-tags");
@@ -7889,6 +7931,22 @@ function expertTeamSection(task, mailOpen) {
       reason.classList.add("expert-phase-reason");
       phaseArea.append(reason);
     }
+    function appendCommandLimits(scope, key) {
+      if (phase !== "work") {
+        return;
+      }
+      for (const limit of task.skillCommandLimits ?? []) {
+        if (limit.key !== key) {
+          continue;
+        }
+        const command = scope.skillChecks[limit.skill].command;
+        phaseArea.append(element("p", () => {
+          const reason = limit.timeoutSeconds === 120 ? t("ui.board_default_cdea75f4") : limit.timeoutReason;
+          return [limit.skill, command, t("checks.time") + " " + limit.timeoutSeconds, reason].join(" · ");
+        }, "expert-phase-reason"));
+      }
+    }
+    appendCommandLimits(plan);
     for (const stage of plan?.stages ?? []) {
       const state = task.expertStageStatus?.[phase]?.find(item => item.key === stage.key);
       const title = element("div", undefined, "expert-stage-row");
@@ -7901,6 +7959,7 @@ function expertTeamSection(task, mailOpen) {
         title.append(status);
       }
       phaseArea.append(title);
+      appendCommandLimits(stage, stage.key);
     }
     const legacy = phase === "work" ? task.expertStages ?? [] : [];
     for (const stage of legacy) {

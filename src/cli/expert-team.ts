@@ -120,16 +120,40 @@ export function planNewTask(store: BoardStore, task: Task, value: unknown, skill
   requireApprovalPlan(task, store.index.settings, "creation");
 }
 
-function parseSkillChecks(value: unknown, skills: string[] | undefined): Record<string, SkillCheck> | undefined {
+export function skillCommandSeconds(check: SkillCheck) {
+  return "command" in check && check.timeoutSeconds === 600 && check.timeoutReason?.trim() ? 600 : 120;
+}
+
+function parseSkillChecks(phase: Phase, value: unknown, skills: string[] | undefined): Record<string, SkillCheck> | undefined {
   if (value === undefined) return;
+  const reasons = new Map<string, string | undefined>();
   return Object.fromEntries(Object.entries(object(value)).map(([id, entry]) => {
     if (!skills?.includes(id)) throw new TaskboardError("INVALID_INPUT", "Checks must refer to assigned skill IDs.");
     const check = object(entry);
     const policy = check.documentPolicy;
-    if (check.command !== undefined && Object.keys(check).every(key => key === "command" || key === "documentPolicy") &&
+    if (check.command !== undefined && Object.keys(check).every(key => ["command", "documentPolicy", "timeoutSeconds", "timeoutReason"].includes(key)) &&
         (policy === undefined || policy === "new" || policy === "full")) {
       const command = text(check.command, "skill command for " + id, true);
-      if (command.length <= 1000 && !/[\r\n\0]/.test(command)) return [id, policy ? { command, documentPolicy: policy } : { command }];
+      if (command.length <= 1000 && !/[\r\n\0]/.test(command)) {
+        let timeoutReason: string | undefined;
+        if (check.timeoutSeconds !== undefined || check.timeoutReason !== undefined) {
+          if (phase !== "work" || policy || check.timeoutSeconds !== 600 ||
+              typeof check.timeoutReason !== "string" || !check.timeoutReason.trim() ||
+              check.timeoutReason.length > 1000 || /[\r\n\0]/.test(check.timeoutReason)) {
+            throw new TaskboardError("INVALID_INPUT",
+              "For a work command without documentPolicy, supply timeoutSeconds 600 and a single-line timeoutReason (1–1000 characters).");
+          }
+          timeoutReason = check.timeoutReason.trim();
+        }
+        if (reasons.has(command) && reasons.get(command) !== timeoutReason) {
+          throw new TaskboardError("INVALID_INPUT", "Assign one time limit and reason per command in the same scope.");
+        }
+        reasons.set(command, timeoutReason);
+        if (timeoutReason) {
+          return [id, { command, timeoutSeconds: 600, timeoutReason }];
+        }
+        return [id, policy ? { command, documentPolicy: policy } : { command }];
+      }
     }
     if (Object.keys(check).every(key => ["tool", "server", "arguments"].includes(key))) {
       const tool = text(check.tool, "skill tool for " + id, true);
@@ -348,7 +372,7 @@ function parseExpertPlan(store: BoardStore, task: Task, phase: Phase, input: Rec
   const skills = input.skills === undefined ? previousSkills : strings(input.skills, "lead skills");
   const required = phase === "work" ? checkProjectSkills(store, task, lead, skills) : [];
   checkAvailableSkills(store, expert, skills, required);
-  const skillChecks = parseSkillChecks(input.skillChecks ?? (input.skills === undefined && previous?.lead === lead ? previous?.skillChecks : undefined), skills);
+  const skillChecks = parseSkillChecks(phase, input.skillChecks ?? (input.skills === undefined && previous?.lead === lead ? previous?.skillChecks : undefined), skills);
   checkSkillAssignments({ skills, skillChecks }, phase + " lead");
   const sameLeadSelection = previousSkills !== undefined && previous?.skillExpertRevision === (skillChecks ? expert?.revision : undefined) &&
     isDeepStrictEqual({ skills: previousSkills, checks: previous?.skillChecks }, { skills, checks: skillChecks });
@@ -363,7 +387,7 @@ function parseExpertPlan(store: BoardStore, task: Task, phase: Phase, input: Rec
     const stageExpert = readExpert(store, expertId);
     const stageSkills = stage.skills === undefined ? undefined : strings(stage.skills, "stage skills");
     checkAvailableSkills(store, stageExpert, stageSkills);
-    const stageChecks = parseSkillChecks(stage.skillChecks, stageSkills);
+    const stageChecks = parseSkillChecks(phase, stage.skillChecks, stageSkills);
     checkSkillAssignments({ skills: stageSkills, skillChecks: stageChecks }, phase + ":" + key);
     const saved = previous?.stages.find(old => old.key === key && old.expertId === expertId);
     const sameSelection = saved?.skills !== undefined && saved.skillExpertRevision === (stageChecks ? stageExpert.revision : undefined) &&

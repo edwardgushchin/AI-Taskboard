@@ -347,7 +347,16 @@ export interface DocumentScan {
   }[];
 }
 
-export type SkillCheck = { command: string; documentPolicy?: DocumentScan["policy"] } | { tool: string; server?: string; arguments?: Record<string, string | number | boolean | null> };
+export type SkillCheck = {
+  command: string;
+  timeoutSeconds?: 600;
+  timeoutReason?: string;
+  documentPolicy?: DocumentScan["policy"];
+} | {
+  tool: string;
+  server?: string;
+  arguments?: Record<string, string | number | boolean | null>;
+};
 
 export interface StageOutputSchema {
   names: string[];
@@ -736,6 +745,15 @@ export function invalidateDraftDiscussion(task: Task): Task {
       ? prior.replayInput && !prior.request ? { ...prior, replayInput: undefined } : prior
       : { phase: "queued", managerReply: prior?.managerReply, readOnlyReplay: prior?.readOnlyReplay, timeoutReplay: prior?.timeoutReplay },
   };
+}
+
+export function matchesTimeoutSkill(timeout: NonNullable<Task["skillTimeouts"]>[number], skill: string) {
+  if (timeout.skill !== undefined) {
+    return timeout.skill === skill;
+  }
+  // Legacy cards identify the skill only in the tool-generated reason.
+  const name = timeout.key ? timeout.key + "/" + skill : skill;
+  return timeout.reason.startsWith("Команда навыка " + name + " превысила лимит времени 120 с.");
 }
 
 export function requireRevision(task: Task, value: unknown, required = false): void {

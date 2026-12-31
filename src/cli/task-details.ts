@@ -2,7 +2,7 @@ import { compareAcceptedTree } from "./acceptance.ts";
 import { readTask } from "./archive.ts";
 import { allTaskArtifacts, reviewArtifactFiles } from "./artifacts.ts";
 import { dependencyStatus, unfinishedDependencies } from "./dependencies.ts";
-import { approvalRequirements, expertStagesStatus } from "./expert-team.ts";
+import { approvalRequirements, expertStagesStatus, skillCommandSeconds } from "./expert-team.ts";
 import { readBackup, resolveSavedChanges } from "./saved-changes.ts";
 import { TaskboardError, type Task } from "./model.ts";
 import type { BoardLocation, BoardStore } from "./storage.ts";
@@ -131,10 +131,24 @@ export function readTaskDetails(location: BoardLocation, id: string, timeoutMs?:
   const target = task.git && location.repository && targetChangeQuestion(task)
     ? resolveCommit(location.repository.root, task.git.target) : undefined;
   const active = response && response.targetHead === target ? response : undefined;
+  const work = task.expertTeam?.work;
+  const skillCommandLimits = work && [work, ...work.stages].flatMap(scope =>
+    Object.entries(scope.skillChecks ?? {}).flatMap(([skill, check]) => {
+      if (!("command" in check) || check.documentPolicy) {
+        return [];
+      }
+      return [{
+        key: "key" in scope ? scope.key : undefined,
+        skill,
+        timeoutSeconds: skillCommandSeconds(check),
+        timeoutReason: check.timeoutReason ?? "default",
+      }];
+    }));
   const savedChanges = resolveSavedChanges(location.repository?.root, task, backup);
   return {
     ...current,
     ...details,
+    skillCommandLimits,
     ...(task.expertTeam ? { expertStageStatus: {
       work: expertStagesStatus(task, "work"), review: expertStagesStatus(task, "review", target),
     } } : {}),
