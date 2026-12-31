@@ -10464,6 +10464,67 @@ test("manager can create and dispatch a task in an existing working directory", 
   assert.equal(result.ok, true, JSON.stringify(result.error));
 });
 
+test("draft manager retries a short owner confirmation after a rejected dependency lookup", async t => {
+  const f = fixture(t);
+  const cli = async (args: string[], input?: unknown) => {
+    const result = await f.cli(args, input);
+    assert.equal(result.ok, true, JSON.stringify(result));
+    return result.data;
+  };
+  await cli(["init"], { git: false });
+  await cli(["settings"], { autoMode: true });
+  const create = (title: string) => cli(["create"], plannedDraft({ title, workingDirectory: f.project }));
+  const target = await create("Shared counters");
+  const { id } = await create("Planning");
+  const chat = { model: "fixture", effort: "low" };
+  const opener = await cli(["chat", id], { ...chat, text: "Уточните порядок работ." });
+  await cli(["chat", id], {
+    ...chat,
+    actor: "agent",
+    replyTo: opener.history.length - 1,
+    revision: opener.revision,
+    awaitingAnswer: true,
+    awaitingOwnerAnswer: true,
+    text: `Вынести «${target.id}» в отдельную обязательную зависимость? ` +
+      `Другой вариант — реализовать счётчик в рамках ${id}.`,
+  });
+  const owner = await cli(["chat", id], { ...chat, text: "Да" });
+  const request = await cli(["expert-message", id], {
+    actor: "agent", to: "manager", kind: "question", text: `Обязательная зависимость: ${target.id}`,
+  });
+  await cli(["expert-message", id], {
+    actor: "manager", to: id, kind: "update", replyTo: request.sequence,
+    text: "Поиск отклонён с кодом USER_DIRECTION_REQUIRED.",
+  });
+  const board = await cli(["list", "--compact"]);
+  assert.deepEqual(board.managerInbox.map((item: { sequence: number }) => item.sequence), [request.sequence]);
+  const result = await f.draftNotice(board, async act => {
+    const reference = {
+      id, revision: owner.revision, replyTo: request.sequence, ownerSequence: owner.history.length, ownerText: "Да",
+    };
+    const search = { ...reference, operation: "search" };
+    const denied = await act("draft_dependency", { ...search, ownerText: "Yes" });
+    assert.equal(denied.error.code, "USER_DIRECTION_REQUIRED");
+    const stale = await act("draft_dependency", { ...search, revision: reference.revision + 1 });
+    assert.equal(stale.error.code, "REVISION_CONFLICT");
+    const found = await act("draft_dependency", search);
+    assert.equal(found.data.subject, target.id);
+    assert.deepEqual(found.data.tasks.map((item: Task) => item.id), [target.id]);
+    const selection = { ...reference, existingId: target.id };
+    const inspected = await act("draft_dependency", { ...selection, operation: "inspect" });
+    assert.equal(inspected.data.id, target.id);
+    const saved = await act("draft_dependency", { ...selection, operation: "save" });
+    assert.equal(saved.data.dependencyId, target.id);
+    assert.deepEqual(await cli(["draft-dependency", id], { replyTo: request.sequence }), saved.data);
+    return { text: "Saved." };
+  });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  const updated = await cli(["show", id]);
+  assert.deepEqual(updated.dependencies, [target.id]);
+  assert.equal(updated.history.filter((event: Task["history"][number]) => event.draftDependencyId).length, 1);
+  assert.deepEqual(await cli(["manager-inbox"]), []);
+});
+
 test("active goal revisits a saved draft dependency during deferred acceptance", { timeout: 180_000 }, async t => {
   const f = fixture(t);
   const cli = async (args: string[], input?: unknown) => {

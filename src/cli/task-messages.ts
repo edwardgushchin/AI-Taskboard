@@ -758,7 +758,7 @@ function normalizeDependencySubject(subject: string) {
 function dependencyIdQuestion(sourceId: string, question: string) {
   const prompt = /^(?:Вынести (\S+) в отдельную обязательную зависимость|Make (\S+) a separate required dependency)\?(?:\s+(.+))?$/isu.exec(question.trim());
   if (!prompt) return;
-  const reference = (prompt[1] ?? prompt[2]).replace(/^«(.+)»$|^"(.+)"$/u, "$1$2");
+  const reference = (prompt[1] ?? prompt[2]).replace(/^«(.+)»$|^"(.+)"$|^“(.+)”$/u, "$1$2$3");
   const id = singleDependencyId.exec(reference);
   if (!id) return;
   const target = normalizeDependencyId(id);
@@ -769,11 +769,17 @@ function dependencyIdQuestion(sourceId: string, question: string) {
   if (note) {
     const reason = /^Рекомендую дождаться (?:е[её]|его) завершения(?:, чтобы [^.!?？;\r\n]+)?[.!]?$/iu;
     const alternative = /^Другой вариант\s*[—–-]\s*[^.!?？;\r\n]+ в рамках #?T-\d{4,}[.!]?$/iu;
-    const sentences = note.split(dependencyOptionSentenceBreak);
+    const [first, second, extra] = note.split(dependencyOptionSentenceBreak);
     if (hasAnotherDependencyId(note, sourceId) || dependencyDisjunction.test(note) ||
         /(?:^|\s)(?:и|затем|потом|не|также|дополнительно)\s/iu.test(note) ||
-        sentences.length > 2 || !reason.test(sentences[0]) ||
-        (sentences.length === 2 && !alternative.test(sentences[1]))) return;
+        extra !== undefined) {
+      return;
+    }
+    if (reason.test(first)) {
+      if (second !== undefined && !alternative.test(second)) return;
+    } else if (second !== undefined || !alternative.test(first)) {
+      return;
+    }
   }
   return { title: target, subject: target };
 }
