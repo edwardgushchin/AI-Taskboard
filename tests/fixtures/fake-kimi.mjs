@@ -76,14 +76,21 @@ async function probeBoardTools(server) {
 }
 
 async function finishPrompt(id, params) {
-  if (scenario === "hung-command") {
+  if (scenario === "hung-command" || scenario === "missing-command") {
     const { spawn } = await import("node:child_process");
-    const { writeFileSync } = await import("node:fs");
-    const command = spawn(process.execPath, ["-e", "setTimeout(() => {}, 45000)"], {
+    const { renameSync, writeFileSync } = await import("node:fs");
+    const executable = scenario === "missing-command" ? dumpPath + ".missing.exe" : process.execPath;
+    const command = spawn(executable, ["-e", "setTimeout(() => {}, 45000)"], {
       windowsHide: true,
       stdio: "inherit",
     });
-    writeFileSync(dumpPath, JSON.stringify([process.pid, command.pid, received.mcpServers[0].url]));
+    function report(error) {
+      const result = { parent: process.pid, command: command.pid, url: received.mcpServers[0].url, error };
+      writeFileSync(dumpPath + ".tmp", JSON.stringify(result));
+      renameSync(dumpPath + ".tmp", dumpPath);
+    }
+    command.once("spawn", () => report());
+    command.once("error", error => report(error.message));
     return;
   }
   if (scenario === "cancel") {
