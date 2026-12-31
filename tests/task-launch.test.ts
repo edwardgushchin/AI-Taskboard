@@ -1042,7 +1042,9 @@ test("T-0911 review return resumes only a compatible executor and sends feedback
       if (change !== "legacy") {
         task.executorScope = executorScope(task, change === "role" ? "reviewer" : "executor", previousThread);
       }
-      if (change === "criteria") task.criteria = ["Updated requirement"];
+      if (change === "criteria") {
+        task.criteria = ["Updated requirement"];
+      }
       f.access.full = change === "access";
       const result = await f.runtime.launchTask("project", task.id, {
         input: { revision: task.revision, reason: "Verify the header." },
@@ -3018,6 +3020,47 @@ test("two reopened windows reconcile a four-attempt checkpoint before sending an
       task.status = "review";
       windows.forEach(window => window.completion.resolve(undefined));
       await waitFor(() => first.slots.entries(project).every(entry => entry.kind !== "slot"), "executor slot released");
+    });
+  }
+});
+
+test("T-0911 review feedback is delivered once after a lost chat or an unsent checkpoint", async t => {
+  for (const scenario of ["lost", "unsent lost", "unsent access", "unsent compatible"]) {
+    await t.test(scenario, async () => {
+      const project = "project";
+      const f = fixture(scenario.endsWith("lost") ? "missing-rollout" : "started", undefined, true);
+      const { task } = f;
+      task.status = "in_progress";
+      task.reviewReturn = task.revision;
+      task.history.push({ action: "request-changes", actor: "reviewer", at: new Date().toISOString(), text: "Check both files." });
+      Object.assign(task, { handoff: { version: 1, submitted: "a".repeat(40) } });
+      task.executorScope = executorScope(task, "executor", previousThread);
+      f.access.full = scenario === "unsent access";
+      f.slots.defer(project, task.id, { revision: task.revision, reviewReturn: true });
+      if (scenario.startsWith("unsent")) {
+        runtimeTransaction(f.location(project), entries => {
+          const queue = entries.find(entry => matchesQueuedExecutor(entry, task));
+          assert.ok(queue);
+          queue.turnRequest = { threadId: previousThread, clientId: "pending" };
+          queue.turnDispatched = false;
+        });
+      }
+      f.openBoard();
+      f.runtime.scheduleAgentWork();
+      await waitFor(() => f.sentTurns.length === 1, "review feedback sent");
+      const compatible = scenario === "unsent compatible";
+      assert.deepEqual(f.sentTurns, [compatible ? previousThread : nextThread]);
+      assert.equal(f.preparedTurns.length, 1);
+      assert.equal(f.preparedTurns[0].clientId === "pending", compatible);
+      assert.equal(f.preparedTurns[0].recover, false);
+      assert.equal(f.launched[0].feedback, "Check both files.");
+      assert.equal(f.launched[0].universalHistory, undefined);
+      assert.equal(f.launched[0].fallbackHistory, undefined);
+      task.status = "review";
+      f.completion.resolve(undefined);
+      await waitFor(() => f.runtime.projectOperations.size === 0, "review slot released");
+      assert.ok(f.slots.entries(project).every(entry => entry.kind !== "slot" && entry.kind !== "queue"));
+      assert.equal(f.sentTurns.length, 1);
     });
   }
 });
