@@ -6440,6 +6440,11 @@ test("review return transfers link feedback to the same Git worktree", t => {
   assert.equal(started.task.id, task.id);
   assert.equal(started.worktree, worktree);
   assert.equal(started.task.feedback, reason);
+  assert.equal(started.task.handoff.version, 1);
+  assert.equal(started.task.handoff.submitted, review.submitted);
+  assert.equal(started.task.handoff.targetHead, review.targetHead);
+  assert.deepEqual(started.task.handoff.questions, []);
+  assert.deepEqual(started.task.handoff.trackedChanges, []);
 });
 
 test("restoring a removed worktree consumes its discussion return exactly once", t => {

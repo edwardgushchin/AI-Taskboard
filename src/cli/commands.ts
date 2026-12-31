@@ -2362,7 +2362,33 @@ function startTask(location: BoardLocation, id: string, input: Record<string, un
     const { description, criteria, dueDate, git, history, workingDirectory, schedule, toolGrants } = started.task;
     // The desktop passes only the nested task to the executor. Use the conflict
     // verified at launch, since the target may have moved since review.
-    let feedback = history.findLast(event => event.action === "request-changes")?.text;
+    const returned = history.findLastIndex(event => event.action === "request-changes");
+    let feedback = history[returned]?.text;
+    const task = started.task;
+    const submission = history.findLastIndex(event => event.action === "submit");
+    let handoff;
+    if (returned > submission && !task.acceptanceRepair) {
+      const submitted = git?.submission?.sha ?? task.result?.noChanges?.head;
+      const targetHead = git && store.location.repository ? resolveCommit(store.location.repository.root, git.target) : undefined;
+      const changes = submitted && git?.worktree
+        ? invokeGit(git.worktree, ["diff", "--name-only", "--no-renames", "-z", submitted, "--"])
+        : undefined;
+      const evidence = history.findLast((event, index) => index > submission && event.reviewEvidence &&
+        event.reviewEvidence.submitted === submitted && event.reviewEvidence.targetHead === targetHead);
+      handoff = {
+        version: 1,
+        sequence: returned + 1,
+        lead: task.expertTeam?.work?.lead ?? task.expertId,
+        submitted,
+        targetHead,
+        trackedChanges: changes?.code === 0 ? changes.stdout.split("\0").filter(Boolean) : undefined,
+        questions: taskQuestionState(task).openOwnerQuestionSequences.map(sequence => ({
+          sequence, text: history[sequence - 1].text,
+        })),
+        evidence: evidence?.text,
+        reports: task.result?.boardChecks?.map(({ source, sha256 }) => ({ source, sha256 })),
+      };
+    }
     if ("resumedRepair" in started && started.resumedRepair) {
       const checks = started.resumedRepair === "deslop-please" ? "включая deslop-please" : "Windows и WSL";
       feedback = "Продолжи из исправленной копии. Проверь совместимость с " + started.task.acceptanceRepair?.targetHead +
@@ -2378,7 +2404,7 @@ function startTask(location: BoardLocation, id: string, input: Record<string, un
     return { ...started, task: { ...taskLaunchState(started.task), description, criteria,
       execution: taskAgentSettings(started.task, isMergeRepair(started.task) ? "reviewer" : "executor", store.index.settings) ?? undefined,
       git, dueDate, workingDirectory, schedule, toolGrants,
-      feedback } };
+      feedback, handoff, executorScope: task.executorScope } };
   };
   const checkAutomaticStart = (store: BoardStore, task: Task) => {
     if (input.autoMode !== true) return;

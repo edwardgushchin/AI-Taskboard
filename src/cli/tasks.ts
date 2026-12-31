@@ -505,6 +505,14 @@ export function changeTask(task: Task, action: string, input: Record<string, unk
           throw new TaskboardError("INVALID_INPUT", "Expected a valid agent thread ID for this task.");
         }
         updated.codexThreadId = id;
+        if (input.executorScope !== undefined) {
+          if (typeof input.executorScope !== "string" || !/^[a-f0-9]{64}$/.test(input.executorScope)) {
+            throw new TaskboardError("INVALID_INPUT", "Expected a SHA-256 executor scope.");
+          }
+          updated.executorScope = input.executorScope;
+        } else if (id !== task.codexThreadId) {
+          delete updated.executorScope;
+        }
       }
       const actor = boardActor(input);
       const requirementsChanged = updated.description !== task.description ||

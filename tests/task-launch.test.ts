@@ -25,7 +25,7 @@ import {
 } from "../src/cli/model.ts";
 import { universalSessionHistory } from "../src/desktop/universal-session.ts";
 import type { RunActivity, Task } from "../src/cli/model.ts";
-import { missingCodexThread, preflightTimeoutCode, writeProbeTimeoutCode, type ExecutorTask } from "../src/desktop/codex-run.ts";
+import { executorScope, missingCodexThread, preflightTimeoutCode, writeProbeTimeoutCode, type ExecutorTask } from "../src/desktop/codex-run.ts";
 import { CodexRpcRejection, dailyBudgetInterruption, DesktopRestartInterruption, ProjectClosed } from "../src/desktop/codex-rpc.ts";
 import { createAgentSlots, parseAgentLimits } from "../src/desktop/agent-limits.ts";
 import { recordProvider } from "../src/cli/timeline.ts";
@@ -601,7 +601,7 @@ function fixture(outcome: "busy" | "missing-rollout" | "failed" | "started" | "r
       return { ok: true, data: {} };
     },
     send: () => {},
-    t: (key: string, parameters = {}) => localization.text(key, parameters, "en"), localization, cliFailure: failure, missingCodexThread,
+    t: (key: string, parameters = {}) => localization.text(key, parameters, "en"), localization, cliFailure: failure, executorScope, missingCodexThread,
     visibleWindow: () => undefined,
     app: { getPath: () => "profile" }, dialog: { showMessageBox: async (...args: { message: string; detail: string }[]) => {
       closeDialogs.push(args.at(-1)!);
@@ -1031,6 +1031,34 @@ test("each board has separate pools with per-role inheritance and unlimited over
   configuredReviewer();
   assert.equal(slots.available("one", "manager"), Infinity);
   assert.equal(slots.available("one", "reviewer"), 2);
+});
+
+test("T-0911 review return resumes only a compatible executor and sends feedback once", async t => {
+  for (const change of ["none", "access", "role", "criteria", "legacy"]) {
+    await t.test(change, async () => {
+      const f = fixture("started");
+      const { task } = f;
+      Object.assign(task, { handoff: { version: 1, submitted: "a".repeat(40) } });
+      if (change !== "legacy") {
+        task.executorScope = executorScope(task, change === "role" ? "reviewer" : "executor", previousThread);
+      }
+      if (change === "criteria") task.criteria = ["Updated requirement"];
+      f.access.full = change === "access";
+      const result = await f.runtime.launchTask("project", task.id, {
+        input: { revision: task.revision, reason: "Verify the header." },
+      });
+      assert.equal(result.ok, true, JSON.stringify(result));
+      assert.equal(f.launched.length, 1);
+      assert.equal(f.launched[0].feedback, "Verify the header.");
+      assert.equal(f.launched[0].universalHistory, undefined);
+      assert.equal(f.launched[0].fallbackHistory, undefined);
+      assert.deepEqual(f.sentTurns, [change === "none" ? previousThread : nextThread]);
+      task.status = "review";
+      f.completion.resolve(undefined);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(f.slots.entries("project").length, 0);
+    });
+  }
 });
 
 test("a full board preserves review feedback and another board can still launch", async () => {

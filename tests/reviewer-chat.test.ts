@@ -528,3 +528,20 @@ test("late deltas and equal event IDs in different streams stay in their own att
   publishFirst([{ ...completed, text: "after close" }]);
   assert.deepEqual(readReviewerChat(project, task).map(attempt => attempt.items), [[completed, otherStream], [secondAttempt]]);
 });
+
+test("T-0911 failed review and retry keep verdicts separate", async t => {
+  const project = await mkdtemp(join(tmpdir(), "taskboard-return-"));
+  t.after(() => rm(project, { recursive: true, force: true }));
+  await mkdir(join(project, ".tasks"));
+  const task = "T-0911";
+  const item = { id: "result", type: "agentMessage", text: "old approval", title: "", status: "completed" };
+  await assert.rejects(withReviewerChat(project, task, () => {}, async publish => {
+    publish([item]);
+    throw new Error("interrupted");
+  }), /interrupted/);
+  await withReviewerChat(project, task, () => {}, async publish => {
+    publish([{ ...item, text: "new finding" }]);
+    assert.deepEqual(readReviewerChat(project, task).at(-1)?.items.map(entry => entry.text), ["new finding"]);
+  });
+  assert.equal(readReviewerChat(project, task).length, 2);
+});

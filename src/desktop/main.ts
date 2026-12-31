@@ -83,7 +83,7 @@ import { directory as storageDirectory, locateBoard, onBoard, readBoardSettings,
 import { appendBoardProjectRule, boardProjectRuleRequestApplied, boardProjectRulesPrompt, migrateBoardProjectRules, projectRuleBlockFromMessage,
   readBoardProjectRules, writeBoardProjectRules } from "../cli/board-agents.ts";
 import { applyDesktopAcceptance } from "../cli/acceptance.ts";
-import { missingCodexThread, preflightTimeoutCode, startCodexRun, writeProbeTimeoutCode } from "./codex-run.ts";
+import { executorScope, missingCodexThread, preflightTimeoutCode, startCodexRun, writeProbeTimeoutCode } from "./codex-run.ts";
 import { recoverExecutorTempsOnStartup } from "./executor-temp.ts";
 import type { ExecutorTask } from "./codex-run.ts";
 import { configuredKimi, kimiAuthMode, kimiStatus, setKimiExecutable } from "./kimi.ts";
@@ -11657,6 +11657,16 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       confirmQueuedTurn: terminalRestart?.requireFreshTurn ? terminalRestart.reference : undefined,
       ...(providerChanged ? { codexThreadId: undefined } : {}),
       ...(threadChoice ? { codexThreadId: undefined } : earlyThreadId ? { codexThreadId: earlyThreadId } : {}) };
+    if (task.handoff) {
+      task.universalHistory = undefined;
+      task.fallbackHistory = undefined;
+      // Reconcile an outstanding turn on its original thread before choosing a new one.
+      if (task.codexThreadId && !recoveringThreadId && !confirmPreviousTurn && !unsentThreadId &&
+          task.executorScope !== executorScope(task, role, task.codexThreadId)) {
+        task.codexThreadId = undefined;
+        threadChoice = "user";
+      }
+    }
     if (unsentThreadId && task.codexThreadId !== unsentThreadId) {
       throw new Error("The queued start belongs to another Codex thread.");
     }
@@ -11708,6 +11718,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       const replacing = Boolean(previousCodexThreadId && previousCodexThreadId !== startedThreadId);
       // Preserve edits made while the provider was starting and link the chat before it can run.
       const saved = await callCli<LaunchState>(project, ["update", id, "--compact"], {
+        ...(previousCodexThreadId !== startedThreadId ? { executorScope: executorScope(task, role, startedThreadId) } : {}),
         codexThreadId: startedThreadId, actor: replacing ? "user" : "agent", launchDetails: true,
         ...(queued ? { queuedExecutor: true, revision: linked.revision, preserveStatus: true } : {}),
         ...(replacing ? { previousCodexThreadId,
