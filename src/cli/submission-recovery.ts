@@ -31,20 +31,49 @@ function executorTurn(store: BoardStore, id: string) {
     entry.task === id && entry.kind === "slot" && entry.role === "executor")?.turnRequest?.clientId;
 }
 
+export function matchingReceipt(task: Task, input: Input) {
+  return task.status === "review" && task.submissionRecovery?.phase === "review" &&
+    task.submissionRecovery.receipt === digest(input);
+}
+
+function requirePendingSubmission(store: BoardStore, task: Task, pending: NonNullable<Task["submissionRecovery"]>,
+    input = pending.input) {
+  const { id } = task;
+  requireAutoQueue(store.index.settings, id);
+  const turn = executorTurn(store, id);
+  if (task.status !== "in_progress" || task.revision !== pending.revision || (turn && turn !== pending.turn) ||
+      !taskAgentSettings(task, "executor", store.index.settings) || task.awaitingAnswer || task.awaitingOwnerAnswer ||
+      taskQuestionAudience(task) || hasUnresolvedCheckFailure(task)) {
+    throw new TaskboardError("INVALID_TRANSITION", "Submission is no longer authorized.");
+  }
+  if (!input || !pending.input || pending.receipt !== digest(pending.input) || pending.receipt !== digest(input) ||
+      pending.fingerprint !== fingerprint(store, task, input)) {
+    throw new TaskboardError("STALE_SNAPSHOT", "Submission changed.");
+  }
+  // An interrupted Git transaction already owns the index. submitTask verifies its signed snapshot.
+  if (exists(store.pendingPath(id))) {
+    if (digest(readJson(store.pendingPath(id))) !== pending.intentHash) {
+      throw new TaskboardError("STALE_SNAPSHOT", "The interrupted Git operation changed.");
+    }
+  }
+  return input;
+}
+
 // Keep the revision used to sign preview. Only a confirmed submit can arm replay.
 export function prepareSubmission(store: BoardStore, task: Task, input: Input) {
+  const prior = task.submissionRecovery;
+  if (prior?.phase === "waiting") {
+    requirePendingSubmission(store, task, prior, input);
+    if (prior.attempts >= 3) {
+      throw new TaskboardError("PENDING_OPERATION", "Submission retry limit reached.");
+    }
+    return task;
+  }
   if (task.status !== "in_progress" || task.schedule || !input.token || !store.index.settings.autoMode ||
       autoQueuePaused(store.index.settings, task.id) || exists(store.pendingPath(task.id))) {
     return task;
   }
   const receipt = digest(input);
-  const prior = task.submissionRecovery;
-  if (prior?.phase === "waiting") {
-    if (prior.receipt !== receipt || prior.fingerprint !== fingerprint(store, task, input)) {
-      throw new TaskboardError("STALE_SNAPSHOT", "A different submission is pending.");
-    }
-    return task;
-  }
   return store.save({ ...task, submissionRecovery: {
     phase: "waiting", reason: "Awaiting submission confirmation", revision: task.revision,
     receipt, input, turn: executorTurn(store, task.id), fingerprint: fingerprint(store, task, input), attempts: 0,
@@ -64,8 +93,7 @@ function failed(store: BoardStore, task: Task, error: unknown) {
 
 export function confirmedSubmission(store: BoardStore, task: Task, input: Input,
     environments: Awaited<ReturnType<typeof lintEnvironments>> | undefined) {
-  if (task.status === "review" && task.submissionRecovery?.phase === "review" && !exists(store.pendingPath(task.id)) &&
-      task.submissionRecovery.receipt === digest(input)) {
+  if (matchingReceipt(task, input) && !exists(store.pendingPath(task.id))) {
     return task;
   }
   const prepared = prepareSubmission(store, task, input);
@@ -120,27 +148,12 @@ export async function recoverSubmission(project: string, id: string) {
         pending.attempts !== claimed.attempts) {
       return false;
     }
-    const input = pending.input;
     try {
       if (probeFailure) {
         throw probeFailure;
       }
-      requireAutoQueue(store.index.settings, id);
-      const turn = executorTurn(store, id);
-      if (task.status !== "in_progress" || task.revision !== pending.revision || (turn && turn !== pending.turn) ||
-          !taskAgentSettings(task, "executor", store.index.settings) || task.awaitingAnswer || task.awaitingOwnerAnswer ||
-          taskQuestionAudience(task) || hasUnresolvedCheckFailure(task)) {
-        throw new TaskboardError("INVALID_TRANSITION", "Submission is no longer authorized.");
-      }
-      if (!input || pending.receipt !== digest(input) || pending.fingerprint !== fingerprint(store, task, input)) {
-        throw new TaskboardError("STALE_SNAPSHOT", "Submission changed.");
-      }
-      // An interrupted Git transaction already owns the index. submitTask verifies its signed snapshot.
-      if (exists(store.pendingPath(id))) {
-        if (digest(readJson(store.pendingPath(id))) !== pending.intentHash) {
-          throw new TaskboardError("STALE_SNAPSHOT", "The interrupted Git operation changed.");
-        }
-      } else {
+      const input = requirePendingSubmission(store, task, pending);
+      if (!exists(store.pendingPath(id))) {
         const { preview } = previewSubmission(store, task, true, input);
         if (preview.token !== input.token) {
           throw new TaskboardError("STALE_SNAPSHOT", "Prepare a new preview.");

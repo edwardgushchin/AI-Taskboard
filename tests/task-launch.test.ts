@@ -1066,6 +1066,46 @@ test("deferred executors wait for two occupied slots, follow limit changes and d
   }
 });
 
+test("a queued executor does not restart while submission recovers or after delivery", async () => {
+  for (const recovering of [true, false]) {
+    const f = fixture("started", undefined, true);
+    const project = "project";
+    f.task.status = "in_progress";
+    f.openBoard({ autoMode: true });
+    f.setSlotLimits({ executor: 1, reviewer: 1 });
+    if (recovering) {
+      f.task.submissionRecovery = {
+        phase: "waiting", reason: "BOARD_BUSY", revision: f.task.revision,
+        attempts: 1, receipt: "pending", nextAt: new Date().toISOString(),
+      };
+    }
+    f.slots.defer(project, f.task.id, {
+      revision: f.task.revision,
+      restart: { threadId: previousThread, cwd: "worktree" },
+      continuation: { afterDisconnect: true },
+    });
+    const tick = async () => {
+      f.runtime.scheduleAgentWork();
+      await new Promise(resolve => setImmediate(resolve));
+    };
+    await tick();
+    await tick();
+    const expected = recovering ? 0 : 1;
+    assert.equal(f.launched.length, expected);
+    f.task.status = "review";
+    f.task.revision++;
+    if (f.task.submissionRecovery) {
+      f.task.submissionRecovery.phase = "review";
+    }
+    f.completion.resolve(undefined);
+    await waitFor(() => f.runtime.projectOperations.size === 0, "executor slot released");
+    await tick();
+    assert.equal(f.launched.length, expected);
+    assert.equal(f.slots.entries(project).some(entry => entry.kind === "slot"), false);
+    assert.equal(f.slots.entries(project).some(entry => matchesQueuedExecutor(entry, f.task)), false);
+  }
+});
+
 test("saved automatic restarts and review returns wait for both queue controls", async t => {
   const project = "project";
   const verify = async (kind: string, autoMode: boolean, restriction: string) => {

@@ -1,7 +1,7 @@
 import { prepareSubmission, recoverSubmission } from "../src/cli/submission-recovery.ts";
 import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
 import assert from "node:assert/strict";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { locateBoard, onBoard, writeJson } from "../src/cli/storage.ts";
 import { recordExecutorResult } from "../src/desktop/executor-results.ts";
@@ -136,7 +136,7 @@ for (const { phase, required } of [
 
 for (const git of [true, false]) {
   test("recover interrupted delivery once, Git: " + git, async t => {
-    const { setup, project, env, cli } = fixture(t, true);
+    const { setup, project, env, cli, rule } = fixture(t, true);
     useProfile(t, env.AI_TASKBOARD_CHECK_PROFILE);
     async function directoryTask() {
       await cli(["init"]);
@@ -171,13 +171,33 @@ for (const git of [true, false]) {
         store.save({ ...task, submissionRecovery: { ...task.submissionRecovery, nextAt: new Date(0).toISOString() } });
       });
     }
+    const deliver = (request = input) => recordExecutorResult(project, id,
+      { action: "submit", input: request }, undefined, env.AI_TASKBOARD_CHECK_PROFILE);
     const original = read();
     interrupt();
     const queue = await cli(["auto-queue"]);
     await cli(["auto-queue"], { revision: queue.revision, paused: true });
+    await cli(["submit", id], input, "AUTO_QUEUE_PAUSED");
+    const paused = await deliver();
+    assert.ok(!paused.ok && paused.error.code === "AUTO_QUEUE_PAUSED");
     await recoverSubmission(project, id);
     assert.equal(read().submissionRecovery?.reason, "AUTO_QUEUE_PAUSED");
     await cli(["auto-queue"], { revision: queue.revision + 1, paused: false });
+    if (git) {
+      interrupt();
+      const path = onBoard(location, store => store.pendingPath(id));
+      const intent = { action: "submit", revision: original.revision, snapshot: { token } };
+      writeJson(path, intent);
+      try {
+        const changed = await deliver();
+        assert.ok(!changed.ok && changed.error.code === "STALE_SNAPSHOT");
+        await cli(["submit", id], input, "STALE_SNAPSHOT");
+        await recoverSubmission(project, id);
+        assert.equal(read().submissionRecovery?.reason, "STALE_SNAPSHOT");
+      } finally {
+        rmSync(path);
+      }
+    }
     for (const update of [
       { awaitingOwnerAnswer: true },
       { toolGrants: [{ server: "local", tool: "changed" }] },
@@ -186,6 +206,7 @@ for (const git of [true, false]) {
     ]) {
       interrupt();
       onBoard(location, store => store.save({ ...store.card(id), ...update }));
+      assert.equal((await deliver()).ok, false);
       await recoverSubmission(project, id);
       assert.equal(read().submissionRecovery?.phase, "stopped");
       assert.equal(read().status, "in_progress");
@@ -228,6 +249,16 @@ for (const git of [true, false]) {
     // The caller never received the first reply. Redeliver the same request after restart.
     const duplicate = await cli(["submit", id, "--compact"], input);
     assert.equal(duplicate.revision, result.revision);
+    await rule(90, ["review"]);
+    let confirmed: number | undefined;
+    const replay = await recordExecutorResult(project, id, { action: "submit", input },
+      undefined, env.AI_TASKBOARD_CHECK_PROFILE, undefined, revision => {
+        confirmed = revision;
+      });
+    assert.ok(replay.ok, JSON.stringify(replay));
+    assert.deepEqual(replay.data, { status: "review", revision: result.revision });
+    assert.equal(confirmed, result.revision);
+    assert.equal((await deliver({ ...input, summary: "Different report" })).ok, false);
     await watch();
     assert.equal(read().history.filter(event => event.action === "submit" && event.to === "review").length, 1);
     assert.equal(starts(), initial);

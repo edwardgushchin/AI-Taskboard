@@ -1,4 +1,4 @@
-import { prepareSubmission } from "../cli/submission-recovery.ts";
+import { matchingReceipt, prepareSubmission } from "../cli/submission-recovery.ts";
 import { locateBoard, onBoard } from "../cli/storage.ts";
 import { TaskboardError, member, object } from "../cli/model.ts";
 import type { boardWorklog } from "./board-worklog.ts";
@@ -35,18 +35,27 @@ type Result = { status: string; revision: number };
 async function checkSubmission(project: string, id: string, input: Record<string, unknown>, profile: string,
   signal: AbortSignal): Promise<CliReply<Result>> {
   signal.throwIfAborted();
+  const location = locateBoard(project);
+  function receipt(request: Record<string, unknown>): CliReply<Result> | undefined {
+    return onBoard(location, store => {
+      const task = store.card(id);
+      if (matchingReceipt(task, request)) {
+        return { ok: true, data: { status: task.status, revision: task.revision } };
+      }
+    });
+  }
+  const delivered = receipt(input);
+  if (delivered) {
+    return delivered;
+  }
   const { rules } = readProjectChecks(profile, project);
   async function submit(token: unknown): Promise<CliReply<Result>> {
     const request = { ...input, token };
-    const location = locateBoard(project);
     const saved = onBoard(location, store => prepareSubmission(store, store.card(id), request));
     const reply = await callCli<Result>(project, ["submit", id, "--compact"], request);
     if (!reply.ok && saved.submissionRecovery?.phase === "waiting" &&
         ["CLI_UNAVAILABLE", "BOARD_BUSY"].includes(reply.error.code)) {
-      const latest = onBoard(location, store => store.card(id));
-      if (latest.status === "review" && latest.submissionRecovery?.receipt === saved.submissionRecovery.receipt) {
-        return { ok: true, data: { status: latest.status, revision: latest.revision } };
-      }
+      return receipt(request) ?? reply;
     }
     return reply;
   }
@@ -64,7 +73,7 @@ async function checkSubmission(project: string, id: string, input: Record<string
       if (!previous && preview.error.code === "PENDING_OPERATION") {
         return submit(input.token);
       }
-      return preview;
+      return receipt(input) ?? preview;
     }
     const { head, token, paths, tree, targetHead, base, retryIdentity } = preview.data;
     const valid = previous
