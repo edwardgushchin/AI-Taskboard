@@ -1640,6 +1640,10 @@ async function codexLaunchFixture(t: TestContext) {
   writeFileSync(stub, [
     'const fs = require("node:fs");',
     'const [capture, outcome, ...flags] = process.argv.slice(2);',
+    'const accessEvent = event => fs.appendFileSync(capture + ".access", event + " " + Date.now() + "\\n");',
+    'if (outcome.startsWith("access-switch")) {',
+    '  accessEvent("launch");',
+    '}',
     'const thread = ' + JSON.stringify(thread) + ';',
     'const skillCommand = ' + JSON.stringify(skillCommand) + ';',
     'const runSkill = ({ command, cwd, env }) => {',
@@ -1656,6 +1660,9 @@ async function codexLaunchFixture(t: TestContext) {
     'require("node:readline").createInterface({ input: process.stdin }).on("line", async line => {',
     '  const { id, method, params } = JSON.parse(line);',
     '  if (id === undefined) return;',
+    '  if (outcome.startsWith("access-switch") && method === "turn/interrupt") {',
+    '    accessEvent("interrupt");',
+    '  }',
     '  requests.push({ method, params });',
     '  fs.writeFileSync(capture, JSON.stringify({ pid: process.pid, cwd: process.cwd(), flags, requests, temp: process.env.TEMP, tmp: process.env.TMP, tmpdir: require("node:os").tmpdir(), electronLog: process.env.ELECTRON_LOG_FILE }));',
     '  if (outcome === "wait:mcpServerStatus/list" && method === "mcpServerStatus/list") {',
@@ -1944,11 +1951,13 @@ async function codexLaunchFixture(t: TestContext) {
     '      }',
     '      const url = flags.find(flag => flag.startsWith("mcp_servers.ai_taskboard=")).match(/http[^"]+/)[0];',
     '      const headers = { authorization: "Bearer " + process.env.AI_TASKBOARD_MCP_TOKEN };',
+    '      accessEvent("request");',
     '      const response = await fetch(url, { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",',
     '        params: { name: "task_request_executor_access", arguments: args } }) });',
     '      const { result } = await response.json();',
     '      const access = JSON.parse(result.content[0].text);',
     '      if (!access.data?.approved || access.data.appliesOn !== "current-execution") throw new Error("Unexpected access decision");',
+    '      accessEvent("approved");',
     '      send({ method: "item/completed", params: { threadId: thread, turnId: "turn-1", item: { id: "approved-access",',
     '        type: "mcpToolCall", server: "ai_taskboard", tool: "task_request_executor_access", status: "completed", result } } });',
     '      return;',
@@ -2965,15 +2974,31 @@ test("the Codex launch probes access only for Windows GUI requests under MXC", a
     ["access-switch-gui", "mxc", ["ai-taskboard", ":danger-full-access"]],
     ["access-switch-gui", "elevated", []],
   ] as const) {
+    const events = capture + ".access";
+    writeFileSync(events, "");
     const switching = await startCodexRun(
       { ...client(variant), windowsSandbox }, folder, worktree, task, undefined, undefined, undefined, undefined, folder,
     );
     const deadline = new AbortController();
     try {
-      const outcome = await Promise.race([switching.completion,
-        delay(5000, undefined, { signal: deadline.signal }).then(() => { throw new Error("Approval did not interrupt the active turn"); })]);
+      // Only the completed access call makes the active turn eligible for interruption.
+      const trace = () => readFileSync(events, "utf8");
+      await waitForFixture(() => trace().includes("approved "), () => variant + ": " + trace());
+      const outcome = await Promise.race([
+        switching.completion,
+        delay(5000, undefined, { signal: deadline.signal }).then(() => {
+          throw new Error("Approval did not interrupt the active turn: " + trace());
+        }),
+      ]);
       assert.deepEqual(outcome, { reason: "Turn interrupted", interrupted: true });
-      const calls = JSON.parse(readFileSync(capture, "utf8")).requests;
+      const entries = trace().trim().split("\n").map(line => line.split(" "));
+      t.diagnostic(`${variant} ${windowsSandbox ?? "default"}: ${trace().trim().replaceAll("\n", ", ")}`);
+      assert.deepEqual(entries.map(([event]) => event), ["launch", "request", "approved", "interrupt"]);
+      const elapsed = Number(entries[3][1]) - Number(entries[2][1]);
+      assert.ok(elapsed >= 0 && elapsed <= 5000, `Approval to interrupt took ${elapsed} ms`);
+      const { pid, requests: calls } = JSON.parse(readFileSync(capture, "utf8"));
+      assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+      assert.equal(calls.filter(({ method }: { method: string }) => method === "turn/start").length, 1);
       assert.equal(calls.at(-1).method, "turn/interrupt");
       const guiProbes = calls.filter(({ method, params }: { method: string; params: { command: string[] } }) =>
         method === "command/exec" && params.command.at(-1)?.includes("TaskboardWindowStation"));
