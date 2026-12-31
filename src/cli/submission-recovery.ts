@@ -1,0 +1,163 @@
+import { submissionArtifactHash } from "./artifacts.ts";
+import { autoQueuePaused, requireAutoQueue } from "./auto-queue.ts";
+import { strings, taskAgentSettings, TaskboardError, type Task } from "./model.ts";
+import { exists, readJson, locateBoard, onBoard, sha256, type BoardStore } from "./storage.ts";
+import { hasUnresolvedCheckFailure, lintEnvironments, previewSubmission, submitTask } from "./submission.ts";
+import { taskQuestionAudience } from "./task-messages.ts";
+import { forgetExecutor, runtimeEntries } from "../desktop/board-runtime.ts";
+import { reconcileTaskArtifacts } from "./artifact-lifecycle.ts";
+
+type Input = Record<string, unknown>;
+
+function digest(value: unknown) {
+  return sha256(Buffer.from(JSON.stringify(value)));
+}
+
+function fingerprint(store: BoardStore, task: Task, input: Input) {
+  const root = task.git?.worktree ?? task.workingDirectory;
+  if (!root) {
+    throw new TaskboardError("INVALID_TRANSITION", "The assigned working directory is missing.");
+  }
+  const files = strings(input.artifacts ?? [], "artifacts").map(source => submissionArtifactHash(root, source));
+  const { executor, reviewMode, autoMode, autoModeEnabledAt } = store.index.settings;
+  return digest([task.createdAt, task.revision, task.codexThreadId, task.execution, task.agents,
+    task.toolGrants, task.git, root, task.attachments, executor, reviewMode, autoMode, autoModeEnabledAt,
+    task.history.findLast(event => event.to === "in_progress"), task.expertTeam,
+    task.history.findLast(event => event.action === "request-changes" || event.action === "review-note"), input, files]);
+}
+
+function executorTurn(store: BoardStore, id: string) {
+  return runtimeEntries(store.location.root).find(entry =>
+    entry.task === id && entry.kind === "slot" && entry.role === "executor")?.turnRequest?.clientId;
+}
+
+// Keep the revision used to sign preview. Only a confirmed submit can arm replay.
+export function prepareSubmission(store: BoardStore, task: Task, input: Input) {
+  if (task.status !== "in_progress" || task.schedule || !input.token || !store.index.settings.autoMode ||
+      autoQueuePaused(store.index.settings, task.id) || exists(store.pendingPath(task.id))) {
+    return task;
+  }
+  const receipt = digest(input);
+  const prior = task.submissionRecovery;
+  if (prior?.phase === "waiting") {
+    if (prior.receipt !== receipt || prior.fingerprint !== fingerprint(store, task, input)) {
+      throw new TaskboardError("STALE_SNAPSHOT", "A different submission is pending.");
+    }
+    return task;
+  }
+  return store.save({ ...task, submissionRecovery: {
+    phase: "waiting", reason: "Awaiting submission confirmation", revision: task.revision,
+    receipt, input, turn: executorTurn(store, task.id), fingerprint: fingerprint(store, task, input), attempts: 0,
+    nextAt: new Date(Date.now() + 10_000).toISOString(),
+  } });
+}
+
+function failed(store: BoardStore, task: Task, error: unknown) {
+  const recovery = task.submissionRecovery!;
+  const { attempts, revision, receipt } = recovery;
+  const code = (error as NodeJS.ErrnoException | null)?.code ?? "SUBMISSION_FAILED";
+  const retry = ["BOARD_BUSY", "CLI_UNAVAILABLE", "EBUSY", "EAGAIN", "ETIMEDOUT"].includes(code);
+  return store.save({ ...task, submissionRecovery: retry && attempts < 3
+    ? { ...recovery, reason: code, nextAt: new Date(Date.now() + 10_000 * (attempts + 1)).toISOString() }
+    : { phase: "stopped", reason: retry ? "Retry limit: " + code : code, attempts, revision, receipt } });
+}
+
+export function confirmedSubmission(store: BoardStore, task: Task, input: Input,
+    environments: Awaited<ReturnType<typeof lintEnvironments>> | undefined) {
+  if (task.status === "review" && task.submissionRecovery?.phase === "review" && !exists(store.pendingPath(task.id)) &&
+      task.submissionRecovery.receipt === digest(input)) {
+    return task;
+  }
+  const prepared = prepareSubmission(store, task, input);
+  try {
+    return submitTask(store, prepared, input, environments);
+  } catch (error) {
+    if (prepared.submissionRecovery?.phase === "waiting") {
+      const latest = store.card(task.id);
+      if (latest.submissionRecovery?.phase === "waiting") {
+        failed(store, latest, error);
+      }
+    }
+    throw error;
+  }
+}
+
+export async function recoverSubmission(project: string, id: string) {
+  const location = locateBoard(project);
+  const read = () => onBoard(location, store => ({ store, task: store.card(id) }));
+  const saved = read().task.submissionRecovery;
+  if (!saved?.input || saved.phase !== "waiting" || !saved.nextAt || Date.parse(saved.nextAt) > Date.now()) {
+    return;
+  }
+  const claimed = onBoard(location, store => {
+    const task = store.card(id);
+    const pending = task.submissionRecovery;
+    if (pending?.phase !== "waiting" || pending.receipt !== saved.receipt || pending.nextAt !== saved.nextAt) {
+      return;
+    }
+    if (pending.attempts >= 3) {
+      failed(store, task, { code: "CLI_UNAVAILABLE" });
+      return;
+    }
+    return store.save({ ...task, submissionRecovery: {
+      ...pending, attempts: pending.attempts + 1, nextAt: new Date(Date.now() + 60_000).toISOString(),
+    } }).submissionRecovery;
+  });
+  if (!claimed) {
+    return;
+  }
+  let environments: Awaited<ReturnType<typeof lintEnvironments>> | undefined;
+  let probeFailure: unknown;
+  try {
+    environments = await lintEnvironments(project, saved.input, read);
+  } catch (error) {
+    probeFailure = error;
+  }
+  const submitted = onBoard(location, store => {
+    const task = store.card(id);
+    const pending = task.submissionRecovery;
+    if (pending?.phase !== "waiting" || pending.receipt !== saved.receipt || pending.nextAt !== claimed.nextAt ||
+        pending.attempts !== claimed.attempts) {
+      return false;
+    }
+    const input = pending.input;
+    try {
+      if (probeFailure) {
+        throw probeFailure;
+      }
+      requireAutoQueue(store.index.settings, id);
+      const turn = executorTurn(store, id);
+      if (task.status !== "in_progress" || task.revision !== pending.revision || (turn && turn !== pending.turn) ||
+          !taskAgentSettings(task, "executor", store.index.settings) || task.awaitingAnswer || task.awaitingOwnerAnswer ||
+          taskQuestionAudience(task) || hasUnresolvedCheckFailure(task)) {
+        throw new TaskboardError("INVALID_TRANSITION", "Submission is no longer authorized.");
+      }
+      if (!input || pending.receipt !== digest(input) || pending.fingerprint !== fingerprint(store, task, input)) {
+        throw new TaskboardError("STALE_SNAPSHOT", "Submission changed.");
+      }
+      // An interrupted Git transaction already owns the index. submitTask verifies its signed snapshot.
+      if (exists(store.pendingPath(id))) {
+        if (digest(readJson(store.pendingPath(id))) !== pending.intentHash) {
+          throw new TaskboardError("STALE_SNAPSHOT", "The interrupted Git operation changed.");
+        }
+      } else {
+        const { preview } = previewSubmission(store, task, true, input);
+        if (preview.token !== input.token) {
+          throw new TaskboardError("STALE_SNAPSHOT", "Prepare a new preview.");
+        }
+      }
+      submitTask(store, task, input, environments);
+      return true;
+    } catch (error) {
+      const latest = store.card(id);
+      if (latest.submissionRecovery?.phase === "waiting") {
+        failed(store, latest, error);
+      }
+      return latest.status === "review";
+    }
+  });
+  if (submitted) {
+    forgetExecutor(project, id);
+    reconcileTaskArtifacts(location, id);
+  }
+}

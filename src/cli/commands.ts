@@ -39,7 +39,8 @@ import { BoardStore, type BoardLocation } from "./storage.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { discoverRepository, invokeGit, localBranch, resolveCommit, scheduleGitMaintenance, useWatchGitInvoker, type GitResult } from "./git.ts";
 import { boardGitInfo, changeRepository, createGitHubMilestone, deleteGitHubMilestone, githubMilestones, githubRepository, inspectRepository, manageRepositoryBranches, publishRepository, pushRepositoryBranch, readGitHub, repositoryRefs, setGitHubMilestoneDueDate, updateGitHubMilestone } from "./repository.ts";
-import { isMergeRepair, lintEnvironments, previewSubmission, previewTask, submitTask } from "./submission.ts";
+import { isMergeRepair, lintEnvironments, previewSubmission, previewTask } from "./submission.ts";
+import { confirmedSubmission, recoverSubmission } from "./submission-recovery.ts";
 import { boardActor, changeTask, createTask, managerTagReviewId, recordRunLog, requireReturnedDraftApproval, requireTaskApproval } from "./tasks.ts";
 import { recordTokenUsage, recordTokenUsageInput, taskMetrics } from "./token-usage.ts";
 import type { ReviewDecisionTiming } from "./token-usage.ts";
@@ -239,7 +240,7 @@ function compactTask(task: Task, settings: BoardSettings) {
   const policyNotice = task.status === "review" && task.history.findLast(event => event.reviewPolicySubmission);
   const { id, title, description, status, revision, tags, priority, attachments, coverAttachment, codexThreadId,
     createdAt, updatedAt, blocked, subtasks, goalThreadId, managerGoalId, summary, nextStep, dependencies, milestone, workingDirectory, schedule, origin, launchRequested } = task;
-  return { keepSeparate: task.keepSeparate, reviewModeOverride: task.reviewModeOverride, expertId: task.expertId, expertTeam: task.expertTeam, expertStage: task.expertStage, expertStages: task.expertStages,
+  return { submissionRecovery: task.submissionRecovery, keepSeparate: task.keepSeparate, reviewModeOverride: task.reviewModeOverride, expertId: task.expertId, expertTeam: task.expertTeam, expertStage: task.expertStage, expertStages: task.expertStages,
     reviewDecision,
     ...(reviewDecision && task.history[reviewDecision - 1].reviewClarification ? { reviewClarified: true } : {}),
     reviewPolicyNotified: policyNotice
@@ -288,7 +289,7 @@ function taskReceipt({ id, status, revision, git, result, acceptanceWait }: Task
 
 function taskLaunchState(task: Task) {
   const { id, title, status, revision, createdAt, codexThreadId, blocked, summary, nextStep } = task;
-  return { questionAudience: taskQuestionAudience(task), expertId: task.expertId, expertTeam: task.expertTeam, expertStage: task.expertStage, expertStages: task.expertStages, acceptanceRepair: task.acceptanceRepair, discussionReturn: task.discussionReturn, id, title, status, revision, createdAt, codexThreadId, codexServiceThreads: task.codexServiceThreads, blocked, summary, nextStep,
+  return { submissionRecovery: task.submissionRecovery, questionAudience: taskQuestionAudience(task), expertId: task.expertId, expertTeam: task.expertTeam, expertStage: task.expertStage, expertStages: task.expertStages, acceptanceRepair: task.acceptanceRepair, discussionReturn: task.discussionReturn, id, title, status, revision, createdAt, codexThreadId, codexServiceThreads: task.codexServiceThreads, blocked, summary, nextStep,
     reviewReturn: task.reviewReturn, expertPlanPending: task.expertPlanReview ? true as const : undefined,
     ...(isMergeRepair(task) ? { mergeRepair: true as const } : {}) };
 }
@@ -952,6 +953,7 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
   let gitPending = false;
   let nextWorklogMigration = nextCleanup;
   let nextCheckRecovery = nextCleanup;
+  let recoveringSubmission = false;
   let probing = false;
   let worklogMigrationIssue: WorklogMigrationIssue | undefined;
   const read = (refreshGit: boolean) => {
@@ -991,6 +993,18 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
         managerSettingsSequence: store.index.managerSettings?.events.at(-1)?.sequence ?? 0,
       };
     }, refreshRuntime ? 0 : 15_000);
+    if (!recoveringSubmission) {
+      const due = board.tasks.find(task => task.submissionRecovery?.phase === "waiting" &&
+        task.submissionRecovery.nextAt && Date.parse(task.submissionRecovery.nextAt) <= Date.now());
+      if (due) {
+        recoveringSubmission = true;
+        void recoverSubmission(location.root, due.id).catch(error => {
+          console.warn("Submission recovery failed:", error);
+        }).finally(() => {
+          recoveringSubmission = false;
+        });
+      }
+    }
     if (!probing && Date.now() >= nextCheckRecovery && board.settings.autoMode && !board.settings.autoQueue?.paused) {
       const waiting = board.tasks.filter(task => ((task.status === "blocked" && task.blocked?.recovery) ||
         (task.status === "review" && task.acceptanceRepair?.phase === "failed" && task.acceptanceRepair.recovery)) &&
@@ -1844,7 +1858,7 @@ function run(
     return filters.compact ? { ...taskReceipt(recorded), usageChanged: recorded !== task } : recorded;
   }
   if (command === "submit") {
-    const submitted = submitTask(store, task, input, environments);
+    const submitted = confirmedSubmission(store, task, input, environments);
     forgetExecutor(store.location.root, id);
     return filters.compact ? taskReceipt(submitted) : submitted;
   }

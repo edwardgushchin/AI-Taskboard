@@ -1,4 +1,6 @@
-import { member, object } from "../cli/model.ts";
+import { prepareSubmission } from "../cli/submission-recovery.ts";
+import { locateBoard, onBoard } from "../cli/storage.ts";
+import { TaskboardError, member, object } from "../cli/model.ts";
 import type { boardWorklog } from "./board-worklog.ts";
 import { readProjectChecks } from "./project-check-settings.ts";
 import { runPreviewChecks } from "./project-check-runner.ts";
@@ -34,7 +36,20 @@ async function checkSubmission(project: string, id: string, input: Record<string
   signal: AbortSignal): Promise<CliReply<Result>> {
   signal.throwIfAborted();
   const { rules } = readProjectChecks(profile, project);
-  const submit = (token: unknown) => callCli<Result>(project, ["submit", id, "--compact"], { ...input, token });
+  async function submit(token: unknown): Promise<CliReply<Result>> {
+    const request = { ...input, token };
+    const location = locateBoard(project);
+    const saved = onBoard(location, store => prepareSubmission(store, store.card(id), request));
+    const reply = await callCli<Result>(project, ["submit", id, "--compact"], request);
+    if (!reply.ok && saved.submissionRecovery?.phase === "waiting" &&
+        ["CLI_UNAVAILABLE", "BOARD_BUSY"].includes(reply.error.code)) {
+      const latest = onBoard(location, store => store.card(id));
+      if (latest.status === "review" && latest.submissionRecovery?.receipt === saved.submissionRecovery.receipt) {
+        return { ok: true, data: { status: latest.status, revision: latest.revision } };
+      }
+    }
+    return reply;
+  }
   const checks = rules.some(rule => rule.mode !== "off" && rule.stages.includes("review"));
   let previous: Preview | undefined;
   let previousToken = input.token;
@@ -107,6 +122,6 @@ export async function recordExecutorResult(project: string, id: string, args: un
     }
     return worklog ? worklog.remind(reply, action) : reply;
   } catch (error) {
-    return cliFailure("INVALID_INPUT", (error as Error).message);
+    return cliFailure(error instanceof TaskboardError ? error.code : "INVALID_INPUT", (error as Error).message);
   }
 }

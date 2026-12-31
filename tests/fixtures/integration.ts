@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { execFile, execFileSync } from "node:child_process";
+import { once } from "node:events";
+import { createInterface } from "node:readline";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, watch, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -128,4 +130,33 @@ export function fixture(t: TestContext, automatic = false) {
     t.diagnostic("Analyzer runs=" + runs.size + " remaining=0");
   }
   return { setup, project, env, git, cli, invoke, rule, runs, saved, started, disposed, useRuntime };
+}
+
+export async function watchUntil(project: string, env: NodeJS.ProcessEnv,
+  ready: (card: (key: string) => import("../../src/cli/model.ts").Task | undefined) => Promise<boolean>) {
+  const child = spawn(process.execPath, [entry,
+    "--project", project, "--json", "watch", "--compact"], { env, windowsHide: true });
+  const closed = once(child, "close");
+  const timeout = setTimeout(() => child.kill(), 90000);
+  const lines = createInterface({ input: child.stdout });
+  let errors = "";
+  child.stderr.on("data", data => {
+    errors += data;
+  });
+  try {
+    for await (const line of lines) {
+      const result = JSON.parse(line);
+      assert.ok(result.ok, result.error?.message);
+      const card = (key: string) => result.data.tasks.find((task: { id: string }) => task.id === key);
+      if (await ready(card)) {
+        return;
+      }
+    }
+    assert.fail(errors);
+  } finally {
+    clearTimeout(timeout);
+    lines.close();
+    child.kill();
+    await closed;
+  }
 }

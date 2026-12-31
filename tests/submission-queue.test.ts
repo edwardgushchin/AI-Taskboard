@@ -1,10 +1,12 @@
+import { prepareSubmission, recoverSubmission } from "../src/cli/submission-recovery.ts";
+import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
 import assert from "node:assert/strict";
 import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { locateBoard, onBoard, writeJson } from "../src/cli/storage.ts";
 import { recordExecutorResult } from "../src/desktop/executor-results.ts";
 import { readProjectCheck } from "../src/desktop/project-check-runner.ts";
-import { fixture, skip } from "./fixtures/integration.ts";
+import { fixture, skip, watchUntil } from "./fixtures/integration.ts";
 import { test, type TestContext } from "node:test";
 
 function useProfile(t: TestContext, profile: string) {
@@ -129,5 +131,106 @@ for (const { phase, required } of [
     if (committed) {
       assert.equal(report.snapshot.head, committed);
     }
+  });
+}
+
+for (const git of [true, false]) {
+  test("recover interrupted delivery once, Git: " + git, async t => {
+    const { setup, project, env, cli } = fixture(t, true);
+    useProfile(t, env.AI_TASKBOARD_CHECK_PROFILE);
+    async function directoryTask() {
+      await cli(["init"]);
+      await cli(["settings"], { autoMode: true, reviewMode: "reviewer" });
+      const draft = await cli(["create"], plannedDraft({ title: "Directory", workingDirectory: project }));
+      confirmFixtureDraft(project, draft.id);
+      await cli(["approve", draft.id]);
+      await cli(["start", draft.id, "--compact"], { actor: "user" });
+      return { id: draft.id, worktree: project };
+    }
+    const { id, worktree } = git ? await setup() : await directoryTask();
+    if (git) {
+      await cli(["auto-queue"], { revision: 1, paused: false, release: [id] });
+    }
+    const location = locateBoard(project);
+    const file = join(worktree, "report.txt");
+    writeFileSync(file, "passed");
+    const artifacts = ["report.txt"];
+    const { token } = await cli(["preview", id, "--compact"], { artifacts });
+    const input = { token, artifacts, summary: "Complete", checks: ["Passed"],
+      ...(git ? { message: "fix: deliver result" } : { noChanges: true }) };
+    const read = () => onBoard(location, store => store.card(id));
+    const starts = () => read().history.filter(event => event.action === "start").length;
+    const initial = starts();
+    await recoverSubmission(project, id);
+    assert.equal(read().status, "in_progress");
+
+    function interrupt() {
+      onBoard(location, store => {
+        const task = prepareSubmission(store, store.card(id), input);
+        assert.equal(task.submissionRecovery?.phase, "waiting");
+        store.save({ ...task, submissionRecovery: { ...task.submissionRecovery, nextAt: new Date(0).toISOString() } });
+      });
+    }
+    const original = read();
+    interrupt();
+    const queue = await cli(["auto-queue"]);
+    await cli(["auto-queue"], { revision: queue.revision, paused: true });
+    await recoverSubmission(project, id);
+    assert.equal(read().submissionRecovery?.reason, "AUTO_QUEUE_PAUSED");
+    await cli(["auto-queue"], { revision: queue.revision + 1, paused: false });
+    for (const update of [
+      { awaitingOwnerAnswer: true },
+      { toolGrants: [{ server: "local", tool: "changed" }] },
+      { revision: original.revision + 1 },
+      { codexThreadId: "another-attempt" },
+    ]) {
+      interrupt();
+      onBoard(location, store => store.save({ ...store.card(id), ...update }));
+      await recoverSubmission(project, id);
+      assert.equal(read().submissionRecovery?.phase, "stopped");
+      assert.equal(read().status, "in_progress");
+      onBoard(location, store => store.save(original));
+    }
+    interrupt();
+    onBoard(location, store => {
+      const card = store.card(id);
+      assert.ok(card.submissionRecovery);
+      store.save({ ...card, submissionRecovery: { ...card.submissionRecovery, attempts: 3 } });
+    });
+    await recoverSubmission(project, id);
+    assert.match(read().submissionRecovery?.reason ?? "", /Retry limit/);
+    interrupt();
+    onBoard(location, store => {
+      const card = store.card(id);
+      assert.ok(card.submissionRecovery?.input);
+      card.submissionRecovery.input.summary = "Other report";
+      store.save(card);
+    });
+    await recoverSubmission(project, id);
+    assert.equal(read().submissionRecovery?.reason, "STALE_SNAPSHOT");
+    interrupt();
+    writeFileSync(file, "changed");
+    await recoverSubmission(project, id);
+    assert.equal(read().submissionRecovery?.reason, "STALE_SNAPSHOT");
+    writeFileSync(file, "passed");
+    interrupt();
+    const waiting = await cli(["show", id, "--compact"]);
+    assert.equal(waiting.submissionRecovery.phase, "waiting");
+    const watch = () => watchUntil(project, env, async card => {
+      const current = card(id);
+      assert.notEqual(current?.submissionRecovery?.phase, "stopped", current?.submissionRecovery?.reason);
+      return current?.status === "review";
+    });
+    await Promise.all([watch(), watch()]);
+    const result = read();
+    assert.equal(result.status, "review", JSON.stringify(result.submissionRecovery));
+    assert.equal(result.submissionRecovery?.attempts, 1);
+    // The caller never received the first reply. Redeliver the same request after restart.
+    const duplicate = await cli(["submit", id, "--compact"], input);
+    assert.equal(duplicate.revision, result.revision);
+    await watch();
+    assert.equal(read().history.filter(event => event.action === "submit" && event.to === "review").length, 1);
+    assert.equal(starts(), initial);
+    assert.deepEqual((await cli(["show", id])).submissionRecovery, result.submissionRecovery);
   });
 }

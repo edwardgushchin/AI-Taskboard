@@ -10872,7 +10872,7 @@ async function recordRunFailure(project: string, id: string, reason: string, con
   if (!result.ok && result.error.code !== "INVALID_TRANSITION" && result.error.code !== "REVISION_CONFLICT") return result.error.message;
 }
 
-type LaunchState = { writeWait?: ReturnType<typeof writeBlocker> } & Pick<Task, "acceptanceRepair" | "discussionReturn" | "reviewReturn" | "execution" | "agents" | "id" | "title" | "status" | "revision" | "createdAt" | "codexThreadId" | "blocked" | "summary" | "nextStep"> & { questionAudience?: "owner" | "manager"; mergeRepair?: true; expertPlanPending?: true };
+type LaunchState = { submissionRecovery?: Task["submissionRecovery"]; writeWait?: ReturnType<typeof writeBlocker> } & Pick<Task, "acceptanceRepair" | "discussionReturn" | "reviewReturn" | "execution" | "agents" | "id" | "title" | "status" | "revision" | "createdAt" | "codexThreadId" | "blocked" | "summary" | "nextStep"> & { questionAudience?: "owner" | "manager"; mergeRepair?: true; expertPlanPending?: true };
 
 function launchManagerTask(project: string, id: string, revision: number, newThread = false, resolveConflicts = false) {
   return launchTask(project, id, undefined, newThread ? "manager" : false, revision, undefined, false, resolveConflicts,
@@ -11071,6 +11071,9 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       });
       if (resumed.ok) scheduleAgentWork();
       return resumed;
+    }
+    if (current.data.submissionRecovery?.phase === "waiting") {
+      return cliFailure("PENDING_OPERATION", "Waiting for submission recovery.");
     }
     currentRevisionAfterStart = current.data.revision;
     if (revisionRequest) {

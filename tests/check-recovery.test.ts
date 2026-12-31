@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { after, test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { fixture } from "./fixtures/integration.ts";
+import { fixture, watchUntil } from "./fixtures/integration.ts";
 import { planQueue } from "../src/cli/queue-plan.ts";
 import { beginCheckReview } from "../src/cli/check-review.ts";
 import { locateBoard, onBoard } from "../src/cli/storage.ts";
@@ -60,35 +60,6 @@ test("only explicit executor environment blocks can be armed", async t => {
 });
 
 if (process.platform === "win32") {
-  async function watchUntil(project: string, env: NodeJS.ProcessEnv,
-    ready: (card: (key: string) => import("../src/cli/model.ts").Task | undefined) => Promise<boolean>) {
-    const child = spawn(process.execPath, [fileURLToPath(new URL("../src/cli/main.ts", import.meta.url)),
-      "--project", project, "--json", "watch", "--compact"], { env, windowsHide: true });
-    const closed = once(child, "close");
-    const timeout = setTimeout(() => child.kill(), 90000);
-    const lines = createInterface({ input: child.stdout });
-    let errors = "";
-    child.stderr.on("data", data => {
-      errors += data;
-    });
-    try {
-      for await (const line of lines) {
-        const result = JSON.parse(line);
-        assert.ok(result.ok, result.error?.message);
-        const card = (key: string) => result.data.tasks.find((task: { id: string }) => task.id === key);
-        if (await ready(card)) {
-          return;
-        }
-      }
-      assert.fail(errors);
-    } finally {
-      clearTimeout(timeout);
-      lines.close();
-      child.kill();
-      await closed;
-    }
-  }
-
   test("mandatory deslop restores four edits and a saved repair across a partial restart", async t => {
     const { project, env, cli, git, setup, rule } = fixture(t);
     const { id, worktree, submit } = await setup(false);
