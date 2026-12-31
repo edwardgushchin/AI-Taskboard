@@ -476,6 +476,9 @@ export function boardDecisions(state: IterativeGoalState, board: {
           message.draftDependencyPending || message.draftDependencies || message.targetChanged ||
           (task.status === "draft" && !message.draftQuestion)) continue;
       const key = id + ":" + sequence;
+      if (routed.has(key)) {
+        continue;
+      }
       routed.add(key);
       const receipt = "manager:" + key;
       const paused = autoQueuePaused(board.settings, id) || task.schedule?.paused;
