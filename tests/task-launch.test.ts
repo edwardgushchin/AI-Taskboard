@@ -142,9 +142,11 @@ test("automatic review cards and sheets distinguish queue, pause, checks, merge 
     assert.equal(show(), russian("ui.approved_queued"));
     settings.autoQueue.paused = true;
     assert.equal(show(), russian("ui.approved_paused"));
+    assert.equal(show("acceptance-error"), russian("ui.approved_failed"));
     settings.autoQueue.paused = false;
     settings.autoQueue.held.push(task.id);
     assert.equal(show(), russian("ui.approved_paused"));
+    assert.equal(show("acceptance-error"), russian("ui.approved_failed"));
     settings.autoQueue.held.pop();
     assert.equal(show("checking"), russian("ui.approved_checking"));
     assert.equal(show("merging"), russian("ui.approved_merging"));
@@ -155,43 +157,88 @@ test("automatic review cards and sheets distinguish queue, pause, checks, merge 
   }
 });
 
-test("compact acceptance shows an hourglass only during active checks and merge", () => {
+test("compact acceptance follows automatic and manual transitions in both views", () => {
   const task = { id: "T-0545", status: "review", reviewApproved: true };
   const settings = { autoMode: true, reviewMode: "reviewer", autoQueue: { paused: false } };
   const reviewingTasks = { [task.id]: "" };
+  let language: "ru" | "en";
   const render = runInNewContext(renderStatusSource + "\nrenderAgentRunStatus", {
     frame: { board: { settings, tasks: [task] }, reviewingTasks },
-    t: russian,
+    t: (key: string) => localization.text(key, {}, language),
     element: (_tag: string, textContent: string, className: string) => ({
-      textContent, className, setAttribute(name: string, value: string) { Object.assign(this, { [name]: value }); },
+      textContent,
+      className,
+      setAttribute(name: string, value: string) {
+        Object.assign(this, { [name]: value });
+      },
     }),
     bindLocalized: (node: object, name: string, label: () => string) => Object.assign(node, { [name]: label() }),
   });
-  for (const [phase, key] of [
-    ["checking", "ui.approved_checking"],
-    ["merging", "ui.approved_merging"],
-    ["accepting", "ui.accepting_task_39473c27"],
-    ["acceptance-error", "ui.approved_failed"],
-    ["", "ui.approved_queued"],
-    ["", "ui.approved_paused"],
-  ]) {
-    reviewingTasks[task.id] = phase;
-    settings.autoQueue.paused = key === "ui.approved_paused";
+  for (language of ["ru", "en"] as const) {
     for (const compactQueue of [true, false]) {
-      const target = { hidden: true, textContent: "", replaceChildren(child: object) { Object.assign(this, { child }); } };
-      render(target, task, { compactQueue });
-      assert.equal(target.hidden, false);
-      if (compactQueue && phase && phase !== "acceptance-error") {
-        assert.equal(target.textContent, "");
-        assert.ok("child" in target);
-        assert.partialDeepStrictEqual(target.child, {
-          className: "task-queue-indicator", textContent: "\u231B\uFE0E", role: "img",
-          title: russian(key), "aria-label": russian(key),
-        });
-      } else {
-        assert.equal("child" in target, false);
-        assert.equal(target.textContent, russian(key));
+      const target = {
+        hidden: true,
+        firstElementChild: null as object | null,
+        text: "",
+        get childNodes() {
+          return this.firstElementChild || this.text ? [this.firstElementChild ?? this.text] : [];
+        },
+        get textContent() {
+          return this.text;
+        },
+        set textContent(text: string) {
+          this.firstElementChild = null;
+          this.text = text;
+        },
+        replaceChildren(child: object) {
+          this.text = "";
+          this.firstElementChild = child;
+        },
+      };
+      function check(phase: string, key: string, active = false) {
+        reviewingTasks[task.id] = phase;
+        render(target, task, { compactQueue });
+        const label = key && localization.text(key, {}, language);
+        assert.equal(target.hidden, !label);
+        if (compactQueue && active) {
+          assert.equal(target.textContent, "");
+          assert.partialDeepStrictEqual(target.firstElementChild, {
+            className: "task-queue-indicator",
+            textContent: "\u231B\uFE0E",
+            role: "img",
+            title: label,
+            "aria-label": label,
+          });
+        } else {
+          assert.equal(target.firstElementChild, null);
+          assert.equal(target.textContent, label);
+        }
       }
+
+      task.status = "review";
+      settings.autoMode = true;
+      settings.reviewMode = "reviewer";
+      check("", "ui.approved_queued");
+      settings.autoQueue.paused = true;
+      check("", "ui.approved_paused");
+      settings.autoQueue.paused = false;
+      check("accepting", "ui.accepting_task_39473c27", true);
+      check("checking", "ui.approved_checking", true);
+      check("acceptance-error", "ui.approved_failed");
+      check("checking", "ui.approved_checking", true);
+      check("merging", "ui.approved_merging", true);
+      task.status = "done";
+      check("", "");
+
+      task.status = "review";
+      settings.autoMode = false;
+      settings.reviewMode = "reviewer-human";
+      check("", "ui.awaiting_human_acceptance");
+      check("accepting", "ui.accepting_task_39473c27", true);
+      check("", "ui.awaiting_human_acceptance");
+      check("accepting", "ui.accepting_task_39473c27", true);
+      task.status = "done";
+      check("", "");
     }
   }
 });
