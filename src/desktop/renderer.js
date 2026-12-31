@@ -1618,8 +1618,18 @@ function queuePauseLabel(budgetPaused, pause) {
   return t(label) + (pause?.resetsAt ? " · " + shortDate(pause.resetsAt) : "");
 }
 
+function repairQuestionStatus(task) {
+  if (task.acceptanceRepair?.phase !== "checking" || !task.questionAudience) return "";
+  const owner = task.questionAudience === "owner";
+  const numbers = owner ? task.openOwnerQuestionSequences : task.openManagerQuestionSequences;
+  const label = t(owner ? "review_stop.owner" : "task_question.waiting_for_manager");
+  return label + (numbers?.length ? " · #" + numbers.join(", #") : "") + ". " + t("task_question.resume_review");
+}
+
 function acceptanceRepairStatus(task) {
   const { id, acceptanceRepair: repair } = task;
+  const question = repairQuestionStatus(task);
+  if (question) return question;
   const retry = frame.routingRetries?.[id];
   if (retry?.policyRefusal) return retry.reason;
   if (repair.waitingTarget) return t("ui.waiting_repair_target");
@@ -1637,7 +1647,22 @@ function acceptanceRepairStatus(task) {
     if (executorWorking(id)) return t("ui.resolving_acceptance_conflict");
     return t(frame.startingTasks?.includes(id) ? "ui.starting_39fd3c7e" : "ui.board_run_inactive_2a932a2f");
   }
-  return repair.phase === "checking" ? t("ui.accepting_task_39473c27") : "";
+  if (repair.phase !== "checking") return "";
+  const pause = frame.queuePauses?.[id];
+  const budgetPaused = frame.budgetPausedTasks?.includes(id);
+  if (budgetPaused || pause) return queuePauseLabel(budgetPaused, pause);
+  const review = frame.reviewingTasks?.[id];
+  if (review === "reviewer") return t("ui.reviewer_is_reviewing_d6afb5da");
+  if (review === "manager") return t("ui.project_manager_is_reviewing_730137f9");
+  if (review === "accepting" || review === "checking" || review === "merging") {
+    return t("ui.accepting_task_39473c27");
+  }
+  if (frame.waitingReviewTasks?.includes(id)) return t("ui.waiting_for_a_reviewer_slot_8918dd95");
+  const mode = task.reviewModeOverride?.mode ?? frame.board?.settings.reviewMode;
+  if (!task.reviewApproved && (mode === "reviewer" || mode === "reviewer-human")) {
+    return t("ui.awaiting_reviewer_approval");
+  }
+  return t(task.reviewApproved ? "ui.approved_queued" : "ui.review_queue_df5dcbe5");
 }
 
 function goalReviewStops(frame, goalId) {
@@ -1702,6 +1727,12 @@ function renderAgentRunStatus(target, task, { compactQueue = false, meta } = {})
     const status = t(boardTask.expertPlanMissing ? "ui.expert_reassessment_blocked" : "ui.expert_reassessment_waiting");
     if (target.firstElementChild || target.textContent !== status) target.textContent = status;
     target.hidden = false;
+    return;
+  }
+  if (boardTask.status === "review" && boardTask.acceptanceRepair?.phase === "checking" && boardTask.questionAudience) {
+    // The compact card already has a question badge.
+    target.textContent = compactQueue ? "" : repairQuestionStatus(boardTask);
+    target.hidden = compactQueue;
     return;
   }
   const review = frame.reviewingTasks?.[task.id];
@@ -1984,7 +2015,8 @@ function card(task) {
   if (!card?.matches(checkId ? "div" : "button")) {
     card = checkId ? element("div") : button("", open);
   }
-  card.dataset.awaitingAnswer = String(audience === "owner");
+  card.dataset.awaitingAnswer = String(audience === "owner" ||
+    (audience === "manager" && task.acceptanceRepair?.phase === "checking"));
   const oldDetails = card.querySelector(".task-card-details");
   const oldImage = card.querySelector(".task-card-cover");
   if (oldDetails) cardCovers.unobserve(oldDetails);
@@ -7241,14 +7273,31 @@ function expertReassessmentStatus(id, revision, missing) {
 
 async function showReview(task, messageDraft, acceptanceError) {
   if (task.acceptanceRepair) {
+    if (task.acceptanceRepair.phase === "failed" && !task.result) {
+      const request = ++taskSheetRequest;
+      const project = projectGeneration;
+      const reply = await api.command("show", task.id).catch(() => undefined);
+      if (request !== taskSheetRequest || project !== projectGeneration || !sheet.open) {
+        return;
+      }
+      if (!reply?.ok || reply.data.revision !== task.revision || reply.data.createdAt !== task.createdAt) {
+        await showTask(task.id);
+        return;
+      }
+      task = { ...task, result: reply.data.result, artifacts: reply.data.artifacts };
+    }
     taskInSheet = task;
     const editor = form("review", () => t("ui.review_result_29ed25fb"), [], () => t("ui.cancel_4c6dcc32"), async () => {
       const cancelled = await command("accept", task.id, { revision: task.revision, cancelRepair: true });
       if (cancelled) sheet.close();
     });
-    const status = element("p", acceptanceRepairStatus(task), "muted");
+    const currentCard = frame.board?.tasks.find(entry => entry.id === task.id);
+    const card = currentCard?.acceptanceRepair && currentCard.revision >= task.revision ? currentCard : task;
+    const status = element("p", acceptanceRepairStatus(card), "muted");
     status.id = "acceptance-repair-status";
-    const card = frame.board?.tasks.find(entry => entry.id === task.id) ?? task;
+    if (card.acceptanceRepair?.phase === "checking" && card.questionAudience) {
+      editor.before(button(() => t("task_question.open_dialogue_button"), () => showTask(task.id, true)));
+    }
     if (card.expertPlanPending) {
       editor.before(expertReassessmentStatus(task.id, card.revision, card.expertPlanMissing));
     }
@@ -9799,12 +9848,23 @@ function update(next) {
   if (sheetKind === "review" && sheet.open && taskInSheet?.acceptanceRepair) {
     const current = frame.board?.tasks.find(task => task.id === taskInSheet.id);
     const previous = previousBoard?.tasks.find(task => task.id === current?.id);
-    if (current && (current.revision !== taskInSheet.revision || current.expertPlanPending !== previous?.expertPlanPending ||
-        (current.acceptanceRepair?.phase === "failed" && current.reviewTargetHead !== previous?.reviewTargetHead) ||
+    if (current && (current.revision !== taskInSheet.revision || current.questionAudience !== previous?.questionAudience ||
+        current.expertPlanPending !== previous?.expertPlanPending ||
+        (current.acceptanceRepair?.phase === "failed" && !taskInSheet.result?.retention?.needsConfirmation &&
+          current.reviewTargetHead !== previous?.reviewTargetHead) ||
         current.expertPlanMissing !== previous?.expertPlanMissing ||
         JSON.stringify(current.acceptanceRepair) !== JSON.stringify(taskInSheet.acceptanceRepair))) {
-      if (current.acceptanceRepair) void showReview({ ...taskInSheet, ...current });
-      else void showTask(current.id);
+      if (current.acceptanceRepair) {
+        // The compact board omits submission details. A target move alone keeps them valid.
+        const sameRevision = current.revision === taskInSheet.revision && current.createdAt === taskInSheet.createdAt;
+        if (sameRevision && taskInSheet.result && !current.result) {
+          void showReview({ ...current, result: taskInSheet.result, artifacts: taskInSheet.artifacts });
+        } else {
+          void showReview(current);
+        }
+      } else {
+        void showTask(current.id);
+      }
     } else if (current?.acceptanceRepair) {
       const status = byId("acceptance-repair-status");
       const retry = byId("acceptance-repair-retry");

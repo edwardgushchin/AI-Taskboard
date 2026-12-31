@@ -306,12 +306,13 @@ export function taskQuestionState(task: Task, targetResponse?: ReturnType<typeof
   draftManagerQuestionText?: string;
   questionAudience?: "owner" | "manager";
   openOwnerQuestionSequences: number[];
+  openManagerQuestionSequences?: number[];
 } {
   const openOwnerQuestionSequences: number[] = [];
   if (task.status === "cancelled") return { openOwnerQuestionSequences };
   task = withDraftQuestionMail(task);
   let draftManagerQuestionText: string | undefined;
-  let waitingForManager = false;
+  const openManagerQuestionSequences: number[] = [];
   const answered = new Set<number>();
   if (targetResponse) {
     answered.add(targetResponse.question);
@@ -341,7 +342,7 @@ export function taskQuestionState(task: Task, targetResponse?: ReturnType<typeof
       }
       if ((!mail && event.actor === "agent") ||
           mail?.to === "manager" && (event.actor === "agent" || event.actor === "reviewer")) {
-        waitingForManager = true;
+        openManagerQuestionSequences.push(index + 1);
         if (task.status === "draft") draftManagerQuestionText ??= event.text;
       }
     } else if (!mail) {
@@ -364,9 +365,10 @@ export function taskQuestionState(task: Task, targetResponse?: ReturnType<typeof
   if (openOwnerQuestionSequences.length || task.awaitingAnswer === true && task.awaitingOwnerAnswer === true) {
     return { questionAudience: "owner", openOwnerQuestionSequences };
   }
-  if (waitingForManager || (task.status === "draft" && task.awaitingAnswer === true &&
+  if (openManagerQuestionSequences.length || (task.status === "draft" && task.awaitingAnswer === true &&
       task.expertPlanReview?.awaitingDraftDiscussion)) {
     return { questionAudience: "manager", openOwnerQuestionSequences,
+      ...(task.acceptanceRepair?.phase === "checking" ? { openManagerQuestionSequences } : {}),
       ...(draftManagerQuestionText ? { draftManagerQuestionText } : {}) };
   }
   // Older replies recorded one flag for both audiences.
