@@ -9956,6 +9956,11 @@ function renderAutoMode() {
       hint = t(goal.intervalMs ? "autoMode.due" : waitingForEvent ? "autoMode.waitingForEvent" : "autoMode.waitingForWork");
     }
   }
+  if (goal?.planningWait) {
+    const wait = goal.planningWait;
+    hint += " · " + [wait.task, wait.revision, wait.kind, wait.condition, wait.reason].filter(Boolean).join(" · ");
+  }
+  if (goal?.planningProblem) hint += " · " + goal.planningProblem;
   if (goalRule.textContent !== rule) {
     goalRule.textContent = rule;
   }

@@ -11,10 +11,32 @@ import { projectChecks } from "../src/desktop/project-check-settings.ts";
 import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
 import test from "node:test";
 import { readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-agents.ts";
-import { boardDecisions, goalDecision, sameGoalDecision, verifyGoalDecision, readIterativeGoal, saveIterativeGoal, acknowledgeInterval, advanceInterval, goalEventConditions, goalQueueCondition, goalReserveTarget, intervalDeadline,
+import { planningWait, stillWaiting, boardDecisions, goalDecision, sameGoalDecision, verifyGoalDecision, readIterativeGoal, saveIterativeGoal, acknowledgeInterval, advanceInterval, goalEventConditions, goalQueueCondition, goalReserveTarget, intervalDeadline,
   normalizeGoalRules, ownerIterationDirective, type IterativeGoalState } from "../src/desktop/iterative-goal.ts";
 import { taskActivity } from "../src/cli/task-activity.ts";
 import type { TaskEvent } from "../src/cli/model.ts";
+
+test("planning waits track current facts in one project and goal", () => {
+  const task = { id: "T-0001", status: "blocked" as const, revision: 3, questionAudience: "owner" };
+  const input = { task: task.id, revision: task.revision, kind: "accepted" };
+  for (const revision of ["3x", "3", "3e0", 2, 3.1]) {
+    assert.throws(() => planningWait({ ...input, revision }, "a", "goal", "reason", [task]));
+  }
+  for (const kind of ["completed", "accepted", "verdict", "unblocked", "resumed", "owner", "result"]) {
+    const wait = planningWait({ ...input, kind }, "a", "goal", "reason", [task]);
+    assert.equal(stillWaiting(wait, "a", "goal", [task], undefined, false), true, kind);
+    assert.equal(stillWaiting(wait, "b", "goal", [task], undefined, false), false);
+    assert.equal(stillWaiting(wait, "a", "another", [task], undefined, false), false);
+    const reviewed = { ...task, status: "review" as const, revision: 4, reviewDecision: 5, questionAudience: undefined };
+    assert.equal(stillWaiting(wait, "a", "goal", [reviewed], undefined, false),
+      kind === "completed" || kind === "accepted", kind);
+    assert.equal(stillWaiting(wait, "a", "goal", [{ ...reviewed, status: "done" }], undefined, false), false);
+  }
+  const budget = planningWait({ kind: "budget" }, "a", "goal", "replenishment", []);
+  for (const paused of [true, false]) {
+    assert.equal(stillWaiting(budget, "a", "goal", [], undefined, paused), paused);
+  }
+});
 
 test("an event-only turn leaves an interval that falls due before turn start available to the next turn", () => {
   const state = { goalId: "goal", questions: [], intervalMs: 1000, nextAt: 2000 };
