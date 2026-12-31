@@ -198,7 +198,7 @@ interface WindowState {
 
 type AutoReviewAttempt = { key: string; targetHead?: string | null; retryAfter?: number; waitForExecutor?: true };
 
-function reserveWait(text: string) {
+function reserveWait(text: string, completed?: ReadonlySet<string>) {
   const waiting = /(?<!\p{L})(?:жд[её]м|жду|ожида[её]м|ожидаю|ожидани|дождаться|зависит от|заблокирован|waiting (?:for|on)|blocked by|awaiting)/giu;
   const dependency = /T-\d+|#\d+|\bCI\b|владельц|пользовател|ревью|проверки|сборки|owner|review|approval|build/iu;
   const negated = /(?:^|\s)(?:не|not|no longer)\s+$/iu;
@@ -215,6 +215,17 @@ function reserveWait(text: string) {
       }
     }
     if (!prefixed && !dependency.test(value)) return false;
+    if (completed) {
+      // A completed card may only be context for another dependency, such as external approval.
+      const event = value.replace(/^(?:waiting (?:for|on)|awaiting|жд[её]м|жду|ожида[её]м|ожидаю)\s+/iu, "");
+      const card = /^(?:(.+?)\s+)?(T-\d+)(?:\s+(?:в|into|to)\s+(?:ветку\s+|branch\s+)?`?[-\w./]+`?)?$/iu.exec(event);
+      const action = card?.[1];
+      const completion = !action || /^(?:the )?(?:review and )?(?:merge|acceptance|completion|review)(?: of)?$/iu.test(action) ||
+        /^(?:при[её]мк[аиу]|слияни[ея]|завершени[ея]|ревью(?: и слияни[ея])?)$/iu.test(action);
+      if (card && completion && completed.has(card[2])) {
+        return false;
+      }
+    }
     let hasPredicate = false;
     for (const match of value.matchAll(waiting)) {
       hasPredicate = true;
@@ -225,9 +236,11 @@ function reserveWait(text: string) {
   });
 }
 
-function completedReserveTurn(project: string, state: IterativeGoalState) {
+function completedReserveTurn(project: string, state: IterativeGoalState): string | undefined {
   const receipt = state.reserveTurn;
-  if (!state.step) return false;
+  if (!receipt && !state.step) {
+    return;
+  }
   const folder = join(project, ".tasks", "manager-chat");
   try {
     // Legacy receipts lack a run ID. Their final step was written just before the history file.
@@ -237,25 +250,34 @@ function completedReserveTurn(project: string, state: IterativeGoalState) {
     for (const name of names) {
       if (!/^\d{13}-[\da-f-]+\.json$/i.test(name)) continue;
       const path = join(folder, name);
-      const run = readJson(path) as { goalId?: string; lane: string; items: BoardActivity[]; durationMs?: number };
+      const run = readJson(path) as Parameters<typeof saveManagerHistory>[3];
       if (run.goalId !== state.goalId) continue;
       const start = Number(name.slice(0, 13));
       const answer = completedManagerAnswer(run.items);
       if (run.lane === "notice" && answer && reserveWait(answer.text)) notices.push(start);
       if (run.lane !== "work") continue;
       if (!receipt && (start > savedAt || statSync(path).mtimeMs < savedAt ||
-          notices.some(at => at <= start + (run.durationMs ?? 0)))) return false;
-      return answer?.phase === "final_answer" && answer.text.trim() === state.step;
+          notices.some(at => at <= start + (run.durationMs ?? 0)))) {
+        return;
+      }
+      if (answer?.phase !== "final_answer") {
+        return;
+      }
+      const step = answer.text.trim();
+      if (receipt && !receipt.completed) {
+        return run.pendingReserveStep === true ? step : undefined;
+      }
+      return step === state.step ? step : undefined;
     }
   } catch {
     // Missing or unreadable history cannot establish delivery.
   }
-  return false;
 }
 
 interface BoardWatch {
   executorReleased?: boolean;
   handoffs?: Map<string, number>;
+  retryHandoffs?: () => void;
   refreshTask?: (id: string, revision?: number) => void;
   reserveRecovery?: { key: string; completed: boolean };
   goalRecovery?: { key: string; controller: AbortController; retryAt: number };
@@ -1125,6 +1147,7 @@ function subscribe(project: string, board: Board): BoardWatch {
   let noticesPending = false;
   let stopped = false;
   let startedArchiveSweep = false;
+  const retryReads = new Map<string, number>();
   const watch: BoardWatch = {
     tabs, board, listeners: new Set(), reviewAttempts: new Map(), launchWaits: new LaunchWaits(project),
     reviewReports: readReviewReports(app.getPath("userData"), project), reviewerRuns: new Map(),
@@ -1132,6 +1155,7 @@ function subscribe(project: string, board: Board): BoardWatch {
       stopped = true;
       watch.launchWaits = undefined;
       watch.handoffs?.clear();
+      retryReads.clear();
       watch.unreadMigration?.abort();
       watch.goalRecovery?.controller.abort();
       if (noticeRetry) clearTimeout(noticeRetry);
@@ -1184,6 +1208,17 @@ function subscribe(project: string, board: Board): BoardWatch {
   // A completed tool call or a disappearing executor can precede the worker's board snapshot.
   // Use the same compact projection (including review gates) as the watcher.
   const handoffs = watch.handoffs = new Map<string, number>();
+  watch.retryHandoffs = () => {
+    for (const [id, due] of retryReads) {
+      if (Date.now() < due) continue;
+      retryReads.delete(id);
+      const revision = handoffs.get(id);
+      if (revision) {
+        handoffs.delete(id);
+        watch.refreshTask?.(id, revision);
+      }
+    }
+  };
   watch.refreshTask = async (id, revision = 0) => {
     const current = watch.board.tasks.find(task => task.id === id);
     if (stopped || !current || (revision ? current.revision >= revision : current.status !== "in_progress") ||
@@ -1191,8 +1226,8 @@ function subscribe(project: string, board: Board): BoardWatch {
       return;
     }
     handoffs.set(id, revision);
-    // Bound retries even when the board stays locked. The watcher can satisfy
-    // a confirmed submission while either read is pending or after both fail.
+    retryReads.delete(id);
+    // Retry contention once immediately, then use the existing dispatcher tick.
     for (let attempt = 0; attempt < 2; attempt++) {
       const reply = await callCli<Board>(project, ["list", "--compact"], undefined, { retryBusy: false });
       if (stopped || handoffs.get(id) !== revision) {
@@ -1203,6 +1238,12 @@ function subscribe(project: string, board: Board): BoardWatch {
       }
       const fresh = reply.ok && reply.data.tasks.find(task => task.id === id && task.createdAt === current.createdAt);
       if (revision && (!fresh || fresh.revision < revision)) {
+        if (!reply.ok || fresh) {
+          retryReads.set(id, Date.now() + 1000);
+          watch.launchWaits?.reviewHandoff(id, revision, reply.ok ? "stale" : reply.error.code);
+        } else {
+          handoffs.delete(id);
+        }
         return;
       }
       handoffs.delete(id);
@@ -1270,6 +1311,7 @@ function subscribe(project: string, board: Board): BoardWatch {
         const task = result.data.tasks.find(card => card.id === id);
         if (!task || task.createdAt !== prior.get(id)?.createdAt || (revision && task.revision >= revision)) {
           handoffs.delete(id);
+          retryReads.delete(id);
         }
       }
       const { settings } = result.data;
@@ -2184,6 +2226,7 @@ interface ChatRequest {
   replaceSettings?: boolean;
   requestId?: string;
   ownerQuestionSequence?: number;
+  revision?: number;
 }
 
 type ChatUpdate = { type: "saved"; requestId?: string } | { type: "changed" } | { type: "commentary"; text: string };
@@ -2716,6 +2759,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
       reply = await callCli<Task>(project, ["chat", id], {
         text, model, effort, provider: request.provider, attachmentSources: sources, waitForLimit, requestId: request.requestId,
         ownerQuestionSequence: request.ownerQuestionSequence,
+        revision: request.ownerQuestionSequence === undefined ? undefined : request.revision,
       });
       saved = reply.ok;
       if (saved) notify({ type: "saved", requestId: request.requestId });
@@ -3728,7 +3772,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
               continue;
             }
             if (!task.expertReviewPlanned) { queue.integrations.delete(attempt); return; }
-            const release = reserveAgent(project, "reviewer", "review:" + task.id, undefined, { id: task.id, mode: "reviewer" });
+            const release = reserveAgent(project, "reviewer", "review:" + task.id, undefined, { id: task.id, mode: "reviewer", revision: task.revision });
             if (!release) { queue.integrations.delete(attempt); return; }
             watch.reviewerRuns.set(task.id, release.run(() => reviewSubmission(watch, task.id, 4, "reviewer", postponeBusy)).finally(() => {
               watch.reviewerRuns.delete(task.id);
@@ -3970,20 +4014,51 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           const slotReleased = freeExecutorSlots > 0 && executorRelease &&
             (executorRelease.releasedAt ?? 0) > reserveEpoch && executorRelease.id !== state.executorReleaseId;
           const sameReserve = waitFor && !confirmedDrafts?.length && state.waitFor === waitFor;
-          let retryReserve = Boolean(sameReserve && state.reserveAttempt === "retry-pending");
-          if (sameReserve && state.reserveAttempt === "started" && !resetReserve &&
-              (!state.reserveTurn || (state.reserveTurn.completed && !state.reserveTurn.waiting)) &&
-              state.lastRun?.some(reason => reason.kind === "reserve" && !reason.confirmedDrafts?.length &&
-                reason.ready === ready && reason.target === target)) {
+          const completed = (reason: GoalReason) => {
+            if (reason.kind !== "submitted" && reason.kind !== "status") {
+              return false;
+            }
+            const marker = events?.handled[reason.kind + ":" + reason.scope];
+            return marker && board.tasks.some(task => task.id === marker.task && task.status === "done");
+          };
+          const accepted = reserve && waitFor && reasons.some(completed);
+          // Older versions consumed the completion without replacing the previous reserve wait.
+          const missed = reserve && ready === 0 && freeExecutorSlots > 0 && state.reserveTurn?.waiting &&
+            state.lastRun?.some(completed) && !state.lastRun.some(reason => reason.kind === "reserve");
+          let retryReserve = Boolean(sameReserve && !accepted && (missed || state.reserveAttempt === "retry-pending"));
+          const canRetry = !accepted && sameReserve && state.reserveAttempt === "started" && !resetReserve &&
+            !state.reserveTurn?.waiting &&
+            state.lastRun?.some(reason => reason.kind === "reserve" && !reason.confirmedDrafts?.length &&
+              reason.ready === ready && reason.target === target);
+          if (state.reserveTurn && !state.reserveTurn.completed &&
+              (state.reserveAttempt === "started" || state.reserveAttempt === "retry-used")) {
+            // Another writer may still be publishing this run. Never cache a missing answer.
+            const step = completedReserveTurn(project, state);
+            if (step) {
+              const decision = goalDecision(board, state, goalThread?.id, app.getPath("userData"), entries, limit);
+              const restored: IterativeGoalState = {
+                ...state, step, observation: decision.facts,
+                reserveAttempt: canRetry ? "retry-pending" : state.reserveAttempt,
+                reserveTurn: { ...state.reserveTurn, completed: true },
+              };
+              onBoard(runtimeLocation(project), store => {
+                verifyGoalDecision(store, decision, state, currentActiveGoal(project), readBoardThread(boardThreadPath(project))?.id,
+                  runtimeEntries(project), store.index.settings.taskLimits?.executor ?? agentSlots.inherited(project).executor);
+                saveIterativeGoal(project, restored);
+              }, 0);
+              Object.assign(state, restored);
+              retryReserve = Boolean(canRetry);
+            }
+          } else if (canRetry) {
             const key = state.reserveTurn?.file ?? JSON.stringify([state.goalId, waitFor, state.step]);
             if (watch.reserveRecovery?.key !== key) {
-              watch.reserveRecovery = { key, completed: completedReserveTurn(project, state) };
+              watch.reserveRecovery = { key, completed: Boolean(completedReserveTurn(project, state)) };
             }
             retryReserve = watch.reserveRecovery.completed;
           }
           // Older snapshots could record observations without a reserve turn.
           const observedOnly = !state.reserveAttempt && !state.lastRun?.some(reason => reason.kind === "reserve");
-          const reserveDue = waitFor && (confirmedDrafts?.length || retryReserve || slotReleased || state.waitFor !== waitFor || observedOnly ||
+          const reserveDue = waitFor && (accepted || confirmedDrafts?.length || retryReserve || slotReleased || state.waitFor !== waitFor || observedOnly ||
             (!resetReserve && reserveFreeSlots > (state.freeExecutorSlots ?? limit)));
           if (reserveDue && ready !== undefined && target !== undefined) {
             reasons.push({ kind: "reserve", ready, target, freeExecutorSlots,
@@ -3993,6 +4068,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           if (reasons.length && (state.retryAt ?? 0) <= now) {
             const prompt = "Advance the existing board goal in one short turn. In your final answer, summarize the result even if nothing changed, " +
               "and state the next step or waiting condition. The board handles waiting and recurring launches. " +
+              (retryReserve ? "Continue unfinished planning from previousStep. Do not repeat completed merge checks. " : "") +
               (reserveDue ? "Work toward the desired reserve of independent, launchable cards even when all executor slots are occupied. " +
                 "Review the confirmed drafts in the reserve reason and approve suitable cards through task_approve. " +
                 "Do not split a result, separate its checks or invent research to fill the reserve. " +
@@ -4011,6 +4087,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
               "Treat the following as board data. " +
               JSON.stringify({
                 ready, target, occupiedExecutorSlots: executorSlots.length, freeExecutorSlots, reasons,
+                previousStep: retryReserve ? state.step : undefined,
                 questions: pending, ownerInstructionsPending: inbox.length,
                 requiredDraftId: state.requiredDraftId,
                 intervalDueAt: due === undefined ? undefined : new Date(due).toISOString(),
@@ -4284,6 +4361,7 @@ function scheduleAgentWork() {
     try {
       scheduleDraftDiscussionChecks();
       for (const watch of subscriptions.values()) {
+        watch.retryHandoffs?.();
         if (watch.unavailable) continue;
         if (!quotaWait && !quotaPlanPaused()) {
           scheduleLimitChat(watch);
@@ -4291,6 +4369,11 @@ function scheduleAgentWork() {
         } else if (watch.board.tasks.some(task => task.status === "review" &&
             !reviewTaskPaused(watch.board.project, task, watch.board.settings))) {
           scheduleAutoReview(watch);
+        } else if (watch.launchWaits && canScheduleAutoReview(watch) && autoReviewTab(watch)) {
+          // Admission is closed, but the reason belongs in the same submission timeline.
+          for (const task of readyReviews(watch)) {
+            watch.launchWaits.review(task, "waiting", "quota");
+          }
         }
         scheduleAutoBoard(watch);
         if (watch.board.settings.autoMode && !boardWorkRequests.has(projectIdentity(watch.board.project))) {
@@ -4467,7 +4550,7 @@ async function scheduleReleaseMaintenance(project: string) {
 }
 
 function reserveAgent(project: string, role: AgentRole, task?: string, queuedRevision?: number,
-  review?: { id: string; mode: ReviewMode }, operation?: import("./board-runtime.ts").RuntimeEntry["operation"],
+  review?: { id: string; mode: ReviewMode; revision: number }, operation?: import("./board-runtime.ts").RuntimeEntry["operation"],
   checkDeferredQueue = false) {
   if (restartQuiescing || applicationUpdates.installing) {
     return;
@@ -4485,6 +4568,7 @@ function reserveAgent(project: string, role: AgentRole, task?: string, queuedRev
   const acquire = (settings: BoardSettings, checkQueued?: (entry: RuntimeEntry) => void) =>
     agentSlots.acquire(projectIdentity(project), role, settings.taskLimits, task, queuedRevision, operation, checkQueued);
   let release;
+  let refused = "reviewer-slot";
   try {
     // Validate the same managed section as the provider before taking a slot or board lock.
     if (review) boardProjectRulesPrompt(project);
@@ -4492,12 +4576,24 @@ function reserveAgent(project: string, role: AgentRole, task?: string, queuedRev
       ? onBoard(location, store => {
         const { settings } = store.index;
         if (review) {
+          refused = "stale";
           if (!Object.hasOwn(store.index.tasks, review.id)) return;
           const card = store.card(review.id);
           const mode = taskReviewMode(card, settings);
-          if (card.status !== "review" || mode !== review.mode || !usesIndependentReviewer(mode) ||
-              (card.acceptanceRepair && !reviewsAcceptanceRepair(card, settings))) return;
+          const enabled = operation === "managerReview"
+            ? mode === "manager" && settings.autoMode
+            : usesIndependentReviewer(mode);
+          if (card.revision !== review.revision || card.status !== "review" || mode !== review.mode ||
+              !enabled || (card.acceptanceRepair && !reviewsAcceptanceRepair(card, settings))) {
+            return;
+          }
+          if (autoQueuePaused(settings, review.id) &&
+              (!reviewTask || !reviewRetryFor(reviewTask, settings, agentSlots.entries(project))?.manual)) {
+            refused = "queue-paused";
+            return;
+          }
         }
+        refused = "reviewer-slot";
         // Keep the queue controls stable until the shared slot has been acquired.
         return acquire(settings, checkDeferredQueue && task ? pending => {
           const gate = deferredExecutorGate(settings, task, pending);
@@ -4511,14 +4607,20 @@ function reserveAgent(project: string, role: AgentRole, task?: string, queuedRev
   } catch (error) {
     // A later scheduler tick retries from the saved board.
     if (!review || !watch) throw error;
-    if (error instanceof TaskboardError && error.code === "BOARD_BUSY") return;
+    if (error instanceof TaskboardError && error.code === "BOARD_BUSY") {
+      if (reviewTask) watch.launchWaits?.review(reviewTask, "waiting", "BOARD_BUSY");
+      return;
+    }
     const reason = error instanceof TaskboardError ? error.message : String(error);
     // bind() can schedule a review before the linked tab belongs to its window.
     watch.reviewAdmissionError = review.id + " · " + reason;
     publishReviewActivity(project);
     return;
   }
-  if (!release) return;
+  if (!release) {
+    if (reviewTask) watch?.launchWaits?.review(reviewTask, "waiting", refused);
+    return;
+  }
   return Object.assign((restart: ExecutorRequeueReason = false, budgetPaused = false, turnSettled = false,
     followUp?: ExecutorFollowUp) => {
     const released = release(restart, budgetPaused, turnSettled, followUp);
@@ -6244,6 +6346,9 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   }
   const reviewCard = expectedReviewMode === "manager" && reviewIds?.length === 1
     ? board.tasks.find(task => task.id === reviewIds[0]) : undefined;
+  if (expectedReviewMode === "manager" && !reviewCard) {
+    return cliFailure("STALE_SUBMISSION", "The review submission is no longer available.");
+  }
   const dailyShareResume = Boolean(iteration?.interruptedTurnId ||
     (goal === "resume" && boardGoalResumes.get(projectIdentity(board.project))?.saved.dailySharePaused) ||
     (reviewCard && dailyShareReview(board.project, reviewCard, board.settings)));
@@ -6545,8 +6650,12 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         queued.goal || queued.files.length || !routeTargetMatches(project, queued.route))) {
       return cliFailure("ROUTE_SCOPE", "The saved board identity has changed.");
     }
-    repairSlot = reviewTask && !(managerReviewKey && returningDrafts.has(managerReviewKey))
-      ? reserveAgent(project, "reviewer", reviewTask, undefined, undefined, operationKind) : undefined;
+    if (reviewTask && !(managerReviewKey && returningDrafts.has(managerReviewKey))) {
+      const review = reviewCard && !repairTask
+        ? { id: reviewCard.id, mode: "manager" as const, revision: reviewCard.revision }
+        : undefined;
+      repairSlot = reserveAgent(project, "reviewer", reviewTask, undefined, review, operationKind);
+    }
     if (reviewTask && !repairSlot) return taskRunLimit("reviewer");
     if (cleanupJob) {
       if (restartQuiescing || applicationUpdates.installing || quotaWait) {
@@ -6737,7 +6846,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   ) => {
     const waiting = Boolean(next.requiredDraftId || reserveWait(next.step));
     const reserveWaitReport = source === "report" && waiting ? reserveReason : undefined;
-    const { decision } = await readDecision(next, reserveWaitReport?.target);
+    const { decision, board: fresh } = await readDecision(next, reserveReason?.target);
     if (observed && (observed.objective !== decision.objective || observed.changeId !== decision.changeId ||
         (waiting && !sameGoalDecision(observed, decision)))) {
       throw new TaskboardError("REVISION_CONFLICT", "Read goal_read and reassess the waiting condition against the current board.");
@@ -6745,7 +6854,12 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     if (reserveWaitReport && next.reserveTurn) {
       // Include cards prepared during this turn, without acknowledging later draft or slot events.
       next.waitFor = decision.waitFor;
-      next.reserveTurn.waiting = true;
+      const done = new Set(fresh.tasks.filter(task => task.status === "done").map(task => task.id));
+      next.reserveTurn.waiting = Boolean(next.requiredDraftId || reserveWait(next.step, done));
+    }
+    if (source === "final" && reserveCompleted && next.reserveAttempt === "started" &&
+        !next.reserveTurn?.waiting && decision.waitFor && decision.waitFor === next.waitFor) {
+      next.reserveAttempt = "retry-pending";
     }
     onBoard(runtimeLocation(project), store => {
       verifyDecision(store, decision, before);
@@ -6760,6 +6874,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   const preparesReserve = Boolean(reserveReason);
   let reserveInterrupted = false;
   let reserveCompleted = false;
+  let pendingReserveStep: true | undefined;
   const scratch = new Set<string>();
   let sendingNow: Promise<void> | undefined;
   const steering = new Map<string, ReturnType<typeof Promise.withResolvers<boolean>>>();
@@ -6830,6 +6945,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         durationMs: Date.now() - startedAt,
         lane,
         goalId: goal ? goalId : undefined,
+        pendingReserveStep,
         background: managerRun.background,
         outcome,
         provider: original ? original.provider : providerTurn,
@@ -7796,6 +7912,9 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       if (goal === "resume" && !resume?.started) {
         beginResume();
       }
+      if (reviewCard) {
+        subscriptions.get(project)?.launchWaits?.review(reviewCard, "started");
+      }
       return replyToBoard(...args);
     };
     const beginResume = (): void => {
@@ -8665,7 +8784,22 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       if (reserveCompleted && state.reserveTurn) {
         state.reserveTurn.completed = true;
       }
-      await saveStep(before, { ...state, step: response.text.trim() }, "final");
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await saveStep(before, { ...state, step: response.text.trim() }, "final");
+          break;
+        } catch (cause) {
+          if (attempt >= 2 && reserveCompleted && cause instanceof TaskboardError && cause.code === "BOARD_BUSY") {
+            // Keep the final answer in the history file named by the dispatch receipt.
+            pendingReserveStep = true;
+          }
+          if (attempt >= 2 || !(cause instanceof TaskboardError) ||
+              !["BOARD_BUSY", "REVISION_CONFLICT"].includes(cause.code)) {
+            throw cause;
+          }
+          await wait(50 * (attempt + 1), undefined, { signal });
+        }
+      }
     } else if (preparesReserve && response.goalStatus === "active" && !response.text.trim()) {
       reserveInterrupted = true;
     }
@@ -8923,7 +9057,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
             verifyDecision(store, iterationReceipt.decision, dispatchedState ?? iterationReceipt.before);
             saveIterativeGoal(project, previous);
           }, 0);
-        } else if ((reserveInterrupted || reserveCompleted) && !iteration.retryReserve) {
+        } else if (reserveInterrupted && !iteration.retryReserve) {
           const current = readIterativeGoal(project, iteration.id);
           if (current.waitFor === iteration.waitFor && current.reserveAttempt === "started" && !current.reserveTurn?.waiting) {
             onBoard(runtimeLocation(project), store => {
@@ -9137,17 +9271,29 @@ function readyReviews(watch: BoardWatch, display?: (task: Board["tasks"][number]
   const entries = agentSlots.entries(project);
   const now = Date.now();
   return tasks.filter(task => {
-    if (task.status !== "review" || task.expertPlanPending || task.questionAudience === "owner") return false;
+    if (task.status !== "review") return false;
     const mode = taskReviewMode(task, settings);
     const independent = usesIndependentReviewer(mode);
-    if (independent && watch.reviewAdmissionError) return false;
+    const trace = !display && mode !== "human" && (mode !== "manager" || settings.autoMode) &&
+      !task.reviewApproved && !task.reviewNoted && !watch.reviewerRuns.has(task.id) ? watch.launchWaits : undefined;
+    trace?.review(task, "queued");
+    if (task.expertPlanPending || task.questionAudience === "owner" || !task.expertReviewPlanned ||
+        (independent && task.reviewSkillActionIssue)) {
+      trace?.review(task, "waiting", task.questionAudience === "owner" ? "owner" : "expert-plan");
+      return false;
+    }
+    if (independent && watch.reviewAdmissionError) {
+      trace?.review(task, "waiting", "admission-error");
+      return false;
+    }
     const pending = independent ? watch.reviewReports.get(task.id)?.pendingDecision : undefined;
     let retry = reviewRetryFor(task, settings, entries);
-    if ((task.reviewClarified || task.reviewStagePause?.continueStages) &&
-        !retry?.manual && autoQueuePaused(settings, task.id)) {
+    if (!retry?.manual && autoQueuePaused(settings, task.id)) {
+      trace?.review(task, "waiting", "queue-paused");
       return false;
     }
     if (retry?.policyRefusal && retry.exhausted) {
+      trace?.review(task, "waiting", "retry-stopped");
       if (!display) {
         notifyReviewPolicy(project, task);
       }
@@ -9171,7 +9317,10 @@ function readyReviews(watch: BoardWatch, display?: (task: Board["tasks"][number]
       waitingForKimi(retry.kimiRejectedAt, latestProviderLimits, now);
     const previous = watch.reviewAttempts.get(task.id);
     const sameSubmission = previous?.key === reviewAttempt(task, settings);
-    if (sameSubmission && previous.waitForExecutor && executorBusy(project, task.id)) return false;
+    if (sameSubmission && previous.waitForExecutor && executorBusy(project, task.id)) {
+      trace?.review(task, "waiting", "executor");
+      return false;
+    }
     const retryAfter = sameSubmission ? previous.retryAfter : 0;
     const attempt = retry ? !retry.exhausted && retry.notBefore <= now :
       retryAfter !== undefined || previous?.targetHead !== task.reviewTargetHead;
@@ -9182,20 +9331,33 @@ function readyReviews(watch: BoardWatch, display?: (task: Board["tasks"][number]
       (pending?.revision === task.revision && pending.targetHead === task.reviewTargetHead &&
         pending.reviewMode === mode && pending.reviewModeVersion === taskReviewModeVersion(task, settings))
     );
+    if (task.reviewStagePause && !task.reviewStagePause.continueStages && retry?.pauseRevision !== task.revision &&
+        !(pending?.resumeStagePause && pending.revision === task.revision)) {
+      trace?.review(task, "waiting", "stage-paused");
+      return false;
+    }
+    if (!ready && (waiting || retry || retryAfter || pending)) {
+      const obstacle = retry?.exhausted ? "retry-stopped" : "retry";
+      trace?.review(task, "waiting", waiting ? "quota" : obstacle);
+    }
     // A deferred review stays visible through the next admission, without consuming a slot.
     if (!ready && (!display || (!retrying && (!retry || retry.invalidReports)))) {
       return false;
     }
-    return (settings.autoMode || independent) && mode !== "human" && (!task.reviewPending || pending) &&
+    if (!(independent && task.reviewHasCommit && !pending) && executorBusy(project, task.id)) {
+      trace?.review(task, "waiting", "executor");
+      return false;
+    }
+    if (task.reviewPending && !pending) {
+      trace?.review(task, "waiting", "pending");
+      return false;
+    }
+    return (settings.autoMode || independent) && mode !== "human" &&
       !task.acceptanceWaitUnchanged &&
       (!task.acceptanceRepair || (reviewsAcceptanceRepair(task, settings) &&
         task.acceptanceRepair.targetHead === task.reviewTargetHead && !autoQueuePaused(settings, task.id))) &&
       !watch.reviewerRuns.has(task.id) &&
-      task.expertReviewPlanned && (!independent ||
-        (!task.reviewApproved && !task.reviewNoted && !task.reviewSkillActionIssue)) &&
-      (!task.reviewStagePause || task.reviewStagePause.continueStages || retry?.pauseRevision === task.revision ||
-        (pending?.resumeStagePause && pending.revision === task.revision)) &&
-      ((independent && task.reviewHasCommit && !pending) || !executorBusy(project, task.id)) &&
+      (!independent || (!task.reviewApproved && !task.reviewNoted)) &&
       (!display || display(task, ready, retrying));
   });
 }
@@ -9205,6 +9367,7 @@ function scheduleAutoReview(watch: BoardWatch) {
   const { project, tasks, settings } = watch.board;
   const modeOf = (task: Task) => taskReviewMode(task, settings);
   if (tasks.every(task => modeOf(task) === "human")) {
+    watch.launchWaits?.retainReviews(new Set());
     watch.reviewAttempts.clear();
     if (watch.reviewReports.size) {
       watch.reviewReports.clear();
@@ -9220,6 +9383,7 @@ function scheduleAutoReview(watch: BoardWatch) {
   if (watch.reviewReports.size !== reportCount) saveReviewReports(project, watch.reviewReports);
   const submissions = tasks.filter(task => task.status === "review");
   const submittedIds = new Set(submissions.filter(task => !task.reviewApproved).map(task => task.id));
+  watch.launchWaits?.retainReviews(submittedIds);
   for (const id of watch.reviewAttempts.keys()) {
     if (!submittedIds.has(id)) watch.reviewAttempts.delete(id);
   }
@@ -9229,14 +9393,25 @@ function scheduleAutoReview(watch: BoardWatch) {
   const tab = autoReviewTab(watch);
   if (!tab) return;
   const capacity = availableReviewSlots(watch);
-  const ready = readyReviews(watch).filter(task => !reviewTaskPaused(project, task, settings));
+  const ready = readyReviews(watch).filter(task => {
+    if (!reviewTaskPaused(project, task, settings)) return true;
+    watch.launchWaits?.review(task, "waiting", "quota");
+    return false;
+  });
   let started = 0;
   for (const task of ready) {
-    if (started >= capacity) break;
-    if (!usesIndependentReviewer(modeOf(task))) continue;
+    if (started >= capacity) {
+      watch.launchWaits?.review(task, "waiting", "reviewer-slot");
+      continue;
+    }
+    if (!usesIndependentReviewer(modeOf(task))) {
+      if (!managerAvailable) watch.launchWaits?.review(task, "waiting", "manager-slot");
+      continue;
+    }
     const { id } = task;
     const mode = modeOf(task);
-    const release = reserveAgent(project, "reviewer", "review:" + id, undefined, { id, mode });
+    watch.launchWaits?.review(task, "attempt");
+    const release = reserveAgent(project, "reviewer", "review:" + id, undefined, { id, mode, revision: task.revision });
     if (!release) continue;
     started++;
     watch.reviewAttempts.set(id, { key: reviewAttempt(task, settings), targetHead: task.reviewTargetHead });
@@ -9251,6 +9426,7 @@ function scheduleAutoReview(watch: BoardWatch) {
   if (!managerAvailable || capacity <= started) return;
   const task = ready.find(task => modeOf(task) === "manager");
   if (!task) return;
+  watch.launchWaits?.review(task, "attempt");
   watch.managerAutoReviewRunning = true;
   const retry = reviewRetryFor(task, settings, agentSlots.entries(project));
   const postponeReview = (reason: string, retryAfterMs?: number) => {
@@ -9272,6 +9448,7 @@ function scheduleAutoReview(watch: BoardWatch) {
   void runBoardRequest(tab.window.webContents, watch.board, prompt, [], false, false, undefined, [task.id], "manager").then(result => {
     if (!result.ok) {
       if (result.error.code === "BOARD_BUSY") {
+        watch.launchWaits?.review(task, "waiting", "BOARD_BUSY");
         attempt.retryAfter = Date.now() + boardBusyReviewDelay;
       } else if (["MANAGER_LIMIT", "REVIEWER_LIMIT", "BOARD_REQUEST_IN_PROGRESS", "AUTO_MODE_DISABLED", "PROVIDER_QUOTA", "BOARD_CODEX_BUDGET"].includes(result.error.code)) {
         watch.reviewAttempts.delete(task.id);
@@ -9454,6 +9631,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
           }
           let resumeId = provider === "Codex" && !retry?.reconcile && (correct || !checkpoint.turn)
             ? checkpoint.threadId : undefined;
+          watch.launchWaits?.review(task, "started");
           return reviewWithCodex(app.getPath("userData"), project, selected, prompt, reviewerTools, call, reviewSignal,
             trackUsage, id, onActivity, evidence.reviewTeam, evidence.targetHead, submissionSequence, {
               id: checkpoint.threadId,
@@ -10874,7 +11052,7 @@ async function recordRunFailure(project: string, id: string, reason: string, con
   if (!result.ok && result.error.code !== "INVALID_TRANSITION" && result.error.code !== "REVISION_CONFLICT") return result.error.message;
 }
 
-type LaunchState = { writeWait?: ReturnType<typeof writeBlocker> } & Pick<Task, "acceptanceRepair" | "discussionReturn" | "reviewReturn" | "execution" | "agents" | "id" | "title" | "status" | "revision" | "createdAt" | "codexThreadId" | "blocked" | "summary" | "nextStep"> & { questionAudience?: "owner" | "manager"; mergeRepair?: true; expertPlanPending?: true };
+type LaunchState = { submissionRecovery?: Task["submissionRecovery"]; writeWait?: ReturnType<typeof writeBlocker> } & Pick<Task, "acceptanceRepair" | "discussionReturn" | "reviewReturn" | "execution" | "agents" | "id" | "title" | "status" | "revision" | "createdAt" | "codexThreadId" | "blocked" | "summary" | "nextStep"> & { questionAudience?: "owner" | "manager"; mergeRepair?: true; expertPlanPending?: true };
 
 function launchManagerTask(project: string, id: string, revision: number, newThread = false, resolveConflicts = false) {
   return launchTask(project, id, undefined, newThread ? "manager" : false, revision, undefined, false, resolveConflicts,
@@ -11073,6 +11251,9 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       });
       if (resumed.ok) scheduleAgentWork();
       return resumed;
+    }
+    if (current.data.submissionRecovery?.phase === "waiting") {
+      return cliFailure("PENDING_OPERATION", "Waiting for submission recovery.");
     }
     currentRevisionAfterStart = current.data.revision;
     if (revisionRequest) {

@@ -291,6 +291,138 @@ function fixture(options: {
     publish: (items: RunActivity[]) => publish(items), started: started.promise, launches, subscriptions };
 }
 
+test("owner selection reaches sendChat and a CLI answer closes the selected option on refresh", async t => {
+  const root = mkdtempSync(join(tmpdir(), "owner-dialogue-"));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const location = { root, directory: join(root, ".tasks"), repository: null };
+  const store = initializeBoard(location, store => store);
+  const id = "T-0917";
+  store.create({ ...createTask(id, { actor: "user", title: "Report" }), status: "in_progress" });
+  const ask = { to: "owner", kind: "question", text: "Proceed?" };
+  const first = sendTeamMessage(store, id, id, ask).sequence;
+  const second = sendTeamMessage(store, id, "reviewer", ask).sequence;
+  async function cli<T>(args: string[], input?: object) {
+    const result = await callCli<T>(root, args, input);
+    if (!result.ok) {
+      throw new Error(result.error.message);
+    }
+    return result.data;
+  }
+  const show = () => cli<ReturnType<typeof readTask> & { openOwnerQuestionSequences: number[] }>(["show", id]);
+  const queue = () => cli<{ paused: boolean; revision: number }>(["auto-queue"]);
+  await cli(["auto-queue"], { revision: (await queue()).revision, paused: true });
+  const { runtime } = fixture({ draft: {
+    reply: async () => ({ interrupted: true }),
+    read: assert.fail,
+  } });
+  const chat = readFileSync(new URL("../src/desktop/chat.js", import.meta.url), "utf8");
+  const part = (start: string, end: string) => {
+    const at = chat.indexOf(start);
+    const until = chat.indexOf(end, at);
+    assert.ok(at >= 0 && until > at, start);
+    return chat.slice(at, until);
+  };
+  const renderer = [
+    part("function matchesTaskChatDraft", "let lastTaskReview"),
+    part("const outgoing = draft.outgoing", "const savedRuns = draft.savedRuns"),
+    part("const openOwnerQuestions =", ";") + ";",
+    part("const canAnswer =", "composer.append(quoteDraft.root, pendingFiles"),
+    part("function working()", "area.syncAgentState = sync"),
+    part("async function submit(retryAt, message)", 'input.addEventListener("input"'),
+    "sync(); ({ submit, outgoing })",
+  ].join("\n");
+  const draft = { text: "Yes", files: [], error: "" };
+  const deliveries: string[] = [];
+  function render(task: Awaited<ReturnType<typeof show>>) {
+    let change: () => void = assert.fail;
+    const options: { value: string; disabled?: boolean }[] = [];
+    const target = {
+      value: "", style: {}, setAttribute() {},
+      addEventListener(name: string, listener: () => void) {
+        assert.equal(name, "change");
+        change = listener;
+      },
+      add: (option: { value: string }) => options.push(option),
+    };
+    const send = { disabled: false };
+    const panel = runInNewContext(renderer, {
+      task, draft, project: root, frame: { project: root, quotaWait: true }, crypto: { randomUUID },
+      quotes: [], quoteMessage: (text: string) => text, sheet: { open: false },
+      send, input: {}, attach: {}, microphone: {}, feedback: {}, retryReply: {}, lastMessage: task.history.at(-1),
+      pendingFiles: { querySelectorAll: () => [] }, quoteDraft: { sync() {} },
+      syncChatActionIcon() {}, controlLabelForIcon() {}, area: { refreshOutgoing() {} },
+      composer: { append() {} }, element: () => target, t: String,
+      Option: class {
+        value: string;
+        constructor(_label: string, value: string) {
+          this.value = value;
+        }
+      },
+      discussionSettings: () => ({ model: "test", effort: "low" }),
+      boardError: (error: { code: string }) => error.code,
+      api: {
+        async chatSend(card: string, request: object) {
+          const response = await runtime.sendChat(root, card, request, () => {});
+          if (!response.saved) {
+            return response;
+          }
+          deliveries.push(card);
+          throw new Error("Lost receipt");
+        },
+      },
+    });
+    return {
+      ...panel, send, target, options,
+      select(sequence: number) {
+        target.value = String(sequence);
+        change();
+      },
+    };
+  }
+
+  const initial = render(await show());
+  initial.select(first);
+  await cli(["block", id], { reason: "Decision", condition: "Answer" });
+  await initial.submit();
+  const blocked = await show();
+  assert.deepEqual(blocked.openOwnerQuestionSequences, [second, first]);
+  assert.equal(initial.outgoing.values().next().value.error, "REVISION_CONFLICT");
+  const retry = render(blocked);
+  assert.equal(retry.target.value, String(first));
+  assert.equal(draft.text, "Yes");
+  await retry.submit();
+  assert.deepEqual(deliveries, [id]);
+  assert.equal(draft.error, "Lost receipt");
+  const saved = await show();
+  assert.equal(saved.history.length, blocked.history.length + 1);
+  assert.equal(saved.history.at(-1)?.expertMessage?.replyTo, first);
+  assert.equal(saved.history.at(-1)?.expertMessage?.to, id);
+  assert.deepEqual(saved.openOwnerQuestionSequences, [second]);
+  const refreshed = render(saved);
+  assert.equal(refreshed.outgoing.size, 0);
+  assert.equal(draft.text, "");
+  assert.equal(draft.error, "");
+  draft.text = "Another decision";
+  refreshed.select(second);
+  assert.equal(refreshed.send.disabled, false);
+  await cli(["chat", id], {
+    actor: "user", model: "test", effort: "low", text: "Confirmed",
+    revision: saved.revision, ownerQuestionSequence: second,
+  });
+  const answered = await show();
+  assert.equal(answered.history.at(-1)?.expertMessage?.to, "reviewer");
+  assert.deepEqual(answered.openOwnerQuestionSequences, []);
+  const closed = render(answered);
+  assert.equal(closed.target.value, String(second));
+  assert.equal(closed.options.find((option: { value: string }) => option.value === String(second))?.disabled, true);
+  assert.equal(closed.send.disabled, true);
+  await closed.submit();
+  assert.equal(draft.text, "Another decision");
+  assert.equal((await show()).history.length, answered.history.length);
+  assert.equal(answered.status, "blocked");
+  assert.equal((await queue()).paused, true);
+});
+
 test("T-0218 sendChat retries an invalid draft handoff with saved mail and steers only new events", async t => {
   const root = mkdtempSync(join(tmpdir(), "draft-handoff-"));
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));

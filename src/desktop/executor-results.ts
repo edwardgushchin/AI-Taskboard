@@ -1,4 +1,6 @@
-import { member, object } from "../cli/model.ts";
+import { matchingReceipt, prepareSubmission } from "../cli/submission-recovery.ts";
+import { locateBoard, onBoard } from "../cli/storage.ts";
+import { TaskboardError, member, object } from "../cli/model.ts";
 import type { boardWorklog } from "./board-worklog.ts";
 import { readProjectChecks } from "./project-check-settings.ts";
 import { runPreviewChecks } from "./project-check-runner.ts";
@@ -33,8 +35,30 @@ type Result = { status: string; revision: number };
 async function checkSubmission(project: string, id: string, input: Record<string, unknown>, profile: string,
   signal: AbortSignal): Promise<CliReply<Result>> {
   signal.throwIfAborted();
+  const location = locateBoard(project);
+  function receipt(request: Record<string, unknown>): CliReply<Result> | undefined {
+    return onBoard(location, store => {
+      const task = store.card(id);
+      if (matchingReceipt(task, request)) {
+        return { ok: true, data: { status: task.status, revision: task.revision } };
+      }
+    });
+  }
+  const delivered = receipt(input);
+  if (delivered) {
+    return delivered;
+  }
   const { rules } = readProjectChecks(profile, project);
-  const submit = (token: unknown) => callCli<Result>(project, ["submit", id, "--compact"], { ...input, token });
+  async function submit(token: unknown): Promise<CliReply<Result>> {
+    const request = { ...input, token };
+    const saved = onBoard(location, store => prepareSubmission(store, store.card(id), request, input));
+    const reply = await callCli<Result>(project, ["submit", id, "--compact"], request);
+    if (!reply.ok && saved.submissionRecovery?.phase === "waiting" &&
+        ["CLI_UNAVAILABLE", "BOARD_BUSY"].includes(reply.error.code)) {
+      return receipt(request) ?? reply;
+    }
+    return reply;
+  }
   const checks = rules.some(rule => rule.mode !== "off" && rule.stages.includes("review"));
   let previous: Preview | undefined;
   let previousToken = input.token;
@@ -49,7 +73,7 @@ async function checkSubmission(project: string, id: string, input: Record<string
       if (!previous && preview.error.code === "PENDING_OPERATION") {
         return submit(input.token);
       }
-      return preview;
+      return receipt(input) ?? preview;
     }
     const { head, token, paths, tree, targetHead, base, retryIdentity } = preview.data;
     const valid = previous
@@ -107,6 +131,6 @@ export async function recordExecutorResult(project: string, id: string, args: un
     }
     return worklog ? worklog.remind(reply, action) : reply;
   } catch (error) {
-    return cliFailure("INVALID_INPUT", (error as Error).message);
+    return cliFailure(error instanceof TaskboardError ? error.code : "INVALID_INPUT", (error as Error).message);
   }
 }

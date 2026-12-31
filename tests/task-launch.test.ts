@@ -8,12 +8,12 @@ import { isManual } from "../src/cli/manual-board.ts";
 import { autoQueuePaused } from "../src/cli/auto-queue.ts";
 import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
-import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { after, test } from "node:test";
+import { test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
@@ -355,7 +355,52 @@ const failure = (code: string, message: string) => ({ ok: false, error: { code, 
 const previousThread = "01234567-1234-5678-1234-123456789012";
 const nextThread = "01234567-1234-5678-1234-123456789013";
 const scratch = mkdtempSync(join(tmpdir(), "task-launch-"));
-after(() => rmSync(scratch, { recursive: true }));
+// scheduleAgentWork can still reopen a project via setImmediate after the last test hook.
+process.once("exit", () => rmSync(scratch, { recursive: true }));
+
+test("task-launch removes its project after a filtered run succeeds or fails", () => {
+  const probe = join(scratch, "probe.mjs");
+  writeFileSync(probe, `
+    import "${import.meta.url}";
+    import { globSync } from "node:fs";
+    import { tmpdir } from "node:os";
+    import test from "node:test";
+
+    test("inspect launch project", () => {
+      const projects = globSync("task-launch-*/registry-*/project/AGENTS.md", { cwd: tmpdir() });
+      if (projects.length !== 1) {
+        throw new Error("Expected one launch project");
+      }
+      console.log("launch project created");
+      if (process.env.FAIL_PROBE === "1") {
+        throw new Error("controlled launch failure");
+      }
+    });
+  `);
+  for (const status of [0, 1]) {
+    const root = mkdtempSync(join(scratch, "isolated-"));
+    const neighbor = join(root, "task-launch-neighbor");
+    writeFileSync(neighbor, "keep");
+    const result = spawnSync(process.execPath, [
+      "--test", "--test-name-pattern=^acceptance repair uses executor capacity|^inspect launch project", probe,
+    ], {
+      env: {
+        ...process.env, NODE_TEST_CONTEXT: undefined, TEMP: root, TMP: root, TMPDIR: root,
+        FAIL_PROBE: String(status),
+      },
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, status, result.stdout + result.stderr);
+    assert.match(result.stdout, /launch project created/);
+    if (status === 1) {
+      assert.match(result.stdout, /controlled launch failure/);
+    }
+    assert.deepEqual(readdirSync(root), ["task-launch-neighbor"]);
+    assert.equal(readFileSync(neighbor, "utf8"), "keep");
+  }
+});
 const tab = () => ({ window: { isDestroyed: () => false, webContents: {} } });
 
 async function waitFor(predicate: () => boolean, label: string) {
@@ -1063,6 +1108,46 @@ test("deferred executors wait for two occupied slots, follow limit changes and d
     first(); second();
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(f.slots.entries("project").length, 0, action);
+  }
+});
+
+test("a queued executor does not restart while submission recovers or after delivery", async () => {
+  for (const recovering of [true, false]) {
+    const f = fixture("started", undefined, true);
+    const project = "project";
+    f.task.status = "in_progress";
+    f.openBoard({ autoMode: true });
+    f.setSlotLimits({ executor: 1, reviewer: 1 });
+    if (recovering) {
+      f.task.submissionRecovery = {
+        phase: "waiting", reason: "BOARD_BUSY", revision: f.task.revision,
+        attempts: 1, receipt: "pending", nextAt: new Date().toISOString(),
+      };
+    }
+    f.slots.defer(project, f.task.id, {
+      revision: f.task.revision,
+      restart: { threadId: previousThread, cwd: "worktree" },
+      continuation: { afterDisconnect: true },
+    });
+    const tick = async () => {
+      f.runtime.scheduleAgentWork();
+      await new Promise(resolve => setImmediate(resolve));
+    };
+    await tick();
+    await tick();
+    const expected = recovering ? 0 : 1;
+    assert.equal(f.launched.length, expected);
+    f.task.status = "review";
+    f.task.revision++;
+    if (f.task.submissionRecovery) {
+      f.task.submissionRecovery.phase = "review";
+    }
+    f.completion.resolve(undefined);
+    await waitFor(() => f.runtime.projectOperations.size === 0, "executor slot released");
+    await tick();
+    assert.equal(f.launched.length, expected);
+    assert.equal(f.slots.entries(project).some(entry => entry.kind === "slot"), false);
+    assert.equal(f.slots.entries(project).some(entry => matchesQueuedExecutor(entry, f.task)), false);
   }
 });
 

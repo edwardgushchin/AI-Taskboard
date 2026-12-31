@@ -25,6 +25,7 @@ import { callCli, cliFailure } from "../src/desktop/cli.ts";
 import { desktopActions, dispatchDesktopAction } from "../src/desktop/desktop-actions.ts";
 import { serveDesktopRestart } from "../src/desktop/desktop-restart.ts";
 import { projectChecks, readProjectChecks } from "../src/desktop/project-check-settings.ts";
+import { LaunchWaits } from "../src/desktop/launch-waits.ts";
 import { seedDay } from "./fixtures/daily-summary.ts";
 
 function source(path: string) {
@@ -391,7 +392,7 @@ test("dynamic details and event subscriptions have documented data sources", t =
     ["projectOperations.sheet-section", "command recover-test-data", '["recover-test-data",', "reply.data.dryRun"],
     ["check-history", "command check-log", 'api.command("check-log"', "result.data.runs"],
     ["draftComposer", "command check-log", "showCheckLog(details", "check.runId"],
-    ["projectStatistics.sheet-section loadDay", "command daily-summary", 'api.command("daily-summary"', "totals, tasks, gaps, workCalendar"],
+    ["dailySection.sheet-section loadDay", "command daily-summary", 'api.command("daily-summary"', "totals, tasks, gaps, workCalendar"],
     ["timeline", "command timeline", 'historySection("timeline"', "JSON.stringify(reply.data"],
     ["worklog-read", "command worklog-read", 'historySection("worklog-read"', "JSON.stringify(reply.data"],
     ["laneTools.lane-filter", "view.state", "lanePreferences[state] =", "archiveView, lanePreferences"],
@@ -876,7 +877,7 @@ function rendererBindings() {
     ["run", "openLink", "release ui.all_releases_b5b6002c"],
     ["projectStatistics", "view.panel statistics", "retry"],
     ["projectStatistics", "command project-usage", "project"],
-    ["projectStatistics", "command daily-summary", "show"],
+    ["dailySection", "command daily-summary", "show"],
     ["historySection", "command timeline", "read"],
     ["projectStatistics", "command application-usage", "application"],
     ["openSettingsMenu", "view.menu settings", "app"],
@@ -1802,6 +1803,7 @@ test("check-log reads the same failed attempt through the card and offline CLI a
   const failure = {
     runId, name: "Проверка хранилища", started: Date.parse("2026-03-01T09:00:00Z"),
     stage: "merge", command: "cargo test", platform: "WSL archlinux", durationMs: 230,
+    attempt: randomUUID(), remaining: ["Lint"], decision: "No matching verified result",
     environment: { host: "win32", versions: { token: "sensitive" } },
     passed: false, outcome: "failed", exitCode: 101, reason: "StorageFull", truncated: true,
     targetHead: "a".repeat(40), submitted: "b".repeat(40), tree: "c".repeat(40),
@@ -1843,7 +1845,10 @@ test("check-log reads the same failed attempt through the card and offline CLI a
     exitCode: 0, reason: null, truncated: false, tree: "d".repeat(40) }, "OK");
   const list = invoke(project, args, {});
   assert.equal(list.data.runs.length, 4);
-  assert.ok(invoke(project, args, {}, false).includes(failure.name));
+  const human = invoke(project, args, {}, false);
+  for (const field of [failure.name, failure.attempt, failure.decision, "Lint"]) {
+    assert.ok(human.includes(field), field);
+  }
   assert.deepEqual(await ui({}), list);
   assert.doesNotMatch(JSON.stringify(list), /sensitive/);
   const first = invoke(project, [...args, runId], {});
@@ -1877,7 +1882,8 @@ test("check-log reads the same failed attempt through the card and offline CLI a
   assert.equal(loadMore, undefined);
   const log = visible.join("");
   assert.ok(log.endsWith(masked));
-  for (const field of [failure.name, runId, failure.command, failure.platform, "exit=101", "StorageFull", "truncated=true"]) {
+  for (const field of [failure.name, runId, failure.command, failure.platform, "exit=101", "StorageFull", "truncated=true",
+    failure.attempt, failure.decision, "Lint"]) {
     assert.ok(log.slice(0, -masked.length).includes(field), field);
   }
   const verifyPage = (data: unknown) => assert.deepEqual(data, first.data);
@@ -2602,12 +2608,16 @@ function runCli(project: string, argv: string[], input: unknown, expectedExit: n
   });
 }
 
-async function statisticsPanel(api: Api, project: string) {
+async function statisticsPanel(api: Api, project: string, taskId?: string) {
+  const paragraphs: (() => string)[] = [];
   const inputs: { value: string }[] = [];
   const buttons: { id: string; click: () => Promise<void> }[] = [];
   const sections: { id: string; open: boolean }[] = [];
   const results: { textContent: string }[] = [];
-  const element = (tag: string) => {
+  const element = (tag: string, content?: unknown, className?: string) => {
+    if (tag === "p" && className === "task-details-content" && typeof content === "function") {
+      paragraphs.push(content as () => string);
+    }
     const item = {
       value: "", isConnected: true, open: false, id: "", textContent: "",
       append() {},
@@ -2634,7 +2644,9 @@ async function statisticsPanel(api: Api, project: string) {
       return button;
     },
   };
-  await runInNewContext(rendererFunction("projectStatistics") + "\nprojectStatistics()", context);
+  const script = rendererFunction("dailySection") + "\n" + rendererFunction("projectStatistics");
+  const open = taskId ? "dailySection(() => true, taskId)" : "projectStatistics()";
+  await runInNewContext(script + "\n" + open, { ...context, taskId });
   const show = buttons.find(button => button.id === "daily-show");
   assert.ok(show);
   const calculate = (date: string, timeZone: string) => {
@@ -2654,7 +2666,7 @@ async function statisticsPanel(api: Api, project: string) {
     await read.click();
     return results[timeline ? 0 : 1].textContent;
   }
-  return { calculate, history };
+  return { calculate, history, lines: () => paragraphs.map(read => read()).filter(line => line.includes("runtime:")) };
 }
 
 async function checkManualMoves(t: TestContext) {
@@ -2723,7 +2735,7 @@ async function checkDailySummary(t: TestContext) {
     return control(request.project, request.name, request.args);
   });
   t.after(() => server.close());
-  const [name, action] = boundAction("projectStatistics", "show");
+  const [name, action] = boundAction("dailySection", "show");
   const filter = { date: "2026-03-01", timeZone: "Europe/Moscow" };
   for (const [index, project] of projects.entries()) {
     const sender = senders[index];
@@ -2733,7 +2745,7 @@ async function checkDailySummary(t: TestContext) {
       response = await handlers.get(channel)!(event, ...args);
       return response;
     });
-    const { calculate, history } = await statisticsPanel(api, project);
+    const { calculate, history, lines } = await statisticsPanel(api, project);
     const read = (input: unknown, exit: number, ids: string[] = []) =>
       runCli(project, [cli, "--project", project, "--json", "daily-summary", ...ids, "--stdin"], input, exit);
     const desktopRead = (args: unknown[], exit: number) => desktopCli(project, profile, name, { args }, exit);
@@ -2763,11 +2775,21 @@ async function checkDailySummary(t: TestContext) {
     assert.partialDeepStrictEqual(rejected, { ok: false, error: { code: "INVALID_INPUT" } });
     assert.deepEqual(await desktopRead(mismatch, 1), rejected);
     if (index === 0) {
+      const card = await statisticsPanel(api, project, "T-0001");
+      await card.calculate(filter.date, filter.timeZone);
+      assert.deepEqual(response, expected);
+      assert.deepEqual(card.lines(), lines());
+      assert.equal(lines().length, 14);
+      assert.match(lines()[0], /600000 ms/);
       const month = worklogMonth();
       const block = { id: randomUUID(), day: month + "-01", text: "Проверка истории" };
       const journal = join(project, ".tasks", "worklog");
       mkdirSync(journal, { recursive: true });
       writeWorklogBlocks(journal, [block]);
+      const submission = { id: "T-0001", reviewSubmissionSequence: 3 };
+      const waits = new LaunchWaits(project);
+      waits.review(submission, "queued");
+      waits.review(submission, "waiting", "reviewer-slot");
       for (const method of ["timeline", "worklog-read"]) {
         const timeline = method === "timeline";
         const ids = timeline ? ["T-0001"] : [];
@@ -2790,7 +2812,8 @@ async function checkDailySummary(t: TestContext) {
         assert.deepEqual(remote, { ok: true, data: reply });
         assert.deepEqual(reply, { ok: true, data: JSON.parse(visible) });
         if (timeline) {
-          assert.ok(JSON.parse(visible).events.length);
+          const events = JSON.parse(visible).events;
+          assert.ok(events.some((row: { reason: string }) => row.reason === "submit:3 reviewer-slot"));
         } else {
           assert.deepEqual(JSON.parse(visible), [block]);
         }
@@ -2884,7 +2907,9 @@ test("desktop launch reconciles BOARD_BUSY with one executor and one deadline", 
       { ...slot, role: "reviewer" }, { ...queue, task: "T-9999" }, { ...queue, revision: revision - 1 },
       { ...slot, id: "maintenance", operation: "maintenance" }));
     let firstBusy = 0;
+    let lateQueue: NodeJS.Timeout;
     respond = () => {
+      assert.equal(calls, 6, "reconciliation must not resend launchTask");
       firstBusy = performance.now();
       for (const ms of [0, 1_200, 6_000]) {
         timers.push(setTimeout(() => lock.exec("BEGIN IMMEDIATE"), ms));
@@ -2892,19 +2917,22 @@ test("desktop launch reconciles BOARD_BUSY with one executor and one deadline", 
           timers.push(setTimeout(() => lock.exec("COMMIT"), ms + 700));
         }
       }
-      timers.push(setTimeout(() => {
+      lateQueue = setTimeout(() => {
         runtimeTransaction(root, entries => entries.push(queue));
         lock.exec("COMMIT");
-      }, 18_000));
+      }, 18_000);
+      timers.push(lateQueue);
       return busy;
     };
     let elapsed = 0;
     const reply = await desktopCli(root, profile, "launchTask", { args: [id] }, 1, () => {
       elapsed = performance.now() - firstBusy;
+      clearTimeout(lateQueue);
     });
+    const afterReply = performance.now() - firstBusy - elapsed;
+    t.diagnostic(`BOARD_BUSY to stdout: ${elapsed.toFixed(1)} ms, stdout to process close: ${afterReply.toFixed(1)} ms`);
     assert.deepEqual(reply, busy);
     assert.ok(elapsed >= 14_900 && elapsed < 17_000, String(elapsed));
-    clearTimeout(timers.at(-1));
     if (lock.isTransaction) {
       lock.exec("COMMIT");
     }
@@ -3004,7 +3032,11 @@ async function checkDesktopIsolation(t: TestContext) {
   const restarted = await start();
   try {
     assert.deepEqual(await run(projects[0]), expected[0]);
-    assert.equal(received.length, 5);
+    const wait = { task: "T-0902", event: "dispatch", result: "waiting", reason: "executor-busy", at: "2026-12-31T11:24:48.924Z" };
+    handlers.set("board:bootstrap", () => ({ launchWaits: { [wait.task]: wait } }));
+    const snapshot = await desktopCli(projects[0], profile, "bootstrap", { args: [] });
+    assert.deepEqual(snapshot, { ok: true, data: { launchWaits: { [wait.task]: wait } } });
+    assert.equal(received.length, 6);
   } finally {
     restarted.close();
   }

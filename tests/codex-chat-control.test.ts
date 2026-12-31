@@ -25,6 +25,7 @@ import { responseLanguageInstructions, boardAgentInstructions, boardCodexArgs, m
 import { CodexModelUnavailable, CodexRpcRejection, codexOverload, codexRpc, dailyBudgetInterruption, DesktopRestartInterruption, ProjectClosed, stopCodexProcess, turnControl } from "../src/desktop/codex-rpc.ts";
 import type { AgentControl, RpcMessage } from "../src/desktop/codex-rpc.ts";
 import type { BoardGoal, BoardGoalAction } from "../src/desktop/codex-chat.ts";
+import { reviewAssignment, reviewInbox } from "../src/desktop/codex-chat.ts";
 import { CodexTokenUsage } from "../src/desktop/codex-token-usage.ts";
 import { codexThreadPattern, taskIdPattern, threadAgentProvider } from "../src/cli/model.ts";
 import { withUniversalHistory } from "../src/desktop/universal-session.ts";
@@ -38,6 +39,30 @@ import { chatTools, reviewModeInstruction } from "../src/desktop/chat-actions.ts
 
 const source = readFileSync(new URL("../src/desktop/codex-chat.ts", import.meta.url), "utf8")
   .replace(/^import[\s\S]*?;\r?\n/gm, "").replace(/^export /gm, "");
+
+test("review turns carry one current plan and keep stage status and messages available", () => {
+  const stage = {
+    key: "verify", expertId: "qa-engineer", title: "Verify", description: "Check the API",
+    inputs: ["contract"], criteria: ["Compatible"], outputs: ["report"], dependsOn: [],
+  };
+  const plan = { lead: "qa-engineer", reason: "Contract review", stages: [stage] };
+  const context = JSON.stringify({ reviewTeam: plan, revision: 4 });
+  const instructions = reviewAssignment(plan, context);
+  assert.equal((instructions.join("\n") + context).split("Contract review").length, 2);
+  assert.match(reviewAssignment(plan, "{}").join("\n"), /Contract review/);
+  const changed = { ...plan, reason: "Changed requirements" };
+  assert.deepEqual(reviewAssignment(changed, JSON.stringify({ reviewTeam: changed })), instructions);
+  const run = { phase: "review", key: stage.key, state: "done", outputs: { report: "OK" } } as const;
+  const inbox = {
+    parentId: "T-0001", expertTeam: { review: plan }, members: [], messages: [],
+    stages: [{ ...stage, address: "review:verify", state: run.state, run }],
+  };
+  const compact = reviewInbox(inbox, plan);
+  assert.doesNotMatch(JSON.stringify(compact), /Contract review|Check the API/);
+  assert.deepEqual({ ...stage, ...compact.stages[0] }, inbox.stages[0]);
+  assert.equal(compact.messages, inbox.messages);
+  assert.equal(reviewInbox(inbox, changed), inbox);
+});
 
 test("App Server replies renew the inactivity deadline between successive RPCs", { timeout: 15_000 }, async t => {
   const fixture = rpcWatchdogFixture(({ id, method }, { advance, send }) => {

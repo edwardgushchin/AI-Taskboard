@@ -358,6 +358,27 @@ export function reviewerContext(assignment = unassignedReviewInstructions, {
   };
 }
 
+export function reviewAssignment(plan: ExpertPhase | undefined, context: string) {
+  if (!plan) return unassignedReviewInstructions;
+  const serialized = JSON.stringify(plan);
+  return [leadInstructions, JSON.stringify(JSON.parse(context).reviewTeam) === serialized
+    ? "Use reviewTeam in the current review context as your assigned review plan."
+    : "Assigned review plan: " + serialized];
+}
+
+type ReviewInbox = ReturnType<typeof import("../cli/expert-team.ts").teamInbox>;
+
+export function reviewInbox(data: ReviewInbox, plan: ExpertPhase) {
+  if (JSON.stringify(data.expertTeam?.review) !== JSON.stringify(plan)) return data;
+  const { expertTeam, stages, ...mail } = data;
+  return {
+    ...mail, expertTeam: { work: expertTeam?.work }, reviewPlanRef: "Assigned review plan",
+    stages: stages.map(stage => stage.address.startsWith("review:")
+      ? { address: stage.address, key: stage.key, state: stage.state, run: stage.run }
+      : stage),
+  };
+}
+
 export async function reviewWithCodex(profile: string, project: string, settings: BoardAgentSettings | null | undefined,
   context: string, tools: BoardMcpTool[], runAction: RunAction, signal: AbortSignal,
   onTokenUsage: UsageWriter, taskId?: string,
@@ -383,7 +404,7 @@ export async function reviewWithCodex(profile: string, project: string, settings
   if (lead && !lead.ok) throw new TaskboardError(lead.error.code, lead.error.message, lead.error.details);
   const skills = taskId && lead?.ok ? await leadSkillInstructions(project, taskId, lead.data[0], plan, "reviewer") : [];
   const assignment = [
-    ...(plan ? [leadInstructions, "Assigned review plan: " + JSON.stringify(plan)] : unassignedReviewInstructions),
+    ...reviewAssignment(plan, context),
     ...(lead?.ok ? ["Assigned review lead specialization: " + JSON.stringify(lead.data)] : []),
     ...skills,
   ];
@@ -424,6 +445,10 @@ export async function reviewWithCodex(profile: string, project: string, settings
     }
     if (name === "expert_verify_skills" && stages) {
       return stages.verify(args);
+    }
+    if (name === "team_inbox" && taskId && plan && !(args as { fullPlan?: boolean })?.fullPlan) {
+      const inbox = await callCli<ReviewInbox>(project, ["expert-inbox", taskId], { ...args as object, actor: "reviewer" });
+      return inbox.ok ? { ok: true, data: reviewInbox(inbox.data, plan) } : inbox;
     }
     const scoped = name.startsWith("team_") || name === "expert_skill";
     return callCli(project, [expertCommands[name], ...(taskId && scoped ? [taskId] : [])],
@@ -754,7 +779,7 @@ export function replyToTask(
         "For a draft, use team_message with to manager and kind question for a material gap the manager can resolve from board context. " +
         "When asking the manager to complete a pending expert plan reassessment, set expertPlanQuestion to true on that message. Send other questions separately without this flag. " +
         "For a correction to an existing work skill command, start a separate manager question with 'Исправить команду: work.skillChecks.SKILL.command' or 'Correct command: work.skillChecks.SKILL.command', replacing SKILL with the assigned skill ID. Explain the criterion and wait for the saved plan. " +
-        "For a separate required prerequisite, ask a specific question in the owner's language. Use 'Вынести «TITLE» в отдельную обязательную зависимость?' or 'Make \"TITLE\" a separate required dependency?'. If you already know the existing card, use its ID in place of TITLE. Ask whether to use a separate card or work in this task. " +
+        "For a separate required prerequisite, ask a specific question in the owner's language. Use 'Вынести «TITLE» в отдельную обязательную зависимость?' or 'Make \"TITLE\" a separate required dependency?'. For one known card, ask only 'Вынести T-1234 в отдельную обязательную зависимость?' or 'Make T-1234 a separate required dependency?' with its actual ID. A direct yes to that single owner question identifies the card. For named work, ask whether to use a separate card or work in this task. " +
         "Treat a clear choice in the answer to that question as the owner's decision, including an answer on a separate line that also resolves another question. A direct owner instruction such as 'Сделать T-1234 обязательной зависимостью' or 'Make T-1234 a required dependency' also counts. " +
         "For an unambiguous separate requirement, send team_message to manager with kind question and text 'Обязательная зависимость: TITLE' or 'Required dependency: TITLE'. Prefer the ID when the owner names it or selects the option that identifies it. Use this handoff for draft dependencies, not task_update. Wait for the saved ID before confirming the draft. " +
         "A single explicit card ID after a name, as in 'Обязательная зависимость: миграция (T-1234).', identifies that card. Send its ID to the manager. " +

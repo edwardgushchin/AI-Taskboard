@@ -40,7 +40,8 @@ import { BoardStore, type BoardLocation } from "./storage.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { discoverRepository, invokeGit, localBranch, resolveCommit, scheduleGitMaintenance, useWatchGitInvoker, type GitResult } from "./git.ts";
 import { boardGitInfo, changeRepository, createGitHubMilestone, deleteGitHubMilestone, githubMilestones, githubRepository, inspectRepository, manageRepositoryBranches, publishRepository, pushRepositoryBranch, readGitHub, repositoryRefs, setGitHubMilestoneDueDate, updateGitHubMilestone } from "./repository.ts";
-import { isMergeRepair, lintEnvironments, previewSubmission, previewTask, submitTask } from "./submission.ts";
+import { isMergeRepair, lintEnvironments, previewSubmission, previewTask } from "./submission.ts";
+import { confirmedSubmission, recoverSubmission } from "./submission-recovery.ts";
 import { boardActor, changeTask, createTask, managerTagReviewId, recordRunLog, requireReturnedDraftApproval, requireTaskApproval } from "./tasks.ts";
 import { recordTokenUsage, recordTokenUsageInput, taskMetrics } from "./token-usage.ts";
 import type { ReviewDecisionTiming } from "./token-usage.ts";
@@ -87,7 +88,9 @@ const taskActions = new Set(["approve", "return-to-draft", "request-changes", "c
 const help = [
   "Usage: ai-taskboard [--project PATH] [--json] COMMAND [TASK-ID] [--stdin]",
   "  --project PATH rules list | rules add/update/delete --stdin (manager session, revision, authorization, 1-based index for update/delete)",
+  'daily-summary --stdin [--profile ABSOLUTE_PATH] ({"date":"2026-03-01","timeZone":"UTC"}) includes per-task day and lifetime checks, waits and costs.',
   'check-log TASK-ID [last-error|RUN-ID] [--stdin] lists names and outcomes or reads reason, exitCode and output.',
+  '  Series show attempt, sourceRunId, decision and remaining steps. Repeat preview with runChecks to resume.',
   '  Continue with the same runId and offset=nextOffset until nextOffset is absent.',
   '  ai-taskboard --project . check-log T-0001 last-error',
   '  ai-taskboard --project . --json check-log T-0001 --stdin  ({"runId":"…","offset":0,"limit":16384})',
@@ -123,6 +126,9 @@ const help = [
   "            ai-taskboard --project . --json desktop taskRunHistory --input-file args.json",
   '            desktop reviewerChat --stdin {"args":["T-0001",{"attempt":"…","position":0,"offset":0}]}',
   "            Use attempts[].id and items[].reviewerOutputPosition. Continue with offset=nextOffset.",
+  "          draft-dependency TASK-ID --stdin (replyTo, revision, ownerSequence, ownerText)",
+  "            Use authorizeOnly: true to check the saved owner answer. For a direct yes to one required ID,",
+  "            pass the returned subject as existingId with the same reference. Retry with replyTo to read the result.",
   "          expert-message TASK-ID --stdin (clarify existing criteria only: actor manager, to reviewer, kind decision,",
   "            text, replyTo = reviewStop.sequence, reviewClarification = {submitted, targetHead} from review, null for absent IDs)",
   "          retry-review TASK-ID (status), retry-review TASK-ID --stdin (revision, submission)",
@@ -136,6 +142,8 @@ const help = [
   "          retain-artifacts TASK-ID --stdin (revision, sources from review, optional calculation object; [] clears selection)",
   "          After conflict repair, confirm changed materials when result.retention.needsConfirmation is true.",
   "          accepted-artifact TASK-ID --stdin (revision, source, sha256 from show.materials; format text, png or base64 for export)",
+  "          chat TASK-ID --stdin (owner answer in ready, in_progress, blocked or review: text, model, effort,",
+  "            ownerQuestionSequence from show.openOwnerQuestionSequences, optional revision and stable requestId UUID)",
   "          review-artifact TASK-ID --stdin (revision, source, sha256 and optional offset)",
   "          review-queue (Git status and submission time for tasks in review)",
   "          attachment cover TASK-ID --stdin (file and revision)",
@@ -244,7 +252,7 @@ function compactTask(task: Task, settings: BoardSettings) {
   const policyNotice = task.status === "review" && task.history.findLast(event => event.reviewPolicySubmission);
   const { id, title, description, status, revision, tags, priority, attachments, coverAttachment, codexThreadId,
     createdAt, updatedAt, blocked, subtasks, goalThreadId, managerGoalId, summary, nextStep, dependencies, milestone, workingDirectory, schedule, origin, launchRequested } = task;
-  return { keepSeparate: task.keepSeparate, reviewModeOverride: task.reviewModeOverride, expertId: task.expertId, expertTeam: task.expertTeam, expertStage: task.expertStage, expertStages: task.expertStages,
+  return { submissionRecovery: task.submissionRecovery, keepSeparate: task.keepSeparate, reviewModeOverride: task.reviewModeOverride, expertId: task.expertId, expertTeam: task.expertTeam, expertStage: task.expertStage, expertStages: task.expertStages,
     reviewDecision,
     ...(reviewDecision && task.history[reviewDecision - 1].reviewClarification ? { reviewClarified: true } : {}),
     reviewPolicyNotified: policyNotice
@@ -293,7 +301,7 @@ function taskReceipt({ id, status, revision, git, result, acceptanceWait }: Task
 
 function taskLaunchState(task: Task) {
   const { id, title, status, revision, createdAt, codexThreadId, blocked, summary, nextStep } = task;
-  return { questionAudience: taskQuestionAudience(task), expertId: task.expertId, expertTeam: task.expertTeam, expertStage: task.expertStage, expertStages: task.expertStages, acceptanceRepair: task.acceptanceRepair, discussionReturn: task.discussionReturn, id, title, status, revision, createdAt, codexThreadId, codexServiceThreads: task.codexServiceThreads, blocked, summary, nextStep,
+  return { submissionRecovery: task.submissionRecovery, questionAudience: taskQuestionAudience(task), expertId: task.expertId, expertTeam: task.expertTeam, expertStage: task.expertStage, expertStages: task.expertStages, acceptanceRepair: task.acceptanceRepair, discussionReturn: task.discussionReturn, id, title, status, revision, createdAt, codexThreadId, codexServiceThreads: task.codexServiceThreads, blocked, summary, nextStep,
     reviewReturn: task.reviewReturn, expertPlanPending: task.expertPlanReview ? true as const : undefined,
     ...(isMergeRepair(task) ? { mergeRepair: true as const } : {}) };
 }
@@ -342,6 +350,8 @@ async function desktopLaunch(profile: string, project: string, args: unknown[]) 
       return failure;
     }
     try {
+      // SQLite sleeps can run long under load. Check the deadline between short lock waits.
+      const lockTimeout = Math.min(remaining, 250);
       const result = onBoard(location, store => {
         const task = store.card(id);
         const started = task.revision === before.revision + 1 && task.history.at(-1)?.action === "start";
@@ -365,7 +375,7 @@ async function desktopLaunch(profile: string, project: string, args: unknown[]) 
         if (matching.some(entry => matchesQueuedExecutor(entry, task))) {
           return { ok: true, data: { ...taskLaunchState(task), queued: true } };
         }
-      }, remaining);
+      }, lockTimeout);
       if (result) {
         return performance.now() <= deadline ? result : failure;
       }
@@ -373,6 +383,7 @@ async function desktopLaunch(profile: string, project: string, args: unknown[]) 
       if (!(error instanceof TaskboardError && error.code === "BOARD_BUSY")) {
         return failure;
       }
+      continue;
     }
     const wait = Math.min(pause, Math.floor(deadline - performance.now()));
     if (wait <= 0) {
@@ -957,6 +968,7 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
   let gitPending = false;
   let nextWorklogMigration = nextCleanup;
   let nextCheckRecovery = nextCleanup;
+  let recoveringSubmission = false;
   let probing = false;
   let worklogMigrationIssue: WorklogMigrationIssue | undefined;
   const read = (refreshGit: boolean) => {
@@ -996,6 +1008,18 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
         managerSettingsSequence: store.index.managerSettings?.events.at(-1)?.sequence ?? 0,
       };
     }, refreshRuntime ? 0 : 15_000);
+    if (!recoveringSubmission) {
+      const due = board.tasks.find(task => task.submissionRecovery?.phase === "waiting" &&
+        task.submissionRecovery.nextAt && Date.parse(task.submissionRecovery.nextAt) <= Date.now());
+      if (due) {
+        recoveringSubmission = true;
+        void recoverSubmission(location.root, due.id).catch(error => {
+          console.warn("Submission recovery failed:", error);
+        }).finally(() => {
+          recoveringSubmission = false;
+        });
+      }
+    }
     if (!probing && Date.now() >= nextCheckRecovery && board.settings.autoMode && !board.settings.autoQueue?.paused) {
       const waiting = board.tasks.filter(task => ((task.status === "blocked" && task.blocked?.recovery) ||
         (task.status === "review" && task.acceptanceRepair?.phase === "failed" && task.acceptanceRepair.recovery)) &&
@@ -1849,7 +1873,7 @@ function run(
     return filters.compact ? { ...taskReceipt(recorded), usageChanged: recorded !== task } : recorded;
   }
   if (command === "submit") {
-    const submitted = submitTask(store, task, input, environments);
+    const submitted = confirmedSubmission(store, task, input, environments);
     forgetExecutor(store.location.root, id);
     return filters.compact ? taskReceipt(submitted) : submitted;
   }
@@ -2552,8 +2576,8 @@ async function main() {
     }
     if (values.archived && command !== "list") throw new TaskboardError("INVALID_INPUT", "Use --archived with list.");
     if (values.tag !== undefined && command !== "list") throw new TaskboardError("INVALID_INPUT", "Use --tag with list.");
-    if (values.profile !== undefined && !["restart", "desktop", "project-checks", "check-log"].includes(command)) {
-      throw new TaskboardError("INVALID_INPUT", "Use --profile with restart, desktop, check-log or project-checks.");
+    if (values.profile !== undefined && !["restart", "desktop", "project-checks", "check-log", "daily-summary"].includes(command)) {
+      throw new TaskboardError("INVALID_INPUT", "Use --profile with restart, desktop, daily-summary, check-log or project-checks.");
     }
     if (command === "restart") {
       const profile = values.profile ?? defaultDesktopProfile();
@@ -2581,7 +2605,9 @@ async function main() {
       } else if (data.runs) {
         const rows = data.runs.map((run: Record<string, unknown>) => [
           run.runId, new Date(Number(run.started)).toISOString(), run.stage, run.name, run.platform, run.command,
-          run.outcome, run.reason, "tree=" + run.tree,
+          run.outcome, run.reason, run.decision, run.sourceRunId, run.attempt,
+          run.sourceAttempt && run.sourceAttempt !== run.attempt && "sourceAttempt=" + run.sourceAttempt,
+          run.remaining && "remaining=" + JSON.stringify(run.remaining), "tree=" + run.tree,
         ].filter(Boolean).join(" · "));
         process.stdout.write(rows.join("\n") + (rows.length ? "\n" : "No recorded checks.\n"));
       } else {
@@ -2724,8 +2750,12 @@ async function main() {
       if (id !== undefined) {
         throw new TaskboardError("INVALID_INPUT", "Daily summary takes no task ID.");
       }
+      const profile = values.profile ?? checkProfile();
+      if (!isAbsolute(profile) || profile.includes("\0")) {
+        throw new TaskboardError("INVALID_INPUT", "Specify an absolute --profile path.");
+      }
       const { dailySummary } = await import("./daily-summary.ts");
-      send({ ok: true, data: dailySummary(locateBoard(values.project ?? process.cwd()), input) });
+      send({ ok: true, data: dailySummary(locateBoard(values.project ?? process.cwd()), input, Date.now(), profile) });
       return;
     }
     if (command === "timeline") {

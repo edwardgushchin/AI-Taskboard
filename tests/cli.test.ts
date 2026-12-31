@@ -291,6 +291,42 @@ test("draft dependency reads and writes require the owner's decision for the nam
   }
 });
 
+test("draft dependency can retry a rejected yes without treating the manager error as approval", t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const target = cli(root, ["create"], { title: "Share retry counters" });
+  const source = cli(root, ["create"], { title: "Recover planning" });
+  const chat = { model: "fixture", effort: "low" };
+  const opener = cli(root, ["chat", source.id], { ...chat, text: "Уточните порядок работ." });
+  cli(root, ["chat", source.id], {
+    ...chat, actor: "agent", replyTo: opener.history.length - 1, revision: opener.revision,
+    awaitingAnswer: true, awaitingOwnerAnswer: true,
+    text: `Вынести ${target.id} в отдельную обязательную зависимость? Рекомендую дождаться её завершения, ` +
+      `чтобы ${source.id} использовала общий счётчик повторов. Другой вариант — реализовать общий механизм в рамках ${source.id}.`,
+  });
+  const owner = cli(root, ["chat", source.id], { ...chat, text: "Да" });
+  const request = cli(root, ["expert-message", source.id], {
+    actor: "agent", to: "manager", kind: "question", text: `Обязательная зависимость: ${target.id}`,
+  });
+  const command = ["draft-dependency", source.id];
+  const reference = { revision: owner.revision, replyTo: request.sequence, ownerSequence: owner.history.length, ownerText: "Да" };
+  cli(root, ["expert-message", source.id], {
+    actor: "manager", to: source.id, kind: "update", replyTo: request.sequence,
+    text: "Связь пока не сохранена. Доска отклонила поиск с кодом USER_DIRECTION_REQUIRED.",
+  });
+  cli(root, command, { ...reference, ownerText: "Yes", authorizeOnly: true }, "USER_DIRECTION_REQUIRED");
+  cli(root, command, { ...reference, revision: owner.revision + 1, authorizeOnly: true }, "REVISION_CONFLICT");
+  assert.deepEqual(cli(root, command, { ...reference, authorizeOnly: true }), { subject: target.id });
+  cli(root, command, { ...reference, existingId: source.id }, "USER_DIRECTION_REQUIRED");
+  const saved = cli(root, command, { ...reference, existingId: target.id });
+  assert.equal(saved.dependencyId, target.id);
+  assert.deepEqual(cli(root, command, { replyTo: request.sequence }), saved);
+  const result = cli(root, ["show", source.id]);
+  assert.deepEqual(result.dependencies, [target.id]);
+  assert.equal(result.draftDiscussion.managerReply, saved.sequence);
+  assert.equal(result.history[saved.sequence - 1].draftDependencyId, target.id);
+});
+
 test("a natural owner command preserves the selected ID and rejects ambiguous or quoted requests", async t => {
   const root = fixture(t);
   cli(root, ["init"]);
@@ -997,6 +1033,47 @@ for (const description of [
     }
   });
 }
+
+test("blocked owner answer survives a stale window and permits one start after unblock", t => {
+  const root = fixture(t);
+  cli(root, ["init"], { git: false });
+  const { id } = cli(root, ["create"], { title: "Report", criteria: ["Delivered"], workingDirectory: root });
+  approveFixture(root, ["approve", id]);
+  cli(root, ["start", id]);
+  const show = () => cli(root, ["show", id]);
+  const queue = () => cli(root, ["auto-queue"]);
+  const ask = () => cli(root, ["expert-message", id], {
+    actor: "agent", to: "owner", kind: "question", text: "Proceed?",
+  }).sequence;
+  const first = ask();
+  const second = ask();
+  const answer = {
+    actor: "user", model: "fixture", effort: "low", text: "Yes", ownerQuestionSequence: first,
+    revision: show().revision, requestId: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+  };
+  cli(root, ["block", id], { reason: "Decision", condition: "Confirmed" });
+  cli(root, ["chat", id], answer, "REVISION_CONFLICT");
+  const blocked = show();
+  assert.deepEqual(blocked.openOwnerQuestionSequences, [second, first]);
+  const current = { ...answer, revision: blocked.revision };
+  cli(root, ["chat", id], current);
+  cli(root, ["chat", id], current);
+  const saved = show();
+  assert.equal(saved.history.length, blocked.history.length + 1);
+  assert.equal(saved.history.at(-1).expertMessage.replyTo, first);
+  assert.deepEqual(saved.openOwnerQuestionSequences, [second]);
+  assert.equal(queue().plan.waiting[0].reason, "blocked");
+  cli(root, ["unblock", id], { actor: "manager", reason: "Ready" });
+  assert.deepEqual(queue().plan.waiting[0].openOwnerQuestionSequences, [second]);
+  cli(root, ["auto-queue"], { revision: queue().revision, paused: true });
+  cli(root, ["chat", id], { ...answer, ownerQuestionSequence: second, revision: show().revision, requestId: undefined });
+  assert.equal(queue().plan.waiting[0].reason, "paused");
+  cli(root, ["auto-queue"], { revision: queue().revision, paused: false });
+  assert.equal(queue().plan.next.action, "start");
+  cli(root, ["start", id]);
+  assert.equal(queue().plan.next, null);
+  assert.equal(show().history.slice(saved.history.length).filter((event: { action: string }) => event.action === "start").length, 1);
+});
 
 test("owner answer and proposal withdrawal serialize across CLI processes", async t => {
   const root = fixture(t);
@@ -7681,19 +7758,28 @@ test("acceptance repair requires confirmation for changed selected files", t => 
 
 function verifyRepairMaterials(t: TestContext, selectAffected: boolean) {
   const root = fixture(t, true);
-  const stable = ".tasks/qa/stable.txt";
-  const affected = ".tasks/qa/affected.txt";
+  const stable = ".tasks/qa/stable.png";
+  const affected = ".tasks/qa/affected.png";
+  const original = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==", "base64");
+  const before = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGOoBwAAgQCA05RTSgAAAABJRU5ErkJggg==", "base64");
+  const after = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAsTj2FAAAAABJRU5ErkJggg==", "base64");
   const { task, worktree } = submitFixture(root, path => {
     mkdirSync(join(path, ".tasks", "qa"), { recursive: true });
-    writeFileSync(join(path, stable), "Stable check");
-    writeFileSync(join(path, affected), "Before repair");
+    writeFileSync(join(path, stable), original);
+    writeFileSync(join(path, affected), before);
     writeFileSync(join(path, "source.txt"), "Task change\n");
   }, undefined, [stable, affected]);
   const stored = cli(root, ["show", task.id]).artifacts;
   const saved = stored.find((file: { source: string }) => file.source === stable);
   const select = ["retain-artifacts", task.id];
   const sources = selectAffected ? [stable, affected] : [stable];
-  const calculation = { generation: 2 };
+  const parameters = { seed: 42, samples: 128 };
+  const calculation = {
+    parameters,
+    generation: 2,
+    configHash: createHash("sha256").update(JSON.stringify(parameters)).digest("hex"),
+    command: "python plot.py --seed 42 --samples 128",
+  };
   const selected = cli(root, select, { revision: task.revision, sources, calculation });
   assert.equal(existsSync(join(worktree, stable)), false);
   assert.equal(existsSync(join(worktree, affected)), false);
@@ -7713,19 +7799,21 @@ function verifyRepairMaterials(t: TestContext, selectAffected: boolean) {
   cli(root, ["preview", task.id], { reuseArtifacts: ["../stable.txt"] }, "INVALID_ARTIFACT_PATH");
   writeFileSync(saved.file, "Altered copy");
   cli(root, ["preview", task.id], reuse, "ARTIFACT_CHANGED");
-  writeFileSync(saved.file, "Stable check");
+  writeFileSync(saved.file, original);
   const preview = cli(root, ["preview", task.id], reuse);
   const submit = { ...reuse, token: preview.token, message: preview.commitMessage, summary: "Combined", checks: ["Reran affected check"] };
   cli(root, ["submit", task.id], submit, "ARTIFACT_NOT_FOUND");
-  writeFileSync(join(worktree, affected), "After repair");
+  writeFileSync(join(worktree, affected), after);
   cli(root, ["preview", task.id], { reuseArtifacts: [stable, affected] }, "INVALID_INPUT");
   const checked = cli(root, ["submit", task.id], submit);
   const refreshed = checked.result.qaArtifacts.find((file: { source: string }) => file.source === affected);
   const reused = checked.result.qaArtifacts.find((file: { source: string }) => file.source === stable);
   assert.equal(reused.sha256, saved.sha256);
   assert.equal(reused.reused, true);
-  const opened = cli(root, ["review-artifact", task.id], { ...refreshed, revision: checked.revision });
-  assert.equal(opened.text, "After repair");
+  const opened = cli(root, ["review-artifact", task.id], {
+    ...refreshed, revision: checked.revision, format: "png",
+  });
+  assert.deepEqual(Buffer.from(opened.pngBase64, "base64"), after);
   const outdated = stored.find((file: { source: string }) => file.source === affected);
   cli(root, ["review-artifact", task.id], { ...outdated, revision: checked.revision }, "ARTIFACT_NOT_FOUND");
   const current = cli(root, ["review", task.id, "--compact"]).artifacts;
@@ -7736,12 +7824,14 @@ function verifyRepairMaterials(t: TestContext, selectAffected: boolean) {
   assert.equal(retained.revision, checked.revision);
   assert.deepEqual(retained.calculation, calculation);
   assert.deepEqual(retained.files, selected.result.retention.files.slice(0, 1));
-  assert.equal(retained.uniqueBytes, Buffer.byteLength("Stable check"));
+  assert.equal(retained.uniqueBytes, original.length);
   const resume = { actor: "user", continueRepair: true, targetHead, revision: checked.revision };
   if (selectAffected) {
     assert.equal(retained.needsConfirmation, true);
     cli(root, ["accept", task.id], resume, "REPAIR_UNFINISHED");
     assert.equal(git(root, "rev-parse", "HEAD"), targetHead);
+    assert.deepEqual(readFileSync(saved.file), original);
+    assert.deepEqual(readFileSync(outdated.file), before);
     cli(root, select, { sources, revision: selected.revision }, "REVISION_CONFLICT");
     const confirmed = cli(root, select, { sources, revision: checked.revision, calculation });
     assert.equal(confirmed.acceptanceRepair.phase, "checking");
@@ -7753,12 +7843,26 @@ function verifyRepairMaterials(t: TestContext, selectAffected: boolean) {
   cli(root, ["maintain"]);
   assert.equal(existsSync(saved.file), false);
   const done = cli(root, ["show", task.id]);
+  const provenance = done.result.retention;
+  assert.equal(provenance.project, root);
+  assert.equal(provenance.task, task.id);
+  assert.equal(provenance.revision, checked.revision);
+  assert.equal(provenance.submitted, checked.git.submission.sha);
+  assert.notEqual(provenance.submitted, task.git.submission.sha);
+  assert.equal(provenance.accepted, accepted.git.accepted);
+  assert.equal(provenance.treeMatches, true);
+  assert.deepEqual(provenance.calculation, calculation);
   assert.equal(done.result.retention.files.length, sources.length);
   for (const file of done.result.retention.files) {
+    const expected = file.source === stable ? original : after;
+    assert.equal(file.sha256, createHash("sha256").update(expected).digest("hex"));
+    assert.equal(file.bytes, expected.length);
+    const material = done.materials.find((entry: { source: string }) => entry.source === file.source);
+    assert.deepEqual(material, { ...file, retained: true, available: true });
     const restored = cli(root, ["accepted-artifact", task.id], {
-      revision: done.revision, source: file.source, sha256: file.sha256, format: "text",
+      revision: done.revision, source: file.source, sha256: file.sha256, format: "png",
     });
-    assert.equal(restored.text, file.source === stable ? "Stable check" : "After repair");
+    assert.deepEqual(Buffer.from(restored.pngBase64, "base64"), expected);
   }
 }
 

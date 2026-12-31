@@ -24,6 +24,48 @@ function dependencyDialogue(question: string, answer: string) {
   return task;
 }
 
+test("draft dependency accepts a bare yes only for one direct owner question naming the prerequisite", () => {
+  const prompt = "Вынести T-0902 в отдельную обязательную зависимость?";
+  const explanation = " Рекомендую дождаться её завершения, чтобы T-0395 использовала общий счётчик повторов. " +
+    "Другой вариант — реализовать общий механизм в рамках T-0395.";
+  function dialogue(question: string, answer = "Да") {
+    const task = dependencyDialogue(question, answer);
+    task.history[1].ownerQuestion = true;
+    return task;
+  }
+  for (const [question, answer] of [
+    [prompt + explanation, "Да"], [prompt, "да!"], [prompt.replace("T-0902", "«#T-0902»"), "Да."],
+    [prompt + " Другой вариант — реализовать счётчик в рамках T-0395.", "Да"],
+    [prompt.replace("T-0902", "“T-0902”"), "Да"],
+    [prompt, "отдельной карточкой"],
+    ['Make "T-0902" a separate required dependency?', "Yes"],
+  ]) {
+    const task = dialogue(question, answer);
+    assert.equal(draftDependencyDecision(task, "T-0902").sequence, 3, question);
+    assert.equal(draftDependencyDecision(task, task.id).sequence, 0);
+    assert.equal(draftDependencyDecision(task, "T-0901").sequence, 0);
+  }
+  for (const question of [
+    migrationQuestion, "> " + prompt, "Пример. " + prompt, prompt + " Запустить сборку?",
+    prompt + " Затем обновить справку.", prompt + explanation.replace("T-0395", "T-0904"),
+    prompt + explanation.replace("повторов.", "повторов и затем изменила настройки."),
+    prompt + " Другой вариант — реализовать счётчик в рамках T-0904.",
+    prompt + " Другой вариант — реализовать счётчик в рамках T-0395x.",
+    prompt.replace("T-0902", "«T-0902”"),
+    prompt.replace("T-0902", "T-0902 или T-0904"), prompt.replace("T-0902", "T-0902x"),
+  ]) assert.equal(draftDependencyDecision(dialogue(question), "T-0902").sequence, 0, question);
+  for (const answer of ["Нет", "Да?", "Да, но позже", "Да\nОставим в этой задаче", "> Да"]) {
+    assert.equal(draftDependencyDecision(dialogue(prompt, answer), "T-0902").sequence, 0, answer);
+  }
+  assert.equal(draftDependencyDecision(dependencyDialogue(prompt, "Да"), "T-0902").sequence, 0);
+  const cancelled = dialogue(prompt, "Да");
+  cancelled.history.push({ ...cancelled.history[2], text: "Отменить обязательную зависимость: T-0902" });
+  assert.equal(draftDependencyDecision(cancelled, "T-0902", false, 4).cancellation, 4);
+  const unrelated = dialogue(prompt, "Да");
+  unrelated.history[2].expertMessage = { from: "owner", to: "manager", replyTo: 1 };
+  assert.equal(draftDependencyDecision(unrelated, "T-0902").sequence, 0);
+});
+
 test("draft dependency distinguishes the origin of new work from an explicitly selected existing card", () => {
   const newDraft = dependencyDialogue(
     `„отдельной карточкой“ означает вынести миграцию из T-1234 в новый черновик.\n\n${migrationQuestion}`,
@@ -753,6 +795,46 @@ test("ready card links an unquoted answer only on the owner's exact instruction"
   assert.equal(planQueue(store, [dependent], [], limits).waiting[0].reason, "dependencies");
   assert.equal(planQueue(store, [saved], [occupied], limits).waiting[0].reason, "executor-busy");
   assert.equal(planQueue(store, [saved], [], limits).next?.action, "start");
+});
+
+test("blocked task keeps owner replies linked across restart and manual queue pause", t => {
+  const root = mkdtempSync(join(tmpdir(), "task-owner-blocked-"));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const location = { root, directory: join(root, ".tasks"), repository: null };
+  const store = initializeBoard(location, store => store);
+  const id = "T-0001";
+  store.create({ ...createTask(id, { actor: "user", title: "Report" }), status: "in_progress" });
+  const read = () => readTask(new BoardStore(location), id);
+  const ask = { to: "owner", kind: "question", text: "Proceed?" };
+  const first = sendTeamMessage(store, id, id, ask).sequence;
+  const second = sendTeamMessage(store, id, "reviewer", ask).sequence;
+  const revision = read().revision;
+  store.save(changeTask(read(), "block", { reason: "Decision", condition: "Answer" }));
+  const input = {
+    text: "Yes", model: "fixture", effort: "low", ownerQuestionSequence: first,
+    requestId: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+  };
+  const saved = addChatMessage(store, read(), input);
+  assert.deepEqual(taskQuestionState(read()).openOwnerQuestionSequences, [second]);
+  assert.equal(saved.history.at(-1)?.expertMessage?.to, id);
+  const replay = addChatMessage(new BoardStore(location), read(), { ...input, revision });
+  assert.equal(replay.history.length, saved.history.length);
+  const answer = { ...input, requestId: undefined, ownerQuestionSequence: second };
+  assert.throws(() => addChatMessage(store, { ...read(), status: "draft" }, answer), { code: "INVALID_TRANSITION" });
+  assert.throws(() => addChatMessage(store, read(), { ...answer, revision }), { code: "REVISION_CONFLICT" });
+  assert.throws(() => addChatMessage(store, read(), { ...answer, actor: "agent" }), { code: "INVALID_INPUT" });
+  assert.throws(() => addChatMessage(store, read(), { ...input, requestId: undefined }), { code: "CHAT_CHANGED" });
+  const plan = () => planQueue(store, [read()], [], { manager: 0, executor: 1, reviewer: 1 });
+  assert.equal(plan().waiting[0].reason, "blocked");
+  const complete = addChatMessage(store, read(), { ...answer, revision: read().revision });
+  assert.equal(complete.history.at(-1)?.expertMessage?.to, "reviewer");
+  assert.deepEqual(taskQuestionState(read()).openOwnerQuestionSequences, []);
+  assert.equal(plan().waiting[0].reason, "blocked");
+  store.index.settings.autoQueue = { paused: true, order: [], held: [], revision: 1 };
+  store.save(changeTask(read(), "unblock", { actor: "manager", reason: "Confirmed" }));
+  assert.equal(plan().waiting[0].reason, "paused");
+  store.index.settings.autoQueue.paused = false;
+  assert.equal(plan().next?.action, "start");
 });
 
 test("owner reply in the dialogue reaches only the selected sender once", t => {

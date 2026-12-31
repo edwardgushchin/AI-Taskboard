@@ -50,7 +50,8 @@ function append(project: string, changes: Change[]) {
         const key = task && taskIdPattern.test(task) ? task : null;
         const attempt = change.attempt && codexThreadPattern.test(change.attempt) ? change.attempt : null;
         const { event, result } = change;
-        if (event === "dispatch" || event === "dependencies") {
+        if (event === "dispatch" || event === "dependencies" ||
+            ["review-handoff", "review-queued", "review-waiting", "review-attempt", "review-started"].includes(event)) {
           const previous = latest.get(key, event);
           if (previous?.result === result && previous.reason === (change.reason ?? null)) {
             change.at = String(previous.at);
@@ -108,10 +109,23 @@ export function recordProvider(project: string, task: string, attempt: string | 
 
 export function recordCheck(project: string, task: string, result: "ran" | "independent" | "reused",
   tree: string, rule: string, inputs: unknown, environment: unknown, durationMs: number, comparison?: string,
-  origin?: { stage: string; id: string; started: number }) {
+  origin?: { stage: string; id: string; started: number }, timing?: {
+    id: string;
+    started: number;
+    executionStart?: number;
+    queueStart?: number;
+    queueEnd?: number;
+    wslWaitStart?: number;
+    wslWaitMs?: number;
+  }) {
   const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
-  const reason = [hash(rule), tree, hash(inputs), hash(environment), durationMs].join(":");
-  const changes = [{ event: "check", task, result, reason }] as Change[];
+  const fields = [hash(rule), tree, hash(inputs), hash(environment), durationMs];
+  if (timing) {
+    fields.push(timing.started, timing.executionStart ?? "", timing.queueStart ?? "", timing.queueEnd ?? "",
+      timing.wslWaitStart ?? "", timing.wslWaitMs ?? "");
+  }
+  const reason = fields.join(":");
+  const changes = [{ event: "check", task, attempt: timing?.id, result, reason }] as Change[];
   if (comparison) {
     const source = origin ? [hash(rule), origin.stage, origin.id, origin.started].join(":") : hash(rule);
     changes.push({ event: "review-merge", task, result: comparison, reason: source });

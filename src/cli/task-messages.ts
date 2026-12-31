@@ -630,6 +630,15 @@ export function draftCommandSkill(task: Task, sequence: number) {
 
 function deferredDependencyReply(task: Task, sequence: number, event: TaskEvent) {
   const reply = event.text ?? "";
+  // A failed lookup is a progress update. Only a saved owner decision can reopen the request.
+  if (task.status === "draft" && event.messageKind === "update" && !event.draftDependencyId &&
+      /\bUSER_DIRECTION_REQUIRED\b/u.test(reply) && draftManagerQuestion(task, sequence)?.from === task.id) {
+    const subject = draftDependencySubject(task.history[sequence - 1].text);
+    if (subject && taskIdPattern.test(subject)) {
+      const decision = draftDependencyDecision(task, subject, false, sequence);
+      if (decision.sequence > decision.cancellation) return true;
+    }
+  }
   if (draftCommandSkill(task, sequence) && releaseAccessDenied(reply)) {
     return true;
   }
@@ -744,6 +753,35 @@ function hasListedDependencyIds(text: string) {
 function normalizeDependencySubject(subject: string) {
   const match = singleDependencyId.exec(subject);
   return match ? normalizeDependencyId(match) : subject;
+}
+
+function dependencyIdQuestion(sourceId: string, question: string) {
+  const prompt = /^(?:Вынести (\S+) в отдельную обязательную зависимость|Make (\S+) a separate required dependency)\?(?:\s+(.+))?$/isu.exec(question.trim());
+  if (!prompt) return;
+  const reference = (prompt[1] ?? prompt[2]).replace(/^«(.+)»$|^"(.+)"$|^“(.+)”$/u, "$1$2$3");
+  const id = singleDependencyId.exec(reference);
+  if (!id) return;
+  const target = normalizeDependencyId(id);
+  if (target === sourceId) return;
+
+  // Only the rationale for waiting and the in-card alternative may follow a yes/no prompt.
+  const note = prompt[3];
+  if (note) {
+    const reason = /^Рекомендую дождаться (?:е[её]|его) завершения(?:, чтобы [^.!?？;\r\n]+)?[.!]?$/iu;
+    const alternative = /^Другой вариант\s*[—–-]\s*[^.!?？;\r\n]+ в рамках #?T-\d{4,}[.!]?$/iu;
+    const [first, second, extra] = note.split(dependencyOptionSentenceBreak);
+    if (hasAnotherDependencyId(note, sourceId) || dependencyDisjunction.test(note) ||
+        /(?:^|\s)(?:и|затем|потом|не|также|дополнительно)\s/iu.test(note) ||
+        extra !== undefined) {
+      return;
+    }
+    if (reason.test(first)) {
+      if (second !== undefined && !alternative.test(second)) return;
+    } else if (second !== undefined || !alternative.test(first)) {
+      return;
+    }
+  }
+  return { title: target, subject: target };
 }
 
 function selectedDependencyOption(question: string, answer: string) {
@@ -897,8 +935,11 @@ export function draftDependencyDecision(task: Task, subject: string, legacy = fa
     if (event.actor === "user") {
       const latestText = event.text ?? "";
       const previousQuestion = previousChat?.actor === "agent" ? previousChat.text ?? "" : "";
-      const context = dependencyChoice(previousQuestion, task.id, legacy);
-      const choice = context && (context.title === subject || context.subject === subject) && ownerDependencyChoice(latestText);
+      const idQuestion = previousChat?.ownerQuestion && !event.expertMessage
+        ? dependencyIdQuestion(task.id, previousQuestion) : undefined;
+      const context = idQuestion ?? dependencyChoice(previousQuestion, task.id, legacy);
+      const choice = context && (context.title === subject || context.subject === subject) &&
+        (idQuestion && /^(?:да|yes)[.!]?$/iu.test(latestText.trim()) ? "separate" : ownerDependencyChoice(latestText));
       const direct = dependencyCommand(latestText) ?? selectedDependencyOption(previousQuestion, latestText);
       const cancelled = cancelDependency.exec(latestText)?.[1];
       const cancelsSelection = cancelled && [subject, selectedSubject, selectedTitle].includes(normalizeDependencySubject(cancelled));

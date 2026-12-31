@@ -54,6 +54,7 @@ export function readTimeline(location: BoardLocation, task: string | undefined, 
 
   const board = createHash("sha256").update(location.root).digest("hex").slice(0, 24);
   const events: Event[] = [];
+  const queued = new Set<string>();
   const ranges: Record<string, { from: string; to: string }> = {};
   const gaps = new Set<string>();
   function compare(a: Event, b: Event) {
@@ -102,6 +103,9 @@ export function readTimeline(location: BoardLocation, task: string | undefined, 
         if (Number(seq) > 4096) {
           gaps.add("runtime:rotated");
         }
+        if (event === "review-queued") {
+          queued.add(task + "/" + reason);
+        }
         const source = event === "settings" || event === "goal" ? event : "runtime";
         add({ id: "runtime:" + String(seq).padStart(16, "0"), source, at, task, attempt, event, result,
           reason: event === "check" ? undefined : reason } as Event);
@@ -121,7 +125,9 @@ export function readTimeline(location: BoardLocation, task: string | undefined, 
         const card = readTask(store, id);
         card.history.forEach((item, index) => {
           add({ task: id, source: "history", at: item.at, id: id + ":" + String(index + 1).padStart(10, "0"),
-            event: actions.has(item.action) ? item.action : "change", result: "recorded" });
+            event: actions.has(item.action) ? item.action : "change", result: "recorded",
+            reason: item.action === "submit" && !queued.has(id + "/submit:" + (index + 1))
+              ? "review-wait-unknown" : undefined });
         });
       } catch {
         gaps.add("history:unavailable");

@@ -505,7 +505,8 @@ function verifyChecks(store: BoardStore, task: Task, snapshot: Snapshot, targetH
     const outcome = !run ? "missing" : run.truncated ? "incomplete" :
       run.outcome === "passed" && !passed ? "findings" : run.outcome;
     const report = { name, mode, outcome, lintExceptions: exceptions.length ? exceptions : undefined, cwd: rule.cwd, command: [rule.program, ...rule.args.map(redactSecrets)],
-      expected: "Complete successful check with no new or worsened diagnostics", runId: run?.id, output: run?.output,
+      expected: "Complete successful check with no new or worsened diagnostics",
+      runId: run?.id, attempt: run?.attempt, output: run?.output,
       reuse: run?.reuse, exitCode: run?.exitCode, ...(usesRust(rule) && { environment: run?.environment }), version, preview };
     if (!passed && !pending && mode === "required") {
       failures.push(report);
@@ -686,6 +687,10 @@ export function submitTask(store: BoardStore, task: Task, input: Record<string, 
     const verified = withArtifactEvidence(store, task, path, input, result, snapshot.artifactEvidence, reports);
     snapshot.base = git(path, ["merge-base", targetHead, snapshot.head]).trim();
     intent = { action: "submit", revision: task.revision, snapshot, message, result: verified };
+    if (task.submissionRecovery?.phase === "waiting" && task.submissionRecovery.input) {
+      const intentHash = createHash("sha256").update(JSON.stringify(intent)).digest("hex");
+      task = store.save({ ...task, submissionRecovery: { ...task.submissionRecovery, intentHash } });
+    }
     writeJson(pendingPath, intent);
   }
 

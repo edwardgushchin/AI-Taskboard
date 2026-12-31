@@ -379,8 +379,12 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
   const replyTo = input.ownerQuestionSequence === undefined
     ? undefined : number(input.ownerQuestionSequence, "ownerQuestionSequence");
   if (replyTo !== undefined) {
-    if (actor !== "user" || !message || !["ready", "in_progress", "review"].includes(task.status)) {
+    if (actor !== "user") {
       throw new TaskboardError("INVALID_INPUT", "Only the owner can answer a work or review question.");
+    }
+    requireState(task, ["ready", "in_progress", "blocked", "review"]);
+    if (!message) {
+      throw new TaskboardError("INVALID_INPUT", "Expected a non-empty answer.");
     }
     if (!taskQuestionState(task).openOwnerQuestionSequences.includes(replyTo)) {
       throw new TaskboardError("CHAT_CHANGED", "This question is no longer open.");

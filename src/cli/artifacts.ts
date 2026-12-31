@@ -330,6 +330,14 @@ function sourcePath(root: string, parts: string[], allowMissing = false) {
   return { path, entry };
 }
 
+export function submissionArtifactHash(root: string, source: string) {
+  const file = sourcePath(root, pathParts(source), true);
+  if (!file?.entry.isFile() || file.entry.nlink !== 1 || file.entry.size > maxAttachmentBytes) {
+    throw new TaskboardError("INVALID_ARTIFACT_PATH", "Expected a regular submission file.", { source });
+  }
+  return checksum(file.path, undefined, file.entry.size);
+}
+
 export function inspectRequiredArtifact(root: string, source: string, kind: ArtifactKind) {
   const file = sourcePath(root, pathParts(source), true);
   if (!file?.entry.isFile()) {

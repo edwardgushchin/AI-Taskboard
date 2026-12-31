@@ -34,11 +34,13 @@ export type Snapshot = {
 } & ({ stage: "review"; token: string } | { stage: "merge" });
 
 type Rule = ReturnType<typeof planProjectChecks>["applicable"][number];
+type Step = { attempt: string; remaining: string[] };
 type Outcome = "passed" | "failed" | "start-error" | "cancelled" | "timeout" | "interrupted";
 const runtime = { node: process.version, platform: process.platform, arch: process.arch };
 
 type Result = {
   id: string;
+  attempt?: string;
   runtime?: typeof runtime;
   forced?: boolean;
   snapshot: Snapshot;
@@ -48,6 +50,10 @@ type Result = {
   reuse?: { source: string; head: string; tree: string; started: number; reason: string };
   started: number;
   durationMs: number;
+  executionStart?: number;
+  queueStart?: number;
+  queueEnd?: number;
+  wslWaitStart?: number;
   wslWaitMs?: number;
   outcome: Outcome;
   resourceHint?: string;
@@ -192,6 +198,18 @@ function wslCargo(rule: Rule) {
   return rule.localPlatform?.startsWith("WSL ") && rule.program === "cargo";
 }
 
+export function wslCargoWait(ready: unknown, start: number, end: number) {
+  const marker = Buffer.isBuffer(ready) ? ready.toString() : undefined;
+  switch (marker) {
+    case "+":
+      return;
+    case "W":
+      return { wslWaitStart: start, wslWaitMs: end - start };
+    default:
+      throw new Error("WSL Cargo supervisor failed to acquire the lock");
+  }
+}
+
 function lintBase(snapshot: Snapshot) {
   return snapshot.base ?? snapshot.targetHead;
 }
@@ -291,6 +309,7 @@ export class StaleAcceptance extends TaskboardError {}
 
 async function run(project: string, file: string, report: Result, rustImage: RustImage | undefined,
   signal?: AbortSignal, baselineConfig?: Manifest, ensureCurrent?: () => void) {
+  report.executionStart = Date.now();
   let config: Manifest = [];
   const { rule, id, environment } = report;
   const name = "taskboard-" + id;
@@ -435,12 +454,10 @@ async function run(project: string, file: string, report: Result, rustImage: Rus
         if (wslCargo(rule)) {
           const start = Date.now();
           const ready = await Promise.race([once(child.stdout, "data").then(([data]) => data), exit]);
-          report.wslWaitMs = Date.now() - start;
           controller.signal.throwIfAborted();
-          if (!Buffer.isBuffer(ready) || !/^[+W]$/.test(ready.toString())) {
-            throw new Error("WSL Cargo supervisor failed to acquire the lock");
-          }
-          if (ready.toString() === "W") {
+          const waited = wslCargoWait(ready, start, Date.now());
+          if (waited) {
+            Object.assign(report, waited);
             await ensureCurrent?.();
             controller.signal.throwIfAborted();
           }
@@ -831,7 +848,7 @@ function pruneReports(dir: string, current: string) {
 }
 
 function trackCheck(dir: string, project: string, request: Result, result: Result, force = false,
-  comparison?: string, submission = false) {
+  comparison?: string, submission = false, step?: Step) {
   const { snapshot, rule, version } = request;
   const { taskId, tree, stage, paths, head, targetHead, base } = snapshot;
   const inputs = { version, rule, paths, head, targetHead, base, token: stage === "review" ? snapshot.token : undefined };
@@ -846,9 +863,21 @@ function trackCheck(dir: string, project: string, request: Result, result: Resul
     : outcome + (exitCode === null ? "" : " exit=" + exitCode));
   saveCheckLog(dir, taskId, {
     runId: request.id,
+    ...(step && {
+      attempt: step.attempt,
+      sourceAttempt: result.attempt,
+      decision: result.reuse?.reason ?? (reused ? "Shared concurrent run" :
+        force ? "Forced run" : "No matching verified result"),
+      remaining: result.outcome === "cancelled" ? [rule.name, ...step.remaining] : step.remaining,
+    }),
     ...(reused && { sourceRunId: result.id }),
     stage: submission ? "submit" : stage,
     started: request.started,
+    executionStart: reused ? undefined : request.executionStart,
+    queueStart: request.queueStart,
+    queueEnd: request.queueEnd,
+    wslWaitStart: request.wslWaitStart,
+    wslWaitMs: request.wslWaitMs,
     durationMs: reused ? 0 : result.durationMs,
     name: redactSecrets(rule.name),
     command: redactSecrets([rule.program, ...rule.args].join(" ")),
@@ -856,7 +885,7 @@ function trackCheck(dir: string, project: string, request: Result, result: Resul
     environment,
     outcome, passed, exitCode, reason, targetHead, submitted: head, tree, truncated: result.truncated,
   }, result.output);
-  recordCheck(project, taskId, kind, tree, rule.name, inputs, environment, reused ? 0 : result.durationMs, comparison, origin);
+  recordCheck(project, taskId, kind, tree, rule.name, inputs, environment, reused ? 0 : result.durationMs, comparison, origin, request);
   return result;
 }
 
@@ -884,6 +913,9 @@ async function sharedCheck(dir: string, project: string, report: Result, rustIma
   for (;;) {
     try {
       return await withLock(cache.folder, async () => {
+        if (report.queueStart !== undefined) {
+          report.queueEnd = Date.now();
+        }
         const prior = force || signal?.aborted ? undefined : cache.find();
         let matches = false;
         if (prior) {
@@ -897,11 +929,9 @@ async function sharedCheck(dir: string, project: string, report: Result, rustIma
           if (snapshot.stage === "merge") {
             return prior;
           }
-          const reuse = {
-            source: prior.id, head: prior.snapshot.head, tree: prior.snapshot.tree, started: prior.started,
-            reason: "Same review snapshot, rule and environment within 24 hours",
-          };
-          return publish({ ...prior, reuse });
+          if (verifiedSource(dir, prior)) {
+            return publish({ ...prior, reuse: reviewReuse(prior) });
+          }
         }
         // Another acceptance may have advanced the target while we waited for this bucket.
         if (snapshot.stage === "merge") {
@@ -916,9 +946,34 @@ async function sharedCheck(dir: string, project: string, report: Result, rustIma
       if (!(error instanceof TaskboardError) || error.code !== "BOARD_BUSY") {
         throw error;
       }
+      report.queueStart ??= Date.now();
       await wait(100, undefined, { signal });
     }
   }
+}
+
+function verifiedSource(dir: string, prior: Result) {
+  const { snapshot, rule, environment } = prior;
+  if (snapshot.stage !== "review" || !snapshot.token || !oid.test(snapshot.tree) ||
+      !oid.test(snapshot.head) || !oid.test(snapshot.targetHead) || !oid.test(lintBase(snapshot)) ||
+      !(rule.localPlatform ? environment.versions : environment.image)) {
+    return false;
+  }
+  // A published report may have acquired a reuse annotation since the signed cache entry.
+  try {
+    const { reuse, ...original } = readJson(resultFile(dir, prior.id)) as Result;
+    return isDeepStrictEqual(original, prior) &&
+      (reuse === undefined || isDeepStrictEqual(reuse, reviewReuse(prior)));
+  } catch {
+    return false;
+  }
+}
+
+function reviewReuse(prior: Result) {
+  return {
+    source: prior.id, head: prior.snapshot.head, tree: prior.snapshot.tree, started: prior.started,
+    reason: "Same review snapshot, rule and environment within 24 hours",
+  };
 }
 
 function newReport(snapshot: Snapshot, rule: Rule, version: number): Result {
@@ -1074,7 +1129,7 @@ export async function integrationCheck(profile: string, project: string, snapsho
 }
 
 export async function runProjectCheck(profile: string, project: string, source: Snapshot, name: string,
-  signal?: AbortSignal, force = false, refreshPreview?: () => string, submission = false) {
+  signal?: AbortSignal, force = false, refreshPreview?: () => string, submission = false, step?: Step) {
   const snapshot = structuredClone(source);
   const settings = executionSettings(readProjectChecks(profile, project));
   const { rustImage } = settings;
@@ -1088,10 +1143,23 @@ export async function runProjectCheck(profile: string, project: string, source: 
   const key = force ? randomUUID() : digest(JSON.stringify([dir, snapshot, settings.version, rule]));
   const report = newReport(snapshot, rule, settings.version);
   report.forced = force;
+  if (step) {
+    report.attempt = step.attempt;
+    saveCheckLog(dir, snapshot.taskId, {
+      runId: report.id, started: report.started, stage: submission ? "submit" : snapshot.stage,
+      name, command: [rule.program, ...rule.args].join(" "), tree: snapshot.tree,
+      platform: rule.localPlatform ?? (rule.program === "deslop-please" ? process.platform : "Docker"),
+      outcome: "unfinished", passed: false, truncated: false, durationMs: 0, exitCode: null,
+      attempt: step.attempt, remaining: [name, ...step.remaining], reason: "No final result recorded",
+    }, "");
+  }
   const current = active.get(key);
   if (current) {
     // Share the execution and its signed evidence, but keep each caller's stage and attempt ID.
-    return trackCheck(dir, project, report, await current, force, undefined, submission);
+    report.queueStart = Date.now();
+    const shared = await current;
+    report.queueEnd = Date.now();
+    return trackCheck(dir, project, report, shared, force, undefined, submission, step);
   }
   const { id } = report;
   const latest = latestFile(dir, snapshot, name);
@@ -1119,7 +1187,7 @@ export async function runProjectCheck(profile: string, project: string, source: 
   const check = snapshot.stage === "review"
     ? sharedCheck(dir, project, report, rustImage, signal, force, wslCargo(rule) ? verifyPreview : undefined)
     : run(project, resultFile(dir, id), report, rustImage, signal);
-  const result = check.then(value => trackCheck(dir, project, report, value, force, undefined, submission)).finally(() => {
+  const result = check.then(value => trackCheck(dir, project, report, value, force, undefined, submission, step)).finally(() => {
     running.delete(id);
     active.delete(key);
   });
@@ -1132,10 +1200,13 @@ export async function runPreviewChecks(profile: string, project: string, snapsho
   const { rules } = executionSettings(readProjectChecks(profile, project));
   const plan = planProjectChecks(rules, snapshot.paths.map(path => ({ path })));
   const results = [];
-  for (const rule of plan.applicable) {
-    if (!rule.stages.includes("review")) continue;
+  const attempt = randomUUID();
+  const names = plan.applicable.filter(rule => rule.stages.includes("review")).map(rule => rule.name);
+  for (const [index, name] of names.entries()) {
     signal?.throwIfAborted();
-    const result = await runProjectCheck(profile, project, snapshot, rule.name, signal, force, refreshPreview, submission);
+    const step = { attempt, remaining: names.slice(index + 1) };
+    const result = await runProjectCheck(profile, project, snapshot, name, signal, force, refreshPreview, submission, step);
+    signal?.throwIfAborted();
     results.push(reviewCheck(profile, project, snapshot.taskId, { runId: result.id }));
   }
   return results;
