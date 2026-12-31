@@ -339,6 +339,8 @@ async function desktopLaunch(profile: string, project: string, args: unknown[]) 
       return failure;
     }
     try {
+      // SQLite sleeps can run long under load. Check the deadline between short lock waits.
+      const lockTimeout = Math.min(remaining, 250);
       const result = onBoard(location, store => {
         const task = store.card(id);
         const started = task.revision === before.revision + 1 && task.history.at(-1)?.action === "start";
@@ -362,7 +364,7 @@ async function desktopLaunch(profile: string, project: string, args: unknown[]) 
         if (matching.some(entry => matchesQueuedExecutor(entry, task))) {
           return { ok: true, data: { ...taskLaunchState(task), queued: true } };
         }
-      }, remaining);
+      }, lockTimeout);
       if (result) {
         return performance.now() <= deadline ? result : failure;
       }
@@ -370,6 +372,7 @@ async function desktopLaunch(profile: string, project: string, args: unknown[]) 
       if (!(error instanceof TaskboardError && error.code === "BOARD_BUSY")) {
         return failure;
       }
+      continue;
     }
     const wait = Math.min(pause, Math.floor(deadline - performance.now()));
     if (wait <= 0) {
