@@ -26,6 +26,16 @@ export function managerGoalState(project: string) {
   return { status, iterativeGoalId, id, objective, ...(saved.dailySharePaused === true ? { dailySharePaused: true } : {}) };
 }
 
+export function managerPlanning(project: string) {
+  const path = join(project, ".tasks", "iterative-goal.json");
+  if (!exists(path)) return;
+  const state = readJson(path) as { goalId?: string; planningWait?: unknown; planningProblem?: string };
+  if (!state?.goalId || state.goalId !== managerGoalState(project)?.id) return;
+  if (state.planningWait || state.planningProblem) {
+    return { planningWait: state.planningWait, planningProblem: state.planningProblem };
+  }
+}
+
 export function activeManagerGoal(project: string): string | undefined {
   return managerGoalState(project)?.iterativeGoalId;
 }

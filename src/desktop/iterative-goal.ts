@@ -53,7 +53,9 @@ export type IterativeGoalState = {
   reserveDrafts?: (string | ReserveDraftReceipt)[];
   // Applies to waitFor. A started attempt also covers an unconfirmed provider response.
   reserveTurn?: { file: string; waiting?: boolean; completed?: boolean };
-  reserveAttempt?: "started" | "retry-pending" | "retry-used";
+  reserveAttempt?: "started" | "retry-pending" | "retry-used" | "last-pending" | "last-used" | "stopped";
+  planningWait?: PlanningWait;
+  planningProblem?: string;
   decisions?: string[];
   lastRun?: GoalReason[];
 };
@@ -250,6 +252,93 @@ export function iterationDirectiveAfterEdit(previous: IterationDirective, reques
     intervalMs: current.intervalMs === (requested.intervalMs ?? previous.intervalMs) ? current.intervalMs : undefined,
     rules: rules && JSON.stringify(current.rules) === JSON.stringify(rules) ? rules : undefined,
   };
+}
+
+const conditions = {
+  completed: "done",
+  accepted: "done",
+  verdict: "review approved or returned",
+  unblocked: "not blocked",
+  resumed: "not paused or held",
+  owner: "owner question resolved",
+  result: "submission available",
+  budget: "manager budget available",
+} as const;
+
+type PlanningWait = {
+  kind: keyof typeof conditions;
+  project: string;
+  goalId: string;
+  task?: string;
+  revision?: number;
+  condition: string;
+  reason: string;
+};
+
+type WaitCard = Pick<Task, "id" | "revision" | "status" | "schedule"> & {
+  reviewApproved?: boolean;
+  questionAudience?: string;
+  awaitingOwnerAnswer?: boolean;
+};
+
+export function planningWait(input: unknown, project: string, goalId: string, reason: string, tasks: WaitCard[]): PlanningWait {
+  const { kind, task, revision } = (input ?? {}) as Partial<PlanningWait>;
+  if (!kind || typeof kind !== "string" || !Object.hasOwn(conditions, kind) ||
+      Object.keys(input as object).some(key => !["kind", "task", "revision"].includes(key))) {
+    throw new TaskboardError("INVALID_INPUT", "Specify a supported planning wait.");
+  }
+  if (kind === "budget") {
+    if (task !== undefined || revision !== undefined) {
+      throw new TaskboardError("INVALID_INPUT", "Budget applies to the board.");
+    }
+  } else {
+    if (typeof task !== "string" || !taskIdPattern.test(task) || !Number.isSafeInteger(revision)) {
+      throw new TaskboardError("INVALID_INPUT", "Supply the task ID and integer revision.");
+    }
+    if (!tasks.some(card => card.id === task && card.revision === revision)) {
+      throw new TaskboardError("REVISION_CONFLICT", "Read the current task before waiting.");
+    }
+  }
+  return { project, goalId, kind, task, revision, condition: conditions[kind], reason };
+}
+
+export function stillWaiting(wait: PlanningWait, project: string, goalId: string, tasks: WaitCard[],
+  controls: BoardSettings["autoQueue"], budgetPaused: boolean) {
+  if (wait.project !== project || wait.goalId !== goalId) return false;
+  if (wait.kind === "budget") return budgetPaused;
+  const card = tasks.find(task => task.id === wait.task);
+  if (!card || card.revision < (wait.revision ?? Infinity) || card.status === "done" || card.status === "cancelled") {
+    return false;
+  }
+  switch (wait.kind) {
+    case "completed":
+    case "accepted":
+      return true;
+    case "unblocked":
+      return card.status === "blocked";
+    case "resumed":
+      return Boolean(card.schedule?.paused || controls?.paused || controls?.held.includes(card.id));
+    case "verdict":
+      return card.status === "review" && !card.reviewApproved;
+    case "owner":
+      return card.questionAudience === "owner" || Boolean(card.awaitingOwnerAnswer);
+    case "result":
+      return card.status !== "review";
+    default:
+      return false;
+  }
+}
+
+export function finishPlanning(state: IterativeGoalState) {
+  if (state.reserveTurn?.waiting) return;
+  if (state.reserveAttempt === "started") {
+    state.reserveAttempt = "retry-pending";
+  } else if (state.reserveAttempt === "retry-used") {
+    state.reserveAttempt = "last-pending";
+  } else if (state.reserveAttempt === "last-used") {
+    state.reserveAttempt = "stopped";
+    state.planningProblem = "Три хода без пополнения резерва и действующего условия ожидания. Автоповторы остановлены.";
+  }
 }
 
 export function readIterativeGoal(project: string, goalId: string): IterativeGoalState {

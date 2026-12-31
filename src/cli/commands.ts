@@ -27,7 +27,7 @@ import {
   saveArchivedUsage, setAttachmentCover, upgradeTagCatalog,
 } from "./archive.ts";
 import { agentProviders, boardAgentRoles, boardReviewMode, taskAgentSettings, taskReviewMode, taskReviewModeVersion, hexTagColor, hasDraftConfirmation, invalidateDraftDiscussion, member, number, object, reasoningEffortPattern, record, registerTags, registerTaskTags, requireRevision, requireState, reviewModes, scheduleTimePattern, strings, tagKey, taskIdPattern, TaskboardError, text, usesIndependentReviewer, validAgentLimitOverrides } from "./model.ts";
-import { activeManagerGoal } from "./manager-goal.ts";
+import { activeManagerGoal, managerPlanning } from "./manager-goal.ts";
 import type { BoardSettings, GitHubMilestone, Task } from "./model.ts";
 import { codexThreadPattern } from "./model.ts";
 import { cardFileStamp, draftReplayInputUnavailable, draftReplayUnavailable, exists, initializeBoard, locateBoard, onBoard, readBoardSettings, sha256, withMilestoneLinksLock, withTaskStartLock } from "./storage.ts";
@@ -138,6 +138,7 @@ const help = [
   "            Success returns the ready desktop PID. Errors: DESKTOP_RESTART_UNAVAILABLE,",
   "            DESKTOP_RESTART_REFUSED, DESKTOP_RESTART_RESTORE_FAILED, DESKTOP_RESTART_TIMEOUT.",
   "            First upgrade: quit an older desktop normally, then install and start the new version.",
+  "          list (includes planningWait and planningProblem for the current manager goal)",
   "          list --archived, archive sweep, archive cancelled, chat TASK-ID, attachment add TASK-ID, attachment read TASK-ID",
   "          retain-artifacts TASK-ID --stdin (revision, sources from review, optional calculation object; [] clears selection)",
   "          After conflict repair, confirm changed materials when result.retention.needsConfirmation is true.",
@@ -1420,7 +1421,7 @@ function run(
     const snapshot = snapshotBoard(store, filters.compact);
     const archived = snapshot.archived.filter(matches);
     return filters.archived ? { project: snapshot.project, tags: snapshot.tags, archived } :
-      { ...snapshot, tasks: snapshot.tasks.filter(matches), archived };
+      { ...snapshot, ...managerPlanning(store.location.root), tasks: snapshot.tasks.filter(matches), archived };
   }
   if (command === "spawn-child") {
     if (!id) throw new TaskboardError("INVALID_INPUT", "Supply the recurring parent ID.");

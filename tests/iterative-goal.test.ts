@@ -6,15 +6,112 @@ import { dirname, join } from "node:path";
 import { fixtureCli } from "./fixtures/compiled-cli.ts";
 import { managerGoalBinding } from "../src/cli/manager-goal.ts";
 import { randomUUID } from "node:crypto";
-import { locateBoard, onBoard, writeJson } from "../src/cli/storage.ts";
+import { initializeBoard, locateBoard, onBoard, writeJson } from "../src/cli/storage.ts";
+import { createTask } from "../src/cli/tasks.ts";
 import { projectChecks } from "../src/desktop/project-check-settings.ts";
 import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
 import test from "node:test";
 import { readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-agents.ts";
-import { boardDecisions, goalDecision, sameGoalDecision, verifyGoalDecision, readIterativeGoal, saveIterativeGoal, acknowledgeInterval, advanceInterval, goalEventConditions, goalQueueCondition, goalReserveTarget, intervalDeadline,
+import { planningWait, stillWaiting, boardDecisions, goalDecision, sameGoalDecision, verifyGoalDecision, readIterativeGoal, saveIterativeGoal, acknowledgeInterval, advanceInterval, goalEventConditions, goalQueueCondition, goalReserveTarget, intervalDeadline,
   normalizeGoalRules, ownerIterationDirective, type IterativeGoalState } from "../src/desktop/iterative-goal.ts";
 import { taskActivity } from "../src/cli/task-activity.ts";
 import type { TaskEvent } from "../src/cli/model.ts";
+
+test("planning waits track current facts in one project and goal", () => {
+  const task = { id: "T-0001", status: "blocked" as const, revision: 3, questionAudience: "owner" };
+  const input = { task: task.id, revision: task.revision, kind: "accepted" };
+  for (const revision of ["3x", "3", "3e0", 2, 3.1]) {
+    assert.throws(() => planningWait({ ...input, revision }, "a", "goal", "reason", [task]));
+  }
+  for (const kind of ["completed", "accepted", "unblocked", "owner", "result"]) {
+    const wait = planningWait({ ...input, kind }, "a", "goal", "reason", [task]);
+    assert.equal(stillWaiting(wait, "a", "goal", [task], undefined, false), true, kind);
+    assert.equal(stillWaiting(wait, "b", "goal", [task], undefined, false), false);
+    assert.equal(stillWaiting(wait, "a", "another", [task], undefined, false), false);
+    const reviewed = { ...task, status: "review" as const, revision: 4, questionAudience: undefined };
+    assert.equal(stillWaiting(wait, "a", "goal", [reviewed], undefined, false),
+      kind === "completed" || kind === "accepted", kind);
+    assert.equal(stillWaiting(wait, "a", "goal", [{ ...reviewed, status: "done" }], undefined, false), false);
+  }
+  const budget = planningWait({ kind: "budget" }, "a", "goal", "replenishment", []);
+  for (const paused of [true, false]) {
+    assert.equal(stillWaiting(budget, "a", "goal", [], undefined, paused), paused);
+  }
+});
+
+test("resumed follows queue, card and schedule pauses independently of blocking", () => {
+  const schedule = { everyMinutes: 1, nextAt: new Date(0).toISOString(), paused: true };
+  const task = { id: "T-0001", revision: 3, status: "ready" as const, schedule };
+  const input = { task: task.id, revision: task.revision, kind: "resumed" };
+  const wait = planningWait(input, "a", "goal", "pause", [task]);
+  assert.equal(stillWaiting(wait, "a", "goal", [task], undefined, false), true);
+  const blocked = { ...task, revision: 4, status: "blocked" as const };
+  const queue = { revision: 1, paused: false, held: [task.id], order: [] };
+  assert.equal(stillWaiting(wait, "a", "goal", [blocked], undefined, false), true);
+  const resumed = { ...blocked, revision: 5, schedule: { ...schedule, paused: false } };
+  assert.equal(stillWaiting(wait, "a", "goal", [resumed], queue, false), true);
+  const paused = { ...queue, paused: true, held: [] };
+  assert.equal(stillWaiting(wait, "a", "goal", [resumed], paused, false), true);
+  assert.equal(stillWaiting(wait, "a", "goal", [resumed], undefined, false), false);
+  const unblock = planningWait({ ...input, kind: "unblocked" }, "a", "goal", "blocked", [task]);
+  assert.equal(stillWaiting(unblock, "a", "goal", [resumed], undefined, false), true);
+});
+
+test("verdict follows current approval and return on compact board snapshots", async t => {
+  const project = mkdtempSync(join(tmpdir(), "goal-verdict-"));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  const location = locateBoard(project, true);
+  const executable = await fixtureCli();
+  const snapshot = () => JSON.parse(execFileSync(process.execPath,
+    [executable, "--project", project, "--json", "list", "--compact"],
+    { encoding: "utf8", windowsHide: true })).data.tasks;
+  const [clarified, approved] = initializeBoard(location, store => {
+    return ["Clarification", "Approval"].map(title => {
+      const task = createTask(store.allocateId(), { actor: "user", title });
+      task.status = "review";
+      task.workingDirectory = project;
+      task.result = { summary: "Checked", checks: [], limitations: [], noChanges: { head: null } };
+      task.history.push({ ...task.history[0], action: "submit", actor: "agent", to: "review" });
+      store.create(task);
+      return task;
+    });
+  });
+  const first = snapshot();
+  const waitFor = (task: typeof clarified) => planningWait(
+    { kind: "verdict", task: task.id, revision: task.revision }, project, "goal", "review", first);
+  const pending = waitFor(clarified);
+  const direct = waitFor(approved);
+  assert.equal(stillWaiting(direct, project, "goal", first, undefined, false), true);
+  onBoard(location, store => {
+    clarified.history.push({
+      ...clarified.history[0], action: "coordination", actor: "manager", messageKind: "decision",
+      expertMessage: { from: "manager", to: "reviewer" },
+      reviewClarification: { submitted: null, targetHead: null },
+    });
+    store.save(clarified);
+    approved.history.push({
+      ...approved.history[0], action: "review-approve", actor: "reviewer", to: "review",
+      reviewApproval: { revision: approved.revision, targetHead: null, evidence: [] },
+    });
+    store.save(approved);
+  });
+  const second = snapshot();
+  assert.ok(second.find((card: { id: string }) => card.id === clarified.id).reviewDecision);
+  assert.equal(second.find((card: { id: string }) => card.id === approved.id).reviewDecision, 0);
+  assert.equal(stillWaiting(pending, project, "goal", second, undefined, false), true);
+  assert.equal(stillWaiting(direct, project, "goal", second, undefined, false), false);
+  onBoard(location, store => {
+    clarified.status = "in_progress";
+    clarified.revision++;
+    store.save(clarified);
+    approved.revision++;
+    approved.history.push({ ...approved.history[0], action: "submit", actor: "agent", to: "review" });
+    store.save(approved);
+  });
+  const third = snapshot();
+  assert.equal(stillWaiting(pending, project, "goal", third, undefined, false), false);
+  assert.equal(stillWaiting(direct, project, "goal", third, undefined, false), true);
+});
 
 test("an event-only turn leaves an interval that falls due before turn start available to the next turn", () => {
   const state = { goalId: "goal", questions: [], intervalMs: 1000, nextAt: 2000 };

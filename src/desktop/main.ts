@@ -127,7 +127,7 @@ import { readManagerImage, saveManagerImage } from "./manager-images.ts";
 import { createAgentSlots, desktopAppName, parseAgentLimits, readProfileTaskLimits } from "./agent-limits.ts";
 import { acknowledgeInterval, goalQueueCondition, intervalDeadline, iterativeEnabled, ownerIterationDirective,
   executorSnapshot, goalDecision, sameGoalDecision, verifyGoalDecision,
-  boardDecisions, goalEventConditions, goalReserveTarget, iterationDirectiveAfterEdit, normalizeGoalRules, readIterativeGoal, saveIterativeGoal,
+  planningWait, stillWaiting, finishPlanning, boardDecisions, goalEventConditions, goalReserveTarget, iterationDirectiveAfterEdit, normalizeGoalRules, readIterativeGoal, saveIterativeGoal,
   type GoalReason, type IterationDirective, type IterativeGoalState } from "./iterative-goal.ts";
 import type { taskActivity } from "../cli/task-activity.ts";
 import { LaunchWaits } from "./launch-waits.ts";
@@ -279,6 +279,7 @@ interface BoardWatch {
   handoffs?: Map<string, number>;
   retryHandoffs?: () => void;
   refreshTask?: (id: string, revision?: number) => void;
+  planningCheckAt?: number;
   reserveRecovery?: { key: string; completed: boolean };
   goalRecovery?: { key: string; controller: AbortController; retryAt: number };
   dispatchedGoalTurn?: string;
@@ -909,6 +910,8 @@ function frame(state: ProjectTab) {
       retryAt: goalIteration.retryAt,
       rules: goalIteration.rules,
       lastRun: goalIteration.lastRun,
+      planningWait: goalIteration.planningWait,
+      planningProblem: goalIteration.planningProblem,
       executorLimit: state.board.settings.taskLimits?.executor ?? agentSlots.inherited(state.board.project).executor,
       running: Boolean(work?.goalRunning || sharedGoal?.goalRunning),
     },
@@ -4021,33 +4024,38 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
             const marker = events?.handled[reason.kind + ":" + reason.scope];
             return marker && board.tasks.some(task => task.id === marker.task && task.status === "done");
           };
+          const pendingWait = state.planningWait && stillWaiting(state.planningWait, project, iterativeId,
+            board.tasks, controls, false);
+          const legacyWait = !state.planningWait && state.reserveTurn?.waiting && !state.requiredDraftId && state.step;
+          const resolved = state.planningWait ? !pendingWait : legacyWait && reserveWait(legacyWait) &&
+            !reserveWait(legacyWait, new Set(board.tasks.filter(task => task.status === "done").map(task => task.id)));
           const accepted = reserve && waitFor && reasons.some(completed);
           // Older versions consumed the completion without replacing the previous reserve wait.
           const missed = reserve && ready === 0 && freeExecutorSlots > 0 && state.reserveTurn?.waiting &&
             state.lastRun?.some(completed) && !state.lastRun.some(reason => reason.kind === "reserve");
-          let retryReserve = Boolean(sameReserve && !accepted && (missed || state.reserveAttempt === "retry-pending"));
+          let retryReserve = Boolean(sameReserve && !accepted && (missed || state.reserveAttempt === "retry-pending" || state.reserveAttempt === "last-pending"));
           const canRetry = !accepted && sameReserve && state.reserveAttempt === "started" && !resetReserve &&
             !state.reserveTurn?.waiting &&
             state.lastRun?.some(reason => reason.kind === "reserve" && !reason.confirmedDrafts?.length &&
               reason.ready === ready && reason.target === target);
           if (state.reserveTurn && !state.reserveTurn.completed &&
-              (state.reserveAttempt === "started" || state.reserveAttempt === "retry-used")) {
+              (state.reserveAttempt === "started" || state.reserveAttempt === "retry-used" || state.reserveAttempt === "last-used")) {
             // Another writer may still be publishing this run. Never cache a missing answer.
             const step = completedReserveTurn(project, state);
             if (step) {
               const decision = goalDecision(board, state, goalThread?.id, app.getPath("userData"), entries, limit);
               const restored: IterativeGoalState = {
                 ...state, step, observation: decision.facts,
-                reserveAttempt: canRetry ? "retry-pending" : state.reserveAttempt,
                 reserveTurn: { ...state.reserveTurn, completed: true },
               };
+              if (sameReserve && !accepted) finishPlanning(restored);
               onBoard(runtimeLocation(project), store => {
                 verifyGoalDecision(store, decision, state, currentActiveGoal(project), readBoardThread(boardThreadPath(project))?.id,
                   runtimeEntries(project), store.index.settings.taskLimits?.executor ?? agentSlots.inherited(project).executor);
                 saveIterativeGoal(project, restored);
               }, 0);
               Object.assign(state, restored);
-              retryReserve = Boolean(canRetry);
+              retryReserve = restored.reserveAttempt === "retry-pending" || restored.reserveAttempt === "last-pending";
             }
           } else if (canRetry) {
             const key = state.reserveTurn?.file ?? JSON.stringify([state.goalId, waitFor, state.step]);
@@ -4058,7 +4066,16 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           }
           // Older snapshots could record observations without a reserve turn.
           const observedOnly = !state.reserveAttempt && !state.lastRun?.some(reason => reason.kind === "reserve");
-          const reserveDue = waitFor && (accepted || confirmedDrafts?.length || retryReserve || slotReleased || state.waitFor !== waitFor || observedOnly ||
+          const checkIdle = waitFor && now >= (watch.planningCheckAt ?? 0);
+          if (checkIdle) watch.planningCheckAt = now + 30_000;
+          const idle = checkIdle && !ready && !controls?.held.length && freeExecutorSlots === limit && !boardRequests.has(key) &&
+            !state.reserveTurn?.waiting && !state.requiredDraftId && !state.planningProblem &&
+            (!state.reserveTurn || state.reserveTurn.completed) &&
+            !board.tasks.some(task => task.status === "in_progress" || task.status === "review");
+          const stopped = sameReserve && state.reserveAttempt === "stopped" && !accepted && !slotReleased &&
+            !reasons.some(reason => reason.kind === "status" || reason.kind === "submitted" || reason.kind === "blocked");
+          const reserveDue = waitFor && !pendingWait && !stopped && (resolved || idle || accepted ||
+            confirmedDrafts?.length || retryReserve || slotReleased || state.waitFor !== waitFor || observedOnly ||
             (!resetReserve && reserveFreeSlots > (state.freeExecutorSlots ?? limit)));
           if (reserveDue && ready !== undefined && target !== undefined) {
             reasons.push({ kind: "reserve", ready, target, freeExecutorSlots,
@@ -4069,11 +4086,14 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
             const prompt = "Advance the existing board goal in one short turn. In your final answer, summarize the result even if nothing changed, " +
               "and state the next step or waiting condition. The board handles waiting and recurring launches. " +
               (retryReserve ? "Continue unfinished planning from previousStep. Do not repeat completed merge checks. " : "") +
+              (retryReserve && state.reserveAttempt === "last-pending" ?
+                "Two turns produced neither reserve cards nor a valid wait. Correct this on the final attempt. " : "") +
               (reserveDue ? "Work toward the desired reserve of independent, launchable cards even when all executor slots are occupied. " +
                 "Review the confirmed drafts in the reserve reason and approve suitable cards through task_approve. " +
                 "Do not split a result, separate its checks or invent research to fill the reserve. " +
                 "If no independent work remains, a partial or empty reserve is fine. Refresh goal_read, then start goal_report " +
                 "with `Waiting for:` followed by the exact event that allows more work. Explain the shortfall in the same report. " +
+                "For a board event supply wait with kind, task and current revision (budget needs only kind). " +
                 "If progress requires one specific draft, pass its ID as requiredDraftId. " : "") +
               (decisions ? "Handle only listed decisions. Read task_show first. Approve eligible drafts via task_approve. " +
                 "For questions use replyTo=sequence with task_message or team_message per manager_inbox. " +
@@ -4104,7 +4124,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
                   failed(result.error.message);
                 }
               }).catch(error => failed((error as Error).message));
-          } else if (resetReserve || (!waitFor && state.waitFor) ||
+          } else if (resetReserve || (!waitFor && (state.waitFor || resolved)) ||
               (waitFor && reserveFreeSlots < (state.freeExecutorSlots ?? limit))) {
             const release = agentSlots.claim(project, "manager:context");
             if (release) {
@@ -4116,6 +4136,8 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
                   saveIterativeGoal(project, {
                     ...state, observation: decision.facts, waitFor: waitFor ? state.waitFor : undefined,
                     reserveAttempt: waitFor ? state.reserveAttempt : undefined,
+                    planningProblem: waitFor ? state.planningProblem : undefined,
+                    planningWait: resolved ? undefined : state.planningWait,
                     freeExecutorSlots: reserveFreeSlots, reserveEpoch, executorReleaseId: executorRelease?.id,
                   });
                 }, 0);
@@ -6842,24 +6864,36 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   const saveStep = async (
     before: IterativeGoalState,
     next: IterativeGoalState & { step: string },
-    source: "report" | "final"
+    source: "report" | "final", waitInput?: unknown
   ) => {
-    const waiting = Boolean(next.requiredDraftId || reserveWait(next.step));
+    const waiting = Boolean(waitInput !== undefined || next.requiredDraftId || reserveWait(next.step));
     const reserveWaitReport = source === "report" && waiting ? reserveReason : undefined;
     const { decision, board: fresh } = await readDecision(next, reserveReason?.target);
     if (observed && (observed.objective !== decision.objective || observed.changeId !== decision.changeId ||
         (waiting && !sameGoalDecision(observed, decision)))) {
       throw new TaskboardError("REVISION_CONFLICT", "Read goal_read and reassess the waiting condition against the current board.");
     }
+    if (source === "report" && reserveReason && next.reserveTurn) {
+      next.planningWait = undefined;
+      next.reserveTurn.waiting = false;
+      if (waitInput !== undefined) {
+        const wait = planningWait(waitInput, project, before.goalId, next.step, fresh.tasks);
+        if (stillWaiting(wait, project, before.goalId, fresh.tasks, fresh.settings.autoQueue,
+            Boolean(boardBudgetFailure(project, fresh.settings)))) {
+          next.planningWait = wait;
+        }
+      }
+    }
     if (reserveWaitReport && next.reserveTurn) {
       // Include cards prepared during this turn, without acknowledging later draft or slot events.
       next.waitFor = decision.waitFor;
       const done = new Set(fresh.tasks.filter(task => task.status === "done").map(task => task.id));
-      next.reserveTurn.waiting = Boolean(next.requiredDraftId || reserveWait(next.step, done));
+      next.reserveTurn.waiting = waitInput === undefined ?
+        Boolean(next.requiredDraftId || reserveWait(next.step, done)) : Boolean(next.planningWait);
     }
-    if (source === "final" && reserveCompleted && next.reserveAttempt === "started" &&
+    if (source === "final" && reserveCompleted &&
         !next.reserveTurn?.waiting && decision.waitFor && decision.waitFor === next.waitFor) {
-      next.reserveAttempt = "retry-pending";
+      finishPlanning(next);
     }
     onBoard(runtimeLocation(project), store => {
       verifyDecision(store, decision, before);
@@ -7727,6 +7761,8 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
             enabled: iterativeEnabled(current?.settings ?? readBoardSettings(runtimeLocation(project)), configuration),
             intervalMs: configuration.intervalMs,
             rules: configuration.rules ?? [],
+            planningWait: configuration.planningWait,
+            planningProblem: configuration.planningProblem,
           },
           ...(context ? { authorizedObjective: context.objective } : {}),
           observation: observed?.facts, currentAction: work?.managerRun?.item, recent: recent.filter(item =>
@@ -7844,6 +7880,8 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
             delete next.freeExecutorSlots;
             delete next.reserveEpoch;
             delete next.reserveAttempt;
+            delete next.planningWait;
+            delete next.planningProblem;
             delete next.retryAt;
           }
           if (next.intervalMs && (next.intervalMs !== before.intervalMs || (next.enabled && !active))) {
@@ -7879,6 +7917,10 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         if (complete !== undefined && (typeof complete !== "boolean" || !iteration)) {
           return cliFailure("INVALID_INPUT", "Completion through goal_report is available during iterative execution.");
         }
+        const waitInput = (args as Record<string, unknown>)?.wait;
+        if (waitInput !== undefined && (!reserveReason || requiredDraftId !== undefined || complete)) {
+          return cliFailure("INVALID_INPUT", "Use wait alone during reserve planning.");
+        }
         if (requiredDraftId !== undefined) {
           if (!iteration || typeof requiredDraftId !== "string" || !taskIdPattern.test(requiredDraftId)) {
             return cliFailure("INVALID_INPUT", "requiredDraftId must be a task ID during iterative execution.");
@@ -7890,7 +7932,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         if (iteration) {
           const before = readIterativeGoal(project, iteration.id);
           const state = structuredClone(before);
-          await saveStep(before, { ...state, step: text.trim(), requiredDraftId }, "report");
+          await saveStep(before, { ...state, step: text.trim(), requiredDraftId }, "report", waitInput);
           if (complete) {
             if (!running.goal || running.changingGoal || saved.goal.status !== "active") {
               return cliFailure("GOAL_NOT_RUNNING", "The goal is no longer active.");
@@ -8355,7 +8397,10 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
               ...before, observation: decision.facts, waitFor: preparesReserve ? iteration.waitFor : before.waitFor,
               reserveDrafts: preparesReserve ? iteration.reserveDrafts : before.reserveDrafts,
               reserveTurn: preparesReserve ? { file: managerHistoryFile(startedAt, runId) } : before.reserveTurn,
-              reserveAttempt: preparesReserve ? (iteration.retryReserve ? "retry-used" : "started") : before.reserveAttempt,
+              planningWait: preparesReserve ? undefined : before.planningWait,
+              planningProblem: preparesReserve ? undefined : before.planningProblem,
+              reserveAttempt: !preparesReserve ? before.reserveAttempt : !iteration.retryReserve ? "started" :
+                before.reserveAttempt === "last-pending" ? "last-used" : "retry-used",
               questions: [...before.questions, ...questions], retryAt: undefined,
               nextAt, handled: iteration.handled ?? before.handled, freeExecutorSlots: iteration.freeExecutorSlots,
               reserveEpoch: iteration.reserveEpoch, executorReleaseId: iteration.executorReleaseId,
@@ -9047,7 +9092,8 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
           const previous = { ...iterationReceipt.before, retryAt: Date.now() + 5000 };
           if (preparesReserve && !signal.aborted) {
             previous.waitFor = iteration.waitFor;
-            previous.reserveAttempt = iteration.retryReserve ? "retry-used" : "retry-pending";
+            // A rejected dispatch did not consume another planning turn.
+            if (!iteration.retryReserve) previous.reserveAttempt = "retry-pending";
             previous.freeExecutorSlots = iteration.freeExecutorSlots;
             previous.reserveEpoch = iteration.reserveEpoch;
             previous.executorReleaseId = iteration.executorReleaseId;
@@ -9057,12 +9103,13 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
             verifyDecision(store, iterationReceipt.decision, dispatchedState ?? iterationReceipt.before);
             saveIterativeGoal(project, previous);
           }, 0);
-        } else if (reserveInterrupted && !iteration.retryReserve) {
+        } else if (reserveInterrupted) {
           const current = readIterativeGoal(project, iteration.id);
-          if (current.waitFor === iteration.waitFor && current.reserveAttempt === "started" && !current.reserveTurn?.waiting) {
+          if (current.waitFor === iteration.waitFor && !current.reserveTurn?.waiting) {
             onBoard(runtimeLocation(project), store => {
               verifyDecision(store, observed ?? iterationReceipt.decision, current);
-              saveIterativeGoal(project, { ...current, reserveAttempt: "retry-pending" });
+              finishPlanning(current);
+              saveIterativeGoal(project, current);
             }, 0);
           }
         }

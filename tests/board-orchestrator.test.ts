@@ -74,7 +74,7 @@ import { autoQueuePaused, autoQueueSettings, earliestOpenRelease, releaseWait, u
 import { recordBoardChange } from "../src/cli/timeline.ts";
 import { LaunchWaits } from "../src/desktop/launch-waits.ts";
 import { hasDispatchPlan, launchableTasks, needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
-import { goalDecision, sameGoalDecision, verifyGoalDecision, executorSnapshot, acknowledgeInterval, advanceInterval, goalQueueCondition, intervalDeadline, iterativeEnabled, ownerIterationDirective,
+import { planningWait, stillWaiting, finishPlanning, goalDecision, sameGoalDecision, verifyGoalDecision, executorSnapshot, acknowledgeInterval, advanceInterval, goalQueueCondition, intervalDeadline, iterativeEnabled, ownerIterationDirective,
   boardDecisions, goalEventConditions, goalReserveTarget, iterationDirectiveAfterEdit, normalizeGoalRules,
   readIterativeGoal, saveIterativeGoal } from "../src/desktop/iterative-goal.ts";
 import { automationDelivery, pendingReviewApprovals } from "../src/desktop/automation-delivery.ts";
@@ -122,7 +122,7 @@ const dispatcherSource = stripTypeScriptTypes(main.statements.map(node => node.g
   text.startsWith("const projectClosing =") || text.startsWith("let restartQuiescing =") ||
   text.startsWith("function scheduleAutoBoard(")).join("\n"));
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII=", "base64");
-const dispatcherRecovery = { boardDecisions, hasDispatchPlan, executorSnapshot, runtimeEntries, onBoard, runtimeLocation, queueMissingExecutorContinuations, taskWriterId, TaskboardError,
+const dispatcherRecovery = { stillWaiting, finishPlanning, boardDecisions, hasDispatchPlan, executorSnapshot, runtimeEntries, onBoard, runtimeLocation, queueMissingExecutorContinuations, taskWriterId, TaskboardError,
   mergeDeferred, autoQueuePaused, join, readJson, completedManagerAnswer,
   quotaPlanSettings: () => ({ enabled: false }),
   readAutoBoardVersion: async () => undefined,
@@ -352,7 +352,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
     quotaInterruption, refreshQuota: async () => [], quotaPlanSettings,
     currentActiveGoal: activeManagerGoal, currentManagerGoal: managerGoalState, managerGoalBinding,
     acknowledgeInterval, intervalDeadline, iterativeEnabled, ownerIterationDirective, iterationDirectiveAfterEdit,
-    boardDecisions, normalizeGoalRules, readIterativeGoal, saveIterativeGoal, goalDecision, sameGoalDecision, verifyGoalDecision, structuredClone,
+    planningWait, stillWaiting, finishPlanning, boardDecisions, normalizeGoalRules, readIterativeGoal, saveIterativeGoal, goalDecision, sameGoalDecision, verifyGoalDecision, structuredClone,
     applicationUpdates, applicationUpdateTools, updateOwner: undefined, updateProject: undefined,
     scheduleAutoBoard: () => {}, scheduleDraftDiscussions: () => {}, scheduleLimitChat: () => {},
     scheduleDraftDiscussionChecks: () => {},
@@ -2579,6 +2579,14 @@ test("auto mode separates manager triggers from active merge waits and manual co
   render();
   assert.equal(byId("merge-waits").hidden, true);
   assert.equal(byId("iterative-goal-hint").textContent, "Менеджер ждёт одного из событий");
+  Object.assign(goal, { planningWait: { task: "T-0545", revision: 7, kind: "accepted", condition: "done", reason: "Waiting for merge" } });
+  render();
+  assert.match(byId("iterative-goal-hint").textContent, /T-0545 · 7 · accepted · done · Waiting for merge/);
+  Object.assign(goal, { planningWait: undefined, planningProblem: "Planning stopped" });
+  render();
+  assert.match(byId("iterative-goal-hint").textContent, /Planning stopped/);
+  Object.assign(goal, { planningProblem: undefined });
+  render();
   assert.equal(byId("iterative-goal-triggers").hidden, true);
   assert.deepEqual(byId("iterative-goal-events").children.map((node: { textContent: string }) => node.textContent),
     ["задачу заблокировали", "T-0545 — задачу сдали на проверку или завершили", "готовых к запуску задач меньше 4"]);
@@ -3595,7 +3603,8 @@ test("a goal report rechecks owner edits and a card event during the write", asy
   assert.equal(readIterativeGoal(f.project, id).enabled, false);
 });
 
-async function reserveDispatcher(f: ReturnType<typeof fixture>, cli: (args: string[], input?: unknown) => Promise<any>) {
+async function reserveDispatcher(f: ReturnType<typeof fixture>, cli: (args: string[], input?: unknown) => Promise<any>,
+  budgetPaused = () => false) {
   let clock = Date.now();
   const observations: number[] = [];
   const list = () => cli(["list", "--compact"]);
@@ -3620,7 +3629,7 @@ async function reserveDispatcher(f: ReturnType<typeof fixture>, cli: (args: stri
       }
     },
     goalDecision, verifyGoalDecision, saveIterativeGoal, app: { getPath: () => f.folder },
-    quotaWait: undefined, quotaPlanPaused: () => false, boardBudgetFailure: () => undefined,
+    quotaWait: undefined, quotaPlanPaused: () => false, boardBudgetFailure: budgetPaused,
     applicationUpdates: { installing: false }, closingProjects: new Set(),
     subscriptions: new Map([[f.project, watch]]), isManual, taskReviewMode, usesIndependentReviewer, reviewSkillActionIssue,
     writeBlocker, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals, matchesQueuedExecutor,
@@ -3665,6 +3674,37 @@ async function reserveDispatcher(f: ReturnType<typeof fixture>, cli: (args: stri
   return { tick, watch, notices, launches, turns, observations };
 }
 
+test("local idle recovery checks two projects without waking a paused, exhausted or event-only goal", async t => {
+  const now = Date.now();
+  const goalId = randomUUID();
+  for (const eventOnly of [false, true]) {
+    const f = fixture(t);
+    const cli = async (args: string[], input?: unknown) => {
+      const result = await f.cli(args, input);
+      assert.ok(result.ok, JSON.stringify(result));
+      return result.data;
+    };
+    await cli(["init"], { git: false });
+    await cli(["settings"], { autoMode: true, reviewMode: "human", taskLimits: { executor: 1 } });
+    writeJson(f.binding, { provider: "codex", id: f.threadId, goalId, goal: { status: "active", objective: "Plan" } });
+    saveIterativeGoal(f.project, {
+      goalId, enabled: true, questions: [], waitFor: "[2,[],[]]", reserveAttempt: "retry-used",
+      rules: eventOnly ? [{ kind: "submitted", scope: "board" }] : undefined,
+    });
+    let exhausted = true;
+    const dispatcher = await reserveDispatcher(f, cli, () => exhausted);
+    await dispatcher.tick(now);
+    exhausted = false;
+    await cli(["auto-queue"], { revision: 0, paused: true });
+    await dispatcher.tick(now + 30_000);
+    assert.equal(dispatcher.turns.length, 0);
+    await cli(["auto-queue"], { revision: 1, paused: false });
+    await dispatcher.tick(now + 60_000);
+    await dispatcher.tick(now + 89_999);
+    assert.equal(dispatcher.turns.length, eventOnly ? 0 : 1);
+  }
+});
+
 test("last merge resumes empty reserve planning once across restart", { timeout: 300_000 }, async t => {
   const f = fixture(t);
   const git = (...args: string[]) => {
@@ -3704,9 +3744,12 @@ test("last merge resumes empty reserve planning once across restart", { timeout:
   await first.tick(now);
   const waiting = "Waiting for: merge of " + id;
   const initial = await f.iterate(first.watch.board, first.turns[0].step, async act => {
-    assert.ok((await act("goal_report", { text: waiting })).ok);
+    const wait = { kind: "accepted", task: id, revision: review.revision };
+    assert.ok((await act("goal_report", { text: waiting, wait })).ok);
     return { text: waiting, goalStatus: "active" };
   });
+  assert.deepEqual((await cli(["list"])).planningWait, readIterativeGoal(f.project, goalId).planningWait);
+  assert.equal(readIterativeGoal(f.project, goalId).planningWait?.kind, "accepted");
   assert.ok(initial.ok, JSON.stringify(initial));
   const state = () => readIterativeGoal(f.project, goalId);
   assert.equal(state().waitFor, "[4,[],[]]");
@@ -3755,11 +3798,17 @@ test("last merge resumes empty reserve planning once across restart", { timeout:
   await restarted.tick(now + 60000);
   assert.equal(state().step, "Planning resumed");
   assert.equal(state().reserveTurn?.completed, true);
-  assert.equal(state().reserveAttempt, "retry-used");
+  assert.equal(state().reserveAttempt, "last-pending");
+  const final = restarted.turns[0];
+  assert.match(final.prompt, /Two turns produced neither reserve cards/);
+  await f.iterate(final.board, final.step, async () => ({ text: "Still planning", goalStatus: "active" }));
+  assert.equal(state().reserveAttempt, "stopped");
+  assert.match(state().planningProblem ?? "", /Три хода/);
   await restarted.tick(now + 61000);
+  assert.equal((await cli(["list"])).planningProblem, state().planningProblem);
   const times = [first, second, recovered, restarted].flatMap(dispatch => dispatch.observations);
   assert.deepEqual(times.map(time => time - now), [0, 1000, 2000, 3000, 60000, 61000]);
-  assert.equal(restarted.turns.length, 0);
+  assert.equal(restarted.turns.length, 1);
   assert.deepEqual(restarted.watch.board.settings.autoQueue.held, [draft.id]);
   assert.equal((await cli(["show", draft.id])).status, "draft");
 });
