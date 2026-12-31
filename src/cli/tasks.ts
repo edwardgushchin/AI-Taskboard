@@ -1,7 +1,7 @@
 import type { RunActivity } from "./model.ts";
 import { isDeepStrictEqual } from "node:util";
 import {
-  member, nextScheduledRun, number, object, priorities, reasoningEffortPattern, record, requireRevision, requireState, scheduleTimePattern, strings, taskIdPattern,
+  matchesTimeoutSkill, member, nextScheduledRun, number, object, priorities, reasoningEffortPattern, record, requireRevision, requireState, scheduleTimePattern, strings, taskIdPattern,
   TaskboardError, text, validScheduleDate, validDueDate,
 } from "./model.ts";
 import { agentProviders, agentThreadPattern, boardAgentRoles, codexThreadPattern } from "./model.ts";
@@ -331,10 +331,16 @@ function retryableSkillTimeout(task: Task) {
   const matches = task.skillTimeouts?.filter(item => item.reason === blocked.reason && item.condition === blocked.condition);
   if (matches?.length !== 1 || matches[0].state !== "waiting") return;
   const timeout = matches[0];
+  if (task.skillTimeouts?.some(item => item !== timeout && item.key === timeout.key && item.command === timeout.command)) {
+    return;
+  }
   const failure = blocked.skillCommand;
   if (failure) {
     if (failure.key !== timeout.key || failure.command !== timeout.command ||
-        (timeout.skill && failure.skill !== timeout.skill)) return;
+        failure.reason !== timeout.reason || failure.condition !== timeout.condition ||
+        !matchesTimeoutSkill(timeout, failure.skill)) {
+      return;
+    }
   } else {
     // Progress clears the transient failure before block. Require the executor's original transition.
     const event = task.history.findLast(entry => entry.to);
@@ -343,14 +349,8 @@ function retryableSkillTimeout(task: Task) {
   }
   const plan = task.expertTeam?.work;
   const scope = timeout.key ? plan?.stages.find(stage => stage.key === timeout.key) : plan;
-  const skill = timeout.skill ?? failure?.skill;
-  const assigned = Object.entries(scope?.skillChecks ?? {}).some(([id, check]) => {
-    if (!("command" in check) || check.command !== timeout.command) return false;
-    if (skill) return id === skill;
-    // Older persisted timeouts identify the skill only in the tool-generated reason.
-    const name = timeout.key ? timeout.key + "/" + id : id;
-    return timeout.reason.startsWith("Команда навыка " + name + " превысила лимит времени 120 с.");
-  });
+  const assigned = Object.entries(scope?.skillChecks ?? {}).some(([id, check]) =>
+    "command" in check && check.command === timeout.command && matchesTimeoutSkill(timeout, id));
   return assigned ? timeout : undefined;
 }
 

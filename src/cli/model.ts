@@ -738,6 +738,15 @@ export function invalidateDraftDiscussion(task: Task): Task {
   };
 }
 
+export function matchesTimeoutSkill(timeout: NonNullable<Task["skillTimeouts"]>[number], skill: string) {
+  if (timeout.skill !== undefined) {
+    return timeout.skill === skill;
+  }
+  // Legacy cards identify the skill only in the tool-generated reason.
+  const name = timeout.key ? timeout.key + "/" + skill : skill;
+  return timeout.reason.startsWith("Команда навыка " + name + " превысила лимит времени 120 с.");
+}
+
 export function requireRevision(task: Task, value: unknown, required = false): void {
   if (value === undefined && !required) return;
   const revision = number(value, "revision");
