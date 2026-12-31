@@ -3674,6 +3674,70 @@ async function reserveDispatcher(f: ReturnType<typeof fixture>, cli: (args: stri
   return { tick, watch, notices, launches, turns, observations };
 }
 
+test("goal mail shares one decision turn per project across repeated wakes and restart", async t => {
+  const now = Date.now();
+  const goalId = randomUUID();
+  const projects = await Promise.all(["A", "B"].map(async label => {
+    const f = fixture(t);
+    const cli = async (args: string[], input?: unknown) => {
+      const result = await f.cli(args, input);
+      assert.ok(result.ok, JSON.stringify(result.error));
+      return result.data;
+    };
+    await cli(["init"], { git: false });
+    await cli(["settings"], { autoMode: true, reviewMode: "human", taskLimits: { executor: 1 } });
+    writeJson(f.binding, { provider: "codex", id: f.threadId, goalId, goal: { status: "active", objective: "Plan" } });
+    saveIterativeGoal(f.project, {
+      goalId, enabled: true, questions: [], rules: [{ kind: "question", scope: "board" }],
+    });
+    const { id } = await cli(["create"], plannedDraft({
+      actor: "manager", managerGoalId: goalId, tags: ["mail"], title: label, workingDirectory: f.project,
+    }));
+    const queue = await reserveDispatcher(f, cli);
+    await cli(["approve", id]);
+    const start = performance.now();
+    await queue.tick(now);
+    const launched = performance.now() - start;
+    assert.deepEqual(queue.launches, [id]);
+    const send = (kind: string, text: string) => cli(["message", id], { kind, text: label + text });
+    const first = await send("question", " first");
+    const decision = await send("decision", " choice");
+    const second = await send("question", " second");
+    const owner = sendGoalMessage(f.project, goalId, label + " instruction");
+    return { f, cli, queue, start, launched, id, first, second, decision, owner, label };
+  }));
+  await Promise.all(projects.map(({ queue }) => queue.tick(now + 100)));
+  for (const { f, cli, queue, start, launched, id, first, second, decision, owner, label } of projects) {
+    const turn = queue.turns[0];
+    const result = await f.iterate(turn.board, turn.step, async () => {
+      return { text: "Read the decisions", goalStatus: "active" };
+    });
+    assert.ok(result.ok, JSON.stringify(result));
+    await queue.tick(now + 200);
+    f.restartReviewRuntime();
+    const restart = await reserveDispatcher(f, cli);
+    await restart.tick(now + 300);
+    const prompts = [...queue.turns, ...restart.turns].map(item => item.prompt)
+      .concat(queue.notices, restart.notices);
+    const { token } = await cli(["preview", id]);
+    const review = await cli(["submit", id], {
+      token, noChanges: true, summary: "Checked", checks: ["Read the decisions"],
+    });
+    await cli(["accept", id], { actor: "user", revision: review.revision });
+    t.diagnostic(JSON.stringify({
+      label, calls: prompts.length, bytes: Buffer.byteLength(prompts.join("")),
+      launchMs: launched, acceptanceMs: performance.now() - start,
+    }));
+    assert.equal(prompts.length, 1);
+    const data = JSON.parse(turn.prompt.slice(turn.prompt.indexOf("{")));
+    assert.deepEqual(data.reasons.filter((r: { kind: string }) => r.kind === "question")
+      .map((r: { sequence: number }) => r.sequence), [first.sequence, second.sequence]);
+    assert.deepEqual(data.questions.map((q: { text: string }) => q.text), [label + " choice"]);
+    assert.deepEqual(readIterativeGoal(f.project, goalId).questions, [id + ":" + decision.sequence, owner.id]);
+    assert.deepEqual(restart.launches, []);
+  }
+});
+
 test("local idle recovery checks two projects without waking a paused, exhausted or event-only goal", async t => {
   const now = Date.now();
   const goalId = randomUUID();
@@ -4310,6 +4374,7 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
         ...state, waitFor: receipt.waitFor, handled: receipt.handled, decisions: receipt.decisions,
         questions: [...state.questions, ...receipt.questions], reserveDrafts: receipt.reserveDrafts,
         reserveAttempt: preparesReserve ? "started" : state.reserveAttempt,
+        planningWait: preparesReserve ? undefined : state.planningWait,
         freeExecutorSlots: receipt.freeExecutorSlots, reserveEpoch: receipt.reserveEpoch,
         executorReleaseId: receipt.executorReleaseId,
       };
@@ -4547,6 +4612,7 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
   assert.equal(turns.length, count);
   board.tasks.push(confirmed);
   messages.push({ kind: "question", id: foreign.id, sequence: 12 });
+  messages.push({ kind: "question", id: foreign.id, sequence: 12 });
   goalWork.set(project, {});
   await tick();
   goalWork.delete(project);
@@ -4589,6 +4655,40 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
   messages.length = 0;
   await tick();
   assert.equal(turns.length, count + 3);
+
+  const waiting = { ...foreign, status: "in_progress" as const, awaitingOwnerAnswer: true };
+  board.tasks = [waiting, cards[1]];
+  state = {
+    goalId, questions: [], rules: [
+      { kind: "question", scope: "board" },
+      { kind: "reserve", scope: "board", threshold: "fixed", value: 4 },
+    ],
+    planningWait: planningWait({ kind: "owner", task: waiting.id, revision: waiting.revision },
+      project, goalId, "Waiting for owner", [waiting]),
+  };
+  executorRelease = { kind: "executor-release", id: "new", releasedAt: Date.now() };
+  await tick();
+  state = structuredClone(state);
+  await tick();
+  goalWork.set(project, {});
+  waiting.awaitingOwnerAnswer = false;
+  ownerMessages.push({ id: "answer", status: "pending" });
+  await tick();
+  board.settings.autoQueue.paused = true;
+  goalWork.delete(project);
+  await tick();
+  assert.equal(turns.length, count + 3);
+  assert.equal(board.settings.autoQueue.paused, true);
+  board.settings.autoQueue.paused = false;
+  await tick();
+  state = structuredClone(state);
+  await tick();
+  assert.equal(turns.length, count + 4);
+  assert.deepEqual(turnReasons.at(-1), [
+    { kind: "reserve", ready: 1, target: 4, freeExecutorSlots: 1 },
+    { kind: "instructions" },
+  ]);
+  assert.deepEqual(state.questions, ["answer"]);
 });
 
 async function noChangesReviewFixture(t: TestContext) {
