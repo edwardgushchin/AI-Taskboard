@@ -6,7 +6,7 @@ import { logPage, saveCheckLog, readCheckLog } from "../src/cli/check-log.ts";
 import { readReviewerChatPage, readReviewerCommandOutput, withReviewerChat } from "../src/desktop/reviewer-chat.ts";
 import { reports } from "../src/desktop/project-check-runner.ts";
 import { EventEmitter } from "node:events";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
@@ -1832,6 +1832,23 @@ test("manager-status reads T-0566 without changing the board and matches the goa
   assert.equal(text, data.lines.join("\n"));
   assert.deepEqual(files(), before);
   rmSync(journal);
+  const saved = readFileSync(join(directory, "iterative-goal.json"));
+  const rule = { kind: "status", scope: "board" };
+  for (const [floor, satisfied] of [[accepted, false], [accepted - 1, true]] as const) {
+    writeJson(join(directory, "iterative-goal.json"), {
+      goalId, enabled: true, questions: [], observingSince: floor, rules: [rule], lastRun: [{ kind: "interval" }],
+    });
+    const unchanged = files();
+    const current = JSON.parse(read("--json")).data;
+    assert.equal(current.satisfied, satisfied);
+    assert.equal(current.conditionKind, "status");
+    assert.equal(current.event, satisfied ? "T-0566" : "board");
+    assert.equal(current.status, satisfied ? "pending" : "waiting");
+    assert.equal(read(), current.lines.join("\n"));
+    assert.deepEqual(files(), unchanged);
+  }
+  writeFileSync(join(directory, "iterative-goal.json"), saved);
+  assert.deepEqual(JSON.parse(read("--json")).data, data);
   const render = runInNewContext(rendererFunction("renderManagerStatus") + "\nrenderManagerStatus");
   const node = { textContent: "", hidden: false };
   const frame = { project: root, managerStatus: data };

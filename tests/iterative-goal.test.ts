@@ -44,6 +44,16 @@ test("manager diagnostics distinguish waiting, available time, recovery and stop
   Object.assign(task, { activity: taskActivity(task) });
   const idle = read();
   assert.deepEqual([idle.status, idle.satisfied, idle.idleMs, idle.waitingMs], ["idle", true, 30_000, 60_000]);
+  const other = createTask("T-0567", { actor: "user", title: "Unrelated" });
+  other.status = "cancelled";
+  other.history.push({ ...other.history[0], action: "cancel", from: "draft", to: "cancelled",
+    at: new Date(90_000).toISOString() });
+  board.tasks.push(Object.assign(other, { activity: taskActivity(other) }));
+  assert.deepEqual(read(), idle);
+  other.history.at(-1)!.from = "in_progress";
+  Object.assign(other, { activity: taskActivity(other) });
+  assert.equal(read().idleMs, 10_000);
+  board.tasks.pop();
   const legacy = read({
     planningWait: undefined, step: wait.reason, reserveTurn: { file: "old", waiting: true },
   });
@@ -63,6 +73,31 @@ test("manager diagnostics distinguish waiting, available time, recovery and stop
   const recovering = managerStatus(board, goal, { ...state, reserveAttempt: "last-used" }, [manager], 4, now);
   assert.equal(recovering.status, "recovering");
   assert.deepEqual(read(), idle);
+});
+
+test("manager diagnostics follow the same unconsumed status event as dispatch", () => {
+  const goal = { id: "g", status: "active", iterativeGoalId: "g", objective: "Watch" };
+  const settings = { autoMode: true, autoModeEnabledAt: 20_000, archiveAfterDays: null, integrationMode: "merge" as const };
+  const task = createTask("T-0566", { actor: "user", title: "Watch" });
+  const board = { project: "p", settings, tasks: [task] };
+  const state: IterativeGoalState = {
+    goalId: goal.id, enabled: true, questions: [], lastTurnAt: 10_000,
+    rules: [{ kind: "status", scope: "board" }], lastRun: [{ kind: "interval" }],
+  };
+  const read = () => managerStatus(board, goal, state, [], 4, 100_000);
+  const before = read();
+  assert.deepEqual([before.status, before.event, before.satisfied], ["waiting", "board", false]);
+  task.status = "done";
+  task.history.push({ ...task.history[0], from: "review", to: "done", action: "accept",
+    at: new Date(70_000).toISOString() });
+  const updated = Object.assign(task, { activity: taskActivity(task) });
+  const after = read();
+  assert.deepEqual([after.status, after.event, after.conditionKind, after.satisfied],
+    ["pending", task.id, "status", true]);
+  assert.match(after.lines.join(" "), /T-0566.*status .*выполнено/);
+  assert.equal(state.handled, undefined);
+  state.handled = goalEventConditions(state, [updated], settings.autoModeEnabledAt, 100_000).handled;
+  assert.deepEqual(read(), before);
 });
 
 test("planning waits track current facts in one project and goal", () => {

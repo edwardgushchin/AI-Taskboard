@@ -1,6 +1,6 @@
 import { hasDispatchPlan, launchableTasks, type DispatchTask } from "./auto-queue.ts";
 import type { RuntimeEntry } from "./board-runtime.ts";
-import { reserveWait, goalReserveTarget, intervalDeadline, iterativeEnabled, stillWaiting, type IterativeGoalState } from "./iterative-goal.ts";
+import { goalEventConditions, reserveWait, goalReserveTarget, intervalDeadline, iterativeEnabled, stillWaiting, type IterativeGoalState } from "./iterative-goal.ts";
 import type { BoardSettings } from "../cli/model.ts";
 import type { managerGoalState } from "../cli/manager-goal.ts";
 import type { taskActivity } from "../cli/task-activity.ts";
@@ -41,6 +41,26 @@ export function managerStatus(board: { project: string; settings: BoardSettings;
     (state.reserveAttempt === "retry-used" || state.reserveAttempt === "last-used");
   const pending = state.reserveAttempt === "retry-pending" || state.reserveAttempt === "last-pending";
   const nextAt = intervalDeadline(state, settings.autoModeEnabledAt ?? 0);
+  const events = state.rules?.length ? goalEventConditions(state, tasks, settings.autoModeEnabledAt ?? 0, now) : undefined;
+  const trigger = events?.reasons.find(reason => "scope" in reason);
+  const watched = trigger ?? state.rules?.find(rule =>
+    rule.kind === "status" || rule.kind === "blocked" || rule.kind === "submitted" || rule.kind === "idle");
+  const marker = watched && events?.handled[watched.kind + ":" + watched.scope];
+  const due = nextAt !== undefined && nextAt <= now;
+  let conditionKind = wait?.kind ?? (legacyId && satisfied ? "завершение" : undefined);
+  let event = wait?.task ?? wait?.kind ?? legacyId ?? state.requiredDraftId;
+  if (!event && (watched || nextAt !== undefined)) {
+    if (due || !watched) {
+      conditionKind = "interval";
+      event = "interval";
+      satisfied = due;
+    } else {
+      conditionKind = watched.kind;
+      event = trigger && marker?.task ? marker.task : watched.scope;
+      const found = watched.scope === "board" || tasks.some(task => task.id === watched.scope);
+      satisfied = found ? Boolean(trigger) : null;
+    }
+  }
   const retryAt = state.retryAt && state.retryAt > now ? state.retryAt : undefined;
   const active = tasks.find(task => task.status === "in_progress" || task.status === "review");
   const last = state.lastTurnAt && state.lastTurnAt <= now ? state.lastTurnAt : null;
@@ -63,7 +83,7 @@ export function managerStatus(board: { project: string; settings: BoardSettings;
     status = "paused";
     reason = "Цель, авторежим или очередь на паузе";
   } else if (goal.status === "active") {
-    if (satisfied === false) {
+    if (wait && satisfied === false) {
       status = "waiting";
       reason = wait?.reason || reason;
       next = "Проверить условие при изменении доски";
@@ -79,9 +99,9 @@ export function managerStatus(board: { project: string; settings: BoardSettings;
       reason = state.step || reason;
       next = "Проверить ожидание при изменении доски";
     } else if (target === null) {
-      status = "waiting";
-      reason = "Ожидание события или интервала";
-      next = "Проверить правила цели";
+      status = satisfied ? "pending" : "waiting";
+      reason = satisfied ? "Условие запуска выполнено" : "Ожидание события или интервала";
+      next = satisfied ? "Проверить возможность хода" : "Проверить правила цели";
       deadline = nextAt ?? null;
     } else if (slots.length || active || ready || !free || controls?.held.length) {
       status = "waiting";
@@ -105,8 +125,8 @@ export function managerStatus(board: { project: string; settings: BoardSettings;
     entries.find(entry => entry.kind === "executor-release")?.releasedAt ?? 0);
   if (status === "idle") {
     for (const task of tasks) {
-      const at = task.activity?.status?.at;
-      if (at && ["done", "cancelled", "blocked"].includes(task.status)) {
+      const at = task.activity?.workEnded?.at;
+      if (at) {
         since = Math.max(since, Date.parse(at) || 0);
       }
     }
@@ -116,19 +136,23 @@ export function managerStatus(board: { project: string; settings: BoardSettings;
   let end: number | undefined;
   if (satisfied === false) {
     end = now;
+  } else if (satisfied && conditionKind === "interval") {
+    end = nextAt;
+  } else if (satisfied && trigger && !wait && !legacyId) {
+    end = trigger.kind === "idle" ? undefined : marker?.at;
   } else if (satisfied && wait?.kind === "budget") {
     end = state.availableSince;
   } else if (satisfied && finished && card?.status === "done") {
     end = Date.parse(finished);
   }
   const waitingMs = end && last && last <= end && end <= now ? end - last : null;
-  const event = wait?.task ?? wait?.kind ?? legacyId ?? state.requiredDraftId ?? active?.id ?? state.lastRun?.[0]?.kind ?? null;
+  event ??= active?.id;
   const unknown = "неизвестно";
   const time = (at: number | null) => at && Number.isSafeInteger(at) && at > 0 && at <= 8.64e15 ?
     new Date(at).toISOString() : unknown;
   const condition = satisfied === null ? unknown : satisfied ? "выполнено" : "не выполнено";
   const labels: Record<string, string> = {
-    unknown, running: "работает", paused: "пауза", idle: "простой", stopped: "повторы остановлены",
+    unknown, pending: "условие выполнено", running: "работает", paused: "пауза", idle: "простой", stopped: "повторы остановлены",
     budget: "лимит", recovering: "восстановление", waiting: "ожидание",
   };
   const lines = [
@@ -137,7 +161,7 @@ export function managerStatus(board: { project: string; settings: BoardSettings;
     `Наблюдение — ${time(now)} · Последний ход завершён — ${time(last)}`,
     `Простой (мс) — ${idleMs ?? unknown} · Ожидание (мс) — ${waitingMs ?? unknown}`,
     `Места заняты — ${slots.length} · Свободны — ${free} · Резерв — ${ready} / ${target ?? "не задан"}`,
-    `Карточка или событие — ${event ?? unknown} · Условие — ${wait?.kind ?? (legacyId && satisfied ? "завершение" : unknown)} (${condition})`,
+    `Карточка или событие — ${event ?? unknown} · Условие — ${conditionKind ?? unknown} (${condition})`,
   ];
   const waitingReason = wait?.reason ?? legacy;
   if (waitingReason && waitingReason !== reason) {
@@ -145,5 +169,5 @@ export function managerStatus(board: { project: string; settings: BoardSettings;
   }
   lines.push(`Далее — ${next} · Срок — ${time(deadline)}`);
   return { observedAt: now, goal: goal.status, status, reason, lastTurnAt: last, idleMs, waitingMs,
-    occupied: slots.length, free, ready, target, event, wait, satisfied, next, deadline, lines };
+    occupied: slots.length, free, ready, target, event: event ?? null, conditionKind, wait, satisfied, next, deadline, lines };
 }

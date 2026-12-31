@@ -1,7 +1,7 @@
 import { readBoardProjectRules } from "../cli/board-agents.ts";
 import { autoQueuePaused } from "../cli/auto-queue.ts";
 import { recordBoardChange } from "../cli/timeline.ts";
-import { createRequire } from "node:module";
+import MarkdownIt from "markdown-it";
 import { basename, join } from "node:path";
 import { taskIdPattern, TaskboardError, type Task, type BoardSettings } from "../cli/model.ts";
 import type { taskActivity } from "../cli/task-activity.ts";
@@ -11,14 +11,7 @@ import { hasDispatchPlan, launchableTasks, type DispatchTask, type QueueTask } f
 import { projectCheckState } from "./project-check-settings.ts";
 import type { RuntimeEntry } from "./board-runtime.ts";
 
-type MarkdownBlock = {
-  type: string;
-  map: [startLine: number, endLine: number] | null;
-};
-
-const createMarkdown = createRequire(import.meta.url)("markdown-it") as
-  (options: { html: boolean }) => { parse(text: string, env: object): MarkdownBlock[] };
-const markdown = createMarkdown({ html: false });
+const markdown = new MarkdownIt({ html: false });
 
 export type GoalRule =
   | { kind: "draft" | "question"; scope: "board" }

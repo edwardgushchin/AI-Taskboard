@@ -8810,10 +8810,11 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         text: answer, status: "completed" }];
     }
     if (lane === "chat" || managerRun.background) outcome = { status: "completed" };
+    const completedAt = Date.now();
     if (iteration && response.goalStatus === "active" && currentActiveGoal(project) === iteration.id && response.text.trim()) {
       const before = readIterativeGoal(project, iteration.id);
       const state = structuredClone(before);
-      state.lastTurnAt = Date.now();
+      state.lastTurnAt = completedAt;
       reserveCompleted = Boolean(preparesReserve && !iteration.confirmedDrafts?.length && !error);
       if (reserveCompleted && state.reserveTurn) {
         state.reserveTurn.completed = true;
@@ -8834,8 +8835,14 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
           await wait(50 * (attempt + 1), undefined, { signal });
         }
       }
-    } else if (preparesReserve && response.goalStatus === "active" && !response.text.trim()) {
-      reserveInterrupted = true;
+    } else if (iteration) {
+      reserveInterrupted = Boolean(preparesReserve && response.goalStatus === "active" && !response.text.trim());
+      onBoard(runtimeLocation(project), () => {
+        if (currentManagerGoal(project)?.id === iteration.id) {
+          const current = readIterativeGoal(project, iteration.id);
+          saveIterativeGoal(project, { ...current, lastTurnAt: completedAt });
+        }
+      }, 0);
     }
     if (!error && queuedPath) acceptedMessage = true;
     const keepQueued = Boolean(queuedPath && (!acceptedMessage || !saveAcceptedHistory()));

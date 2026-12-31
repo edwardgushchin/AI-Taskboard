@@ -268,6 +268,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
   let legacyHistory: (cursor: string | null) => ReturnType<typeof readBoardHistory> = async () => {
     throw new Error("Codex history unavailable.");
   };
+  const launchingTasks = new Set<string>();
   const runningTasks = new Set<string>();
   const boardListeners = new Set<(tasks: Task[]) => void>();
   const subscriptions = new Map();
@@ -416,7 +417,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
       const owner = windowStates.get(1);
       owner.active = owner.tabs[0];
     },
-    launchingTasks: new Set(), runningTasks, chatRuns: new Map(), activeAgents, managerInbox, needsManagerAttention, subscriptions, reviewerTools,
+    launchingTasks, runningTasks, chatRuns: new Map(), activeAgents, managerInbox, needsManagerAttention, subscriptions, reviewerTools,
     process, closingProjects: new Set(), setImmediate, setTimeout, clearTimeout, performance, console, agentSlots, wait,
     hasPendingMaintenance, Date: class extends Date { static now() { return clock ?? Date.now(); } },
     russianWriting, isManual, manualContext, reviewOutcome, runtimeEntries, runtimeLocation, runtimeTransaction, onBoard, readBoardSettings, TaskboardError,
@@ -654,7 +655,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
   return {
     folder, project, threadId, dialogueId, dialogue, binding, chatBinding, idleGoalActions, cliCalls, repairFeedback,
     boardListeners, executorNotifications, managerNotifications,
-    reviewing, agentSlots, env,
+    reviewing, agentSlots, launchingTasks, env,
     executorFrame: (project: string, task: object) => runtime.frame({
       project, board: { project, settings: {}, tasks: [task] }, window: { webContents: {} },
     }),
@@ -778,6 +779,10 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
       subscriptions.set(project, watch);
       return {
         frame: () => runtime.frame({ project, board: watch.board, window }),
+        runtimeFrame: () => {
+          Object.assign(watch, { openingRuntime: undefined, runtime: runtimeEntries(project) });
+          return runtime.frame({ project, board: watch.board, window });
+        },
         openByLink: (origin: string) => {
           const owner = windowStates.get("scheduled-review");
           owner.active = { project: origin, window };
@@ -13477,6 +13482,80 @@ test("dialogue creates one board goal after completion and preserves its ID acro
   assert.equal(read.ok, true, JSON.stringify(read));
 });
 
+for (const status of ["paused", "complete", "active"] as const) {
+  test("manager diagnostics save the last turn for " + status, async t => {
+    const { f, board, step, id } = await goalIterationFixture(t);
+    const before = Date.now();
+    const result = await f.iterate(board, step, async () => {
+      const binding = readJson(f.binding) as { goal: BoardGoal };
+      writeJson(f.binding, { ...binding, goal: { ...binding.goal, status } });
+      return { text: status === "active" ? "" : "Finished", goalStatus: status };
+    });
+    assert.ok(result.ok, JSON.stringify(result));
+    const saved = readIterativeGoal(f.project, id);
+    assert.ok(saved.lastTurnAt && saved.lastTurnAt >= before && saved.lastTurnAt <= Date.now());
+    assert.equal(saved.step, step.snapshot.step);
+    f.restartReviewRuntime();
+    const frame = f.schedule(board, async () => assert.fail()).frame();
+    assert.equal(frame.managerStatus.lastTurnAt, saved.lastTurnAt);
+    assert.equal(frame.managerStatus.goal, status);
+  });
+}
+
+test("manager diagnostics refresh across tabs, executor acquisition and board reopen", async t => {
+  const { f, board, id, draft, step } = await goalIterationFixture(t, false);
+  const neighbor = fixture(t);
+  const slots = createAgentSlots(true);
+  f.agentSlots.entries = slots.entries;
+  const lastTurnAt = Date.now() - 60_000;
+  saveIterativeGoal(f.project, { ...step.snapshot, lastTurnAt });
+  const watch = f.schedule(board, async () => assert.fail());
+  const panel = goalPanelFixture(f.project);
+  panel.historyGoalUpdater()({ goal: { status: "active", objective: "Review this queue" } });
+  panel.refresh(watch.openByLink(neighbor.project));
+  assert.match(panel.diagnostics.textContent, /Свободны — 1/);
+  panel.refresh(neighbor.executorFrame(neighbor.project, draft));
+  assert.equal(panel.diagnostics.hidden, true);
+  assert.equal(panel.diagnostics.textContent, "");
+  const key = f.project + "\0" + draft.id;
+  for (let cycle = 0; cycle < 3; cycle++) {
+    const release = slots.acquire(f.project, "executor", { executor: 1 }, draft.id);
+    if (typeof release !== "function") {
+      assert.fail("Executor could not start");
+    }
+    f.launchingTasks.add(key);
+    try {
+      const busy = watch.runtimeFrame();
+      panel.refresh(busy);
+      const reply = await f.cli(["manager-status"]);
+      assert.ok(reply.ok, JSON.stringify(reply));
+      const cli = reply.data;
+      assert.equal(cli.free, busy.managerStatus.free);
+      assert.equal(cli.occupied, busy.managerStatus.occupied);
+      assert.equal(busy.managerStatus.idleMs, 0);
+      assert.match(panel.diagnostics.textContent, /заняты — 1 · Свободны — 0/);
+    } finally {
+      release();
+      f.launchingTasks.delete(key);
+    }
+    panel.refresh(watch.runtimeFrame());
+    assert.match(panel.diagnostics.textContent, /заняты — 0 · Свободны — 1/);
+  }
+  f.restartReviewRuntime();
+  const reopened = (await f.cli(["list", "--compact"])).data;
+  const restored = f.schedule(reopened, async () => assert.fail()).openByLink(neighbor.project);
+  const freshPanel = goalPanelFixture(f.project);
+  freshPanel.historyGoalUpdater()({ goal: { status: "active", objective: "Review this queue" } });
+  freshPanel.refresh(restored);
+  const cli = (await f.cli(["manager-status"])).data;
+  assert.equal(cli.lastTurnAt, restored.managerStatus.lastTurnAt);
+  assert.equal(cli.free, restored.managerStatus.free);
+  assert.equal(restored.managerStatus.lastTurnAt, lastTurnAt);
+  assert.ok(freshPanel.diagnostics.textContent.includes(new Date(lastTurnAt).toISOString()));
+  assert.equal(readIterativeGoal(f.project, id).lastTurnAt, lastTurnAt);
+  assert.equal(f.launchingTasks.size, 0);
+});
+
 function goalPanelFixture(project: string) {
   const renderer = source("renderer.js");
   const chat = source("chat.js");
@@ -13486,7 +13565,7 @@ function goalPanelFixture(project: string) {
   const update = chat.slice(chat.indexOf("function updateChat("), chat.indexOf("function legacyTokenUsageFailure("));
   const diagnostics = renderer.slice(renderer.indexOf("function renderManagerStatus("), renderer.indexOf("function goalReviewStops("));
   return runInNewContext(diagnostics + controls + update +
-    "\n({ historyGoalUpdater, updateChat, goalPanel, accessNotice, resumeGoal })", {
+    "\n({ historyGoalUpdater, updateChat, goalPanel, accessNotice, resumeGoal, diagnostics, refresh(next) { frame = next; syncGoal(); } })", {
     project, frame: { project }, editor, element, button: element, icon: element,
     byId: () => ({ firstChild: editor }),
     goalReviewStops: () => "", syncViews() {}, syncPrompt() {},
