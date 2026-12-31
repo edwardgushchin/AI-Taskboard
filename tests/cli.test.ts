@@ -16,8 +16,9 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { nextScheduledRun, record, taskAgentSettings } from "../src/cli/model.ts";
 import { locateBoard, onBoard, writeAtomic } from "../src/cli/storage.ts";
 import { readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-agents.ts";
-import { applyDesktopAcceptance } from "../src/cli/acceptance.ts";
-import { isMergeRepair } from "../src/cli/submission.ts";
+import { applyAcceptance, applyDesktopAcceptance } from "../src/cli/acceptance.ts";
+import { isMergeRepair, previewSubmission, submitTask } from "../src/cli/submission.ts";
+import { reviewArtifactFiles } from "../src/cli/artifacts.ts";
 import { currentReviewApproval } from "../src/cli/task-messages.ts";
 import { createTask } from "../src/cli/tasks.ts";
 import { restoreChangesOnStart, saveLocalChanges, inspectLocalChanges } from "../src/cli/saved-changes.ts";
@@ -7578,14 +7579,16 @@ test("Windows artifact cleanup retries a blocked unlink and preserves a bucket j
   cli(root, ["settings"], { autoMode: false, archiveAfterDays: null });
   const source = "report.txt";
   writeFileSync(join(root, source), "Review evidence");
-  const submit = (title: string) => {
-    const card = cli(root, ["create"], { title, workingDirectory: root });
-    approveFixture(root, ["approve", card.id]);
-    cli(root, ["start", card.id]);
-    const { token } = cli(root, ["preview", card.id]);
-    cli(root, ["submit", card.id], { token, noChanges: true, summary: title, checks: ["Read report"], artifacts: [source] });
-    return { id: card.id, file: cli(root, ["show", card.id]).artifacts[0].file as string };
-  };
+  // Prepare both review copies in process so CLI startup does not consume the lock test's deadline.
+  const submit = (title: string) => onBoard(locateBoard(root), store => {
+    const draft = createTask(store.allocateId(), plannedDraft({ title, workingDirectory: root }));
+    const active = store.create(record(draft, "start", "user", "in_progress"));
+    const { token } = previewSubmission(store, active, true, {}).preview;
+    const reviewed = submitTask(store, active, {
+      token, noChanges: true, summary: title, checks: ["Read report"], artifacts: [source],
+    });
+    return { id: reviewed.id, file: reviewArtifactFiles(store, reviewed)[0].file };
+  });
   const locked = submit("Locked copy");
   const linked = submit("Linked bucket");
   const outside = join(root, "external");
@@ -7737,6 +7740,143 @@ test("confirmed findings can be reused from another card after archiving the sou
   const next = cli(root, ["create"], { title: "Verify another Electron launch" });
   assert.deepEqual(cli(root, ["findings", next.id], { query: "electron  MXC", actor: "agent" }), [saved]);
   assert.deepEqual(cli(root, ["findings"], { query: "linux MXC" }), []);
+});
+
+test("artifact retention verifies the selected submission before merging and survives archive", t => {
+  const root = fixture(t, true);
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64");
+  const files = new Map([
+    ["chart.png", png], ["numbers.csv", Buffer.from("x,y\n1,2")], ["passport.json", Buffer.from('{"generation":3}')],
+    ["protocol.txt", Buffer.from("Verified")], ["repeat.py", Buffer.from("print(2)")], ["copy.txt", Buffer.from("Verified")],
+  ]);
+  const sources = [...files.keys()].map(name => ".tasks/qa/" + name);
+  const { task, worktree } = submitFixture(root, path => {
+    mkdirSync(join(path, ".tasks", "qa"), { recursive: true });
+    for (const [name, data] of files) writeFileSync(join(path, ".tasks", "qa", name), data);
+    writeFileSync(join(path, ".tasks/qa/temp.txt"), "Disposable");
+    writeFileSync(join(path, "source.txt"), "New result");
+  }, undefined, [...sources, ".tasks/qa/temp.txt"]);
+  const { id, revision } = task;
+  const calculation = { parameters: { x: 1 }, generation: 3, configHash: "abc", command: "python repeat.py" };
+  const select = ["retain-artifacts", id];
+  cli(root, select, { revision, sources: ["../chart.png"] }, "ARTIFACT_NOT_FOUND");
+  cli(root, select, { revision, sources, calculation: [] }, "INVALID_INPUT");
+  const selected = cli(root, select, { revision, sources, calculation });
+  cli(root, select, { revision, sources }, "REVISION_CONFLICT");
+  writeFileSync(join(root, "parallel.txt"), "Independent change");
+  git(root, "add", "parallel.txt");
+  git(root, "commit", "-m", "feat: independent work");
+  const targetHead = git(root, "rev-parse", "HEAD");
+  const decision = { revision: selected.revision, targetHead };
+  const copies = cli(root, ["show", id]).artifacts;
+  const report = copies.find((entry: { source: string }) => entry.source === ".tasks/qa/protocol.txt");
+  const pool = join(root, ".tasks", "accepted-artifacts");
+  symlinkSync(worktree, pool, process.platform === "win32" ? "junction" : "dir");
+  cli(root, ["accept", id], decision, "INVALID_STORAGE_PATH");
+  rmSync(pool);
+  writeFileSync(report.file, "Mismatch");
+  cli(root, ["accept", id], decision, "ARTIFACT_CHANGED");
+  assert.equal(git(root, "rev-parse", "HEAD"), targetHead);
+  assert.equal(cli(root, ["show", id]).status, "review");
+  assert.ok(copies.every((entry: { file: string }) => existsSync(entry.file)));
+  writeFileSync(report.file, "Verified");
+  const done = cli(root, ["accept", id], decision);
+  assert.equal(done.status, "done");
+  assert.equal(existsSync(worktree), false);
+  assert.equal(readdirSync(pool).length, 5);
+  assert.equal(copies.some((entry: { file: string }) => existsSync(entry.file)), false);
+  const before = cli(root, ["show", id]);
+  const retained = before.result.retention;
+  assert.deepEqual(retained.calculation, calculation);
+  assert.equal(retained.project, root);
+  assert.equal(retained.task, id);
+  assert.equal(retained.revision, revision);
+  assert.equal(retained.treeMatches, false);
+  assert.equal(retained.submitted, task.git.submission.sha);
+  assert.equal(retained.accepted, done.git.accepted);
+  assert.equal(retained.uniqueBytes, [...files.values()].reduce((sum, file) => sum + file.length, 0) - 8);
+  cli(root, ["settings"], { archiveAfterDays: 0 });
+  assert.deepEqual(cli(root, ["archive", "sweep"]).archived, [id]);
+  const archived = cli(root, ["show", id, "--compact"]);
+  assert.deepEqual(archived.materials, before.materials);
+  assert.deepEqual(archived.result.retention, retained);
+  const read = ["accepted-artifact", id];
+  for (const file of archived.materials) {
+    const input = { revision: archived.revision, source: file.source, sha256: file.sha256 };
+    const expected = files.get(file.source.split("/").at(-1));
+    if (!expected) {
+      assert.equal(file.available, false);
+      cli(root, read, input, "ARTIFACT_NOT_FOUND");
+      continue;
+    }
+    assert.equal(file.available, true);
+    assert.equal(file.bytes, expected.length);
+    const output = cli(root, read, { ...input, format: "base64" });
+    assert.deepEqual(Buffer.from(output.base64, "base64"), expected);
+    const preview = cli(root, read, { ...input, format: expected === png ? "png" : "text" });
+    if (expected === png) {
+      assert.equal(preview.pngBase64, png.toString("base64"));
+    } else {
+      assert.equal(preview.text, expected.toString());
+    }
+  }
+  const first = archived.materials.find((file: { retained: boolean }) => file.retained);
+  cli(root, read, { ...first, revision: archived.revision, source: "../chart.png" }, "ARTIFACT_NOT_FOUND");
+  cli(root, read, { ...first, revision }, "REVISION_CONFLICT");
+});
+
+test("artifact retention resets on resubmission and shares identical bytes between cards", t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  cli(root, ["settings"], { reviewMode: "human" });
+  const source = "report.txt";
+  const cards = [];
+  for (const title of ["First", "Second"]) {
+    const { id } = cli(root, ["create"], { title, workingDirectory: root });
+    approveFixture(root, ["approve", id]);
+    cli(root, ["start", id]);
+    const submit = (contents: string) => {
+      writeFileSync(join(root, source), contents);
+      const { token } = cli(root, ["preview", id]);
+      return cli(root, ["submit", id], { token, summary: "Saved", noChanges: true, checks: ["Checked"], artifacts: [source] });
+    };
+    const pick = (revision: number) => cli(root, ["retain-artifacts", id], { revision, sources: [source] });
+    if (!cards.length) {
+      const previous = pick(submit("Old").revision);
+      cli(root, ["request-changes", id], { revision: previous.revision, reason: "Replace report" });
+    }
+    const current = submit("Shared");
+    assert.equal(current.result.retention, undefined);
+    const selected = pick(current.revision);
+    if (cards.length === 0) {
+      const failure = Object.assign(new Error("No space for the accepted file"), { code: "ENOSPC" });
+      const write = t.mock.method(fs, "fsyncSync", () => { throw failure; });
+      syncBuiltinESMExports();
+      try {
+        assert.throws(() => onBoard(locateBoard(root), store =>
+          applyAcceptance(store, store.card(id), { revision: selected.revision })), { code: "ENOSPC" });
+      } finally {
+        write.mock.restore();
+        syncBuiltinESMExports();
+      }
+      const pending = cli(root, ["show", id]);
+      assert.equal(pending.status, "review");
+      assert.equal(readFileSync(pending.artifacts.at(-1).file, "utf8"), "Shared");
+      const hash = selected.result.retention.files[0].sha256;
+      assert.deepEqual(readdirSync(join(root, ".tasks", "accepted-artifacts", hash)), []);
+    }
+    const done = cli(root, ["accept", id], { revision: selected.revision });
+    assert.equal(done.result.retention.accepted, null);
+    cards.push(done);
+  }
+  const [first, second] = cards;
+  const hash = first.result.retention.files[0].sha256;
+  const bucket = join(root, ".tasks", "accepted-artifacts", hash);
+  assert.equal(fs.statSync(join(bucket, first.id)).ino, fs.statSync(join(bucket, second.id)).ino);
+  rmSync(join(bucket, first.id));
+  assert.equal(cli(root, ["show", first.id]).materials[0].available, false);
+  const input = { revision: second.revision, source, sha256: hash };
+  assert.equal(cli(root, ["accepted-artifact", second.id], input).text, "Shared");
 });
 
 test("artifact retention is bounded until cleanup and changed or unknown originals stay put", t => {

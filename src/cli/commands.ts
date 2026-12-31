@@ -11,6 +11,7 @@ import { boardFindings } from "./findings.ts";
 import { maintainBoard, removeLegacyAttachments } from "./maintenance.ts";
 import { runSubmissionIndexWorker, submissionIndexCommand } from "./submission-index.ts";
 import { runSubmissionJobWatcher, submissionJobCommand } from "./submission-index-job.ts";
+import { readMaterial, selectMaterials } from "./retention.ts";
 import { reconcileTaskArtifacts } from "./artifact-lifecycle.ts";
 import { maintenanceQueue, claimMaintenance, releaseMaintenance, maintenanceFailure } from "./maintenance-state.ts";
 import { guardManual, manualAction, isManual } from "./manual-board.ts";
@@ -132,6 +133,8 @@ const help = [
   "            DESKTOP_RESTART_REFUSED, DESKTOP_RESTART_RESTORE_FAILED, DESKTOP_RESTART_TIMEOUT.",
   "            First upgrade: quit an older desktop normally, then install and start the new version.",
   "          list --archived, archive sweep, archive cancelled, chat TASK-ID, attachment add TASK-ID, attachment read TASK-ID",
+  "          retain-artifacts TASK-ID --stdin (revision, sources from review, optional calculation object; [] clears selection)",
+  "          accepted-artifact TASK-ID --stdin (revision, source, sha256 from show.materials; format text, png or base64 for export)",
   "          review-artifact TASK-ID --stdin (revision, source, sha256 and optional offset)",
   "          review-queue (Git status and submission time for tasks in review)",
   "          attachment cover TASK-ID --stdin (file and revision)",
@@ -2990,6 +2993,11 @@ async function main() {
             data = { ...preview, checks };
           }
           onBoard(location, store => previewTask(store, id, task.revision));
+        } else if (command === "retain-artifacts" || command === "accepted-artifact") {
+          if (!id) throw new TaskboardError("INVALID_INPUT", "Supply a task ID.");
+          data = withTaskStartLock(location, id, () => onBoard(location, store =>
+            command === "retain-artifacts" ? selectMaterials(store, store.card(id), input) :
+              readMaterial(store, readTask(store, id), input)));
         } else if (command === "review-artifact") {
           if (!id) throw new TaskboardError("INVALID_INPUT", "Supply a task ID.");
           data = withTaskStartLock(location, id, () => {

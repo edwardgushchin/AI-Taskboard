@@ -1,4 +1,5 @@
 import { join, relative } from "node:path";
+import { reconcileMaterials } from "./retention.ts";
 import { readTask } from "./archive.ts";
 import {
   artifactFiles, artifactSourceExists, discardTaskArtifacts, isQaArtifact, matchesSavedSource, removeSavedSource, submittedQaSources,
@@ -48,6 +49,7 @@ function discardClosedArtifacts(store: BoardStore, task: Task): void {
       }
     }
   }
+  reconcileMaterials(store, task);
   discardTaskArtifacts(store, task.id);
 }
 

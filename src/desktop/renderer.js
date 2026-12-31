@@ -6612,7 +6612,7 @@ async function showTask(id, dialogue = false, source, retryStale = true, approva
     section(() => (t("ui.schedule_dadf83ce")), schedule);
   }
   showSubmissionResult(task.result, body, task);
-  showTaskArtifacts(task, body, openDetails.has("task-review-files"));
+  showTaskArtifacts(task, body, openDetails.has("task-review-files") || openDetails.has("accepted-materials"));
   if (task.git) showTaskGit(task.git, openDetails.has("task-git"));
   if (task.attachments.length) {
     const images = task.attachments.filter(isImageAttachment);
@@ -6930,7 +6930,61 @@ function showResultFiles(task, target) {
   area.append(list, actions, error);
 }
 
+function showAcceptedMaterials(task, target, open) {
+  const area = taskDetails("accepted-materials", () => t("materials.accepted"),
+    () => activityCount(task.materials.length, "file"), open);
+  const content = element("div", undefined, "task-details-content accepted-materials");
+  const retention = task.result?.retention;
+  if (retention) {
+    content.append(element("p", () => t(retention.treeMatches === false ? "materials.different" : "materials.origin")));
+    const { files, ...metadata } = retention;
+    content.append(element("pre", JSON.stringify(metadata, null, 2)));
+  }
+  for (const { source, sha256, bytes, available, retained } of task.materials) {
+    const row = element("div");
+    row.append(element("strong", source), element("small", "SHA-256 " + sha256));
+    if (retained) row.append(element("span", bytes + " B"));
+    content.append(row);
+    if (!available) {
+      row.append(element("p", () => t("materials.missing"), "muted"));
+      continue;
+    }
+    if (!retained) row.append(element("span", () => t("materials.temporary")));
+    const preview = element("div");
+    const request = (format, offset) => command("accepted-artifact", task.id, {
+      revision: task.revision, source, sha256, format, offset,
+    });
+    const view = async (offset = 0) => {
+      const result = await request(/\.png$/i.test(source) ? "png" : "text", offset);
+      if (!result) return;
+      if (result.pngBase64) {
+        const image = element("img");
+        image.src = "data:image/png;base64," + result.pngBase64;
+        image.alt = source;
+        preview.replaceChildren(image);
+      } else {
+        preview.replaceChildren(element("pre", result.text));
+        if (result.nextOffset !== undefined) {
+          preview.append(button(() => t("materials.more"), () => view(result.nextOffset), "quiet"));
+        }
+      }
+    };
+    row.append(button(() => t("ui.view_7aa05de3").trim(), () => view(), "quiet"),
+      button(() => t("materials.download"), async () => {
+        const result = await request("base64");
+        if (!result) return;
+        const link = element("a");
+        link.download = source.split("/").at(-1);
+        link.href = "data:application/octet-stream;base64," + result.base64;
+        link.click();
+      }, "quiet"), preview);
+  }
+  area.append(content);
+  target.append(area);
+}
+
 function showTaskArtifacts(task, target = body, open = false) {
+  if (task.materials?.length) showAcceptedMaterials(task, target, open);
   if (!task.artifacts?.length) return;
   const count = () => activityCount(task.artifacts.length, "file");
   const area = taskDetails("task-review-files", () => t("ui.review_materials_92f4029c"), count, open);
@@ -6943,6 +6997,9 @@ function showTaskArtifacts(task, target = body, open = false) {
     [/.*/, t("ui.other_files_27b7b593")],
   ];
   const entries = task.artifacts.map(artifact => ({ ...artifact, name: artifact.source.split(/[\\/]/).at(-1) }));
+  const picking = task.status === "review" && !task.acceptanceRepair;
+  const choices = new Map();
+  const retention = task.result?.retention;
   const byName = Map.groupBy(entries, entry => entry.name);
   const byGroup = Map.groupBy(entries, entry => groups.find(([pattern]) => pattern.test(entry.name)));
   const reveal = t("ui.show_in_folder_b28477b9");
@@ -6968,10 +7025,41 @@ function showTaskArtifacts(task, target = body, open = false) {
       }
       link.append(label, element("span", reveal, "task-review-file-action"));
       const row = element("li");
+      if (picking) {
+        const choice = element("input");
+        choice.type = "checkbox";
+        choice.checked = Boolean(retention?.files.some(file => file.source === source && file.sha256 === sha256));
+        choice.setAttribute("aria-label", source);
+        choices.set(source, choice);
+        row.className = "material-choice";
+        row.append(choice);
+      }
       row.append(link);
       list.append(row);
     }
     content.append(element("h3", group[1]), list);
+  }
+  if (picking) {
+    const label = element("label");
+    const parameters = element("textarea");
+    parameters.value = JSON.stringify(retention?.calculation ?? {}, null, 2);
+    parameters.placeholder = '{"parameters": {}, "generation": 1, "configHash": "...", "command": "..."}';
+    label.append(element("span", () => t("materials.parameters")), parameters);
+    const save = button(() => t("materials.keep"), async () => {
+      let calculation;
+      try {
+        calculation = JSON.parse(parameters.value || "{}");
+        if (!calculation || typeof calculation !== "object" || Array.isArray(calculation)) throw new SyntaxError();
+      } catch {
+        notice(t("materials.invalid"));
+        parameters.focus();
+        return;
+      }
+      const sources = [...choices].filter(([, choice]) => choice.checked).map(([source]) => source);
+      const updated = await command("retain-artifacts", task.id, { revision: task.revision, sources, calculation });
+      if (updated && taskInSheet?.id === task.id) await showTask(task.id);
+    });
+    content.append(label, save);
   }
   area.append(content);
   target.append(area);

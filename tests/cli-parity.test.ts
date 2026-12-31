@@ -398,6 +398,7 @@ test("dynamic details and event subscriptions have documented data sources", t =
     ["draftComposer.board-goal", "bootstrap", "api.bootstrap(", "editor.updateGoal(data.goal"],
     ["reviewAttemptsDetails.task-details", "command metrics", 'api.command("metrics"', "round.reviewerAttempts"],
     ["showTask.task-details", "command show", 'api.command("show"', 'event.action === "manual-move"'],
+    ["accepted-materials", "command show", 'api.command("show"', "task.materials.length"],
     ["task-review-files", "command show", 'api.command("show"', "task.artifacts.map"],
     ["task-git", "command show", 'api.command("show"', "showTaskGit(task.git"],
     ["acceptance-wait-diagnostics", "command show", 'api.command("show"', "acceptanceWaitDetails(task.acceptanceWait"],
@@ -684,6 +685,8 @@ function headlessHandlers(checks?: { project: string; cli: (args: string[], inpu
     callCli: async (project: string, [action, id]: string[], input: unknown) => {
       assert.equal(project, active.project);
       switch (action) {
+        case "retain-artifacts":
+        case "accepted-artifact":
         case "check-log":
           assert.ok(checks);
           return checks.cli([action, id], input);
@@ -723,6 +726,34 @@ test("UI and CLI enforce the same project, busy, revision and human review check
       const changed = await dispatchDesktopAction(name, args, () => replacement);
       assert.throws(() => compare(changed), assert.AssertionError);
     }
+  }
+});
+
+test("artifact retention sends the same selection, exports and errors through preload and desktop CLI", async () => {
+  const project = "board";
+  const id = "T-0100";
+  const source = ".tasks/qa/table.csv";
+  const sha256 = "b".repeat(64);
+  const { invoke } = headlessHandlers({
+    project,
+    cli(args, input) {
+      return JSON.parse(JSON.stringify({ args, input }));
+    },
+  });
+  const api = preload("preload.cjs", invoke);
+  for (const [action, input] of [
+    ["retain-artifacts", { revision: 12, sources: [source], calculation: { generation: 1 } }],
+    ["accepted-artifact", { revision: 14, source, sha256, format: "base64" }],
+    ["accepted-artifact", { revision: 14, source, sha256, format: "text", offset: 10 }],
+  ] as const) {
+    const args = [action, id, input, project];
+    const reply = await api.command(...args);
+    assert.deepEqual(reply, { args: [action, id], input: { ...input, actor: "user" } });
+    assert.deepEqual(await dispatchDesktopAction("command", args, invoke), reply);
+    const stale = [action, id, input, "other"];
+    const error = await api.command(...stale) as { error: { code: string } };
+    assert.equal(error.error.code, "INVALID_INPUT");
+    assert.deepEqual(await dispatchDesktopAction("command", stale, invoke), error);
   }
 });
 
@@ -920,6 +951,8 @@ function rendererBindings() {
     ["appendFiles", "taskResult", "row"],
     ["showResultFiles", "taskResult", "toggle result.view"],
     ["showTaskArtifacts", "revealArtifact", "link"],
+    ["showTaskArtifacts", "command retain-artifacts", "save"],
+    ["showAcceptedMaterials", "command accepted-artifact", "materials.more ui.view_7aa05de3 materials.download"],
     ["taskAttachmentButton", "saveAttachment", "download"],
     ["savedChangesSection", "command restore-changes", "ui.restore_in_15dbe6f3 ui.restore_in_a_separate_worktree_194c39a7"],
     ["expertReassessmentStatus", "retryExpertReassessment", "retry"],

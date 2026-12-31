@@ -9,6 +9,7 @@ import { beginBoardOperation } from "../desktop/board-worklog.ts";
 import { dirname, join, relative } from "node:path";
 import { reviewArtifactFiles } from "./artifacts.ts";
 import { taskCodexThreads } from "./codex-service-threads.ts";
+import { preserveMaterials } from "./retention.ts";
 import { reconcileTaskArtifacts } from "./artifact-lifecycle.ts";
 import { isolatedWorktreesDirectory, excludeBoard, git, inspectMergeTree, isAncestor, localBranch, mergeTree, requireRepository, resolveCommit, scheduleGitMaintenance, skipAutoMaintenance, worktrees } from "./git.ts";
 import type { Repository, Worktree } from "./git.ts";
@@ -603,6 +604,11 @@ function finish(store: BoardStore, task: Task, sha: string, restoreLocalChanges 
     }
   }
   const context = reviewed(task);
+  if (task.result?.retention) {
+    preserveMaterials(store, task);
+    task.result.retention.accepted = sha;
+    task.result.retention.treeMatches = compareAcceptedTree(store.location.repository, { ...context, accepted: sha });
+  }
   const completed = store.save(recordAcceptance({ ...task, git: { ...context, accepted: sha } }, actor, sha));
   removeFile(store.pendingPath(task.id));
   return { ...completed, localChangesWarning };
@@ -808,6 +814,8 @@ function integrateTask(store: BoardStore, task: Task, input: Record<string, unkn
     if (noChangesReviewIsStale(store, task, task.result.noChanges.head)) {
       throw new TaskboardError("STALE_SUBMISSION", "The task worktree changed. Submit the task again.");
     }
+    preserveMaterials(store, task);
+    if (task.result.retention) task.result.retention.accepted = null;
     return store.save(recordAcceptance(task, actor ?? "user"));
   }
   const context = reviewed(task);
@@ -942,6 +950,7 @@ function integrateTask(store: BoardStore, task: Task, input: Record<string, unkn
   if (gitStatus(path) !== status) {
     throw new TaskboardError("LOCAL_CHANGES_CHANGED", "Local changes have changed. Review the task again.", { path });
   }
+  preserveMaterials(store, task);
   if (preserve && !retry) writeJson(pendingPath, intent);
   if (local && (saveToken !== undefined || preserve)) {
     saveLocalChanges(store, task, path, head, saveToken ?? local.token, !preserve);

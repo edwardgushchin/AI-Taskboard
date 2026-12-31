@@ -1,5 +1,6 @@
 import { compareAcceptedTree } from "./acceptance.ts";
 import { readTask } from "./archive.ts";
+import { acceptedMaterials } from "./retention.ts";
 import { allTaskArtifacts, reviewArtifactFiles } from "./artifacts.ts";
 import { dependencyStatus, unfinishedDependencies } from "./dependencies.ts";
 import { approvalRequirements, expertStagesStatus, skillCommandSeconds } from "./expert-team.ts";
@@ -115,9 +116,11 @@ function writeWarnings(store: BoardStore, task: Task) {
 export function readTaskDetails(location: BoardLocation, id: string, timeoutMs?: number, view?: "board") {
   const { store, task, backup, details } = onBoard(location, store => {
     const task = readTask(store, id, view);
+    const artifacts = task.status === "review" ? reviewArtifactFiles(store, task) : allTaskArtifacts(store, task.id);
     const details = {
       ...writeWarnings(store, task),
-      artifacts: task.status === "review" ? reviewArtifactFiles(store, task) : allTaskArtifacts(store, task.id),
+      artifacts,
+      ...acceptedMaterials(store, task, artifacts),
       ...(task.status === "draft" ? { approvalRequirements: approvalRequirements(task, store.index.settings) } : {}),
       ...(task.dependencies?.length ? {
         unfinishedDependencies: unfinishedDependencies(task, dependency => dependencyStatus(store, dependency)),
