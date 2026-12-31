@@ -36,7 +36,7 @@ ai-taskboard --project . --json check-log T-0001 last-error
 | `source foldTechnicalDetails.chat-report-details` | Диалог → технические детали | `boardHistory` | Текст сообщения | Сверить блок под заголовком |
 | `source renderCardHistory` | Сервер → история карточки | `serverBoards.action` | history с id, after, latest | Сравнить время, действие и ревизию, импортированную историю взять из refresh |
 | `source renderCard` | Сервер → правка карточки | `serverBoards.refresh` | Карточки и права | Сравнить ревизию до и после edit |
-| `source subscribe` | Доска → карточки | `bootstrap` | board, tasks, archived | Архивировать и перечитать |
+| `source subscribe` | Доска → карточки | `bootstrap` | board, tasks, archived, `launchWaits[ID].reason` и `at` | Архивировать и перечитать. Сверить ожидание с подсказкой на готовой карточке. Песочные часы при `executor-busy` и `reviewer-busy`, пауза при `quota` |
 | `source onDesktopView` | Окно → представление | `view.state` | project, sheet, task | Открыть и закрыть карточку |
 | `source serverBoards.onDesktopView` | Сервер → представление | `serverBoards.view` | board, visible, ready | Вызвать state после фильтра |
 | `source onNotificationSource` | Уведомления → источник | `openNotification` | ID уведомления | Сверить проект и карточку через view.state |
