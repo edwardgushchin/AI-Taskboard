@@ -391,7 +391,7 @@ test("dynamic details and event subscriptions have documented data sources", t =
     ["projectOperations.sheet-section", "command recover-test-data", '["recover-test-data",', "reply.data.dryRun"],
     ["check-history", "command check-log", 'api.command("check-log"', "result.data.runs"],
     ["draftComposer", "command check-log", "showCheckLog(details", "check.runId"],
-    ["projectStatistics.sheet-section loadDay", "command daily-summary", 'api.command("daily-summary"', "totals, tasks, gaps, workCalendar"],
+    ["dailySection.sheet-section loadDay", "command daily-summary", 'api.command("daily-summary"', "totals, tasks, gaps, workCalendar"],
     ["timeline", "command timeline", 'historySection("timeline"', "JSON.stringify(reply.data"],
     ["worklog-read", "command worklog-read", 'historySection("worklog-read"', "JSON.stringify(reply.data"],
     ["laneTools.lane-filter", "view.state", "lanePreferences[state] =", "archiveView, lanePreferences"],
@@ -845,7 +845,7 @@ function rendererBindings() {
     ["run", "openLink", "release ui.all_releases_b5b6002c"],
     ["projectStatistics", "view.panel statistics", "retry"],
     ["projectStatistics", "command project-usage", "project"],
-    ["projectStatistics", "command daily-summary", "show"],
+    ["dailySection", "command daily-summary", "show"],
     ["historySection", "command timeline", "read"],
     ["projectStatistics", "command application-usage", "application"],
     ["openSettingsMenu", "view.menu settings", "app"],
@@ -2574,12 +2574,16 @@ function runCli(project: string, argv: string[], input: unknown, expectedExit: n
   });
 }
 
-async function statisticsPanel(api: Api, project: string) {
+async function statisticsPanel(api: Api, project: string, taskId?: string) {
+  const paragraphs: (() => string)[] = [];
   const inputs: { value: string }[] = [];
   const buttons: { id: string; click: () => Promise<void> }[] = [];
   const sections: { id: string; open: boolean }[] = [];
   const results: { textContent: string }[] = [];
-  const element = (tag: string) => {
+  const element = (tag: string, content?: unknown, className?: string) => {
+    if (tag === "p" && className === "task-details-content" && typeof content === "function") {
+      paragraphs.push(content as () => string);
+    }
     const item = {
       value: "", isConnected: true, open: false, id: "", textContent: "",
       append() {},
@@ -2606,7 +2610,9 @@ async function statisticsPanel(api: Api, project: string) {
       return button;
     },
   };
-  await runInNewContext(rendererFunction("projectStatistics") + "\nprojectStatistics()", context);
+  const script = rendererFunction("dailySection") + "\n" + rendererFunction("projectStatistics");
+  const open = taskId ? "dailySection(() => true, taskId)" : "projectStatistics()";
+  await runInNewContext(script + "\n" + open, { ...context, taskId });
   const show = buttons.find(button => button.id === "daily-show");
   assert.ok(show);
   const calculate = (date: string, timeZone: string) => {
@@ -2626,7 +2632,7 @@ async function statisticsPanel(api: Api, project: string) {
     await read.click();
     return results[timeline ? 0 : 1].textContent;
   }
-  return { calculate, history };
+  return { calculate, history, lines: () => paragraphs.map(read => read()).filter(line => line.includes("runtime:")) };
 }
 
 async function checkManualMoves(t: TestContext) {
@@ -2695,7 +2701,7 @@ async function checkDailySummary(t: TestContext) {
     return control(request.project, request.name, request.args);
   });
   t.after(() => server.close());
-  const [name, action] = boundAction("projectStatistics", "show");
+  const [name, action] = boundAction("dailySection", "show");
   const filter = { date: "2026-03-01", timeZone: "Europe/Moscow" };
   for (const [index, project] of projects.entries()) {
     const sender = senders[index];
@@ -2705,7 +2711,7 @@ async function checkDailySummary(t: TestContext) {
       response = await handlers.get(channel)!(event, ...args);
       return response;
     });
-    const { calculate, history } = await statisticsPanel(api, project);
+    const { calculate, history, lines } = await statisticsPanel(api, project);
     const read = (input: unknown, exit: number, ids: string[] = []) =>
       runCli(project, [cli, "--project", project, "--json", "daily-summary", ...ids, "--stdin"], input, exit);
     const desktopRead = (args: unknown[], exit: number) => desktopCli(project, profile, name, { args }, exit);
@@ -2735,6 +2741,12 @@ async function checkDailySummary(t: TestContext) {
     assert.partialDeepStrictEqual(rejected, { ok: false, error: { code: "INVALID_INPUT" } });
     assert.deepEqual(await desktopRead(mismatch, 1), rejected);
     if (index === 0) {
+      const card = await statisticsPanel(api, project, "T-0001");
+      await card.calculate(filter.date, filter.timeZone);
+      assert.deepEqual(response, expected);
+      assert.deepEqual(card.lines(), lines());
+      assert.equal(lines().length, 14);
+      assert.match(lines()[0], /600000 ms/);
       const month = worklogMonth();
       const block = { id: randomUUID(), day: month + "-01", text: "Проверка истории" };
       const journal = join(project, ".tasks", "worklog");
@@ -2976,7 +2988,11 @@ async function checkDesktopIsolation(t: TestContext) {
   const restarted = await start();
   try {
     assert.deepEqual(await run(projects[0]), expected[0]);
-    assert.equal(received.length, 5);
+    const wait = { task: "T-0902", event: "dispatch", result: "waiting", reason: "executor-busy", at: "2026-12-31T11:24:48.924Z" };
+    handlers.set("board:bootstrap", () => ({ launchWaits: { [wait.task]: wait } }));
+    const snapshot = await desktopCli(projects[0], profile, "bootstrap", { args: [] });
+    assert.deepEqual(snapshot, { ok: true, data: { launchWaits: { [wait.task]: wait } } });
+    assert.equal(received.length, 6);
   } finally {
     restarted.close();
   }

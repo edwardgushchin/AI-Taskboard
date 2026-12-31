@@ -2303,12 +2303,86 @@ describe("acceptance of a converted queue hold dispatches once when a slot opens
 
 function launchWaitRenderer<T extends { id: string }>(task: T, wait: { reason: string; at: string }) {
   const renderer = source("renderer.js");
-  const status = renderer.slice(renderer.indexOf("function renderAgentRunStatus("), renderer.indexOf("function taskIndicator("));
+  const status = renderer.slice(renderer.indexOf("function showQueueHourglass("), renderer.indexOf("function taskIndicator("));
   const frame = { board: { tasks: [task] }, launchWaits: { [task.id]: wait } };
   return runInNewContext(status + "\nrenderAgentRunStatus", {
+    element: (_tag: string, textContent: string, className: string) => ({
+      textContent, className,
+      setAttribute(name: string, value: string) { Object.assign(this, { [name]: value }); },
+    }),
+    bindLocalized: (node: object, key: string, text: () => string) => Object.assign(node, { [key]: text() }),
     frame, shortDate: String, t: (key: string) => key,
+    icon: (glyph: string) => ({
+      glyph,
+      classList: { add() {} },
+      removeAttribute() {},
+      setAttribute(name: string, value: string) {
+        Object.assign(this, { [name]: value });
+      },
+    }),
   });
 }
+
+test("compact cards keep quota details on the pause icon and in the task sheet", () => {
+  const task = { id: "T-0554", status: "ready" };
+  const wait = { reason: "quota", at: "30.12.2026, 16:23:02" };
+  const render = launchWaitRenderer(task, wait);
+  const target = {
+    hidden: true,
+    textContent: "old wait",
+    indicator: undefined as Record<string, string> | undefined,
+    replaceChildren(node: Record<string, string>) {
+      this.indicator = node;
+      this.textContent = "";
+    },
+  };
+  for (const at of [wait.at, "31.12.2026, 08:00:00"]) {
+    wait.at = at;
+    render(target, task, { compactQueue: true });
+    assert.equal(target.hidden, false);
+    assert.equal(target.textContent, "");
+    assert.equal(target.indicator?.glyph, "debug-pause");
+    assert.equal(target.indicator?.role, "img");
+    const full = "ui.waiting_for_provider_quota · " + at;
+    assert.equal(target.indicator?.title, full);
+    assert.equal(target.indicator?.["aria-label"], full);
+    const sheet = { hidden: true, textContent: "" };
+    render(sheet, task);
+    assert.equal(sheet.hidden, false);
+    assert.equal(sheet.textContent, full);
+  }
+});
+
+test("compact cards keep owner question numbers out of the visible badge", () => {
+  const renderer = source("renderer.js");
+  const start = renderer.indexOf("function card(task)");
+  const setup = renderer.slice(renderer.indexOf("  const audience =", start), renderer.indexOf("  const open =", start));
+  const badges = renderer.slice(renderer.indexOf("  if (audience) {", start), renderer.indexOf("  if (task.milestone)", start));
+  const render = runInNewContext("(task) => { " + setup + badges + " return meta.badge; }", {
+    t: (key: string) => localization.text(key, {}, "ru"),
+    taskStatusBadge: (_glyph: string, label: string) => ({
+      textContent: localization.text(label, {}, "ru"),
+      append(text: string) {
+        this.textContent += text;
+      },
+    }),
+    bindLocalized: (node: object, key: string, text: () => string) => Object.assign(node, { [key]: text() }),
+    meta: {
+      append(badge: object) {
+        Object.assign(this, { badge });
+      },
+    },
+  });
+  for (const ids of [[153], [154, 153], [154], [], [153]]) {
+    const badge = render({ id: "T-0362", questionAudience: "owner", openOwnerQuestionSequences: ids });
+    assert.equal(badge.textContent, "Есть вопрос");
+    const numbers = ids.length ? " · #" + ids.join(", #") : "";
+    assert.equal(badge.title, localization.text("task_question.open_dialogue", {}, "ru") + numbers);
+  }
+  const manager = render({ questionAudience: "manager", openOwnerQuestionSequences: [153] });
+  assert.equal(manager.textContent, "Ждёт менеджера");
+  assert.equal(manager.title, "Ждёт менеджера");
+});
 
 test("compact cards keep manager and schedule badges without duplicate wait lines", () => {
   const daily = { id: "T-0002", status: "ready", questionAudience: "manager", schedule: { time: "09:15" } };
@@ -2334,6 +2408,32 @@ test("compact cards keep manager and schedule badges without duplicate wait line
     render(target, task);
     assert.equal(target.hidden, false);
     assert.equal(target.textContent, full);
+  }
+});
+
+test("compact cards keep slot waits on the hourglass and show full details in the sheet", () => {
+  const task = { id: "T-0902", status: "ready" };
+  const wait = { reason: "executor-busy", at: "14:24:48" };
+  const render = launchWaitRenderer(task, wait);
+  for (const [reason, at, label] of [
+    ["executor-busy", "14:24:48", "ui.waiting_for_an_available_executor_cc0934a8"],
+    ["reviewer-busy", "14:25:00", "ui.waiting_for_a_reviewer_slot_8918dd95"],
+  ]) {
+    Object.assign(wait, { reason, at });
+    const target = {
+      hidden: true, textContent: "", indicator: undefined as Record<string, string> | undefined,
+      replaceChildren(node: Record<string, string>) { this.indicator = node; this.textContent = node.textContent; },
+    };
+    render(target, task, { compactQueue: true });
+    assert.equal(target.hidden, false);
+    assert.equal(target.textContent, "\u231B\uFE0E");
+    assert.equal(target.indicator?.className, "task-queue-indicator");
+    assert.equal(target.indicator?.title, label + " · " + at);
+    assert.equal(target.indicator?.["aria-label"], target.indicator?.title);
+    const sheet = { hidden: true, textContent: "" };
+    render(sheet, task);
+    assert.equal(sheet.hidden, false);
+    assert.equal(sheet.textContent, target.indicator?.title);
   }
 });
 

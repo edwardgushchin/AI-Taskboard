@@ -290,6 +290,42 @@ test("draft dependency reads and writes require the owner's decision for the nam
   }
 });
 
+test("draft dependency can retry a rejected yes without treating the manager error as approval", t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const target = cli(root, ["create"], { title: "Share retry counters" });
+  const source = cli(root, ["create"], { title: "Recover planning" });
+  const chat = { model: "fixture", effort: "low" };
+  const opener = cli(root, ["chat", source.id], { ...chat, text: "Уточните порядок работ." });
+  cli(root, ["chat", source.id], {
+    ...chat, actor: "agent", replyTo: opener.history.length - 1, revision: opener.revision,
+    awaitingAnswer: true, awaitingOwnerAnswer: true,
+    text: `Вынести ${target.id} в отдельную обязательную зависимость? Рекомендую дождаться её завершения, ` +
+      `чтобы ${source.id} использовала общий счётчик повторов. Другой вариант — реализовать общий механизм в рамках ${source.id}.`,
+  });
+  const owner = cli(root, ["chat", source.id], { ...chat, text: "Да" });
+  const request = cli(root, ["expert-message", source.id], {
+    actor: "agent", to: "manager", kind: "question", text: `Обязательная зависимость: ${target.id}`,
+  });
+  const command = ["draft-dependency", source.id];
+  const reference = { revision: owner.revision, replyTo: request.sequence, ownerSequence: owner.history.length, ownerText: "Да" };
+  cli(root, ["expert-message", source.id], {
+    actor: "manager", to: source.id, kind: "update", replyTo: request.sequence,
+    text: "Связь пока не сохранена. Доска отклонила поиск с кодом USER_DIRECTION_REQUIRED.",
+  });
+  cli(root, command, { ...reference, ownerText: "Yes", authorizeOnly: true }, "USER_DIRECTION_REQUIRED");
+  cli(root, command, { ...reference, revision: owner.revision + 1, authorizeOnly: true }, "REVISION_CONFLICT");
+  assert.deepEqual(cli(root, command, { ...reference, authorizeOnly: true }), { subject: target.id });
+  cli(root, command, { ...reference, existingId: source.id }, "USER_DIRECTION_REQUIRED");
+  const saved = cli(root, command, { ...reference, existingId: target.id });
+  assert.equal(saved.dependencyId, target.id);
+  assert.deepEqual(cli(root, command, { replyTo: request.sequence }), saved);
+  const result = cli(root, ["show", source.id]);
+  assert.deepEqual(result.dependencies, [target.id]);
+  assert.equal(result.draftDiscussion.managerReply, saved.sequence);
+  assert.equal(result.history[saved.sequence - 1].draftDependencyId, target.id);
+});
+
 test("a natural owner command preserves the selected ID and rejects ambiguous or quoted requests", async t => {
   const root = fixture(t);
   cli(root, ["init"]);
