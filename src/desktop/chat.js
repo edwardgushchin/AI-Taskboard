@@ -90,8 +90,11 @@ function confirmTaskChatMessage(draft, message) {
     draft.pending = "replying";
   }
   if (draft.waitingForSave === message) {
-    if (draft.ownerQuestionSequence === message.ownerQuestionSequence) delete draft.ownerQuestionSequence;
-    if (draft.text === message.draftText) draft.text = "";
+    if (draft.text === message.draftText && draft.ownerQuestionSequence === message.ownerQuestionSequence) {
+      delete draft.ownerQuestionSequence;
+      draft.text = "";
+    }
+    if (draft.error === message.error) draft.error = "";
     draft.files = draft.files.filter(file => !message.files.includes(file));
     const quotes = draft.quotes ?? [];
     const remaining = quotes.filter(quote => !message.quotes.includes(quote));
@@ -99,6 +102,7 @@ function confirmTaskChatMessage(draft, message) {
     delete draft.waitingForSave;
   }
   message.saved = true;
+  delete message.error;
   message.files = [];
   message.quotes = [];
 }
@@ -2161,6 +2165,7 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
       }
       if (message.error && !message.saved) {
         const retry = button(() => t("task_chat.retry_send"), () => void submit(undefined, message), "quiet");
+        retry.hidden = message.ownerQuestionSequence !== undefined && !openOwnerQuestions.has(message.ownerQuestionSequence);
         retry.disabled = Boolean(draft.saving || draft.stopping);
         row.append(retry);
         row.append(button(() => t("task_chat.dismiss_send"), () => {
@@ -2309,15 +2314,18 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
     controls.append(draftReviewButton(false));
   }
   controls.append(send);
-  const canAnswer = openOwnerQuestions.size && ["ready", "in_progress", "review"].includes(task.status);
-  if (!canAnswer || !openOwnerQuestions.has(draft.ownerQuestionSequence)) {
-    delete draft.ownerQuestionSequence;
-  }
-  if (canAnswer) {
+  const canAnswer = ["ready", "in_progress", "blocked", "review"].includes(task.status);
+  if ((canAnswer && openOwnerQuestions.size) || draft.ownerQuestionSequence !== undefined) {
     const target = element("select", undefined, "owner-question-select");
     target.setAttribute("aria-label", t("task_question.needs_answer"));
     target.style.maxWidth = "100%";
     target.add(new Option(t("ui.dialogue_e154ab04"), ""));
+    if (draft.ownerQuestionSequence !== undefined && !openOwnerQuestions.has(draft.ownerQuestionSequence)) {
+      const sequence = draft.ownerQuestionSequence;
+      const closed = new Option(t("ui.internal_reply", { sequence }) + " · " + t("ui.this_question_is_closed_82e54086"), String(sequence));
+      closed.disabled = true;
+      target.add(closed);
+    }
     for (const sequence of openOwnerQuestions) {
       const question = task.history[sequence - 1];
       target.add(new Option(t("ui.internal_reply", { sequence }) + " · " + question.text, String(sequence)));
@@ -2325,6 +2333,7 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
     target.value = String(draft.ownerQuestionSequence ?? "");
     target.addEventListener("change", () => {
       draft.ownerQuestionSequence = [...openOwnerQuestions].find(sequence => String(sequence) === target.value);
+      sync();
     });
     composer.append(target);
   }
@@ -2422,7 +2431,9 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
     const stop = stopping();
     syncChatActionIcon(send, stop);
     controlLabelForIcon(send, () => stop ? t("ui.stop_agent_f50db092") : t("ui.send_message_173c4807"));
-    send.disabled = Boolean(draft.saving || draft.stopping) || (!stop && !hasDraft());
+    const invalidTarget = draft.ownerQuestionSequence !== undefined &&
+      (!canAnswer || !openOwnerQuestions.has(draft.ownerQuestionSequence));
+    send.disabled = Boolean(draft.saving || draft.stopping) || (!stop && (!hasDraft() || invalidTarget));
     quoteDraft.sync();
     // A save receipt can arrive while this panel still has the previous message index.
     const awaitingHistory = [...outgoing.values()].some(message => message.saved);
@@ -2552,7 +2563,11 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
       if (frame.project !== project) throw new Error(t("task_chat.project_changed"));
       const { saved, result, waitForLimit } = await api.chatSend(task.id, {
         provider, model, effort, text: retrying ? "" : message.text, files,
-        ...(retrying ? { retryAt, replaceSettings } : { requestId: message.id, ownerQuestionSequence: message.ownerQuestionSequence }),
+        ...(retrying ? { retryAt, replaceSettings } : {
+          requestId: message.id,
+          ownerQuestionSequence: message.ownerQuestionSequence,
+          revision: message.ownerQuestionSequence === undefined ? undefined : task.revision,
+        }),
       });
       if (saved && message) confirmTaskChatMessage(draft, message);
       if (!result.ok) {

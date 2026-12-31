@@ -138,6 +138,8 @@ const help = [
   "            DESKTOP_RESTART_REFUSED, DESKTOP_RESTART_RESTORE_FAILED, DESKTOP_RESTART_TIMEOUT.",
   "            First upgrade: quit an older desktop normally, then install and start the new version.",
   "          list --archived, archive sweep, archive cancelled, chat TASK-ID, attachment add TASK-ID, attachment read TASK-ID",
+  "          chat TASK-ID --stdin (owner answer in ready, in_progress, blocked or review: text, model, effort,",
+  "            ownerQuestionSequence from show.openOwnerQuestionSequences, optional revision and stable requestId UUID)",
   "          review-artifact TASK-ID --stdin (revision, source, sha256 and optional offset)",
   "          review-queue (Git status and submission time for tasks in review)",
   "          attachment cover TASK-ID --stdin (file and revision)",

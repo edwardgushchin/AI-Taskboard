@@ -1033,6 +1033,47 @@ for (const description of [
   });
 }
 
+test("blocked owner answer survives a stale window and permits one start after unblock", t => {
+  const root = fixture(t);
+  cli(root, ["init"], { git: false });
+  const { id } = cli(root, ["create"], { title: "Report", criteria: ["Delivered"], workingDirectory: root });
+  approveFixture(root, ["approve", id]);
+  cli(root, ["start", id]);
+  const show = () => cli(root, ["show", id]);
+  const queue = () => cli(root, ["auto-queue"]);
+  const ask = () => cli(root, ["expert-message", id], {
+    actor: "agent", to: "owner", kind: "question", text: "Proceed?",
+  }).sequence;
+  const first = ask();
+  const second = ask();
+  const answer = {
+    actor: "user", model: "fixture", effort: "low", text: "Yes", ownerQuestionSequence: first,
+    revision: show().revision, requestId: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+  };
+  cli(root, ["block", id], { reason: "Decision", condition: "Confirmed" });
+  cli(root, ["chat", id], answer, "REVISION_CONFLICT");
+  const blocked = show();
+  assert.deepEqual(blocked.openOwnerQuestionSequences, [second, first]);
+  const current = { ...answer, revision: blocked.revision };
+  cli(root, ["chat", id], current);
+  cli(root, ["chat", id], current);
+  const saved = show();
+  assert.equal(saved.history.length, blocked.history.length + 1);
+  assert.equal(saved.history.at(-1).expertMessage.replyTo, first);
+  assert.deepEqual(saved.openOwnerQuestionSequences, [second]);
+  assert.equal(queue().plan.waiting[0].reason, "blocked");
+  cli(root, ["unblock", id], { actor: "manager", reason: "Ready" });
+  assert.deepEqual(queue().plan.waiting[0].openOwnerQuestionSequences, [second]);
+  cli(root, ["auto-queue"], { revision: queue().revision, paused: true });
+  cli(root, ["chat", id], { ...answer, ownerQuestionSequence: second, revision: show().revision, requestId: undefined });
+  assert.equal(queue().plan.waiting[0].reason, "paused");
+  cli(root, ["auto-queue"], { revision: queue().revision, paused: false });
+  assert.equal(queue().plan.next.action, "start");
+  cli(root, ["start", id]);
+  assert.equal(queue().plan.next, null);
+  assert.equal(show().history.slice(saved.history.length).filter((event: { action: string }) => event.action === "start").length, 1);
+});
+
 test("owner answer and proposal withdrawal serialize across CLI processes", async t => {
   const root = fixture(t);
   cli(root, ["init"], { git: false });

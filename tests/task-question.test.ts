@@ -797,6 +797,46 @@ test("ready card links an unquoted answer only on the owner's exact instruction"
   assert.equal(planQueue(store, [saved], [], limits).next?.action, "start");
 });
 
+test("blocked task keeps owner replies linked across restart and manual queue pause", t => {
+  const root = mkdtempSync(join(tmpdir(), "task-owner-blocked-"));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const location = { root, directory: join(root, ".tasks"), repository: null };
+  const store = initializeBoard(location, store => store);
+  const id = "T-0001";
+  store.create({ ...createTask(id, { actor: "user", title: "Report" }), status: "in_progress" });
+  const read = () => readTask(new BoardStore(location), id);
+  const ask = { to: "owner", kind: "question", text: "Proceed?" };
+  const first = sendTeamMessage(store, id, id, ask).sequence;
+  const second = sendTeamMessage(store, id, "reviewer", ask).sequence;
+  const revision = read().revision;
+  store.save(changeTask(read(), "block", { reason: "Decision", condition: "Answer" }));
+  const input = {
+    text: "Yes", model: "fixture", effort: "low", ownerQuestionSequence: first,
+    requestId: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+  };
+  const saved = addChatMessage(store, read(), input);
+  assert.deepEqual(taskQuestionState(read()).openOwnerQuestionSequences, [second]);
+  assert.equal(saved.history.at(-1)?.expertMessage?.to, id);
+  const replay = addChatMessage(new BoardStore(location), read(), { ...input, revision });
+  assert.equal(replay.history.length, saved.history.length);
+  const answer = { ...input, requestId: undefined, ownerQuestionSequence: second };
+  assert.throws(() => addChatMessage(store, { ...read(), status: "draft" }, answer), { code: "INVALID_TRANSITION" });
+  assert.throws(() => addChatMessage(store, read(), { ...answer, revision }), { code: "REVISION_CONFLICT" });
+  assert.throws(() => addChatMessage(store, read(), { ...answer, actor: "agent" }), { code: "INVALID_INPUT" });
+  assert.throws(() => addChatMessage(store, read(), { ...input, requestId: undefined }), { code: "CHAT_CHANGED" });
+  const plan = () => planQueue(store, [read()], [], { manager: 0, executor: 1, reviewer: 1 });
+  assert.equal(plan().waiting[0].reason, "blocked");
+  const complete = addChatMessage(store, read(), { ...answer, revision: read().revision });
+  assert.equal(complete.history.at(-1)?.expertMessage?.to, "reviewer");
+  assert.deepEqual(taskQuestionState(read()).openOwnerQuestionSequences, []);
+  assert.equal(plan().waiting[0].reason, "blocked");
+  store.index.settings.autoQueue = { paused: true, order: [], held: [], revision: 1 };
+  store.save(changeTask(read(), "unblock", { actor: "manager", reason: "Confirmed" }));
+  assert.equal(plan().waiting[0].reason, "paused");
+  store.index.settings.autoQueue.paused = false;
+  assert.equal(plan().next?.action, "start");
+});
+
 test("owner reply in the dialogue reaches only the selected sender once", t => {
   const root = mkdtempSync(join(tmpdir(), "task-owner-selection-"));
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
