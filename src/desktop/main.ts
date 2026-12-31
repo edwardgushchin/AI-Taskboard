@@ -3956,7 +3956,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
       }
       const goalThread = iterative ? readBoardThread(boardThreadPath(project)) : undefined;
       const seen = new Set(state?.questions);
-      const { goalMail, pending, keys } = goalCardQuestions(board, iterative ? inbox : [], iterativeId,
+      const { goalMail, pending, keys } = goalCardQuestions(board, iterative ? inbox : [], iterativeId || undefined,
         goalThread?.id, Boolean(decisions), seen);
       if (iterative && iterativeId && state && tab && watch.runtime && !controls?.paused) {
         const work = boardWorkRequests.get(key);
