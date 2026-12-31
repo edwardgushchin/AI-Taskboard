@@ -25,6 +25,7 @@ import { callCli, cliFailure } from "../src/desktop/cli.ts";
 import { desktopActions, dispatchDesktopAction } from "../src/desktop/desktop-actions.ts";
 import { serveDesktopRestart } from "../src/desktop/desktop-restart.ts";
 import { projectChecks, readProjectChecks } from "../src/desktop/project-check-settings.ts";
+import { LaunchWaits } from "../src/desktop/launch-waits.ts";
 import { seedDay } from "./fixtures/daily-summary.ts";
 
 function source(path: string) {
@@ -2735,6 +2736,10 @@ async function checkDailySummary(t: TestContext) {
       const journal = join(project, ".tasks", "worklog");
       mkdirSync(journal, { recursive: true });
       writeWorklogBlocks(journal, [block]);
+      const submission = { id: "T-0001", reviewSubmissionSequence: 3 };
+      const waits = new LaunchWaits(project);
+      waits.review(submission, "queued");
+      waits.review(submission, "waiting", "reviewer-slot");
       for (const method of ["timeline", "worklog-read"]) {
         const timeline = method === "timeline";
         const ids = timeline ? ["T-0001"] : [];
@@ -2757,7 +2762,8 @@ async function checkDailySummary(t: TestContext) {
         assert.deepEqual(remote, { ok: true, data: reply });
         assert.deepEqual(reply, { ok: true, data: JSON.parse(visible) });
         if (timeline) {
-          assert.ok(JSON.parse(visible).events.length);
+          const events = JSON.parse(visible).events;
+          assert.ok(events.some((row: { reason: string }) => row.reason === "submit:3 reviewer-slot"));
         } else {
           assert.deepEqual(JSON.parse(visible), [block]);
         }

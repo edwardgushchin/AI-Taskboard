@@ -771,7 +771,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
         },
       } };
       windowStates.set("scheduled-review", { window, tabs: [{ project }], active: { project } });
-      const watch = { board, managerAutoReviewRunning: false, reviewerRuns: new Map<string, Promise<void>>(), reviewAttempts: new Map(),
+      const watch = { board, launchWaits: new LaunchWaits(project), managerAutoReviewRunning: false, reviewerRuns: new Map<string, Promise<void>>(), reviewAttempts: new Map(),
         integrationAttempts: new Map(), reviewReports: readReviewReports(folder, project),
         tabs: new Set([{ window }]) };
       subscriptions.set(project, watch);
@@ -2498,9 +2498,9 @@ test("auto mode separates manager triggers from active merge waits and manual co
   assert.equal(byId("iterative-goal-last-run").hidden, true);
 });
 
-test("submit handoff isolates two boards and admits each review once without a polling tick", async t => {
+test("submit handoff isolates two boards and retries only missed snapshots on the dispatcher tick", async t => {
   const functions = [
-    "subscribe", "scheduleAgentWork", "scheduleAutoReview", "canScheduleAutoReview", "readyReviews",
+    "subscribe", "activateTab", "scheduleAgentWork", "scheduleAutoReview", "canScheduleAutoReview", "readyReviews",
     "reviewAttempt", "reviewRetryFor", "reviewTaskPaused", "autoReviewTab", "availableReviewSlots",
   ];
   const code = stripTypeScriptTypes(main.statements.map(node => node.getText(main)).filter(text =>
@@ -2537,12 +2537,14 @@ test("submit handoff isolates two boards and admits each review once without a p
     let busy = true;
     let quota = false;
     let capacity = 1;
+    let now = 10000;
     let reads = 0;
     let displayed = 0;
     let releases = 0;
     const errors: unknown[] = [];
-    const subscribe = runInNewContext(code + "\nsubscribe", {
-      LaunchWaits,
+    const { subscribe, scheduleAgentWork, activateTab } = runInNewContext(code + "\n({ subscribe, scheduleAgentWork, activateTab })", {
+      saveSession() {},
+      Date: { now: () => now }, autoQueuePaused, LaunchWaits,
       subscriptions, setImmediate, schedulingAgentWork: false, restartQuiescing: false, applicationUpdates: {},
       setInterval: (fn: unknown, period: number) => {
         assert.equal(period, 24 * 60 * 60 * 1000);
@@ -2566,10 +2568,10 @@ test("submit handoff isolates two boards and admits each review once without a p
           if (overlapping && reads === 1) {
             await reading.promise;
           }
-          if (overlapping && (reads === 1 || order === "locked")) {
+          if (overlapping && (reads === 1 || (order === "locked" && reads === 2))) {
             return { ok: false, error: { code: "BOARD_BUSY" } };
           }
-          if (order === "stale") {
+          if (order === "stale" && reads === 2) {
             return { ok: true, data: board(project) };
           }
           return { ok: true, data: board(project, submitted) };
@@ -2600,8 +2602,9 @@ test("submit handoff isolates two boards and admits each review once without a p
       reserveAgent: () => Object.assign(() => {
         releases++;
       }, { run: (fn: () => unknown) => fn() }),
-      reviewSubmission: (watch: { board: { project: string } }) => {
+      reviewSubmission: (watch: { board: { project: string; tasks: typeof task[] } }) => {
         assert.equal(watch.board.project, "A");
+        assert.equal(watch.board.tasks[0].revision, order === "release" ? 3 : 2);
         starts.push(performance.now());
         return done.promise;
       },
@@ -2614,6 +2617,7 @@ test("submit handoff isolates two boards and admits each review once without a p
     }
     await flush();
     const watch = subscriptions.get("A");
+    const owner = { active: [...watch.tabs][0] };
     const emit = events.get("A");
     const snapshot = (card: typeof task & { reviewStagePause?: { missingStages: string[] } }) =>
       emit(JSON.stringify({ ok: true, data: board("A", card) }));
@@ -2624,6 +2628,7 @@ test("submit handoff isolates two boards and admits each review once without a p
     } else {
       busy = false;
       quota = true;
+      activateTab(owner, [...subscriptions.get("B").tabs][0]);
       emit(undefined, [manager, reviewer]);
     }
     if (overlapping) {
@@ -2640,7 +2645,10 @@ test("submit handoff isolates two boards and admits each review once without a p
         await flush();
         assert.equal(watch.handoffs.get(task.id), submitted.revision);
         assert.equal(starts.length, 0);
-        snapshot(submitted);
+        now += 1000;
+        scheduleAgentWork();
+        await flush();
+        await flush();
       }
     }
     await flush();
@@ -2666,6 +2674,16 @@ test("submit handoff isolates two boards and admits each review once without a p
       await flush();
       assert.equal(starts.length, 0);
       capacity = 1;
+      watch.board.settings.autoQueue = { paused: true, held: [] };
+      scheduleAgentWork();
+      await flush();
+      assert.equal(starts.length, 0);
+      watch.board.settings.autoQueue.paused = false;
+      const replacement = { ...submitted, revision: 3, reviewSubmitted: "next" };
+      snapshot(replacement);
+      snapshot(submitted);
+      assert.equal(watch.board.tasks[0].revision, 3);
+      assert.equal(owner.active.board.project, "B");
     }
     busy = false;
     const eligible = immediatelyEligible ? displayed : performance.now();
@@ -2682,7 +2700,7 @@ test("submit handoff isolates two boards and admits each review once without a p
     await flush();
     assert.deepEqual(errors, []);
     assert.equal(starts.length, 1);
-    assert.equal(reads, overlapping && order !== "watcher" ? 2 : 1);
+    assert.equal(reads, order === "locked" || order === "stale" ? 3 : order === "busy" ? 2 : 1);
     assert.equal(releases, 1);
     assert.equal(watch.reviewerRuns.size, 0);
     assert.equal(watch.handoffs.size, 0);
@@ -5448,6 +5466,12 @@ test("a busy first reservation leaves the reviewer slot available for the next s
   await new Promise<void>(resolve => setImmediate(resolve));
   await watch.done();
   assert.deepEqual(turns, [second.id, first.id]);
+  const { data } = await f.cli(["timeline", first.id]);
+  const phases = data.events.filter((row: { event: string; source: string }) =>
+    row.source === "runtime" && row.event.startsWith("review-"));
+  assert.deepEqual(phases.map((row: { result: string }) => row.result), ["queued", "attempt", "waiting", "waiting", "started"]);
+  assert.equal(phases[2].reason, "submit:" + first.reviewSubmissionSequence + " BOARD_BUSY");
+  assert.equal(phases[3].reason, "submit:" + first.reviewSubmissionSequence + " reviewer-slot");
   assert.equal(f.agentSlots.entries(f.project).some(entry => entry.kind === "slot"), false);
 });
 
@@ -6528,6 +6552,10 @@ test("a Codex reviewer resumes once when its quota recovers while Kimi remains e
   assert.deepEqual(f.waitingReviews(), []);
   const { data: review } = await f.cli(["review", task.id, "--compact"]);
   assert.ok(review.reviewerApproval);
+  const { data } = await f.cli(["timeline", task.id]);
+  const reasons = data.events.filter((entry: { event: string }) => entry.event === "review-waiting")
+    .map((entry: { reason: string }) => entry.reason.split(" ")[1]);
+  assert.deepEqual(reasons, ["quota", "reviewer-slot"]);
   watch.tick();
   await watch.done();
   assert.equal(calls, 1);

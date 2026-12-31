@@ -50,7 +50,8 @@ function append(project: string, changes: Change[]) {
         const key = task && taskIdPattern.test(task) ? task : null;
         const attempt = change.attempt && codexThreadPattern.test(change.attempt) ? change.attempt : null;
         const { event, result } = change;
-        if (event === "dispatch" || event === "dependencies") {
+        if (event === "dispatch" || event === "dependencies" ||
+            ["review-handoff", "review-queued", "review-waiting", "review-attempt", "review-started"].includes(event)) {
           const previous = latest.get(key, event);
           if (previous?.result === result && previous.reason === (change.reason ?? null)) {
             change.at = String(previous.at);

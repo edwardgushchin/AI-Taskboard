@@ -11,7 +11,32 @@ export class LaunchWaits {
   current = new Map<string, Observation>();
   private dependencies = new Map<string, string>();
 
+  private reviews = new Map<string, Map<string, string>>();
   private readonly project: string;
+
+  retainReviews(ids: Set<string>) {
+    for (const id of this.reviews.keys()) {
+      if (!ids.has(id)) this.reviews.delete(id);
+    }
+  }
+
+  reviewHandoff(task: string, revision: number, code: string) {
+    recordLaunchChanges(this.project, [{
+      task, event: "review-handoff", result: "waiting", reason: "r" + revision + " " + code,
+    }]);
+  }
+
+  review(task: { id: string; reviewSubmissionSequence?: number },
+    result: "queued" | "waiting" | "attempt" | "started", obstacle?: string) {
+    const sequence = task.reviewSubmissionSequence;
+    if (!sequence) return;
+    const reason = "submit:" + sequence + (obstacle ? " " + obstacle : "");
+    const phases = this.reviews.get(task.id) ?? new Map<string, string>();
+    if (phases.get(result) === reason) return;
+    phases.set(result, reason);
+    this.reviews.set(task.id, phases);
+    recordLaunchChanges(this.project, [{ task: task.id, event: "review-" + result, result, reason }]);
+  }
 
   constructor(project: string) {
     this.project = project;
