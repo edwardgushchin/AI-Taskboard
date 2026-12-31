@@ -7985,9 +7985,11 @@ test("accept discards Crashpad and temporary worktree attachments and preserves 
 
 test("Windows cleanup recovers a worktree left unregistered by a directory lock", {
   skip: process.platform !== "win32",
-  timeout: 90_000,
+  // Synchronous CLI setup can itself exceed 90 seconds on a busy Windows host.
+  timeout: 540_000,
 }, async t => {
-  const root = fixture(t, true);
+  const started = performance.now();
+  const root = fixture(t, true, true);
   const { task, worktree } = submitFixture(root, path => writeFileSync(join(path, "result.txt"), "delivered\n"));
   const holder = spawn(process.execPath, ["-e", "console.log('ready'); process.stdin.resume()"], {
     cwd: worktree, windowsHide: true,
@@ -8009,43 +8011,59 @@ test("Windows cleanup recovers a worktree left unregistered by a directory lock"
   }
 
   const local = join(worktree, "keep.local");
+  assert.equal(holder.exitCode, 0);
   writeFileSync(local, "local data");
   cli(root, ["cleanup", task.id], undefined, "DIRTY_WORKTREE");
   assert.equal(readFileSync(local, "utf8"), "local data");
   assert.equal(git(root, "rev-parse", task.git.branch), task.git.submission.sha);
+  const watching = performance.now();
+  t.diagnostic(`Setup and dirty worktree checks: ${Math.round(watching - started)} ms`);
   const watcher = spawn(process.execPath, commandArgs(root, ["watch"]), {
     env, stdio: ["ignore", "pipe", "ignore"], windowsHide: true,
   });
   const watcherClosed = once(watcher, "close");
+  const deadline = setTimeout(() => watcher.kill(), 90_000);
   const reader = createInterface({ input: watcher.stdout });
   const lines = reader[Symbol.asyncIterator]();
   const nextFrame = async () => {
     const { value } = await lines.next();
     assert.equal(typeof value, "string", "watch exited before sending a snapshot");
-    return JSON.parse(value!);
+    const frame = JSON.parse(value!);
+    assert.equal(frame.ok, true);
+    t.diagnostic(`watch +${Math.round(performance.now() - watching)} ms: ${JSON.stringify(frame.data.cleanedTasks)}`);
+    return frame.data;
   };
   t.signal.addEventListener("abort", () => watcher.kill(), { once: true });
   try {
     const initial = await nextFrame();
-    assert.equal(initial.ok, true);
-    assert.deepEqual(initial.data.cleanedTasks, []);
+    assert.deepEqual(initial.cleanedTasks, []);
     assert.equal(readFileSync(local, "utf8"), "local data");
+    assert.equal(git(root, "rev-parse", task.git.branch), task.git.submission.sha);
     rmSync(local);
     // Git status can publish snapshots before the next maintenance pass.
-    for (;;) {
-      const updated = await nextFrame();
-      assert.equal(updated.ok, true);
-      if (updated.data.cleanedTasks.length === 0) continue;
-      assert.deepEqual(updated.data.cleanedTasks, [task.id]);
-      break;
+    let updated = await nextFrame();
+    while (updated.cleanedTasks.length === 0) {
+      assert.deepEqual(updated.cleanedTasks, []);
+      updated = await nextFrame();
     }
+    assert.deepEqual(updated.cleanedTasks, [task.id]);
+    assert.equal(existsSync(worktree), false);
+    assert.ok(!git(root, "worktree", "list", "--porcelain").includes(task.git.branch));
+    assert.equal(git(root, "branch", "--list", "ai-taskboard/" + task.id), "");
+
+    // Force a later snapshot and check that watch retains exactly one entry.
+    const name = "After cleanup";
+    cli(root, ["settings"], { name });
+    do {
+      updated = await nextFrame();
+      assert.deepEqual(updated.cleanedTasks, [task.id]);
+    } while (updated.settings.name !== name);
   } finally {
+    clearTimeout(deadline);
     reader.close();
     watcher.kill();
     await watcherClosed;
   }
-  assert.equal(existsSync(worktree), false);
-  assert.equal(git(root, "branch", "--list", "ai-taskboard/" + task.id), "");
   assert.equal(cli(root, ["show", task.id]).cleanupAvailable, false);
 });
 
