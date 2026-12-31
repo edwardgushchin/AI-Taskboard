@@ -112,7 +112,8 @@ const dispatcherSource = stripTypeScriptTypes(main.statements.map(node => node.g
   text.startsWith("const autoBoards =") || text.startsWith("const managerNoticeKey =") ||
   text.startsWith("const planNoticeKey =") || text.startsWith("const expertReassessmentRetryDelay =") ||
   text.startsWith("const boardBusyReviewDelay =") ||
-  text.startsWith("function autoBoardState(") ||
+  text.startsWith("function autoBoardState(") || text.startsWith("function completedReserveTurn(") ||
+  text.startsWith("function reserveWait(") ||
   text.startsWith("function managerQuotaPaused(") ||
   text.startsWith("function reviewTaskPaused(") || text.startsWith("function reviewQuotaProvider(") ||
   text.startsWith("const queuedRecoveryDelay =") || text.startsWith("function nextDeferredExecutor(") ||
@@ -122,7 +123,7 @@ const dispatcherSource = stripTypeScriptTypes(main.statements.map(node => node.g
   text.startsWith("function scheduleAutoBoard(")).join("\n"));
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII=", "base64");
 const dispatcherRecovery = { boardDecisions, hasDispatchPlan, executorSnapshot, runtimeEntries, onBoard, runtimeLocation, queueMissingExecutorContinuations, taskWriterId, TaskboardError,
-  mergeDeferred, autoQueuePaused,
+  mergeDeferred, autoQueuePaused, join, readJson, completedManagerAnswer,
   quotaPlanSettings: () => ({ enabled: false }),
   readAutoBoardVersion: async () => undefined,
   availableRoleModel, roleModelChain, taskAgentSettings, taskQuotaProvider: () => "Codex",
@@ -3594,6 +3595,226 @@ test("a goal report rechecks owner edits and a card event during the write", asy
   assert.equal(readIterativeGoal(f.project, id).enabled, false);
 });
 
+async function reserveDispatcher(f: ReturnType<typeof fixture>, cli: (args: string[], input?: unknown) => Promise<any>) {
+  let clock = Date.now();
+  const observations: number[] = [];
+  const list = () => cli(["list", "--compact"]);
+  const watch = {
+    board: await list(), runtime: [], reviewerRuns: new Map(),
+    tabs: new Set([{ window: { isDestroyed: () => false, webContents: {} } }]),
+  };
+  const turns: Array<{
+    board: unknown;
+    prompt: string;
+    step: object;
+  }> = [];
+  const notices: string[] = [];
+  const launches: string[] = [];
+  const errors: string[] = [];
+  const slots = createAgentSlots();
+  const runtime = runInNewContext(dispatcherSource + "\n({ scheduleAutoBoard, autoBoards })", {
+    ...dispatcherRecovery,
+    Date: class extends Date {
+      static now() {
+        return clock;
+      }
+    },
+    goalDecision, verifyGoalDecision, saveIterativeGoal, app: { getPath: () => f.folder },
+    quotaWait: undefined, quotaPlanPaused: () => false, boardBudgetFailure: () => undefined,
+    applicationUpdates: { installing: false }, closingProjects: new Set(),
+    subscriptions: new Map([[f.project, watch]]), isManual, taskReviewMode, usesIndependentReviewer, reviewSkillActionIssue,
+    writeBlocker, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals, matchesQueuedExecutor,
+    agentSlots: slots, projectIdentity: (project: string) => project,
+    currentActiveGoal: activeManagerGoal, readBoardThread: () => readJson(f.binding),
+    boardThreadPath: managerGoalBinding, goalMessages, goalQueueCondition, goalReserveTarget, readIterativeGoal, intervalDeadline, iterativeEnabled,
+    goalEventConditions(...args: Parameters<typeof goalEventConditions>) {
+      observations.push(args[3]);
+      return goalEventConditions(...args);
+    },
+    boardWorkRequests: new Map(), boardRequests: new Map(), backgroundManagerRequests: new Map(),
+    boardGoalResumes: new Map(), boardGoalClears: new Map(), chatRuns: new Set(), executorBusy: () => false,
+    runBoardRequest: async (...args: any[]) => {
+      if (args[4] === false) {
+        notices.push(args[2]);
+        return { ok: true };
+      }
+      assert.equal(args[4], "iterate");
+      turns.push({ board: args[1], prompt: args[2], step: args[12] });
+      return { ok: true };
+    },
+    broadcastBoardChat: (_project: string, _event: string, { error }: { error: string }) => {
+      errors.push(error);
+    },
+    callCli: (_project: string, args: string[], input: unknown) => f.cli(args, input),
+    launchTask: async (_project: string, id: string, _review: unknown, _thread: unknown, revision: number,
+      _retry: unknown, _schedule: unknown, _resolve: unknown, _extra: unknown, autoMode: boolean,
+      _manual: boolean, autoQueueRevision: number) => {
+      launches.push(id);
+      return f.cli(["start", id], { revision, autoMode, autoQueueRevision });
+    },
+  });
+  const tick = async (now = Date.now()) => {
+    clock = now;
+    watch.board = await list();
+    runtime.scheduleAutoBoard(watch, now);
+    while (runtime.autoBoards.get(watch)?.running) {
+      await wait(1);
+    }
+    assert.deepEqual(errors, []);
+  };
+  return { tick, watch, notices, launches, turns, observations };
+}
+
+test("last merge resumes empty reserve planning once across restart", { timeout: 300_000 }, async t => {
+  const f = fixture(t);
+  const git = (...args: string[]) => {
+    const result = spawnSync("git", ["-C", f.project, ...args], { encoding: "utf8", windowsHide: true });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  git("init", "-b", "main");
+  git("config", "maintenance.auto", "false");
+  git("config", "user.name", "Taskboard");
+  git("config", "user.email", "taskboard@example.invalid");
+  git("commit", "--allow-empty", "-m", "Initial");
+  const cli = async (args: string[], input?: unknown) => {
+    const result = await f.cli(args, input);
+    assert.ok(result.ok, JSON.stringify(result));
+    return result.data;
+  };
+  await cli(["init"]);
+  await cli(["settings"], { autoMode: true, reviewMode: "human", taskLimits: { executor: 4 } });
+  const { id } = await cli(["create"], plannedDraft({ title: "Last change" }));
+  await cli(["approve", id]);
+  const started = await cli(["start", id]);
+  await writeFile(join(started.worktree, "source.txt"), "merged\n");
+  const { token } = await cli(["preview", id]);
+  const review = await cli(["submit", id], { token, message: "fix: last change", summary: "Changed", checks: [] });
+  const draft = await cli(["create"], plannedDraft({ title: "Held draft" }));
+  await cli(["auto-queue"], { revision: 0, hold: [draft.id] });
+  const goalId = randomUUID();
+  const goal = { status: "active", objective: "Plan independent tasks" };
+  writeJson(f.binding, { provider: "codex", id: f.threadId, goalId, goal });
+  saveIterativeGoal(f.project, { goalId, enabled: true, questions: [], rules: [
+    { kind: "reserve", scope: "board", threshold: "fixed", value: 4 },
+    { kind: "submitted", scope: "board" },
+  ] });
+  const now = Date.now();
+  const first = await reserveDispatcher(f, cli);
+  await first.tick(now);
+  const waiting = "Waiting for: merge of " + id;
+  const initial = await f.iterate(first.watch.board, first.turns[0].step, async act => {
+    assert.ok((await act("goal_report", { text: waiting })).ok);
+    return { text: waiting, goalStatus: "active" };
+  });
+  assert.ok(initial.ok, JSON.stringify(initial));
+  const state = () => readIterativeGoal(f.project, goalId);
+  assert.equal(state().waitFor, "[4,[],[]]");
+  assert.equal(state().freeExecutorSlots, 4);
+  await first.tick(now + 1000);
+  assert.equal(first.turns.length, 1);
+  await cli(["accept", id], { actor: "user", revision: review.revision });
+  assert.equal(git("show", "main:source.txt"), "merged");
+  const second = await reserveDispatcher(f, cli);
+  await second.tick(now + 2000);
+  const turn = second.turns[0];
+  const reasons = (prompt: string) => JSON.parse(prompt.slice(prompt.indexOf("{"))).reasons;
+  const reserve = { kind: "reserve", ready: 0, target: 4, freeExecutorSlots: 4 };
+  const promise = "Merge verified. I will plan the next slice.";
+  await f.iterate(turn.board, turn.step, async act => {
+    const merged = "Ждём ревью и слияния " + id + " в main";
+    assert.ok((await act("goal_report", { text: merged })).ok);
+    assert.equal(state().reserveTurn?.waiting, false);
+    f.busyDecisions.set("list --compact", 3);
+    return { text: promise, goalStatus: "active" };
+  });
+  assert.equal(f.busyDecisions.get("list --compact"), 0);
+  assert.equal(state().reserveAttempt, "started");
+  assert.equal(state().reserveTurn?.completed, undefined);
+  const recovered = await reserveDispatcher(f, cli);
+  await recovered.tick(now + 3000);
+  t.diagnostic(JSON.stringify({ turnsAfterMerge: second.turns.length + recovered.turns.length,
+    reasons: reasons(turn.prompt), step: state().step }));
+  assert.deepEqual(reasons(turn.prompt), [{ kind: "submitted", scope: "board" }, reserve]);
+  assert.equal(state().step, promise);
+  assert.equal(state().reserveAttempt, "retry-pending");
+  assert.equal(second.turns.length, 1);
+  assert.equal(recovered.turns.length, 1);
+  const retry = recovered.turns[0];
+  assert.deepEqual(reasons(retry.prompt), [reserve]);
+  assert.ok(retry.prompt.includes(promise));
+  await f.iterate(retry.board, retry.step, async () => {
+    f.busyDecisions.set("list --compact", 3);
+    return { text: "Planning resumed", goalStatus: "active" };
+  });
+  assert.equal(f.busyDecisions.get("list --compact"), 0);
+  assert.equal(state().step, promise);
+  assert.equal(state().reserveAttempt, "retry-used");
+  assert.equal(state().reserveTurn?.completed, undefined);
+  const restarted = await reserveDispatcher(f, cli);
+  await restarted.tick(now + 60000);
+  assert.equal(state().step, "Planning resumed");
+  assert.equal(state().reserveTurn?.completed, true);
+  assert.equal(state().reserveAttempt, "retry-used");
+  await restarted.tick(now + 61000);
+  const times = [first, second, recovered, restarted].flatMap(dispatch => dispatch.observations);
+  assert.deepEqual(times.map(time => time - now), [0, 1000, 2000, 3000, 60000, 61000]);
+  assert.equal(restarted.turns.length, 0);
+  assert.deepEqual(restarted.watch.board.settings.autoQueue.held, [draft.id]);
+  assert.equal((await cli(["show", draft.id])).status, "draft");
+});
+
+test("a goal iteration saves the final step after contention and a revision change", async t => {
+  const { f, id, draft, board, step } = await goalIterationFixture(t, false);
+  const result = await f.iterate(board, step, async () => {
+    f.busyDecisions.set("list --compact", 1);
+    f.afterList(async () => {
+      const current = (await f.cli(["show", draft.id])).data;
+      const updated = await f.cli(["update", draft.id], { revision: current.revision, priority: "high" });
+      assert.ok(updated.ok, JSON.stringify(updated));
+    });
+    return { text: "Planning resumed", goalStatus: "active" };
+  });
+  assert.ok(result.ok, JSON.stringify(result));
+  assert.equal(readIterativeGoal(f.project, id).step, "Planning resumed");
+  assert.equal((await f.cli(["show", draft.id])).data.priority, "high");
+});
+
+test("external approval after an accepted card keeps the reserve waiting across restart", async t => {
+  const f = fixture(t);
+  const cli = async (args: string[], input?: unknown) => {
+    const result = await f.cli(args, input);
+    assert.ok(result.ok, JSON.stringify(result));
+    return result.data;
+  };
+  await cli(["init"], { git: false });
+  await cli(["settings"], { autoMode: true, reviewMode: "human" });
+  const { id } = await cli(["create"], plannedDraft({ title: "Delivery", workingDirectory: f.project }));
+  await cli(["approve", id]);
+  await cli(["start", id]);
+  const { token } = await cli(["preview", id]);
+  const review = await cli(["submit", id], {
+    token, noChanges: true, summary: "Delivered", checks: ["Verified delivery"],
+  });
+  await cli(["accept", id], { actor: "user", revision: review.revision });
+  const goalId = randomUUID();
+  const goal = { status: "active", objective: "Plan the next delivery" };
+  writeJson(f.binding, { provider: "codex", id: f.threadId, goalId, goal });
+  saveIterativeGoal(f.project, { goalId, enabled: true, questions: [] });
+  const first = await reserveDispatcher(f, cli);
+  await first.tick();
+  const text = "Waiting for: external approval after " + id;
+  const result = await f.iterate(first.watch.board, first.turns[0].step, async act => {
+    assert.ok((await act("goal_report", { text })).ok);
+    return { text, goalStatus: "active" };
+  });
+  assert.ok(result.ok, JSON.stringify(result));
+  assert.equal(readIterativeGoal(f.project, goalId).reserveTurn?.waiting, true);
+  const restarted = await reserveDispatcher(f, cli);
+  await restarted.tick();
+  assert.equal(restarted.turns.length, 0);
+});
+
 for (const independent of [true, false]) {
   test("empty reserve with " + (independent ? "independent work" : "only blocked work"), async t => {
     const f = fixture(t);
@@ -3630,59 +3851,7 @@ for (const independent of [true, false]) {
     writeJson(f.binding, { provider: "codex", id: f.threadId, goalId, goal: { status: "active", objective } });
     saveIterativeGoal(f.project, { goalId, enabled: true, questions: [] });
 
-    const list = () => cli(["list", "--compact"]);
-    const watch = {
-      board: await list(), runtime: [], reviewerRuns: new Map(),
-      tabs: new Set([{ window: { isDestroyed: () => false, webContents: {} } }]),
-    };
-    const turns: Array<{
-      board: unknown;
-      prompt: string;
-      step: object;
-    }> = [];
-    const notices: string[] = [];
-    const launches: string[] = [];
-    const errors: string[] = [];
-    const slots = createAgentSlots();
-    const runtime = runInNewContext(dispatcherSource + "\n({ scheduleAutoBoard, autoBoards })", {
-      ...dispatcherRecovery,
-      quotaWait: undefined, quotaPlanPaused: () => false, boardBudgetFailure: () => undefined,
-      applicationUpdates: { installing: false }, closingProjects: new Set(),
-      subscriptions: new Map([[f.project, watch]]), isManual, taskReviewMode, usesIndependentReviewer, reviewSkillActionIssue,
-      writeBlocker, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals, matchesQueuedExecutor,
-      agentSlots: slots, projectIdentity: (project: string) => project,
-      currentActiveGoal: activeManagerGoal, readBoardThread: () => readJson(f.binding),
-      boardThreadPath: managerGoalBinding, goalMessages, goalQueueCondition, readIterativeGoal, intervalDeadline, iterativeEnabled,
-      boardWorkRequests: new Map(), boardRequests: new Map(), backgroundManagerRequests: new Map(),
-      boardGoalResumes: new Map(), boardGoalClears: new Map(), chatRuns: new Set(), executorBusy: () => false,
-      runBoardRequest: async (...args: any[]) => {
-        if (args[4] === false) {
-          notices.push(args[2]);
-          return { ok: true };
-        }
-        assert.equal(args[4], "iterate");
-        turns.push({ board: args[1], prompt: args[2], step: args[12] });
-        return { ok: true };
-      },
-      broadcastBoardChat: (_project: string, _event: string, { error }: { error: string }) => {
-        errors.push(error);
-      },
-      callCli: (_project: string, args: string[], input: unknown) => f.cli(args, input),
-      launchTask: async (_project: string, id: string, _review: unknown, _thread: unknown, revision: number,
-        _retry: unknown, _schedule: unknown, _resolve: unknown, _extra: unknown, autoMode: boolean,
-        _manual: boolean, autoQueueRevision: number) => {
-        launches.push(id);
-        return f.cli(["start", id], { revision, autoMode, autoQueueRevision });
-      },
-    });
-    const tick = async () => {
-      watch.board = await list();
-      runtime.scheduleAutoBoard(watch);
-      while (runtime.autoBoards.get(watch)?.running) {
-        await wait(1);
-      }
-      assert.deepEqual(errors, []);
-    };
+    const { tick, watch, notices, launches, turns } = await reserveDispatcher(f, cli);
     await tick();
     assert.deepEqual(watch.board.tasks.map((task: Task) => task.status).sort(), ["blocked", "done"]);
     assert.equal(notices.length, 1);
