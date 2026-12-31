@@ -102,6 +102,38 @@ test("manager diagnostics distinguish waiting, available time, recovery and stop
   assert.deepEqual(read(), idle);
 });
 
+test("manager diagnostics separate idle time from holds and owner answers without a status change", () => {
+  const goal = { id: "g", status: "active", iterativeGoalId: "g", objective: "Plan" };
+  const task = createTask("T-0566", { actor: "user", title: "Draft" });
+  const autoQueue = { revision: 1, paused: false, order: [], held: [task.id] };
+  const settings = { autoMode: true, autoQueue, archiveAfterDays: null, integrationMode: "merge" as const };
+  const board = { project: "p", settings, tasks: [task] };
+  const read = (kind: "owner" | "resumed") => {
+    const wait = planningWait({ kind, task: task.id, revision: task.revision }, "p", goal.id, kind, [task]);
+    Object.assign(task, { activity: taskActivity(task) });
+    return managerStatus(board, goal, {
+      goalId: goal.id, enabled: true, questions: [], lastTurnAt: 10_000, planningWait: wait,
+    }, [], 4, 100_000);
+  };
+  assert.equal(read("resumed").satisfied, false);
+  autoQueue.held = [];
+  const released = read("resumed");
+  assert.deepEqual([released.status, released.satisfied, released.waitingMs, released.idleMs],
+    ["idle", true, null, null]);
+  assert.match(released.lines.join(" "), /Простой .*неизвестно.*Ожидание .*неизвестно/);
+  task.awaitingOwnerAnswer = true;
+  assert.equal(read("owner").satisfied, false);
+  task.awaitingOwnerAnswer = false;
+  assert.equal(read("owner").idleMs, null);
+  task.history.push({ ...task.history[0], action: "chat", actor: "user", from: "draft", to: "draft",
+    expertMessage: { from: "owner", to: "agent", replyTo: 1 }, at: new Date(80_000).toISOString() });
+  const answered = read("owner");
+  assert.deepEqual([answered.status, answered.satisfied, answered.waitingMs, answered.idleMs],
+    ["idle", true, 70_000, 20_000]);
+  task.history.at(-1)!.at = new Date(5_000).toISOString();
+  assert.equal(read("owner").idleMs, null);
+});
+
 test("manager diagnostics follow the same unconsumed status event as dispatch", () => {
   const goal = { id: "g", status: "active", iterativeGoalId: "g", objective: "Watch" };
   const settings = { autoMode: true, autoModeEnabledAt: 20_000, archiveAfterDays: null, integrationMode: "merge" as const };
@@ -399,7 +431,20 @@ test("board decisions follow current recipients and project delegation on an iso
   };
   checkDecision("draft", false);
   assert.deepEqual(read().reasons, []);
+  const required = () => {
+    saveIterativeGoal(project, { ...state, rules: [], requiredDraftId: draft.id });
+    return cli(["manager-status"]);
+  };
+  const waiting = required();
+  assert.deepEqual([waiting.event, waiting.conditionKind, waiting.satisfied, waiting.status],
+    [draft.id, "draft", false, "waiting"]);
   confirmFixtureDraft(project, draft.id);
+  const available = required();
+  assert.deepEqual([available.event, available.conditionKind, available.satisfied, available.status],
+    [draft.id, "draft", true, "pending"]);
+  assert.match(available.next, /утверждения/);
+  assert.ok(available.lines.includes(available.reason));
+  saveIterativeGoal(project, state);
   assert.deepEqual(read().reasons, [{ kind: "draft", id: draft.id, revision: draft.revision }]);
   checkDecision("draft", true);
   const approval = { actor: "manager", goalDecision: goalId, revision: draft.revision };

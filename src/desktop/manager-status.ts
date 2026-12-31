@@ -58,12 +58,20 @@ export function managerStatus(board: { project: string; settings: BoardSettings;
   const released = free > 0 && release && (release.releasedAt ?? 0) > epoch && release.id !== state.executorReleaseId;
   const stopped = Boolean(state.planningProblem || state.reserveAttempt === "stopped");
   const changed = state.waitFor !== undefined && state.waitFor !== waitFor;
-  const reconsider = stopped && target !== null && (!wait || satisfied) &&
-    (changed || released || confirmedDrafts?.length);
+  const draft = target !== null && (!wait || satisfied) ? confirmedDrafts?.[0] : undefined;
+  const reconsider = stopped && target !== null && (!wait || satisfied) && (changed || released);
+  const pendingAction = decision || trigger || due || draft || reconsider;
   if (decision) {
     conditionKind = decision.kind;
     event = decision.id;
     satisfied = true;
+  } else if (draft) {
+    conditionKind = "draft";
+    event = draft;
+    satisfied = true;
+  } else if (state.requiredDraftId && !wait && !trigger && !due) {
+    conditionKind = "draft";
+    satisfied = false;
   } else if ((!event || trigger || due) && (watched || nextAt !== undefined)) {
     if (due || !watched) {
       conditionKind = "interval";
@@ -76,8 +84,8 @@ export function managerStatus(board: { project: string; settings: BoardSettings;
       satisfied = found ? Boolean(trigger) : null;
     }
   }
-  if (reconsider && !trigger && !decision && !due) {
-    event = confirmedDrafts?.[0] ?? (released ? "executor-release" : "reserve");
+  if (reconsider && !trigger && !decision && !due && !draft) {
+    event = released ? "executor-release" : "reserve";
     conditionKind = "reserve";
     satisfied = true;
   }
@@ -100,13 +108,18 @@ export function managerStatus(board: { project: string; settings: BoardSettings;
     status = "paused";
     reason = "Цель, авторежим или очередь на паузе";
   } else if (goal.status === "active") {
-    if (stopped && !reconsider && !trigger && !decision && !due) {
+    if (stopped && !pendingAction) {
       status = "stopped";
       reason = state.planningProblem || "Попытки исчерпаны";
-    } else if (reconsider || decision || trigger || due) {
+    } else if (pendingAction) {
       status = "pending";
-      reason = reconsider && !decision && !trigger && !due ? "Условия резерва изменились" : "Условие запуска выполнено";
-      next = "Проверить возможность хода";
+      if (conditionKind === "draft") {
+        reason = "Черновик доступен для утверждения";
+        next = "Проверить возможность утверждения черновика";
+      } else {
+        reason = reconsider && !decision && !trigger && !due ? "Условия резерва изменились" : "Условие запуска выполнено";
+        next = "Проверить возможность хода";
+      }
       deadline = retryAt ?? (due ? nextAt : undefined) ?? null;
     } else if (wait && satisfied === false) {
       status = "waiting";
@@ -145,10 +158,27 @@ export function managerStatus(board: { project: string; settings: BoardSettings;
     }
   }
 
-  const unblocked = wait?.kind === "unblocked" && satisfied && conditionKind === wait.kind;
-  const resumedAt = unblocked ? Date.parse(card?.activity?.unblocked?.at ?? "") : 0;
+  const finished = card?.activity?.status?.at;
+  let end: number | undefined;
+  if (satisfied === false) {
+    end = now;
+  } else if (satisfied && conditionKind === "interval") {
+    end = nextAt;
+  } else if (satisfied && trigger && !decision && !wait && !legacyId && !draft) {
+    end = trigger.kind === "idle" ? undefined : marker?.at;
+  } else if (satisfied && wait?.kind === "budget") {
+    end = state.availableSince;
+  } else if (satisfied && wait?.kind === "unblocked") {
+    end = Date.parse(card?.activity?.unblocked?.at ?? "");
+  } else if (satisfied && wait?.kind === "owner") {
+    end = Date.parse(card?.activity?.ownerAnswered?.at ?? "");
+  } else if (satisfied && finished && (card?.status === "done" || wait?.kind === "result")) {
+    end = Date.parse(finished);
+  }
+  const knownEnd = end && end <= now && (!last || end >= last) ? end : null;
+  const waitingMs = knownEnd && last ? knownEnd - last : null;
   // Only count time after the last transition that could have kept the board busy.
-  let since = Math.max(resumedAt, state.availableSince ?? 0, settings.autoModeEnabledAt ?? 0, state.observingSince ?? 0, last ?? 0,
+  let since = Math.max(knownEnd ?? 0, state.availableSince ?? 0, settings.autoModeEnabledAt ?? 0, state.observingSince ?? 0, last ?? 0,
     release?.releasedAt ?? 0);
   if (status === "idle") {
     for (const task of tasks) {
@@ -158,23 +188,9 @@ export function managerStatus(board: { project: string; settings: BoardSettings;
       }
     }
   }
-  const idleMs = status !== "idle" ? 0 : since && since <= now ? now - since : null;
-  const finished = card?.activity?.status?.at;
-  let end: number | undefined;
-  if (satisfied === false) {
-    end = now;
-  } else if (unblocked) {
-    end = resumedAt;
-  } else if (satisfied && conditionKind === "interval") {
-    end = nextAt;
-  } else if (satisfied && trigger && !decision && !wait && !legacyId) {
-    end = trigger.kind === "idle" ? undefined : marker?.at;
-  } else if (satisfied && wait?.kind === "budget") {
-    end = state.availableSince;
-  } else if (satisfied && finished && card?.status === "done") {
-    end = Date.parse(finished);
-  }
-  const waitingMs = end && last && last <= end && end <= now ? end - last : null;
+  // A manual hold can disappear without a timestamp in the card history.
+  const unknownEnd = satisfied && wait && !knownEnd;
+  const idleMs = status !== "idle" ? 0 : !unknownEnd && since && since <= now ? now - since : null;
   event ??= active?.id;
   const unknown = "неизвестно";
   const time = (at: number | null) => at && Number.isSafeInteger(at) && at > 0 && at <= 8.64e15 ?
