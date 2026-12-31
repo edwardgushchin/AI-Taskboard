@@ -388,6 +388,8 @@ const commands = new Map<string, string[]>([
   ["approve", ["approve"]], ["review", ["review"]], ["review-queue", ["review-queue"]], ["accept", ["accept"]],
   ["return-to-draft", ["return-to-draft"]],
   ["restore-changes", ["restore-changes"]],
+  ["retain-artifacts", ["retain-artifacts"]],
+  ["accepted-artifact", ["accepted-artifact"]],
   ["attachment-cover", ["attachment", "cover"]],
   ["request-changes", ["request-changes"]], ["cancel", ["cancel"]], ["cleanup", ["cleanup"]],
   ["cleanup-status", ["cleanup-status"]],

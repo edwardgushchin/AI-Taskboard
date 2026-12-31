@@ -205,6 +205,9 @@ test("copy defers under writer locks and restores only verified board data", t =
   const archived = createWithAttachments(store, createTask("T-0002", { actor: "user", title: "Archive" }), attachments);
   store.save(changeTask(archived, "cancel", { reason: "Archive" }));
   saveArtifacts(store, archived.id, project, ["source.txt"], false, { area: "saved-artifacts" });
+  const bucket = join("accepted-artifacts", artifactFiles(store, archived.id, "saved-artifacts")[0].sha256);
+  mkdirSync(join(data, bucket), { recursive: true });
+  writeFileSync(join(data, bucket, active.id), "uploaded bytes");
   store.index.settings.name = "Preserved title";
   store.index.settings.archiveAfterDays = 0;
   store.index.settings.autoMode = true;
@@ -234,6 +237,7 @@ test("copy defers under writer locks and restores only verified board data", t =
   assert.equal(readTask(restored, archived.id).title, archived.title);
   const [savedArtifact] = artifactFiles(restored, archived.id, "saved-artifacts");
   assert.equal(readFileSync(savedArtifact.file, "utf8"), "uploaded bytes");
+  assert.equal(readFileSync(join(restored.location.directory, bucket, active.id), "utf8"), "uploaded bytes");
   assert.equal(readFileSync(join(restored.location.directory, "worklog", "entry.md"), "utf8"), "local journal");
   assert.equal(readFileSync(join(restored.location.directory, "review-history.json"), "utf8"), "[]");
   for (const task of [active, archived]) {

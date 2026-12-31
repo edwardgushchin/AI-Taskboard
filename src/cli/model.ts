@@ -538,6 +538,18 @@ export interface Task {
     lintExceptions?: import("./lint-exceptions.ts").LintException[];
     summary: string; checks: string[]; limitations: string[]; noChanges?: { head: string | null };
     artifactEvidence?: { stage: string; output: string; kind: ArtifactKind; source: string; sha256: string }[];
+    retention?: {
+      needsConfirmation?: true;
+      project: string;
+      task: string;
+      revision: number;
+      submitted: string | null;
+      accepted?: string | null;
+      treeMatches?: boolean;
+      calculation: Record<string, unknown>;
+      files: { source: string; sha256: string; bytes: number }[];
+      uniqueBytes: number;
+    };
     reviewArtifacts?: { source: string; sha256: string }[];
     qaArtifacts?: { source: string; sha256: string; reused?: true }[] };
   artifacts?: { source: string; file: string; sha256: string }[];

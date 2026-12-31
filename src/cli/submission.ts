@@ -552,6 +552,31 @@ function verifyChecks(store: BoardStore, task: Task, snapshot: Snapshot, targetH
   return evidence;
 }
 
+function recordGitSubmission(task: Task, git: TaskGit, result: SubmitIntent["result"]) {
+  const updated = record({ ...task, result, git }, "submit", "agent", "review", result.summary);
+  const selection = task.result?.retention;
+  if (!selection || !git.submission || (!task.acceptanceRepair && !isMergeRepair(task))) {
+    return updated;
+  }
+  const files = selection.files.filter(file => result.reviewArtifacts?.some(
+    item => item.source === file.source && item.sha256 === file.sha256,
+  ));
+  const changed = selection.needsConfirmation || files.length !== selection.files.length;
+  const sizes = new Map(files.map(file => [file.sha256, file.bytes]));
+  result.retention = {
+    ...selection, files, revision: updated.revision, submitted: git.submission.sha,
+    uniqueBytes: [...sizes.values()].reduce((total, bytes) => total + bytes, 0),
+    ...(changed ? { needsConfirmation: true } : {}),
+  };
+  if (changed && updated.acceptanceRepair) {
+    updated.acceptanceRepair = {
+      ...updated.acceptanceRepair, phase: "failed",
+      reason: "Selected materials changed. Confirm the files to retain from the repaired submission.",
+    };
+  }
+  return updated;
+}
+
 export function submitTask(store: BoardStore, task: Task, input: Record<string, unknown>, environments?: Environments): Task {
   if (task.schedule) throw new TaskboardError("INVALID_TRANSITION", "Record the recurring task result with progress instead of submitting it for review.");
   requireCurrentExpertPlan(task, true);
@@ -653,9 +678,8 @@ export function submitTask(store: BoardStore, task: Task, input: Record<string, 
         throw new TaskboardError("INVALID_COMMIT_MESSAGE", "Confirm the existing Conventional Commit message with this task's trailer.");
       }
       const verified = withArtifactEvidence(store, task, path, input, result, snapshot.artifactEvidence, reports);
-      return store.save(record({
-        ...task, result: verified, git: { ...context, submission: { sha: snapshot.head, message, base: snapshot.base } },
-      }, "submit", "agent", "review", result.summary));
+      const submission = { sha: snapshot.head, message, base: snapshot.base };
+      return store.save(recordGitSubmission(task, { ...context, submission }, verified));
     }
     if (!snapshot.paths.length) {
       throw new TaskboardError("NO_CHANGES", "Use noChanges: true to submit a completed result without Git changes.");
@@ -738,9 +762,8 @@ export function submitTask(store: BoardStore, task: Task, input: Record<string, 
     return task;
   }
   verifyIntent(head);
-  const updated = store.save(record({
-    ...task, result: intent.result, git: { ...context, submission: { sha: head, message, base: intent.snapshot.base } },
-  }, "submit", "agent", "review", intent.result.summary));
+  const submission = { sha: head, message, base: intent.snapshot.base };
+  const updated = store.save(recordGitSubmission(task, { ...context, submission }, intent.result));
   removeFile(pendingPath);
   return updated;
 }

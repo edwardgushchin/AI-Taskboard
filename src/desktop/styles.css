@@ -1037,6 +1037,18 @@ body:has(.sheet[open])::after { position: fixed; inset: 0; z-index: 4; content: 
 .task-details-content { margin: 0; padding: 12px 14px 14px; border-top: 1px solid var(--border); }
 .task-details-content h3 { margin: 0 0 4px; color: var(--muted); font-size: 12px; font-weight: 600; }
 .task-details-content h3:not(:first-child) { margin-top: 12px; }
+.material-choice { display: flex; gap: 6px; align-items: center; }
+.material-choice input { flex: none; }
+#task-review-files label { display: grid; gap: 5px; margin: 12px 0; }
+#task-review-files textarea { min-height: 5em; resize: vertical; }
+.accepted-materials { overflow-wrap: anywhere; }
+.accepted-materials > div { border-top: 1px solid var(--border); padding-block: 8px; }
+.accepted-materials > div > span { margin-inline-end: 8px; }
+.accepted-materials > div > strong { display: block; }
+.accepted-materials small { display: block; margin-block: 4px; color: var(--muted); }
+.accepted-materials .button + .button { margin-inline-start: 6px; }
+.accepted-materials pre { white-space: pre-wrap; max-height: 24rem; overflow: auto; }
+.accepted-materials img { max-width: 100%; }
 .task-review-files { list-style: none; margin: 0; padding: 0; }
 .task-review-file.button {
   display: flex; justify-content: space-between; align-items: center; gap: 8px 12px; flex-wrap: wrap;

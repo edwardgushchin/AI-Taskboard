@@ -170,7 +170,7 @@ export function openReviewArtifact(store: BoardStore, task: Task, input: Record<
   return openSavedArtifact(artifact, format, offset);
 }
 
-function openSavedArtifact(artifact: ReturnType<typeof artifactFiles>[number], format: ArtifactKind, offset: number) {
+export function openSavedArtifact(artifact: ReturnType<typeof artifactFiles>[number], format: ArtifactKind, offset: number) {
   directory(dirname(artifact.file));
   if (!lstatSync(artifact.file, { throwIfNoEntry: false })?.isFile()) {
     throw new TaskboardError("ARTIFACT_NOT_FOUND", "The saved material is unavailable.");
@@ -192,8 +192,8 @@ export function readSavedPng(store: BoardStore, path: string) {
   return "pngBase64" in result ? { name: basename(artifact.file), base64: result.pngBase64 } : null;
 }
 
-function readArtifactBytes(fd: number, kind: ArtifactKind, gzip?: boolean) {
-  const limit = 1024 * 1024 * (kind === "png" ? 4 : 1);
+export function readArtifactBytes(fd: number, kind: ArtifactKind | "binary", gzip?: boolean) {
+  const limit = kind === "binary" ? maxAttachmentBytes : 1024 * 1024 * (kind === "png" ? 4 : 1);
   try {
     const entry = fstatSync(fd);
     if (!entry.isFile() || entry.size > limit) {
@@ -582,7 +582,7 @@ function savedChecksum(path: string, gzip?: boolean, expectedBytes?: number) {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
-function verifyArtifact(path: string, sha256: string, gzip?: boolean, expectedBytes?: number): void {
+export function verifyArtifact(path: string, sha256: string, gzip?: boolean, expectedBytes?: number): void {
   directory(dirname(path));
   const entry = lstatSync(path);
   if (!entry.isFile() || entry.size > maxAttachmentBytes || savedChecksum(path, gzip, expectedBytes ?? entry.size) !== sha256) {
