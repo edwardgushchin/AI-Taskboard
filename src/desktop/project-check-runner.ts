@@ -196,6 +196,18 @@ function wslCargo(rule: Rule) {
   return rule.localPlatform?.startsWith("WSL ") && rule.program === "cargo";
 }
 
+export function wslCargoWait(ready: unknown, start: number, end: number) {
+  const marker = Buffer.isBuffer(ready) ? ready.toString() : undefined;
+  switch (marker) {
+    case "+":
+      return;
+    case "W":
+      return { wslWaitStart: start, wslWaitMs: end - start };
+    default:
+      throw new Error("WSL Cargo supervisor failed to acquire the lock");
+  }
+}
+
 function lintBase(snapshot: Snapshot) {
   return snapshot.base ?? snapshot.targetHead;
 }
@@ -440,13 +452,10 @@ async function run(project: string, file: string, report: Result, rustImage: Rus
         if (wslCargo(rule)) {
           const start = Date.now();
           const ready = await Promise.race([once(child.stdout, "data").then(([data]) => data), exit]);
-          report.wslWaitStart = start;
-          report.wslWaitMs = Date.now() - start;
           controller.signal.throwIfAborted();
-          if (!Buffer.isBuffer(ready) || !/^[+W]$/.test(ready.toString())) {
-            throw new Error("WSL Cargo supervisor failed to acquire the lock");
-          }
-          if (ready.toString() === "W") {
+          const waited = wslCargoWait(ready, start, Date.now());
+          if (waited) {
+            Object.assign(report, waited);
             await ensureCurrent?.();
             controller.signal.throwIfAborted();
           }

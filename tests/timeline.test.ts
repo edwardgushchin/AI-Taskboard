@@ -16,6 +16,7 @@ import { claimTeamMailNotification, finishTeamMailNotification, sendTeamMessage 
 import { initializeBoard, locateBoard, onBoard } from "../src/cli/storage.ts";
 import { recordCheck, recordProvider } from "../src/cli/timeline.ts";
 import { createAgentSlots } from "../src/desktop/agent-limits.ts";
+import { wslCargoWait } from "../src/desktop/project-check-runner.ts";
 import {
   beginTurnRecovery, forgetExecutor, registerRuntime, reviewOutcome, runtimeEntries, runtimeTransaction,
 } from "../src/desktop/board-runtime.ts";
@@ -364,10 +365,15 @@ test("daily summary clips concurrent attempts, counts observed capacity and pres
     const unknown = dailySummary(locateBoard(project), filter);
     assert.equal(unknown.idle, 2.1);
     assert.equal(unknown.empty, null);
-    journal.exec("DELETE FROM events WHERE seq=3");
+    // Lose the release itself. No later orphan release can signal the missing run.
+    journal.exec("DELETE FROM events WHERE attempt='a' AND event='release'");
     const partial = dailySummary(locateBoard(project), filter);
     assert.ok(partial.gaps.includes("missing-event"));
-    assert.ok(partial.unknown > data.unknown);
+    assert.ok(partial.gaps.includes("unpaired"));
+    assert.ok(partial.idle !== null && partial.idle > 0);
+    assert.equal(partial.projectIdle, null);
+    journal.exec("DELETE FROM events WHERE seq=3");
+    assert.ok(dailySummary(locateBoard(project), filter).unknown > data.unknown);
   } finally {
     journal.close();
   }
@@ -457,6 +463,50 @@ test("daily summary rejects malformed filters and respects short and long local 
   }
 });
 
+test("draft decisions close only linked questions until confirmation", t => {
+  const { project, board, run } = fixture(t);
+  run(["create"], plannedDraft({ title: "Draft" }));
+  const path = join(board, "tasks", task + ".json");
+  const card = JSON.parse(readFileSync(path, "utf8"));
+  const filter = { date: "2026-03-01", timeZone: "UTC" };
+  const at = (minute: number) => new Date(Date.UTC(2026, 2, 1, 0, minute)).toISOString();
+  const read = () => {
+    writeFileSync(path, JSON.stringify(card));
+    return dailySummary(locateBoard(project), filter).checkDetails[task].day;
+  };
+  const chat = { model: "fixture", effort: "low", dialogueAudience: "owner" };
+  const question = { action: "chat", actor: "agent", ownerQuestion: true, chat };
+  const linked = { question: 1, messageId: "answer", update: 3, revision: 3 };
+  card.history = [
+    { ...question, at: at(0), text: "A?" },
+    { ...question, at: at(2), text: "B?" },
+    { action: "update", actor: "manager", at: at(4) },
+    { action: "draft-discussion-settled", actor: "agent", at: at(5), draftOwnerAnswers: [linked] },
+  ];
+  const partial = read();
+  assert.equal(partial.waits[0].durationMs, 300000);
+  assert.equal(partial.waits[1].durationMs, null);
+  assert.equal(partial.waitingMs, 300000);
+  card.history.push({
+    action: "chat", actor: "agent", chat, text: "Confirmed", at: at(10),
+    ownerQuestionsResolved: true, draftOwnerAnswers: [linked],
+  });
+  const complete = read();
+  assert.equal(complete.waits[0].durationMs, 300000);
+  assert.equal(complete.waits[1].durationMs, 480000);
+  assert.deepEqual(complete.waits[1].events, [task + ":0000000002", task + ":0000000005"]);
+  assert.equal(complete.byReasonMs.decision, 600000);
+  assert.deepEqual(read(), complete);
+});
+
+test("WSL Cargo counts only a confirmed lock wait", () => {
+  assert.equal(wslCargoWait(Buffer.from("+"), 100, 150), undefined);
+  assert.deepEqual(wslCargoWait(Buffer.from("W"), 100, 150), { wslWaitStart: 100, wslWaitMs: 50 });
+  for (const failed of [127, null, Buffer.from(""), Buffer.from("W\n"), Buffer.from("?")]) {
+    assert.throws(() => wslCargoWait(failed, 100, 150), /failed to acquire/);
+  }
+});
+
 test("daily check details join only the matching run, split execution and keep calendar waits unique", t => {
   const { project, run, db } = fixture(t);
   run(["create"], plannedDraft({ title: "QA" }));
@@ -467,7 +517,7 @@ test("daily check details join only the matching run, split execution and keep c
   const id = randomUUID();
   const timing = {
     id, started: stamp(-5), executionStart: stamp(5), queueStart: stamp(-5), queueEnd: stamp(5),
-    wslWaitStart: stamp(6), wslWaitMs: 60000,
+    ...wslCargoWait(Buffer.from("W"), stamp(6), stamp(7)),
   };
   saveCheckLog(dir, task, {
     runId: id, passed: true, truncated: false, started: timing.started, command: "node --test",
@@ -479,6 +529,8 @@ test("daily check details join only the matching run, split execution and keep c
     const insert = journal.prepare("INSERT INTO events(at, task, event, result, reason) VALUES (?,?,?,?,?)");
     const add = (minute: number, event: string, result: string, reason = "") =>
       insert.run(new Date(stamp(minute)).toISOString(), task, event, result, reason);
+    add(16, "capacity", "ready", "1");
+    add(18, "capacity", "ready", "1");
     add(20, "delivery", "retry", "message:7");
     add(20, "retry", "queued", "write-probe");
     add(30, "delivery", "confirmed", "message:7");
@@ -496,6 +548,7 @@ test("daily check details join only the matching run, split execution and keep c
     const input = { date: "2026-03-01", timeZone: "Europe/Moscow" };
     const read = () => run(["daily-summary", "--profile", profile], input);
     const data = read();
+    assert.equal(data.projectIdle, 2 / 60);
     assert.deepEqual(read(), data);
     const { day, lifetime, cost } = data.checkDetails[task];
     assert.deepEqual(cost, { tokens: null, amount: null, currency: null, source: null, completeness: "unknown" });
@@ -517,12 +570,17 @@ test("daily check details join only the matching run, split execution and keep c
     const reason = String(journal.prepare("SELECT reason FROM events WHERE event='check'").get()!.reason);
     const update = journal.prepare("UPDATE events SET reason=? WHERE event='check'");
     update.run(reason.replace(":" + timing.started + ":", "::"));
-    const queueOnly = read().checkDetails[task].day;
+    const incomplete = dailySummary(locateBoard(project), input, stamp(1440), profile);
+    assert.ok(incomplete.gaps.includes("check"));
+    assert.equal(incomplete.idle, 2 / 60);
+    assert.equal(incomplete.projectIdle, null);
+    const queueOnly = incomplete.checkDetails[task].day;
+    assert.equal(queueOnly.attempts[0].executionMs, null);
     assert.equal(queueOnly.attempts[0].beforeStartMs, null);
     assert.equal(queueOnly.byReasonMs.checkQueue, 300000);
     for (const bad of ["12x", "1e2", "0x10"]) {
       update.run(reason.replace(":" + timing.started + ":", ":" + bad + ":"));
-      assert.ok(read().gaps.includes("check"));
+      assert.ok(dailySummary(locateBoard(project), input, stamp(1440), profile).gaps.includes("check"));
     }
     update.run(reason);
     assert.deepEqual(read(), data);

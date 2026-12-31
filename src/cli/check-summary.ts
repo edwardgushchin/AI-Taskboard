@@ -72,7 +72,7 @@ function period(data: ReturnType<typeof details>, from: number, to: number) {
       continue;
     }
     executionMs += elapsed;
-    attempts.push({ ...item, executionMs: elapsed });
+    attempts.push({ ...item, executionMs: execution.length || item.result === "reused" ? elapsed : null });
   }
   const waits = [];
   const groups = new Map<string, Span[]>();
@@ -144,7 +144,10 @@ export class CheckSummary {
     const finish = requested + elapsed;
     const valid = Number.isSafeInteger(requested) && requested >= 0 && requested <= at &&
       (reused || (Number.isSafeInteger(started) && requested <= started && started <= finish && finish <= at));
-    if (runId && (!valid || log?.started !== requested)) {
+    if (!valid && timing.length && !reused) {
+      this.gaps.add("check");
+    }
+    if (runId && log?.started !== requested) {
       this.gaps.add("check-log");
     }
     const execution: Span[] = [];

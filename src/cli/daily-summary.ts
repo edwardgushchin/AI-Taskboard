@@ -100,6 +100,9 @@ export function dailySummary(location: BoardLocation, input: Record<string, unkn
           gaps.add(seq === 1 ? "rotated" : "missing-event");
           seq = Number(row.seq);
           checks.interrupt();
+          if (runs.size) {
+            gaps.add("unpaired");
+          }
           runs.clear();
           previous.clear();
           sample = undefined;
@@ -228,6 +231,11 @@ export function dailySummary(location: BoardLocation, input: Record<string, unkn
         }
         last = at;
       };
+      const draftQuestions = new Set<number>();
+      const answer = (question: number, at: number, event: string) => {
+        checks.transition(id, "question:" + question, at, event);
+        draftQuestions.delete(question);
+      };
       let sequence = 0;
       let previousAt = -Infinity;
       for (const item of readTask(store, id).history) {
@@ -238,12 +246,26 @@ export function dailySummary(location: BoardLocation, input: Record<string, unkn
           break;
         }
         previousAt = at;
+        if (item.to === "draft") {
+          draftQuestions.clear();
+        }
+        for (const linked of item.draftOwnerAnswers ?? []) {
+          answer(linked.question, at, event);
+        }
+        if (item.ownerQuestionsResolved && item.action === "chat" && item.actor === "agent") {
+          for (const question of draftQuestions) {
+            answer(question, at, event);
+          }
+        }
+        if (item.ownerQuestion && (item.reopenedQuestion || (item.action === "chat" && item.actor === "agent"))) {
+          draftQuestions.add(sequence);
+        }
         if (item.ownerQuestion || item.messageKind === "question") {
           checks.transition(id, "question:" + sequence, at, event, "question", "decision");
         }
         const reply = item.replyToMessage ?? item.expertMessage?.replyTo ?? item.managerResolution?.question;
         if (reply && item.messageKind !== "question") {
-          checks.transition(id, "question:" + reply, at, event);
+          answer(reply, at, event);
         }
         if (at >= end) {
           continue;
