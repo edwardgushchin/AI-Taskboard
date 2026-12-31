@@ -1558,6 +1558,17 @@ function showQueueHourglass(target, queueLabel) {
   target.hidden = false;
 }
 
+function showQueuePause(target, label) {
+  const pause = icon("debug-pause");
+  pause.classList.add("task-budget-pause");
+  pause.removeAttribute("aria-hidden");
+  pause.setAttribute("role", "img");
+  pause.setAttribute("aria-label", label);
+  pause.title = label;
+  target.replaceChildren(pause);
+  target.hidden = false;
+}
+
 function executorWorking(id) {
   return frame.runningTasks?.includes(id) && !frame.startingTasks?.includes(id);
 }
@@ -1634,7 +1645,12 @@ function renderAgentRunStatus(target, task, { compactQueue = false, meta } = {})
     const label = wait.reason === "scheduled" && boardTask.schedule
       ? t(labels.scheduled) + " " + shortDate(boardTask.schedule.nextAt)
       : t(labels[wait.reason]);
-    target.textContent = label + " · " + shortDate(wait.at);
+    const detail = label + " · " + shortDate(wait.at);
+    if (compactQueue && wait.reason === "quota") {
+      showQueuePause(target, detail);
+      return;
+    }
+    target.textContent = detail;
     target.hidden = false;
     return;
   }
@@ -1727,14 +1743,7 @@ function renderAgentRunStatus(target, task, { compactQueue = false, meta } = {})
         return;
       }
       if (compactQueue) {
-        const pause = icon("debug-pause");
-        pause.classList.add("task-budget-pause");
-        pause.removeAttribute("aria-hidden");
-        pause.setAttribute("role", "img");
-        pause.setAttribute("aria-label", status);
-        pause.title = status;
-        target.replaceChildren(pause);
-        target.hidden = false;
+        showQueuePause(target, status);
         return;
       }
     } else if (routingRetry && (!waitsForReview || routingRetry.exhausted)) {
@@ -1916,13 +1925,15 @@ function cardSignature(task, cover, checkId) {
 }
 
 function card(task) {
-  const audience = task.questionAudience;
-  const questionDescription = audience === "owner" ? "task_question.open_dialogue" : "task_question.waiting_for_manager";
   const cover = cardCover(task);
   const checkId = reviewCheckId(task);
   const signature = cardSignature(task, cover, checkId);
   const previous = boardCards.get(task.id);
   if (previous?.signature === signature) return previous.node;
+  const audience = task.questionAudience;
+  const questionDescription = audience === "owner" ? "task_question.open_dialogue" : "task_question.waiting_for_manager";
+  const questionNumbers = audience === "owner" && task.openOwnerQuestionSequences?.length
+    ? " · #" + task.openOwnerQuestionSequences.join(", #") : "";
   const open = () => showTask(task.id, card.dataset.awaitingAnswer === "true");
   // Keep the two actions as sibling controls instead of nesting a link inside a button.
   let card = previous?.node;
@@ -1949,7 +1960,7 @@ function card(task) {
     bindLocalized(card, "aria-description", () => [
       hasPriority ? t("ui.priority_b114c9b5") + " · " + priorityName(task.priority) : "",
       subtasks.length ? t("ui.subtasks_b409bda5") + " " + completed + "/" + subtasks.length : "",
-      audience ? t(questionDescription) : "",
+      audience ? t(questionDescription) + questionNumbers : "",
     ].filter(Boolean).join(". "), true);
   } else {
     card.removeAttribute("aria-description");
@@ -2010,10 +2021,7 @@ function card(task) {
   if (audience) {
     const label = audience === "owner" ? "task_question.needs_answer" : "task_question.waiting_for_manager";
     const question = taskStatusBadge("question", label, "task-question");
-    if (task.openOwnerQuestionSequences?.length) {
-      question.append(" #" + task.openOwnerQuestionSequences.join(", #"));
-    }
-    bindLocalized(question, "title", () => t(questionDescription));
+    bindLocalized(question, "title", () => t(questionDescription) + questionNumbers);
     meta.append(question);
   } else if (!manualBoard() && draftApprovalState(task) === "ready") {
     meta.append(taskStatusBadge("check", "ui.waiting_for_approval", "task-approval"));
