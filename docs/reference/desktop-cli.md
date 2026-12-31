@@ -14,8 +14,8 @@ ai-taskboard --project . --json check-log T-0001 last-error
 | --- | --- | --- | --- | --- |
 | `source check-history` | Карточка → проверки | `command check-log` | runs, runId, name, reason, exitCode, output, nextOffset | Выбрать сбой перед успешной попыткой и дочитать вывод |
 | `source draftComposer` | Менеджер → остановка приёмки | `command check-log` | runId, stage, platform, command, outcome, output | Сверить по ID запуска после перезапуска |
-| `source projectStatistics.sheet-section` | Статистика → день | `command daily-summary` | totals, gaps, workCalendar | Сменить дату и проверить пропуски |
-| `source loadDay` | День → карточка | `command daily-summary` | tasks по ID | Сравнить длительности за день |
+| `source dailySection.sheet-section` | Статистика → день | `command daily-summary` | totals, gaps, workCalendar | Сменить дату и проверить пропуски |
+| `source loadDay` | День → карточка | `command daily-summary` | tasks и checkDetails по ID | Сравнить длительности за день |
 | `source projectOperations.sheet-section` | Резервные копии → Операции проекта | `command recover-test-data` | dryRun, cards, pending, nextId | Сверить отчёт до подтверждения и после удаления |
 | `source timeline` | Статистика проекта → хронология | `command timeline` | events, ranges, gaps | Ограничить период и сравнить причину остановки |
 | `source worklog-read` | Статистика проекта → журнал работы | `command worklog-read` | id, day, text | Найти запись по месяцу и ID карточки |
@@ -769,6 +769,8 @@ ai-taskboard --json desktop serverBoards.view --input-file args.json
 ```powershell
 '{"args":["daily-summary",null,{"date":"2026-03-01","timeZone":"Europe/Moscow"}]}' | node src/cli/main.ts --project . --json desktop command --stdin
 ```
+
+В карточке и в статистике проекта раздел «Сводка за сутки» показывает [попытки и ожидания](board.md#сводка-за-сутки) за выбранный день и за всё доступное время.
 
 После `daily-summary` передайте `null` вместо ID задачи, затем объект с двумя обязательными полями — календарной датой `date` в формате `YYYY-MM-DD` и именем зоны IANA в `timeZone`. Четвёртый аргумент необязателен. Это точный путь активного проекта для проверки выбора. Несовпадение пути, ID задачи или неверные поля дают `INVALID_INPUT`. Если у проекта нет активной вкладки ни в одном окне, CLI возвращает `BOARD_CHANGED`.
 
