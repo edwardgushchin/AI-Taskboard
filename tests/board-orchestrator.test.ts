@@ -76,7 +76,7 @@ import { recordBoardChange } from "../src/cli/timeline.ts";
 import { LaunchWaits } from "../src/desktop/launch-waits.ts";
 import { hasDispatchPlan, launchableTasks, needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
 import { reserveWait, planningWait, stillWaiting, finishPlanning, goalDecision, sameGoalDecision, verifyGoalDecision, executorSnapshot, acknowledgeInterval, advanceInterval, goalQueueCondition, intervalDeadline, iterativeEnabled, ownerIterationDirective,
-  boardDecisions, goalEventConditions, goalReserveTarget, iterationDirectiveAfterEdit, normalizeGoalRules,
+  boardDecisions, goalCardQuestions, pendingGoalInstructions, goalEventConditions, goalReserveTarget, iterationDirectiveAfterEdit, normalizeGoalRules,
   readIterativeGoal, saveIterativeGoal } from "../src/desktop/iterative-goal.ts";
 import { automationDelivery, pendingReviewApprovals } from "../src/desktop/automation-delivery.ts";
 import { createAgentSlots } from "../src/desktop/agent-limits.ts";
@@ -122,7 +122,7 @@ const dispatcherSource = stripTypeScriptTypes(main.statements.map(node => node.g
   text.startsWith("const projectClosing =") || text.startsWith("let restartQuiescing =") ||
   text.startsWith("function scheduleAutoBoard(")).join("\n"));
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII=", "base64");
-const dispatcherRecovery = { reserveWait, stillWaiting, finishPlanning, boardDecisions, hasDispatchPlan, executorSnapshot, runtimeEntries, onBoard, runtimeLocation, queueMissingExecutorContinuations, taskWriterId, TaskboardError,
+const dispatcherRecovery = { reserveWait, stillWaiting, finishPlanning, boardDecisions, goalCardQuestions, pendingGoalInstructions, hasDispatchPlan, executorSnapshot, runtimeEntries, onBoard, runtimeLocation, queueMissingExecutorContinuations, taskWriterId, TaskboardError,
   mergeDeferred, autoQueuePaused, join, readJson, completedManagerAnswer,
   quotaPlanSettings: () => ({ enabled: false }),
   readAutoBoardVersion: async () => undefined,
@@ -353,7 +353,7 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
     quotaInterruption, refreshQuota: async () => [], quotaPlanSettings,
     managerStatus, currentActiveGoal: activeManagerGoal, currentManagerGoal: managerGoalState, managerGoalBinding,
     acknowledgeInterval, intervalDeadline, iterativeEnabled, ownerIterationDirective, iterationDirectiveAfterEdit,
-    reserveWait, planningWait, stillWaiting, finishPlanning, boardDecisions, normalizeGoalRules, readIterativeGoal, saveIterativeGoal, goalDecision, sameGoalDecision, verifyGoalDecision, structuredClone,
+    reserveWait, planningWait, stillWaiting, finishPlanning, boardDecisions, goalCardQuestions, pendingGoalInstructions, normalizeGoalRules, readIterativeGoal, saveIterativeGoal, goalDecision, sameGoalDecision, verifyGoalDecision, structuredClone,
     applicationUpdates, applicationUpdateTools, updateOwner: undefined, updateProject: undefined,
     scheduleAutoBoard: () => {}, scheduleDraftDiscussions: () => {}, scheduleLimitChat: () => {},
     scheduleDraftDiscussionChecks: () => {},
@@ -13501,6 +13501,60 @@ for (const status of ["paused", "complete", "active"] as const) {
     assert.equal(frame.managerStatus.goal, status);
   });
 }
+
+test("manager diagnostics track owner instructions, thread drafts and goal card questions", async t => {
+  const { f, id } = await goalIterationFixture(t, false);
+  const state = { goalId: id, enabled: true, questions: [] as string[] };
+  saveIterativeGoal(f.project, state);
+  const board = (await f.cli(["list", "--compact"])).data;
+  const watch = f.schedule(board, async () => assert.fail());
+  const panel = goalPanelFixture(f.project);
+  panel.historyGoalUpdater()({ goal: { status: "active", objective: "Review this queue" } });
+  const check = async (kind?: string, event?: string) => {
+    const frame = watch.frame();
+    panel.refresh(frame);
+    const reply = await f.cli(["manager-status"]);
+    assert.ok(reply.ok, JSON.stringify(reply));
+    for (const status of [frame.managerStatus, reply.data]) {
+      assert.equal(status.conditionKind, kind);
+      assert.equal(status.event, event ?? null);
+      assert.equal(status.satisfied, kind ? true : null);
+      assert.equal(status.status === "pending", Boolean(kind));
+      assert.ok(panel.diagnostics.textContent.includes(status.reason));
+      assert.ok(panel.diagnostics.textContent.includes(status.next));
+    }
+  };
+  await check();
+  const message = goalMessages(f.project, id, { text: "Check the release" });
+  await check("instructions", message.id);
+  assert.equal(goalMessages(f.project, id)[0].status, "pending");
+  saveIterativeGoal(f.project, { ...state, questions: [message.id] });
+  await check();
+  goalMessages(f.project, id, { id: message.id, status: "applied", reply: "Checked" });
+  saveIterativeGoal(f.project, state);
+  await check();
+
+  const created = await f.cli(["create"], plannedDraft({
+    actor: "manager", title: "Thread draft", tags: ["goal"], goalThreadId: f.threadId,
+  }));
+  assert.ok(created.ok, JSON.stringify(created));
+  const draft = created.data;
+  assert.equal(draft.managerGoalId, undefined);
+  assert.notEqual(f.threadId, id);
+  confirmFixtureDraft(f.project, draft.id);
+  await watch.refresh();
+  await check("draft", draft.id);
+  const approved = await f.cli(["approve", draft.id]);
+  assert.ok(approved.ok, JSON.stringify(approved));
+  const question = await f.cli(["expert-message", draft.id], {
+    to: "manager", kind: "question", text: "Which platform?",
+  });
+  assert.ok(question.ok, JSON.stringify(question));
+  await watch.refresh();
+  await check("instructions", draft.id);
+  saveIterativeGoal(f.project, { ...state, questions: [draft.id + ":" + question.data.sequence] });
+  await check();
+});
 
 test("manager diagnostics refresh across tabs, executor acquisition and board reopen", async t => {
   const { f, board, id, draft, step } = await goalIterationFixture(t, false);

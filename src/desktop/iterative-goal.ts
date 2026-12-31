@@ -465,6 +465,37 @@ export function goalReserveTarget(rule: Extract<GoalRule, { kind: "reserve" }>, 
   return rule.threshold === "multiplier" ? rule.value * limit : rule.value;
 }
 
+type GoalInbox = NonNullable<Parameters<typeof boardDecisions>[1]["managerInbox"]>;
+
+export function goalCardQuestions(board: {
+  tasks: Pick<Task, "id" | "managerGoalId" | "goalThreadId">[];
+  managerInbox?: GoalInbox;
+}, goalId: string, threadId?: string) {
+  const keys = new Set<string>();
+  if (!board.managerInbox?.length) return keys;
+  const cards = new Set(board.tasks.filter(task => task.managerGoalId
+    ? task.managerGoalId === goalId
+    : task.goalThreadId && task.goalThreadId === threadId).map(task => task.id));
+  for (const message of board.managerInbox) {
+    if (!message.draftQuestion && (message.kind === "question" || message.kind === "decision") && cards.has(message.id)) {
+      keys.add(message.id + ":" + message.sequence);
+    }
+  }
+  return keys;
+}
+
+export function pendingGoalInstructions(state: IterativeGoalState, messages: GoalInbox, questions: Set<string>,
+  inbox: { id: string; status: string }[]) {
+  const handled = new Set(state.questions);
+  const pending = messages.filter(message => {
+    const key = message.id + ":" + message.sequence;
+    return questions.has(key) && !handled.has(key);
+  });
+  const owner = inbox.filter(message => message.status === "pending" && !handled.has(message.id));
+  const questionKeys = [...pending.map(message => message.id + ":" + message.sequence), ...owner.map(message => message.id)];
+  return { pending, questionKeys };
+}
+
 export function boardDecisions(state: IterativeGoalState, board: {
   settings: BoardSettings;
   tasks: (Pick<Task, "id" | "status" | "revision" | "draftBriefRevision" | "schedule"> & {

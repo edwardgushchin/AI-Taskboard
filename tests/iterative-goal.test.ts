@@ -20,7 +20,7 @@ import type { TaskEvent } from "../src/cli/model.ts";
 
 test("manager diagnostics distinguish waiting, available time, recovery and stopped attempts", () => {
   const now = 100_000;
-  const goal = { id: "g", status: "active", iterativeGoalId: "g", objective: "Plan" };
+  const goal = { id: "g", threadId: "thread", status: "active", iterativeGoalId: "g", objective: "Plan" };
   const settings = { autoMode: true, archiveAfterDays: null, integrationMode: "merge" as const };
   const task = createTask("T-0566", { actor: "user", title: "Starmorrow" });
   task.status = "review";
@@ -103,7 +103,7 @@ test("manager diagnostics distinguish waiting, available time, recovery and stop
 });
 
 test("manager diagnostics separate idle time from holds and owner answers without a status change", () => {
-  const goal = { id: "g", status: "active", iterativeGoalId: "g", objective: "Plan" };
+  const goal = { id: "g", threadId: "thread", status: "active", iterativeGoalId: "g", objective: "Plan" };
   const task = createTask("T-0566", { actor: "user", title: "Draft" });
   const autoQueue = { revision: 1, paused: false, order: [], held: [task.id] };
   const settings = { autoMode: true, autoQueue, archiveAfterDays: null, integrationMode: "merge" as const };
@@ -135,7 +135,7 @@ test("manager diagnostics separate idle time from holds and owner answers withou
 });
 
 test("manager diagnostics follow the same unconsumed status event as dispatch", () => {
-  const goal = { id: "g", status: "active", iterativeGoalId: "g", objective: "Watch" };
+  const goal = { id: "g", threadId: "thread", status: "active", iterativeGoalId: "g", objective: "Watch" };
   const settings = { autoMode: true, autoModeEnabledAt: 20_000, archiveAfterDays: null, integrationMode: "merge" as const };
   const task = createTask("T-0566", { actor: "user", title: "Watch" });
   const board = { project: "p", settings, tasks: [task] };

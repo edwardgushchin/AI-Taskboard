@@ -128,7 +128,7 @@ import { readManagerImage, saveManagerImage } from "./manager-images.ts";
 import { createAgentSlots, desktopAppName, parseAgentLimits, readProfileTaskLimits } from "./agent-limits.ts";
 import { acknowledgeInterval, goalQueueCondition, intervalDeadline, iterativeEnabled, ownerIterationDirective,
   executorSnapshot, goalDecision, sameGoalDecision, verifyGoalDecision,
-  reserveWait, planningWait, stillWaiting, finishPlanning, boardDecisions, goalEventConditions, goalReserveTarget, iterationDirectiveAfterEdit, normalizeGoalRules, readIterativeGoal, saveIterativeGoal,
+  reserveWait, planningWait, stillWaiting, finishPlanning, boardDecisions, goalCardQuestions, pendingGoalInstructions, goalEventConditions, goalReserveTarget, iterationDirectiveAfterEdit, normalizeGoalRules, readIterativeGoal, saveIterativeGoal,
   type GoalReason, type IterationDirective, type IterativeGoalState } from "./iterative-goal.ts";
 import type { taskActivity } from "../cli/task-activity.ts";
 import { LaunchWaits } from "./launch-waits.ts";
@@ -3954,18 +3954,9 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
         if (["BOARD_BUSY", "REVISION_CONFLICT", "EXPERT_PHASE_RUNNING"].includes(saved.error.code)) return;
         failed(repair.id + ": " + saved.error.message);
       }
-      const goalQuestions = new Set<string>();
       const goalThread = iterative ? readBoardThread(boardThreadPath(project)) : undefined;
-      if (iterative && !decisions) {
-        const goalTasks = new Set(board.tasks.filter(task => task.managerGoalId
-          ? task.managerGoalId === iterativeId
-          : task.goalThreadId && task.goalThreadId === goalThread?.id).map(task => task.id));
-        for (const message of board.managerInbox ?? []) {
-          if (!message.draftQuestion && (message.kind === "question" || message.kind === "decision") && goalTasks.has(message.id)) {
-            goalQuestions.add(message.id + ":" + message.sequence);
-          }
-        }
-      }
+      const goalQuestions = iterative && iterativeId && !decisions
+        ? goalCardQuestions(board, iterativeId, goalThread?.id) : new Set<string>();
       if (iterative && iterativeId && state && tab && watch.runtime && !controls?.paused) {
         const work = boardWorkRequests.get(key);
         if (work) {
@@ -3988,11 +3979,9 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
               occupied, limit, now, controls, reserve ? goalReserveTarget(reserve, limit) : undefined,
               { state, threadId: goalThread?.id, project, busy: id => executorBusy(project, id, entries) }) :
             { ready: undefined, target: undefined, waitFor: undefined, confirmedDrafts: undefined, reserveDrafts: undefined };
-          const questions = (board.managerInbox ?? []).filter(message => goalQuestions.has(message.id + ":" + message.sequence));
-          const pending = questions.filter(message => !state.questions.includes(message.id + ":" + message.sequence));
           const inbox = goalMessages(project, iterativeId).filter(message => message.status === "pending");
-          const questionKeys = decisions ? [] : [...pending.map(message => message.id + ":" + message.sequence),
-            ...inbox.map(message => message.id).filter(id => !state.questions.includes(id))];
+          const { pending, questionKeys } = pendingGoalInstructions(state, board.managerInbox ?? [], goalQuestions,
+            decisions ? [] : inbox);
           const epoch = board.settings.autoModeEnabledAt ?? 0;
           const deadline = intervalDeadline(state, epoch);
           const due = deadline !== undefined && deadline <= now ? deadline : undefined;

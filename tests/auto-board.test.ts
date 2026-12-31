@@ -22,7 +22,7 @@ import { isDeepStrictEqual } from "node:util";
 import { availableRoleModel } from "../src/desktop/agent-settings.ts";
 import { hasDispatchPlan, launchableTasks, needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
 import { isManualExecutorRequest, matchesQueuedExecutor, turnRecoveryDue, turnRecoveryExhausted, waitingForWriter, type RuntimeEntry } from "../src/desktop/board-runtime.ts";
-import { boardDecisions, executorSnapshot, intervalDeadline, iterativeEnabled, type IterativeGoalState } from "../src/desktop/iterative-goal.ts";
+import { boardDecisions, goalCardQuestions, pendingGoalInstructions, executorSnapshot, intervalDeadline, iterativeEnabled, type IterativeGoalState } from "../src/desktop/iterative-goal.ts";
 import { confirmExecutorTurn } from "../src/desktop/codex-queued-turn.ts";
 import { CodexRpcRejection } from "../src/desktop/codex-rpc.ts";
 import { pendingReviewApprovals } from "../src/desktop/automation-delivery.ts";
@@ -182,7 +182,7 @@ function fixture(mode = "human", readVersion?: () => Promise<string | undefined>
     currentActiveGoal: () => iterativeGoal?.goalId,
     goalMessages: () => [],
     intervalDeadline,
-    hasDispatchPlan, boardDecisions, executorSnapshot, runtimeEntries: () => queued,
+    hasDispatchPlan, boardDecisions, goalCardQuestions, pendingGoalInstructions, executorSnapshot, runtimeEntries: () => queued,
     agentSlots: { ...slots, entries: () => queued, defer: (_: string, id: string) => {
       const index = queued.findIndex(entry => entry.task === id);
       if (index >= 0) queued.splice(index, 1);

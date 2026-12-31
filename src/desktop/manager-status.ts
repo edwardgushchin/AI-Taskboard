@@ -1,11 +1,13 @@
 import { hasDispatchPlan, type DispatchTask } from "./auto-queue.ts";
 import type { RuntimeEntry } from "./board-runtime.ts";
-import { boardDecisions, goalQueueCondition, goalEventConditions, reserveWait, goalReserveTarget, intervalDeadline, iterativeEnabled, stillWaiting, type IterativeGoalState } from "./iterative-goal.ts";
+import { boardDecisions, goalCardQuestions, pendingGoalInstructions, goalQueueCondition, goalEventConditions, reserveWait, goalReserveTarget, intervalDeadline, iterativeEnabled, stillWaiting, type IterativeGoalState } from "./iterative-goal.ts";
 import type { BoardSettings } from "../cli/model.ts";
-import type { managerGoalState } from "../cli/manager-goal.ts";
+import { readGoalMessages, type managerGoalState } from "../cli/manager-goal.ts";
 import type { taskActivity } from "../cli/task-activity.ts";
 
 type Card = DispatchTask & Parameters<typeof stillWaiting>[3][number] & {
+  managerGoalId?: string;
+  goalThreadId?: string;
   activity?: ReturnType<typeof taskActivity>;
 };
 
@@ -23,7 +25,7 @@ export function managerStatus(board: { project: string; settings: BoardSettings;
   const rule = state.rules?.find(rule => rule.kind === "reserve");
   const target = rule ? goalReserveTarget(rule, limit) : state.intervalMs || state.rules?.length ? null : 2 * (limit || 1);
   const { ready, waitFor, confirmedDrafts } = goalQueueCondition(tasks, planned, occupied, limit, now, controls,
-    target ?? 0, { project, state, busy });
+    target ?? 0, { project, state, busy, threadId: goal.threadId });
   const budget = Boolean(state.dispatchPause === "budget" || goal.dailySharePaused || goal.status === "budgetLimited" || goal.status === "usageLimited");
   const wait = state.planningWait;
   const legacy = !wait && !state.requiredDraftId && state.reserveTurn?.waiting ? state.step : undefined;
@@ -46,7 +48,11 @@ export function managerStatus(board: { project: string; settings: BoardSettings;
   const nextAt = intervalDeadline(state, settings.autoModeEnabledAt ?? 0);
   const events = state.rules?.length ? goalEventConditions(state, tasks, settings.autoModeEnabledAt ?? 0, now) : undefined;
   const trigger = events?.reasons.find(reason => "scope" in reason);
-  const decision = boardDecisions(state, board, busy)?.reasons.find(reason =>
+  const decisions = boardDecisions(state, board, busy);
+  const instructions = decisions || !goal.iterativeGoalId ? undefined : pendingGoalInstructions(state,
+    board.managerInbox ?? [], goalCardQuestions(board, goal.id, goal.threadId), readGoalMessages(project, goal.id));
+  const instruction = instructions?.questionKeys[0];
+  const decision = decisions?.reasons.find(reason =>
     reason.kind === "draft" || reason.kind === "question");
   const watched = trigger ?? state.rules?.find(rule => rule.kind !== "reserve");
   const marker = watched && events?.handled[watched.kind + ":" + watched.scope];
@@ -60,10 +66,14 @@ export function managerStatus(board: { project: string; settings: BoardSettings;
   const changed = state.waitFor !== undefined && state.waitFor !== waitFor;
   const draft = target !== null && (!wait || satisfied) ? confirmedDrafts?.[0] : undefined;
   const reconsider = stopped && target !== null && (!wait || satisfied) && (changed || released);
-  const pendingAction = decision || trigger || due || draft || reconsider;
+  const pendingAction = decision || trigger || due || draft || instruction || reconsider;
   if (decision) {
     conditionKind = decision.kind;
     event = decision.id;
+    satisfied = true;
+  } else if (instruction) {
+    conditionKind = "instructions";
+    event = instructions.pending[0]?.id ?? instruction;
     satisfied = true;
   } else if (draft) {
     conditionKind = "draft";
@@ -84,7 +94,7 @@ export function managerStatus(board: { project: string; settings: BoardSettings;
       satisfied = found ? Boolean(trigger) : null;
     }
   }
-  if (reconsider && !trigger && !decision && !due && !draft) {
+  if (reconsider && !trigger && !decision && !due && !draft && !instruction) {
     event = released ? "executor-release" : "reserve";
     conditionKind = "reserve";
     satisfied = true;
@@ -113,7 +123,10 @@ export function managerStatus(board: { project: string; settings: BoardSettings;
       reason = state.planningProblem || "Попытки исчерпаны";
     } else if (pendingAction) {
       status = "pending";
-      if (conditionKind === "draft") {
+      if (instruction) {
+        reason = instructions.pending.length ? "Новое сообщение по карточке цели" : "Новое указание владельца";
+        next = "Проверить возможность хода по сообщению";
+      } else if (conditionKind === "draft") {
         reason = "Черновик доступен для утверждения";
         next = "Проверить возможность утверждения черновика";
       } else {
@@ -164,7 +177,7 @@ export function managerStatus(board: { project: string; settings: BoardSettings;
     end = now;
   } else if (satisfied && conditionKind === "interval") {
     end = nextAt;
-  } else if (satisfied && trigger && !decision && !wait && !legacyId && !draft) {
+  } else if (satisfied && trigger && !decision && !wait && !legacyId && !draft && !instruction) {
     end = trigger.kind === "idle" ? undefined : marker?.at;
   } else if (satisfied && wait?.kind === "budget") {
     end = state.availableSince;
