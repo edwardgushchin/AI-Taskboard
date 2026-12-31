@@ -69,7 +69,7 @@ ai-taskboard --project . --json check-log T-0001 last-error
 | `workflow chat` | `chat ID` | Карточка → диалог, автор сообщения | revision, actor, text, model, effort и при наличии files | Проверить сообщение и файлы в history |
 | `workflow draft-discussion` | `draft-discussion ID` | Обсуждение черновика, диспетчер приложения | phase по текущему состоянию, для привязки хода clientId и turnId | Перечитать draftDiscussion и событие перехода |
 | `workflow defer-owner-question` | `defer-owner-question ID` | Диалог менеджера → task_defer_owner_question | actor manager, revision, question, reason | Сверить deferredOwnerQuestions без ответа владельца |
-| `workflow draft-dependency` | `draft-dependency ID` | Менеджер → вопрос черновика | replyTo, revision, ownerSequence, ownerText, existingId или draft, reviewedMatches | Сверить dependencyId и sequence либо запрос выбора |
+| `workflow draft-dependency` | `draft-dependency ID` | Менеджер → вопрос черновика | replyTo, revision, ownerSequence, ownerText, existingId или draft, reviewedMatches | Для «Да» на вопрос об одном ID сверить `subject` при `authorizeOnly: true` с `existingId`. Проверить dependencyId и sequence либо запрос выбора |
 | `workflow draft-release-dependency` | `draft-release-dependency ID` | Менеджер → исправление зависимости выпуска | replyTo, revision, releaseRevision | Сверить зависимость черновика и веху выпуска |
 | `workflow spawn-child` | `spawn-child ID` | Исполнитель периодической задачи → дочерняя работа | key, basis и existingId либо данные новой карточки | Повтор с тем же key возвращает прежний ID |
 | `workflow message` | `message ID` | Исполнитель → сообщение менеджеру | kind, text, при ответе replyTo | Сверить sequence в manager-inbox |

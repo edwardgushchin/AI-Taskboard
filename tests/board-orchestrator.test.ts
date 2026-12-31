@@ -2355,49 +2355,6 @@ test("compact cards keep quota details on the pause icon and in the task sheet",
   }
 });
 
-test("compact cards keep slot details on the hourglass and in the sheet as the wait changes", () => {
-  const task = { id: "T-0902", status: "ready" };
-  const wait = { reason: "executor-busy", at: "14:24:48" };
-  const render = launchWaitRenderer(task, wait);
-  const target = {
-    hidden: true,
-    textContent: "",
-    indicator: undefined as Record<string, string> | undefined,
-    replaceChildren(node: Record<string, string>) {
-      this.indicator = node;
-      this.textContent = node.textContent ?? "";
-    },
-  };
-  const sheet = { hidden: true, textContent: "" };
-  for (const [reason, at, label] of [
-    ["executor-busy", "14:24:48", "ui.waiting_for_an_available_executor_cc0934a8"],
-    ["reviewer-busy", "14:25:00", "ui.waiting_for_a_reviewer_slot_8918dd95"],
-    ["quota", "14:25:22", "ui.waiting_for_provider_quota"],
-    ["executor-busy", "14:26:00", "ui.waiting_for_an_available_executor_cc0934a8"],
-  ]) {
-    Object.assign(wait, { reason, at });
-    render(target, task, { compactQueue: true });
-    assert.equal(target.hidden, false);
-    if (reason === "quota") {
-      assert.equal(target.textContent, "");
-      assert.equal(target.indicator?.glyph, "debug-pause");
-    } else {
-      assert.equal(target.textContent, "\u231B\uFE0E");
-      assert.equal(target.indicator?.className, "task-queue-indicator");
-    }
-    const detail = label + " · " + at;
-    assert.equal(target.indicator?.role, "img");
-    assert.equal(target.indicator?.title, detail);
-    assert.equal(target.indicator?.["aria-label"], detail);
-    render(sheet, task);
-    assert.equal(sheet.hidden, false);
-    assert.equal(sheet.textContent, detail);
-  }
-  Object.assign(wait, { reason: "held", at: "14:27:00" });
-  render(target, task, { compactQueue: true });
-  assert.equal(target.textContent, "autoMode.held · 14:27:00");
-});
-
 test("compact cards keep owner question numbers out of the visible badge", () => {
   const renderer = source("renderer.js");
   const start = renderer.indexOf("function card(task)");
@@ -2454,6 +2411,49 @@ test("compact cards keep manager and schedule badges without duplicate wait line
     assert.equal(target.hidden, false);
     assert.equal(target.textContent, full);
   }
+});
+
+test("compact cards keep slot details on the hourglass and in the sheet as the wait changes", () => {
+  const task = { id: "T-0902", status: "ready" };
+  const wait = { reason: "executor-busy", at: "14:24:48" };
+  const render = launchWaitRenderer(task, wait);
+  const target = {
+    hidden: true,
+    textContent: "",
+    indicator: undefined as Record<string, string> | undefined,
+    replaceChildren(node: Record<string, string>) {
+      this.indicator = node;
+      this.textContent = node.textContent ?? "";
+    },
+  };
+  const sheet = { hidden: true, textContent: "" };
+  for (const [reason, at, label] of [
+    ["executor-busy", "14:24:48", "ui.waiting_for_an_available_executor_cc0934a8"],
+    ["reviewer-busy", "14:25:00", "ui.waiting_for_a_reviewer_slot_8918dd95"],
+    ["quota", "14:25:22", "ui.waiting_for_provider_quota"],
+    ["executor-busy", "14:26:00", "ui.waiting_for_an_available_executor_cc0934a8"],
+  ]) {
+    Object.assign(wait, { reason, at });
+    render(target, task, { compactQueue: true });
+    assert.equal(target.hidden, false);
+    if (reason === "quota") {
+      assert.equal(target.textContent, "");
+      assert.equal(target.indicator?.glyph, "debug-pause");
+    } else {
+      assert.equal(target.textContent, "\u231B\uFE0E");
+      assert.equal(target.indicator?.className, "task-queue-indicator");
+    }
+    const detail = label + " · " + at;
+    assert.equal(target.indicator?.role, "img");
+    assert.equal(target.indicator?.title, detail);
+    assert.equal(target.indicator?.["aria-label"], detail);
+    render(sheet, task);
+    assert.equal(sheet.hidden, false);
+    assert.equal(sheet.textContent, detail);
+  }
+  Object.assign(wait, { reason: "held", at: "14:27:00" });
+  render(target, task, { compactQueue: true });
+  assert.equal(target.textContent, "autoMode.held · 14:27:00");
 });
 
 test("compact cards keep the next run in the clock title and accessible name only while scheduled", () => {
