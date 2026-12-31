@@ -5566,18 +5566,54 @@ for (const { name, interruptGit, interruptedObserver, earlierBoot, sameBoot, bac
     const lockBytes = readFileSync(lock);
     assert.equal(activeBytes.subarray(0, 4).toString(), "DIRC");
 
-    child.kill();
-    await closed;
+    const observers = new Map<string, number>();
     if (interruptGit) {
       assert.equal(owner.job, true, "The Windows job must be registered before Git starts");
-      const stoppedObservers = earlierBoot || sameBoot ? [".job-ready", ".job-guard"] :
-        interruptedObserver ? [interruptedObserver] : [];
-      for (const suffix of stoppedObservers) {
+      for (const suffix of [".job-ready", ".job-guard"]) {
         const registration = readFileSync(active + suffix, "utf8");
         const observer = Number(/^pid: ([1-9][0-9]*)$/m.exec(registration)?.[1]);
         assert.ok(Number.isSafeInteger(observer), "The registration must identify the process holding the handle");
+        observers.set(suffix, observer);
+      }
+      // Keep the process objects alive through both maintenance passes. Otherwise
+      // Windows can recycle a PID between an observed exit and maintain's probe.
+      const pids = [child.pid, owner.worker, writer.git, writer.filter, ...observers.values()];
+      assert.ok(pids.every(pid => Number.isSafeInteger(pid) && pid > 0 && pid <= 2_147_483_647));
+      const holder = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `
+        $ErrorActionPreference = 'Stop'
+        $processes = Get-Process -Id ${pids.join(",")}
+        foreach ($p in $processes) {
+          $null = $p.Handle
+        }
+        [Console]::WriteLine('ready')
+        [Console]::ReadLine() | Out-Null
+        foreach ($p in $processes) {
+          $p.Dispose()
+        }
+      `], { windowsHide: true, stdio: ["pipe", "pipe", "inherit"] });
+      const stopped = once(holder, "close");
+      t.after(async () => {
+        holder.stdin.end();
+        const [code] = await stopped;
+        assert.equal(code, 0, "Failed to release the Windows process handles");
+      });
+      const lines = createInterface({ input: holder.stdout });
+      const ready = await lines[Symbol.asyncIterator]().next();
+      lines.close();
+      assert.equal(ready.value, "ready");
+      t.diagnostic("Pinned CLI, worker, Git, filter, watcher, guard: " + pids.join(", "));
+    }
+    child.kill();
+    await closed;
+    if (interruptGit) {
+      t.diagnostic("CLI exited");
+      const stoppedObservers = earlierBoot || sameBoot ? [".job-ready", ".job-guard"] :
+        interruptedObserver ? [interruptedObserver] : [];
+      for (const suffix of stoppedObservers) {
+        const observer = observers.get(suffix)!;
         process.kill(observer, "SIGKILL");
         await waitFor(() => exited(observer), "The Windows job observer did not exit");
+        t.diagnostic(suffix + " exited");
       }
       process.kill(owner.worker, "SIGKILL");
       try {
@@ -5587,7 +5623,7 @@ for (const { name, interruptGit, interruptedObserver, earlierBoot, sameBoot, bac
           throw error;
         }
       }
-      await new Promise(resolve => setTimeout(resolve, 250));
+      await waitFor(() => exited(owner.worker) && exited(writer.git), "Worker or Git still running");
       process.kill(writer.filter, 0);
       assert.equal(existsSync(active + ".job-exited"), false, "The job ended while the filter was alive");
     }
@@ -5622,8 +5658,13 @@ for (const { name, interruptGit, interruptedObserver, earlierBoot, sameBoot, bac
 
     writeFileSync(release, "");
     const receipt = active + ".finished";
-    if (earlierBoot) {
+    if (interruptGit) {
+      t.diagnostic("Worker and Git exited, live filter protected during maintenance");
       await waitFor(() => exited(writer.filter), "The Git filter did not exit");
+      await waitFor(() => [...observers.values()].every(exited), "Windows job observers still running");
+      t.diagnostic("Filter and both observers exited");
+    }
+    if (earlierBoot) {
       assert.equal(existsSync(active + ".job-exited"), false);
       const ready = active + ".job-ready";
       const guard = active + ".job-guard";
@@ -5645,7 +5686,6 @@ for (const { name, interruptGit, interruptedObserver, earlierBoot, sameBoot, bac
       assert.deepEqual(readFileSync(lock), lockBytes);
       writeFileSync(guard, guardRecord.replace(bootLine, prior));
     } else if (sameBoot) {
-      await waitFor(() => exited(writer.filter), "The Git filter did not exit");
       assert.equal(existsSync(active + ".job-exited"), false);
     } else {
       const evidence = interruptGit ? active + ".job-exited" : receipt;
@@ -5661,7 +5701,8 @@ for (const { name, interruptGit, interruptedObserver, earlierBoot, sameBoot, bac
     } else if (owner.job) {
       await waitFor(() => existsSync(active + ".job-exited"), "The Windows job still has live processes");
     }
-    const leftovers = [active, lock, receipt, active + ".job-ready", active + ".job-guard", active + ".job-exited"];
+    const leftovers = [active, lock, receipt, active + ".job-ready", active + ".job-guard", active + ".job-exited",
+      active + ".owner.json", active + ".git-trace"];
     for (let pass = 0; pass < 2; pass++) {
       if (backgroundWatch) {
         await waitFor(() => leftovers.every(path => !existsSync(path)), "watch did not clear the orphaned submission index", 45_000);
