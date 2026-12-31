@@ -78,6 +78,7 @@ import { executionModels } from "./codex-models.ts";
 import { availableRoleModel, managerModelChain, roleModelChain, setManagerModelChain, setRoleModelChain } from "./agent-settings.ts";
 import type { ArchiveLink, BoardAgentSettings, BoardSettings, BoardTag, ReviewMode, ReviewSkillAttempt, RunActivity, Task } from "../cli/model.ts";
 import { boardAgentRoles, boardReviewMode, taskAgentSettings, taskReviewMode, taskReviewModeVersion, codexThreadPattern, defaultBoardAgents, scheduleTimePattern, isAgentProvider, kimiSessionPattern, maxAttachmentBytes, advancedRepairFailure, reviewsAcceptanceRepair, reviewVerifier, taskIdPattern, TaskboardError, threadAgentProvider, usesIndependentReviewer } from "../cli/model.ts";
+import { managerStatus } from "./manager-status.ts";
 import { managerGoalBinding, managerGoalState } from "../cli/manager-goal.ts";
 import { directory as storageDirectory, locateBoard, onBoard, readBoardSettings, readDraftReplayInput, readJson, withProjectRulesLock, writeJson } from "../cli/storage.ts";
 import { appendBoardProjectRule, boardProjectRuleRequestApplied, boardProjectRulesPrompt, migrateBoardProjectRules, projectRuleBlockFromMessage,
@@ -127,7 +128,7 @@ import { readManagerImage, saveManagerImage } from "./manager-images.ts";
 import { createAgentSlots, desktopAppName, parseAgentLimits, readProfileTaskLimits } from "./agent-limits.ts";
 import { acknowledgeInterval, goalQueueCondition, intervalDeadline, iterativeEnabled, ownerIterationDirective,
   executorSnapshot, goalDecision, sameGoalDecision, verifyGoalDecision,
-  planningWait, stillWaiting, finishPlanning, boardDecisions, goalEventConditions, goalReserveTarget, iterationDirectiveAfterEdit, normalizeGoalRules, readIterativeGoal, saveIterativeGoal,
+  reserveWait, planningWait, stillWaiting, finishPlanning, boardDecisions, goalEventConditions, goalReserveTarget, iterationDirectiveAfterEdit, normalizeGoalRules, readIterativeGoal, saveIterativeGoal,
   type GoalReason, type IterationDirective, type IterativeGoalState } from "./iterative-goal.ts";
 import type { taskActivity } from "../cli/task-activity.ts";
 import { LaunchWaits } from "./launch-waits.ts";
@@ -198,44 +199,6 @@ interface WindowState {
 
 type AutoReviewAttempt = { key: string; targetHead?: string | null; retryAfter?: number; waitForExecutor?: true };
 
-function reserveWait(text: string, completed?: ReadonlySet<string>) {
-  const waiting = /(?<!\p{L})(?:жд[её]м|жду|ожида[её]м|ожидаю|ожидани|дождаться|зависит от|заблокирован|waiting (?:for|on)|blocked by|awaiting)/giu;
-  const dependency = /T-\d+|#\d+|\bCI\b|владельц|пользовател|ревью|проверки|сборки|owner|review|approval|build/iu;
-  const negated = /(?:^|\s)(?:не|not|no longer)\s+$/iu;
-  const prefix = /^(?:ожидание|waiting for)\s*:\s*/iu;
-  const absent = /^(?:нет|никаких|отсутству(?:ет|ют)|не требуется|none|nothing|no|nil|n\/a|not applicable)(?![\p{L}\d])/iu;
-  return text.split(/[.!?;\n]|,\s*(?=но\s|but\s)/iu).some(sentence => {
-    const clause = sentence.trim();
-    const value = clause.replace(prefix, "");
-    const prefixed = value !== clause;
-    if (prefixed) {
-      const subject = value.replace(/^[^\p{L}\d]+/u, "");
-      if (!subject || absent.test(subject) || /(?:^|\s)(?:нет|отсутствует|отсутствуют)$/iu.test(subject)) {
-        return false;
-      }
-    }
-    if (!prefixed && !dependency.test(value)) return false;
-    if (completed) {
-      // A completed card may only be context for another dependency, such as external approval.
-      const event = value.replace(/^(?:waiting (?:for|on)|awaiting|жд[её]м|жду|ожида[её]м|ожидаю)\s+/iu, "");
-      const card = /^(?:(.+?)\s+)?(T-\d+)(?:\s+(?:в|into|to)\s+(?:ветку\s+|branch\s+)?`?[-\w./]+`?)?$/iu.exec(event);
-      const action = card?.[1];
-      const completion = !action || /^(?:the )?(?:review and )?(?:merge|acceptance|completion|review)(?: of)?$/iu.test(action) ||
-        /^(?:при[её]мк[аиу]|слияни[ея]|завершени[ея]|ревью(?: и слияни[ея])?)$/iu.test(action);
-      if (card && completion && completed.has(card[2])) {
-        return false;
-      }
-    }
-    let hasPredicate = false;
-    for (const match of value.matchAll(waiting)) {
-      hasPredicate = true;
-      if (!negated.test(value.slice(0, match.index))) return true;
-    }
-    // A prefix can introduce a dependency directly, but cannot override a negated status.
-    return prefixed && !hasPredicate;
-  });
-}
-
 function completedReserveTurn(project: string, state: IterativeGoalState): string | undefined {
   const receipt = state.reserveTurn;
   if (!receipt && !state.step) {
@@ -302,6 +265,7 @@ interface BoardWatch {
   snapshotRevision?: number;
   runtime?: RuntimeEntry[];
   capacity?: { value: string; at: number };
+  managerGate?: { id?: string; blocked?: "budget" | "paused" };
   openingRuntime?: RuntimeEntry[];
   stop: () => void;
   reviewAttempts: Map<string, AutoReviewAttempt>;
@@ -901,6 +865,8 @@ function frame(state: ProjectTab) {
     managerQuestion: key ? managerQuestion(key)?.view : undefined,
     managerAccess: state.project ? managerAccess(app.getPath("userData"), state.project) : "auto",
     managerBusy: Boolean(request || managerContext),
+    managerStatus: goal && goalIteration && state.board ? managerStatus(state.board, goal, goalIteration,
+      sharedRuns, state.board.settings.taskLimits?.executor ?? agentSlots.inherited(state.board.project).executor, now) : undefined,
     iterativeGoalId: goal?.iterativeGoalId,
     goalIteration: goalIteration && state.board && {
       status: goal?.status,
@@ -3337,6 +3303,28 @@ function observeCapacity(watch: BoardWatch, now: number) {
   if (watch.unavailable || isManual(settings) || !watch.runtime) {
     watch.capacity = undefined;
     return;
+  }
+  const goal = currentManagerGoal(project);
+  const blocked = !settings.autoMode || settings.autoQueue?.paused || goal?.status === "paused" ?
+    "paused" : goal && (boardBudgetFailure(project, settings) || managerQuotaPaused(settings, now)) ? "budget" : undefined;
+  if (!watch.managerGate || watch.managerGate.id !== goal?.id || watch.managerGate.blocked !== blocked) {
+    if (goal?.id) {
+      const previous = readIterativeGoal(project, goal.id);
+      if (previous.dispatchPause !== blocked && iterativeEnabled(settings, previous)) {
+        onBoard(runtimeLocation(project), store => {
+          if (currentManagerGoal(project)?.id !== goal.id) {
+            return;
+          }
+          const state = readIterativeGoal(project, goal.id);
+          state.dispatchPause = blocked;
+          if (!blocked) {
+            state.availableSince = now;
+          }
+          saveIterativeGoal(store.location.root, state);
+        }, 0);
+      }
+    }
+    watch.managerGate = { id: goal?.id, blocked };
   }
   const paused = !settings.autoMode || settings.autoQueue?.paused;
   const free = agentSlots.available(projectIdentity(project), "executor", settings.taskLimits);
@@ -8825,6 +8813,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     if (iteration && response.goalStatus === "active" && currentActiveGoal(project) === iteration.id && response.text.trim()) {
       const before = readIterativeGoal(project, iteration.id);
       const state = structuredClone(before);
+      state.lastTurnAt = Date.now();
       reserveCompleted = Boolean(preparesReserve && !iteration.confirmedDrafts?.length && !error);
       if (reserveCompleted && state.reserveTurn) {
         state.reserveTurn.completed = true;

@@ -2,6 +2,7 @@ import { dispatchDesktopAction } from "../src/desktop/desktop-actions.ts";
 import { writeBlocker } from "../src/cli/write-plan.ts";
 import { incompleteDraftReply } from "../src/cli/legacy-draft-discussion.ts";
 import { rpcWatchdogFixture, watchdogTransportSource } from "./fixtures/codex-rpc-watchdog.ts";
+import { managerStatus } from "../src/desktop/manager-status.ts";
 import { activeManagerGoal, managerGoalBinding, managerGoalState } from "../src/cli/manager-goal.ts";
 import { boardReviewModeTool, reviewModeConfirmation, reviewModeQuestion, reviewModeReceipt,
   reviewModeReply, setReviewModeFromChat, taskFields } from "../src/desktop/chat-actions.ts";
@@ -74,7 +75,7 @@ import { autoQueuePaused, autoQueueSettings, earliestOpenRelease, releaseWait, u
 import { recordBoardChange } from "../src/cli/timeline.ts";
 import { LaunchWaits } from "../src/desktop/launch-waits.ts";
 import { hasDispatchPlan, launchableTasks, needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
-import { planningWait, stillWaiting, finishPlanning, goalDecision, sameGoalDecision, verifyGoalDecision, executorSnapshot, acknowledgeInterval, advanceInterval, goalQueueCondition, intervalDeadline, iterativeEnabled, ownerIterationDirective,
+import { reserveWait, planningWait, stillWaiting, finishPlanning, goalDecision, sameGoalDecision, verifyGoalDecision, executorSnapshot, acknowledgeInterval, advanceInterval, goalQueueCondition, intervalDeadline, iterativeEnabled, ownerIterationDirective,
   boardDecisions, goalEventConditions, goalReserveTarget, iterationDirectiveAfterEdit, normalizeGoalRules,
   readIterativeGoal, saveIterativeGoal } from "../src/desktop/iterative-goal.ts";
 import { automationDelivery, pendingReviewApprovals } from "../src/desktop/automation-delivery.ts";
@@ -113,7 +114,6 @@ const dispatcherSource = stripTypeScriptTypes(main.statements.map(node => node.g
   text.startsWith("const planNoticeKey =") || text.startsWith("const expertReassessmentRetryDelay =") ||
   text.startsWith("const boardBusyReviewDelay =") ||
   text.startsWith("function autoBoardState(") || text.startsWith("function completedReserveTurn(") ||
-  text.startsWith("function reserveWait(") ||
   text.startsWith("function managerQuotaPaused(") ||
   text.startsWith("function reviewTaskPaused(") || text.startsWith("function reviewQuotaProvider(") ||
   text.startsWith("const queuedRecoveryDelay =") || text.startsWith("function nextDeferredExecutor(") ||
@@ -122,7 +122,7 @@ const dispatcherSource = stripTypeScriptTypes(main.statements.map(node => node.g
   text.startsWith("const projectClosing =") || text.startsWith("let restartQuiescing =") ||
   text.startsWith("function scheduleAutoBoard(")).join("\n"));
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII=", "base64");
-const dispatcherRecovery = { stillWaiting, finishPlanning, boardDecisions, hasDispatchPlan, executorSnapshot, runtimeEntries, onBoard, runtimeLocation, queueMissingExecutorContinuations, taskWriterId, TaskboardError,
+const dispatcherRecovery = { reserveWait, stillWaiting, finishPlanning, boardDecisions, hasDispatchPlan, executorSnapshot, runtimeEntries, onBoard, runtimeLocation, queueMissingExecutorContinuations, taskWriterId, TaskboardError,
   mergeDeferred, autoQueuePaused, join, readJson, completedManagerAnswer,
   quotaPlanSettings: () => ({ enabled: false }),
   readAutoBoardVersion: async () => undefined,
@@ -131,7 +131,7 @@ const dispatcherRecovery = { stillWaiting, finishPlanning, boardDecisions, hasDi
 const quotaAdmission = stripTypeScriptTypes(main.statements.map(node => node.getText(main)).filter(text =>
   text.startsWith("function quotaPlanPaused(") || text.startsWith("function taskQuotaProvider(")).join("\n"));
 const handlerDependencies = [
-  "const rendererQueueEvents =", "function reserveWait(",
+  "const rendererQueueEvents =",
   "const boardBusyReviewDelay =",
   "const managerNoticeKey =", "const managerRecoveryDelays =", "function nextQueuedDialogue(",
   "function queuedAttachmentError(", "function queuedAttachmentFailure(", "function storeQueuedFile(",
@@ -350,9 +350,9 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
     dailyBudgetInterruption, DesktopRestartInterruption, isCodexQuotaError, ProjectClosed, routingRetryDelayMs,
     usageWriter: (_project: string, write: UsageWriter) => write,
     quotaInterruption, refreshQuota: async () => [], quotaPlanSettings,
-    currentActiveGoal: activeManagerGoal, currentManagerGoal: managerGoalState, managerGoalBinding,
+    managerStatus, currentActiveGoal: activeManagerGoal, currentManagerGoal: managerGoalState, managerGoalBinding,
     acknowledgeInterval, intervalDeadline, iterativeEnabled, ownerIterationDirective, iterationDirectiveAfterEdit,
-    planningWait, stillWaiting, finishPlanning, boardDecisions, normalizeGoalRules, readIterativeGoal, saveIterativeGoal, goalDecision, sameGoalDecision, verifyGoalDecision, structuredClone,
+    reserveWait, planningWait, stillWaiting, finishPlanning, boardDecisions, normalizeGoalRules, readIterativeGoal, saveIterativeGoal, goalDecision, sameGoalDecision, verifyGoalDecision, structuredClone,
     applicationUpdates, applicationUpdateTools, updateOwner: undefined, updateProject: undefined,
     scheduleAutoBoard: () => {}, scheduleDraftDiscussions: () => {}, scheduleLimitChat: () => {},
     scheduleDraftDiscussionChecks: () => {},
@@ -13484,7 +13484,8 @@ function goalPanelFixture(project: string) {
   const element = () => ({ dataset: {}, value: "", append() {}, setAttribute() {} });
   const controls = renderer.slice(renderer.indexOf("  let currentGoal;"), renderer.indexOf('  goalText.addEventListener("input"'));
   const update = chat.slice(chat.indexOf("function updateChat("), chat.indexOf("function legacyTokenUsageFailure("));
-  return runInNewContext(controls + update +
+  const diagnostics = renderer.slice(renderer.indexOf("function renderManagerStatus("), renderer.indexOf("function goalReviewStops("));
+  return runInNewContext(diagnostics + controls + update +
     "\n({ historyGoalUpdater, updateChat, goalPanel, accessNotice, resumeGoal })", {
     project, frame: { project }, editor, element, button: element, icon: element,
     byId: () => ({ firstChild: editor }),

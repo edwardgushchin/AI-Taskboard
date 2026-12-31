@@ -514,6 +514,7 @@ test("standalone CLI branches belong to a documented board or role workflow", t 
     ["board-actions", "review-artifact", "api.reviewerChat("],
     ["main", "run-log", "api.taskRunHistory("],
     ["token-usage-queue", "token-usage", '"project-usage"'],
+    ["main", "manager-status", "renderManagerStatus(diagnostics, frame, project)", "managerStatus(state.board,"],
     ["main", "manager-usage", '"application-usage"'],
     ["github-read", "github-read", "api.boardRequest("],
     ["board-actions", "github-milestone-create github-milestone-due github-milestone-update milestone-batch", "api.boardRequest("],
@@ -1774,6 +1775,81 @@ test("reviewer output is readable beyond the preview without opening a save dial
   assert.doesNotMatch(JSON.stringify([first, last]), /private/);
   assert.equal((await read({ ...selector, position: 1 })).data.output, attempt.items[1].text);
   assert.equal((await read({ ...selector, position: 2 })).error.code, "REVIEWER_CHAT_FAILED");
+});
+
+test("manager-status reads T-0566 without changing the board and matches the goal panel across tabs", t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "manager status ")));
+  t.after(() => {
+    rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+    assert.ok(!existsSync(root));
+  });
+  const directory = join(root, ".tasks");
+  const goalId = randomUUID();
+  const now = Date.parse("2026-12-31T12:00:00Z");
+  const accepted = now - 42_000;
+  initializeBoard({ root, directory, repository: null }, store => {
+    store.index.settings.autoMode = true;
+    store.index.settings.taskLimits = { executor: 4 };
+    const task = createTask("T-0566", { actor: "user", title: "Starmorrow" });
+    task.status = "done";
+    task.history.push({ ...task.history[0], action: "accept", to: "done", at: new Date(accepted).toISOString() });
+    store.create(task);
+  });
+  writeJson(join(directory, "manager-dialog.json"), {
+    provider: "codex", id: goalId, goal: { status: "active", objective: "Starmorrow" },
+  });
+  writeJson(join(directory, "iterative-goal.json"), {
+    goalId, enabled: true, questions: [], lastTurnAt: now - 90_000,
+    planningWait: { project: root, goalId, task: "T-0566", revision: 1, kind: "accepted",
+      condition: "done", reason: "Жду приёмки T-0566" },
+  });
+  const files = () => readdirSync(directory, { recursive: true, withFileTypes: true })
+    .filter(entry => entry.isFile()).map(entry => {
+      const path = join(entry.parentPath, entry.name);
+      return [path, readFileSync(path)];
+    });
+  const journal = join(directory, "test-recovery.json");
+  writeJson(journal, { root, files: [], before: sha256(readFileSync(join(directory, "board.json"))) });
+  const before = files();
+  const read = (...flags: string[]) => {
+    const result = spawnSync(process.execPath, [
+      "--import", "data:text/javascript,Date.now%3D()%3D%3E" + now,
+      fileURLToPath(new URL("../src/cli/main.ts", import.meta.url)), "--project", root, ...flags, "manager-status",
+    ], { encoding: "utf8", windowsHide: true });
+    assert.equal(result.status, 0, result.stderr + result.stdout);
+    return result.stdout.trim();
+  };
+  const data = JSON.parse(read("--json")).data;
+  assert.equal(data.satisfied, true);
+  assert.equal(data.event, "T-0566");
+  assert.equal(data.status, "idle");
+  assert.equal(data.idleMs, 42_000);
+  assert.equal(data.waitingMs, 48_000);
+  assert.equal(data.lastTurnAt, now - 90_000);
+  assert.deepEqual([data.occupied, data.free, data.ready, data.target], [0, 4, 0, 8]);
+  assert.match(data.next, /резерва/);
+  const text = read();
+  assert.equal(text, data.lines.join("\n"));
+  assert.deepEqual(files(), before);
+  rmSync(journal);
+  const render = runInNewContext(rendererFunction("renderManagerStatus") + "\nrenderManagerStatus");
+  const node = { textContent: "", hidden: false };
+  const frame = { project: root, managerStatus: data };
+  for (let cycle = 0; cycle < 3; cycle++) {
+    render(node, frame, root);
+    assert.equal(node.textContent, text);
+    render(node, frame, "other");
+    assert.equal(node.textContent, "");
+    assert.equal(node.hidden, true);
+  }
+  runtimeTransaction(root, entries => {
+    entries.push({ id: randomUUID(), kind: "slot", role: "executor", owner: process.pid, task: "T-0567" });
+  });
+  const busy = JSON.parse(read("--json")).data;
+  assert.deepEqual([busy.occupied, busy.free, busy.idleMs], [1, 3, 0]);
+  render(node, { project: root, managerStatus: busy }, root);
+  assert.doesNotMatch(node.textContent, /42000/);
+  assert.match(node.textContent, /Свободны — 3/);
 });
 
 const compileCache = mkdtempSync(join(tmpdir(), "parity-compile-"));
