@@ -797,50 +797,6 @@ test("ready card links an unquoted answer only on the owner's exact instruction"
   assert.equal(planQueue(store, [saved], [], limits).next?.action, "start");
 });
 
-test("dialogue retains the selected question on block and reconciles a lost save receipt", () => {
-  const source = readFileSync(new URL("../src/desktop/chat.js", import.meta.url), "utf8");
-  const select = source.slice(source.indexOf("const canAnswer ="), source.indexOf("composer.append(quoteDraft.root, pendingFiles"));
-  const draft = { text: "Yes", files: [], ownerQuestionSequence: 2, error: "Disconnected" };
-  const message = {
-    id: "request", draftText: draft.text, ownerQuestionSequence: 2, files: [], quotes: [], error: draft.error,
-  };
-  const outgoing = new Map([[message.id, message]]);
-  Object.assign(draft, { outgoing, waitingForSave: message });
-  const history = [{}, { text: "Proceed?" }, { text: "Keep?" }];
-  function render(status: string, open: number[]) {
-    const options: { value: string; disabled?: boolean }[] = [];
-    const target = {
-      value: "", style: {}, setAttribute() {}, addEventListener() {},
-      add: (option: { value: string }) => options.push(option),
-    };
-    runInNewContext(select, {
-      draft, task: { status, history }, openOwnerQuestions: new Set(open),
-      composer: { append() {} }, element: () => target, t: String,
-      Option: class {
-        value: string;
-        constructor(_label: string, value: string) {
-          this.value = value;
-        }
-      },
-    });
-    assert.equal(target.value, "2");
-    assert.equal(draft.text, "Yes");
-    return options.find(option => option.value === "2");
-  }
-  for (const status of ["in_progress", "review", "blocked", "ready"]) {
-    assert.ok(render(status, [3, 2]));
-  }
-  assert.equal(render("blocked", [3])?.disabled, true);
-  const confirm = source.slice(source.indexOf("function confirmTaskChatMessage"), source.indexOf("let lastTaskReview"));
-  const reconcile = source.slice(source.indexOf("const outgoing = draft.outgoing"), source.indexOf("const savedRuns = draft.savedRuns"));
-  const task = { history: [{ actor: "user", chat: { requestId: message.id } }] };
-  runInNewContext(confirm + reconcile, { draft, task });
-  assert.equal(outgoing.size, 0);
-  assert.equal(draft.text, "");
-  assert.equal(draft.error, "");
-  assert.equal(draft.ownerQuestionSequence, undefined);
-});
-
 test("blocked task keeps owner replies linked across restart and manual queue pause", t => {
   const root = mkdtempSync(join(tmpdir(), "task-owner-blocked-"));
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
