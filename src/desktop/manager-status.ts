@@ -67,7 +67,7 @@ export function managerStatus(board: { project: string; settings: BoardSettings;
   const stopped = Boolean(state.planningProblem || state.reserveAttempt === "stopped");
   const changed = state.waitFor !== undefined && state.waitFor !== waitFor;
   const draft = target !== null && (!wait || satisfied) ? confirmedDrafts?.[0] : undefined;
-  const reconsider = stopped && target !== null && (!wait || satisfied) && (changed || released);
+  const reconsider = stopped && Boolean(waitFor) && (!wait || satisfied) && (changed || released);
   const pendingAction = decision || trigger || due || draft || instruction || reconsider;
   if (decision) {
     conditionKind = decision.kind;

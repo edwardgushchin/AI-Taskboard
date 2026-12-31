@@ -102,6 +102,40 @@ test("manager diagnostics distinguish waiting, available time, recovery and stop
   assert.deepEqual(read(), idle);
 });
 
+test("manager diagnostics only reconsider a stopped reserve below its target", () => {
+  const now = 100_000;
+  const goal = { id: "g", threadId: "thread", status: "active", iterativeGoalId: "g", objective: "Plan" };
+  const settings = { autoMode: true, archiveAfterDays: null, integrationMode: "merge" as const };
+  const tasks = ["T-0001", "T-0002", "T-0003"].map(id => ({
+    ...createTask(id, { actor: "user", title: id }),
+    status: "ready" as const,
+    expertWorkPlanned: true,
+    expertReviewPlanned: true,
+  }));
+  const state: IterativeGoalState = {
+    goalId: goal.id, enabled: true, questions: [], reserveAttempt: "stopped",
+    rules: [{ kind: "reserve", scope: "board", threshold: "fixed", value: 2 }],
+    waitFor: goalQueueCondition([], [], new Set(), 4, now, undefined, 2).waitFor,
+  };
+  const release = { kind: "executor-release" as const, id: "release", owner: process.pid, releasedAt: 80_000 };
+  for (const entries of [[], [release]]) {
+    const read = (count: number, snapshot = state) =>
+      managerStatus({ project: "p", settings, tasks: tasks.slice(0, count) }, goal, snapshot, entries, 4, now);
+    const below = read(1);
+    assert.equal(below.status, "pending");
+    for (const count of [2, 3]) {
+      const full = read(count);
+      assert.deepEqual([full.ready, full.target, full.status, full.satisfied], [count, 2, "stopped", null]);
+      assert.equal(full.event, null);
+      assert.match(full.next, /не запланировано/);
+      assert.doesNotMatch(full.lines.join(" "), /Условия резерва изменились/);
+      const due = read(count, { ...state, intervalMs: 60_000, nextAt: now });
+      assert.deepEqual([due.status, due.event, due.satisfied], ["pending", "interval", true]);
+    }
+    assert.deepEqual(read(1), below);
+  }
+});
+
 test("manager diagnostics separate idle time from holds and owner answers without a status change", () => {
   const goal = { id: "g", threadId: "thread", status: "active", iterativeGoalId: "g", objective: "Plan" };
   const task = createTask("T-0566", { actor: "user", title: "Draft" });
