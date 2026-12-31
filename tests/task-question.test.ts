@@ -35,6 +35,8 @@ test("draft dependency accepts a bare yes only for one direct owner question nam
   }
   for (const [question, answer] of [
     [prompt + explanation, "Да"], [prompt, "да!"], [prompt.replace("T-0902", "«#T-0902»"), "Да."],
+    [prompt + " Другой вариант — реализовать счётчик в рамках T-0395.", "Да"],
+    [prompt.replace("T-0902", "“T-0902”"), "Да"],
     [prompt, "отдельной карточкой"],
     ['Make "T-0902" a separate required dependency?', "Yes"],
   ]) {
@@ -47,6 +49,9 @@ test("draft dependency accepts a bare yes only for one direct owner question nam
     migrationQuestion, "> " + prompt, "Пример. " + prompt, prompt + " Запустить сборку?",
     prompt + " Затем обновить справку.", prompt + explanation.replace("T-0395", "T-0904"),
     prompt + explanation.replace("повторов.", "повторов и затем изменила настройки."),
+    prompt + " Другой вариант — реализовать счётчик в рамках T-0904.",
+    prompt + " Другой вариант — реализовать счётчик в рамках T-0395x.",
+    prompt.replace("T-0902", "«T-0902”"),
     prompt.replace("T-0902", "T-0902 или T-0904"), prompt.replace("T-0902", "T-0902x"),
   ]) assert.equal(draftDependencyDecision(dialogue(question), "T-0902").sequence, 0, question);
   for (const answer of ["Нет", "Да?", "Да, но позже", "Да\nОставим в этой задаче", "> Да"]) {
