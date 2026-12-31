@@ -48,6 +48,10 @@ type Result = {
   reuse?: { source: string; head: string; tree: string; started: number; reason: string };
   started: number;
   durationMs: number;
+  executionStart?: number;
+  queueStart?: number;
+  queueEnd?: number;
+  wslWaitStart?: number;
   wslWaitMs?: number;
   outcome: Outcome;
   resourceHint?: string;
@@ -291,6 +295,7 @@ export class StaleAcceptance extends TaskboardError {}
 
 async function run(project: string, file: string, report: Result, rustImage: RustImage | undefined,
   signal?: AbortSignal, baselineConfig?: Manifest, ensureCurrent?: () => void) {
+  report.executionStart = Date.now();
   let config: Manifest = [];
   const { rule, id, environment } = report;
   const name = "taskboard-" + id;
@@ -435,6 +440,7 @@ async function run(project: string, file: string, report: Result, rustImage: Rus
         if (wslCargo(rule)) {
           const start = Date.now();
           const ready = await Promise.race([once(child.stdout, "data").then(([data]) => data), exit]);
+          report.wslWaitStart = start;
           report.wslWaitMs = Date.now() - start;
           controller.signal.throwIfAborted();
           if (!Buffer.isBuffer(ready) || !/^[+W]$/.test(ready.toString())) {
@@ -849,6 +855,11 @@ function trackCheck(dir: string, project: string, request: Result, result: Resul
     ...(reused && { sourceRunId: result.id }),
     stage: submission ? "submit" : stage,
     started: request.started,
+    executionStart: reused ? undefined : request.executionStart,
+    queueStart: request.queueStart,
+    queueEnd: request.queueEnd,
+    wslWaitStart: request.wslWaitStart,
+    wslWaitMs: request.wslWaitMs,
     durationMs: reused ? 0 : result.durationMs,
     name: redactSecrets(rule.name),
     command: redactSecrets([rule.program, ...rule.args].join(" ")),
@@ -856,7 +867,7 @@ function trackCheck(dir: string, project: string, request: Result, result: Resul
     environment,
     outcome, passed, exitCode, reason, targetHead, submitted: head, tree, truncated: result.truncated,
   }, result.output);
-  recordCheck(project, taskId, kind, tree, rule.name, inputs, environment, reused ? 0 : result.durationMs, comparison, origin);
+  recordCheck(project, taskId, kind, tree, rule.name, inputs, environment, reused ? 0 : result.durationMs, comparison, origin, request);
   return result;
 }
 
@@ -884,6 +895,9 @@ async function sharedCheck(dir: string, project: string, report: Result, rustIma
   for (;;) {
     try {
       return await withLock(cache.folder, async () => {
+        if (report.queueStart !== undefined) {
+          report.queueEnd = Date.now();
+        }
         const prior = force || signal?.aborted ? undefined : cache.find();
         let matches = false;
         if (prior) {
@@ -916,6 +930,7 @@ async function sharedCheck(dir: string, project: string, report: Result, rustIma
       if (!(error instanceof TaskboardError) || error.code !== "BOARD_BUSY") {
         throw error;
       }
+      report.queueStart ??= Date.now();
       await wait(100, undefined, { signal });
     }
   }
@@ -1091,7 +1106,10 @@ export async function runProjectCheck(profile: string, project: string, source: 
   const current = active.get(key);
   if (current) {
     // Share the execution and its signed evidence, but keep each caller's stage and attempt ID.
-    return trackCheck(dir, project, report, await current, force, undefined, submission);
+    report.queueStart = Date.now();
+    const shared = await current;
+    report.queueEnd = Date.now();
+    return trackCheck(dir, project, report, shared, force, undefined, submission);
   }
   const { id } = report;
   const latest = latestFile(dir, snapshot, name);

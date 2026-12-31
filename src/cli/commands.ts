@@ -86,6 +86,7 @@ const taskActions = new Set(["approve", "return-to-draft", "request-changes", "c
 const help = [
   "Usage: ai-taskboard [--project PATH] [--json] COMMAND [TASK-ID] [--stdin]",
   "  --project PATH rules list | rules add/update/delete --stdin (manager session, revision, authorization, 1-based index for update/delete)",
+  'daily-summary --stdin [--profile ABSOLUTE_PATH] ({"date":"2026-03-01","timeZone":"UTC"}) includes per-task day and lifetime checks, waits and costs.',
   'check-log TASK-ID [last-error|RUN-ID] [--stdin] lists names and outcomes or reads reason, exitCode and output.',
   '  Continue with the same runId and offset=nextOffset until nextOffset is absent.',
   '  ai-taskboard --project . check-log T-0001 last-error',
@@ -2547,8 +2548,8 @@ async function main() {
     }
     if (values.archived && command !== "list") throw new TaskboardError("INVALID_INPUT", "Use --archived with list.");
     if (values.tag !== undefined && command !== "list") throw new TaskboardError("INVALID_INPUT", "Use --tag with list.");
-    if (values.profile !== undefined && !["restart", "desktop", "project-checks", "check-log"].includes(command)) {
-      throw new TaskboardError("INVALID_INPUT", "Use --profile with restart, desktop, check-log or project-checks.");
+    if (values.profile !== undefined && !["restart", "desktop", "project-checks", "check-log", "daily-summary"].includes(command)) {
+      throw new TaskboardError("INVALID_INPUT", "Use --profile with restart, desktop, daily-summary, check-log or project-checks.");
     }
     if (command === "restart") {
       const profile = values.profile ?? defaultDesktopProfile();
@@ -2719,8 +2720,12 @@ async function main() {
       if (id !== undefined) {
         throw new TaskboardError("INVALID_INPUT", "Daily summary takes no task ID.");
       }
+      const profile = values.profile ?? checkProfile();
+      if (!isAbsolute(profile) || profile.includes("\0")) {
+        throw new TaskboardError("INVALID_INPUT", "Specify an absolute --profile path.");
+      }
       const { dailySummary } = await import("./daily-summary.ts");
-      send({ ok: true, data: dailySummary(locateBoard(values.project ?? process.cwd()), input) });
+      send({ ok: true, data: dailySummary(locateBoard(values.project ?? process.cwd()), input, Date.now(), profile) });
       return;
     }
     if (command === "timeline") {

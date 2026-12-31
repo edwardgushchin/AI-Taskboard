@@ -1,12 +1,12 @@
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { CheckSummary, duration as unionMs, type Span } from "./check-summary.ts";
 import { readTask } from "./archive.ts";
 import { TaskboardError, taskIdPattern } from "./model.ts";
 import { BoardStore, exists, type BoardLocation } from "./storage.ts";
 import { timelinePath } from "./timeline.ts";
 
 const hour = 3_600_000;
-type Span = [number, number];
 
 function dayBounds(input: Record<string, unknown>) {
   const { date, timeZone } = input;
@@ -48,13 +48,7 @@ function dayBounds(input: Record<string, unknown>) {
 }
 
 function calendar(spans: Span[]) {
-  let end = -Infinity;
-  let total = 0;
-  for (const [a, b] of spans.sort((x, y) => x[0] - y[0])) {
-    total += Math.max(0, b - Math.max(end, a));
-    end = Math.max(end, b);
-  }
-  return total / hour;
+  return unionMs(spans) / hour;
 }
 
 function metrics() {
@@ -62,12 +56,14 @@ function metrics() {
     same: 0, inputs: 0, environment: 0, both: 0, independent: 0, reused: 0 };
 }
 
-export function dailySummary(location: BoardLocation, input: Record<string, unknown>, now = Date.now()) {
+export function dailySummary(location: BoardLocation, input: Record<string, unknown>, now = Date.now(), profile?: string) {
   const { date, timeZone, from, to } = dayBounds(input);
   const end = Math.max(from, Math.min(now, to));
   const totals = metrics();
   const tasks: Record<string, typeof totals> = {};
   const gaps = new Set<string>();
+  const checks = new CheckSummary(location.root, gaps, profile);
+  const available: Span[] = [];
   const active: Span[] = [];
   const work: Span[] = [];
   const runs = new Map<string, { task: string; start: number; role: "work" | "review" }>();
@@ -103,6 +99,7 @@ export function dailySummary(location: BoardLocation, input: Record<string, unkn
         if (++seq !== row.seq || !Number.isFinite(at)) {
           gaps.add(seq === 1 ? "rotated" : "missing-event");
           seq = Number(row.seq);
+          checks.interrupt();
           runs.clear();
           previous.clear();
           sample = undefined;
@@ -121,6 +118,9 @@ export function dailySummary(location: BoardLocation, input: Record<string, unkn
               if (ms > 0 && (sample.state === "empty" || sample.state === "ready")) {
                 queueKnown = true;
               }
+              if (ms && sample.free > 0) {
+                available.push([a, b]);
+              }
               known += ms;
               idle += ms * sample.free;
               if (sample.state === "empty") {
@@ -134,21 +134,31 @@ export function dailySummary(location: BoardLocation, input: Record<string, unkn
         if (typeof task !== "string" || !taskIdPattern.test(task)) {
           continue;
         }
+        if (!failed) {
+          checks.observe(task, seq, at, String(event), String(result), String(reason));
+        }
         if (event === "check" && typeof reason === "string") {
-          const [rule, tree, inputs, environment, duration] = reason.split(":");
+          const [rule, tree, inputs, environment, duration, ...timing] = reason.split(":");
           if (![rule, tree, inputs, environment].every(part => /^[a-f0-9]{40,64}$/.test(part)) ||
-              !/^\d+$/.test(duration)) {
+              !/^\d+$/.test(duration) || !Number.isSafeInteger(Number(duration)) ||
+              !["ran", "independent", "reused"].includes(String(result)) ||
+              (timing.length && (timing.length !== 6 || timing.some(field => field &&
+                (!/^\d+$/.test(field) || !Number.isSafeInteger(Number(field))))))) {
             gaps.add("check");
             continue;
           }
           const key = [task, rule, tree].join(":");
           const prior = previous.get(key);
+          const execution = checks.check(task, seq, at, String(result), Number(duration), Boolean(prior) && result !== "reused",
+            typeof attempt === "string" ? attempt : null, timing.map(value => value ? Number(value) : NaN));
           if (result !== "reused") {
             previous.set(key, { inputs, environment });
-            const [a, b] = clip(at - Number(duration), at);
-            if (b > a) {
-              count(task, "checks", (b - a) / hour);
-              active.push([a, b]);
+            for (const span of execution) {
+              const [a, b] = clip(...span);
+              if (b > a) {
+                count(task, "checks", (b - a) / hour);
+                active.push([a, b]);
+              }
             }
           }
           if (at >= from && at < end) {
@@ -218,14 +228,25 @@ export function dailySummary(location: BoardLocation, input: Record<string, unkn
         }
         last = at;
       };
+      let sequence = 0;
+      let previousAt = -Infinity;
       for (const item of readTask(store, id).history) {
+        const event = id + ":" + String(++sequence).padStart(10, "0");
         const at = Date.parse(item.at);
-        if (!Number.isFinite(at) || at < last) {
+        if (!Number.isFinite(at) || at < previousAt) {
           gaps.add("history");
           break;
         }
+        previousAt = at;
+        if (item.ownerQuestion || item.messageKind === "question") {
+          checks.transition(id, "question:" + sequence, at, event, "question", "decision");
+        }
+        const reply = item.replyToMessage ?? item.expertMessage?.replyTo ?? item.managerResolution?.question;
+        if (reply && item.messageKind !== "question") {
+          checks.transition(id, "question:" + reply, at, event);
+        }
         if (at >= end) {
-          break;
+          continue;
         }
         // Conflict retries and completion retain the original owner's identity.
         const continuation = ownerAcceptancePending &&
@@ -258,6 +279,9 @@ export function dailySummary(location: BoardLocation, input: Record<string, unkn
   }
   return {
     date, timeZone, from: new Date(from).toISOString(), to: new Date(to).toISOString(),
+    checkDetails: checks.report(from, end, now),
+    projectIdle: known && !runs.size && !gaps.has("unpaired") && !gaps.has("check") && !gaps.has("runtime")
+      ? (unionMs([...available, ...active]) - unionMs(active)) / hour : null,
     totals, tasks, gaps: [...gaps], workCalendar: calendar(work), activeCalendar: calendar(active),
     idle: known ? idle / hour : null, empty: queueKnown ? empty / hour : null,
     paused: paused / hour, unknown: Math.max(0, end - from - known - paused) / hour,

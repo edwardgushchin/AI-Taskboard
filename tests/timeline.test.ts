@@ -4,6 +4,8 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { saveCheckLog } from "../src/cli/check-log.ts";
+import { checkSettingsKey } from "../src/desktop/project-check-settings.ts";
 import { dailySummary } from "../src/cli/daily-summary.ts";
 import { DatabaseSync } from "node:sqlite";
 import { seedDay } from "./fixtures/daily-summary.ts";
@@ -329,6 +331,7 @@ test("daily summary clips concurrent attempts, counts observed capacity and pres
   assert.ok(!JSON.stringify(data).includes(secret));
   assert.equal(data.from, stamp(0));
   assert.equal(data.to, stamp(1440));
+  assert.equal(data.projectIdle, 0);
   assert.equal(data.workCalendar, 2);
   assert.equal(data.activeCalendar, 3.5);
   assert.equal(data.tasks[task].work, 1);
@@ -454,6 +457,84 @@ test("daily summary rejects malformed filters and respects short and long local 
   }
 });
 
+test("daily check details join only the matching run, split execution and keep calendar waits unique", t => {
+  const { project, run, db } = fixture(t);
+  run(["create"], plannedDraft({ title: "QA" }));
+  const profile = join(project, "profile");
+  const dir = join(profile, "check-results", checkSettingsKey(project));
+  mkdirSync(dir, { recursive: true });
+  const stamp = (minute: number) => Date.parse("2026-02-28T21:00Z") + 60000 * minute;
+  const id = randomUUID();
+  const timing = {
+    id, started: stamp(-5), executionStart: stamp(5), queueStart: stamp(-5), queueEnd: stamp(5),
+    wslWaitStart: stamp(6), wslWaitMs: 60000,
+  };
+  saveCheckLog(dir, task, {
+    runId: id, passed: true, truncated: false, started: timing.started, command: "node --test",
+  }, secret);
+  recordCheck(project, task, "ran", "e".repeat(40), "QA", {}, {}, 20 * 60000, undefined, undefined, timing);
+  const journal = new DatabaseSync(db);
+  try {
+    journal.prepare("UPDATE events SET at=? WHERE event='check'").run(new Date(stamp(15)).toISOString());
+    const insert = journal.prepare("INSERT INTO events(at, task, event, result, reason) VALUES (?,?,?,?,?)");
+    const add = (minute: number, event: string, result: string, reason = "") =>
+      insert.run(new Date(stamp(minute)).toISOString(), task, event, result, reason);
+    add(20, "delivery", "retry", "message:7");
+    add(20, "retry", "queued", "write-probe");
+    add(30, "delivery", "confirmed", "message:7");
+    add(30, "queue", "removed");
+    add(31, "dispatch", "waiting", "quota");
+    add(32, "dispatch", "waiting", "executor-busy");
+    add(33, "dispatch", "waiting", "held");
+    add(34, "dispatch", "waiting", "dependencies");
+    add(35, "dispatch", "eligible");
+    add(36, "acceptance", "deferred", "r1 STALE_SUBMISSION restore");
+    add(37, "acceptance", "deferred", "r1 TARGET_CHANGED await");
+    add(38, "acceptance", "started");
+    add(39, "delivery", "retry", "message:9");
+    add(40, "dispatch", "waiting", "unknown");
+    const input = { date: "2026-03-01", timeZone: "Europe/Moscow" };
+    const read = () => run(["daily-summary", "--profile", profile], input);
+    const data = read();
+    assert.deepEqual(read(), data);
+    const { day, lifetime, cost } = data.checkDetails[task];
+    assert.deepEqual(cost, { tokens: null, amount: null, currency: null, source: null, completeness: "unknown" });
+    assert.deepEqual(day.byReasonMs, {
+      checkQueue: 360000, environment: 600000, connection: 600000, provider: 60000, executor: 60000,
+      pause: 60000, dependencies: 60000, resubmission: 60000, decision: 60000,
+    });
+    assert.equal(day.waitingMs, 22 * 60000);
+    assert.equal(lifetime.waitingMs, 27 * 60000);
+    assert.equal(day.waits.at(-1).durationMs, null);
+    assert.equal(day.executionMs, 540000);
+    assert.equal(day.runs, 1);
+    assert.equal(data.totals.checks, 0.15);
+    assert.partialDeepStrictEqual(day.attempts[0], { command: "node --test", runId: id, beforeStartMs: 600000 });
+    assert.ok(!JSON.stringify(data).includes(secret));
+    const other = run(["daily-summary", "--profile", project], input);
+    assert.equal(other.checkDetails[task].day.attempts[0].command, null);
+    assert.equal(other.checkDetails[task].day.executionMs, day.executionMs);
+    const reason = String(journal.prepare("SELECT reason FROM events WHERE event='check'").get()!.reason);
+    const update = journal.prepare("UPDATE events SET reason=? WHERE event='check'");
+    update.run(reason.replace(":" + timing.started + ":", "::"));
+    const queueOnly = read().checkDetails[task].day;
+    assert.equal(queueOnly.attempts[0].beforeStartMs, null);
+    assert.equal(queueOnly.byReasonMs.checkQueue, 300000);
+    for (const bad of ["12x", "1e2", "0x10"]) {
+      update.run(reason.replace(":" + timing.started + ":", ":" + bad + ":"));
+      assert.ok(read().gaps.includes("check"));
+    }
+    update.run(reason);
+    assert.deepEqual(read(), data);
+    journal.exec("DELETE FROM events WHERE event='retry'");
+    const partial = read();
+    assert.ok(partial.gaps.includes("missing-event"));
+    assert.equal(partial.checkDetails[task].day.byReasonMs.connection, undefined);
+  } finally {
+    journal.close();
+  }
+});
+
 test("check telemetry omits command and environment details and distinguishes reuse", t => {
   const { project, run, query } = fixture(t);
   const tree = "e".repeat(40);
@@ -465,6 +546,11 @@ test("check telemetry omits command and environment details and distinguishes re
   assert.ok(checks.every(item => !item.reason));
   const date = checks[0].at.slice(0, 10);
   const data = run(["daily-summary"], { date, timeZone: "UTC" });
+  const { day } = data.checkDetails[task];
+  assert.equal(day.runs, 2);
+  assert.equal(day.repeats, 1);
+  assert.equal(day.reused, 1);
+  assert.equal(day.attempts[0].beforeStartMs, null);
   assert.equal(data.totals.independent, 1);
   assert.equal(data.totals.reused, 1);
   assert.ok(!JSON.stringify(data).includes(secret));

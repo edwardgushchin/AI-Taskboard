@@ -346,8 +346,18 @@ suite("integration snapshots", { concurrency: 2 }, () => {
     assert.equal(summary.tasks[id].reused, 2);
     assert.equal(summary.tasks[id].independent, 2);
     assert.ok(summary.tasks[id].checks > 0);
+    const details = summary.checkDetails[id].day;
+    assert.equal(details.runs, 3);
+    assert.equal(details.repeats, 2);
+    assert.equal(details.reused, 2);
+    assert.equal(details.attempts.length, 5);
+    for (const item of details.attempts) {
+      assert.match(item.command, /^deslop-please/);
+      assert.equal(item.beforeStartMs === null, item.result === "reused");
+    }
     const repeated = await cli(["daily-summary"], { date, timeZone: "UTC" });
     assert.deepEqual(repeated.tasks, summary.tasks);
+    assert.deepEqual(repeated.checkDetails, summary.checkDetails);
   });
 
   test("review-only rule validates signed evidence and executor reuse", { skip }, async t => {
