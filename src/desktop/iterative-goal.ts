@@ -257,7 +257,7 @@ export function iterationDirectiveAfterEdit(previous: IterationDirective, reques
 const conditions = {
   completed: "done",
   accepted: "done",
-  verdict: "reviewDecision",
+  verdict: "review approved or returned",
   unblocked: "not blocked",
   resumed: "not paused or held",
   owner: "owner question resolved",
@@ -275,8 +275,8 @@ type PlanningWait = {
   reason: string;
 };
 
-type WaitCard = Pick<Task, "id" | "revision" | "status"> & {
-  reviewDecision?: number;
+type WaitCard = Pick<Task, "id" | "revision" | "status" | "schedule"> & {
+  reviewApproved?: boolean;
   questionAudience?: string;
   awaitingOwnerAnswer?: boolean;
 };
@@ -317,9 +317,9 @@ export function stillWaiting(wait: PlanningWait, project: string, goalId: string
     case "unblocked":
       return card.status === "blocked";
     case "resumed":
-      return card.status === "blocked" || Boolean(controls?.paused || controls?.held.includes(card.id));
+      return Boolean(card.schedule?.paused || controls?.paused || controls?.held.includes(card.id));
     case "verdict":
-      return !card.reviewDecision;
+      return card.status === "review" && !card.reviewApproved;
     case "owner":
       return card.questionAudience === "owner" || Boolean(card.awaitingOwnerAnswer);
     case "result":
