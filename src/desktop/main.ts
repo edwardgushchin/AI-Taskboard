@@ -4522,12 +4522,15 @@ function reserveAgent(project: string, role: AgentRole, task?: string, queuedRev
           if (!Object.hasOwn(store.index.tasks, review.id)) return;
           const card = store.card(review.id);
           const mode = taskReviewMode(card, settings);
+          const enabled = operation === "managerReview"
+            ? mode === "manager" && settings.autoMode
+            : usesIndependentReviewer(mode);
           if (card.revision !== review.revision || card.status !== "review" || mode !== review.mode ||
-              !usesIndependentReviewer(mode) || (card.acceptanceRepair && !reviewsAcceptanceRepair(card, settings))) {
+              !enabled || (card.acceptanceRepair && !reviewsAcceptanceRepair(card, settings))) {
             return;
           }
-          if (reviewTask && autoQueuePaused(settings, review.id) &&
-              !reviewRetryFor(reviewTask, settings, agentSlots.entries(project))?.manual) {
+          if (autoQueuePaused(settings, review.id) &&
+              (!reviewTask || !reviewRetryFor(reviewTask, settings, agentSlots.entries(project))?.manual)) {
             refused = "queue-paused";
             return;
           }
@@ -6285,6 +6288,9 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   }
   const reviewCard = expectedReviewMode === "manager" && reviewIds?.length === 1
     ? board.tasks.find(task => task.id === reviewIds[0]) : undefined;
+  if (expectedReviewMode === "manager" && !reviewCard) {
+    return cliFailure("STALE_SUBMISSION", "The review submission is no longer available.");
+  }
   const dailyShareResume = Boolean(iteration?.interruptedTurnId ||
     (goal === "resume" && boardGoalResumes.get(projectIdentity(board.project))?.saved.dailySharePaused) ||
     (reviewCard && dailyShareReview(board.project, reviewCard, board.settings)));
@@ -6586,8 +6592,12 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         queued.goal || queued.files.length || !routeTargetMatches(project, queued.route))) {
       return cliFailure("ROUTE_SCOPE", "The saved board identity has changed.");
     }
-    repairSlot = reviewTask && !(managerReviewKey && returningDrafts.has(managerReviewKey))
-      ? reserveAgent(project, "reviewer", reviewTask, undefined, undefined, operationKind) : undefined;
+    if (reviewTask && !(managerReviewKey && returningDrafts.has(managerReviewKey))) {
+      const review = reviewCard && !repairTask
+        ? { id: reviewCard.id, mode: "manager" as const, revision: reviewCard.revision }
+        : undefined;
+      repairSlot = reserveAgent(project, "reviewer", reviewTask, undefined, review, operationKind);
+    }
     if (reviewTask && !repairSlot) return taskRunLimit("reviewer");
     if (cleanupJob) {
       if (restartQuiescing || applicationUpdates.installing || quotaWait) {

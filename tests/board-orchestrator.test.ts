@@ -6303,6 +6303,54 @@ test("manager can route a draft to Luna or Sol without changing board defaults",
   });
 });
 
+test("manager review validates the saved pause, mode and revision before reserving a slot", { timeout: 180_000 }, async t => {
+  const f = fixture(t);
+  Object.assign(f.agentSlots, createAgentSlots(true));
+  await f.cli(["init"], { git: false });
+  await f.cli(["settings"], { reviewMode: "manager", autoMode: true });
+  const { data: task } = await f.cli(["create"], plannedDraft({ title: "Check manager admission" }));
+  await f.cli(["approve", task.id]);
+  await f.cli(["start", task.id]);
+  const { data: preview } = await f.cli(["preview", task.id]);
+  const submitted = await f.cli(["submit", task.id], {
+    token: preview.token, noChanges: true, summary: "External result", checks: ["Verified"],
+  });
+  assert.equal(submitted.ok, true);
+  const { data: board } = await f.cli(["list", "--compact"]);
+  let starts = 0;
+  const queue = f.schedule(board, async () => {
+    starts++;
+    return { text: "Reviewed" };
+  });
+  const expectBlocked = async () => {
+    queue.tick();
+    await queue.done();
+    assert.equal(starts, 0);
+    assert.equal(runtimeEntries(f.project).some(entry =>
+      entry.task === "review:" + task.id || entry.task === "manager:background"), false);
+  };
+
+  assert.equal((await f.cli(["auto-queue"], { revision: 0, paused: true })).ok, true);
+  await expectBlocked();
+  assert.equal((await f.cli(["auto-queue"], { revision: 1, paused: false })).ok, true);
+  assert.equal((await f.cli(["settings"], { reviewMode: "human" })).ok, true);
+  await expectBlocked();
+  assert.equal((await f.cli(["settings"], { reviewMode: "manager" })).ok, true);
+  board.tasks[0].revision--;
+  await expectBlocked();
+  await queue.refresh();
+  queue.tick();
+  queue.tick();
+  await queue.done();
+  assert.equal(starts, 1, JSON.stringify(f.reviewNotices));
+  const { data } = await f.cli(["timeline", task.id]);
+  const events = data.events as { event: string; reason?: string }[];
+  assert.ok(events.some(row => row.reason?.endsWith(" queue-paused")));
+  assert.ok(events.some(row => row.reason?.endsWith(" stale")));
+  assert.equal(events.filter(row => row.event === "admission" && row.reason === "reviewer").length, 1);
+  assert.equal(events.filter(row => row.event === "review-started").length, 1);
+});
+
 test("a stale reviewer-human snapshot cannot reserve a reviewer after switching to human with automatic mode off", { timeout: 90_000 }, async t => {
   const f = fixture(t);
   await f.cli(["init"], { git: false });
