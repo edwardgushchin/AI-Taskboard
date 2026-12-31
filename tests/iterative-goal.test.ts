@@ -54,6 +54,19 @@ test("manager diagnostics distinguish waiting, available time, recovery and stop
   Object.assign(other, { activity: taskActivity(other) });
   assert.equal(read().idleMs, 10_000);
   board.tasks.pop();
+  const blocked = createTask("T-0568", { actor: "user", title: "Draft" });
+  blocked.status = "blocked";
+  board.tasks.push(blocked);
+  const unblocked = planningWait({ kind: "unblocked", task: blocked.id, revision: blocked.revision },
+    "p", goal.id, "Waiting for draft", board.tasks);
+  assert.equal(read({ planningWait: unblocked }).waitingMs, 90_000);
+  blocked.status = "draft";
+  blocked.history.push({ ...blocked.history[0], from: "blocked", to: "draft", action: "unblock",
+    at: new Date(85_000).toISOString() });
+  Object.assign(blocked, { activity: taskActivity(blocked) });
+  const resumed = read({ planningWait: unblocked });
+  assert.deepEqual([resumed.status, resumed.waitingMs, resumed.idleMs], ["idle", 75_000, 15_000]);
+  board.tasks.pop();
   const legacy = read({
     planningWait: undefined, step: wait.reason, reserveTurn: { file: "old", waiting: true },
   });
@@ -68,6 +81,20 @@ test("manager diagnostics distinguish waiting, available time, recovery and stop
   const stopped = read({ reserveAttempt: "stopped", planningProblem: "Нет результата" });
   assert.equal(stopped.status, "stopped");
   assert.match(stopped.next, /не запланировано/);
+  const exhausted: IterativeGoalState = {
+    ...state, planningWait: undefined, reserveAttempt: "stopped", planningProblem: "Нет результата",
+    waitFor: goalQueueCondition(board.tasks, [], new Set(), 4, now).waitFor,
+  };
+  assert.equal(read(exhausted).status, "stopped");
+  const release = { kind: "executor-release" as const, id: "release", owner: process.pid, releasedAt: 80_000 };
+  assert.equal(managerStatus(board, goal, exhausted, [release], 4, now).status, "pending");
+  assert.equal(managerStatus(board, goal, { ...exhausted, executorReleaseId: release.id }, [release], 4, now).status, "stopped");
+  const ready = createTask("T-0569", { actor: "user", title: "New work" });
+  ready.status = "ready";
+  board.tasks.push(ready);
+  assert.equal(read(exhausted).status, "pending");
+  board.tasks.pop();
+  assert.equal(read({ ...exhausted, rules: [{ kind: "status", scope: "board" }] }).status, "pending");
   const manager = { id: "run", owner: process.pid, kind: "task" as const, task: "manager:context" };
   assert.equal(managerStatus(board, goal, state, [manager], 4, now).status, "running");
   const recovering = managerStatus(board, goal, { ...state, reserveAttempt: "last-used" }, [manager], 4, now);
@@ -360,9 +387,21 @@ test("board decisions follow current recipients and project delegation on an iso
   const state: IterativeGoalState = { enabled: true, goalId, questions: [],
     rules: [{ kind: "draft", scope: "board" }] };
   const read = () => boardDecisions(state, cli(["list", "--compact"]), () => false)!;
+  const checkDecision = (kind: string, pending: boolean) => {
+    saveIterativeGoal(project, state);
+    const report = cli(["manager-status"]);
+    assert.equal(report.conditionKind, kind);
+    assert.equal(report.event, pending ? draft.id : "board");
+    assert.equal(report.satisfied, pending);
+    assert.equal(report.status, pending ? "pending" : "waiting");
+    assert.ok(report.lines.some((line: string) => line.includes(kind)));
+    assert.deepEqual(readIterativeGoal(project, goalId), state);
+  };
+  checkDecision("draft", false);
   assert.deepEqual(read().reasons, []);
   confirmFixtureDraft(project, draft.id);
   assert.deepEqual(read().reasons, [{ kind: "draft", id: draft.id, revision: draft.revision }]);
+  checkDecision("draft", true);
   const approval = { actor: "manager", goalDecision: goalId, revision: draft.revision };
   setStatus("paused");
   assert.throws(() => cli(["approve", draft.id], approval),
@@ -370,6 +409,10 @@ test("board decisions follow current recipients and project delegation on an iso
   setStatus("active");
   cli(["approve", draft.id], approval);
   assert.deepEqual(read().reasons, []);
+  checkDecision("draft", false);
+  state.rules = [{ kind: "question", scope: "board" }];
+  checkDecision("question", false);
+  state.rules = [{ kind: "draft", scope: "board" }];
   const text = "Когда запускать проверку?";
   const ask = (to: string) => cli(["expert-message", draft.id], { to, kind: "question", text }).sequence;
   const owner = ask("owner");
@@ -378,7 +421,9 @@ test("board decisions follow current recipients and project delegation on an iso
   state.rules = [{ kind: "question", scope: "board" }];
   const revision = cli(["show", draft.id]).revision;
   assert.deepEqual(read().reasons, [{ kind: "question", id: draft.id, revision, sequence: manager }]);
+  checkDecision("question", true);
   state.decisions = read().decisions;
+  checkDecision("question", false);
   assert.deepEqual(read().reasons, []);
   const basis = "Менеджер решает: " + text;
   writeBoardProjectRules(project, { revision: readBoardProjectRules(project).revision, text: basis });
