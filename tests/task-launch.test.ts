@@ -3582,81 +3582,100 @@ test("Windows tray exit stops only the hung Kimi tree and reserves continuation 
   });
   for (let cycle = 0; cycle < 8; cycle++) {
     const f = fixture("started", undefined, true);
-    const root = f.location("project");
-    onBoard({ root, directory: join(root, ".tasks"), repository: null }, store => {
-      store.create(createTask(f.task.id, { actor: "user", title: f.task.title }));
-    });
-    const work = mkdtempSync(join(f.registry, "work tree "));
-    const dump = join(work, "command.json");
-    f.task.git!.worktree = work;
-    f.task.status = "in_progress";
-    f.task.execution = { provider: "kimi", model: "kimi-code/k3.1-pro", effort: "high" };
-    f.quota.snapshots.push({
-      provider: "Kimi", state: "ready", observedAt: Date.now(),
-      windows: [{ name: "limit5h", remaining: 1 }],
-    });
-    f.quota.client = {
-      path: process.execPath,
-      args: [fileURLToPath(new URL("./fixtures/fake-kimi.mjs", import.meta.url))],
-      version: "1.2.3",
-      env: { ...process.env, FAKE_KIMI_SCENARIO: "hung-command", FAKE_KIMI_DUMP: dump },
-    };
-    f.openBoard({ autoMode: true });
+    await runTrayExit(f, "hung-command", other.pid!);
+  }
+});
+
+test("Windows tray exit handles early Kimi failure", {
+  skip: process.platform !== "win32",
+}, async () => {
+  for (let cycle = 0; cycle < 2; cycle++) {
+    const f = fixture("started", undefined, true);
+    await assert.rejects(runTrayExit(f, "missing-command"), /spawn .*missing[.]exe ENOENT/);
+    assert.ok(f.task.git?.worktree);
+    const dump = join(f.task.git.worktree, "command.json");
+    const { parent, url } = JSON.parse(readFileSync(dump, "utf8"));
+    assert.throws(() => process.kill(parent, 0), { code: "ESRCH" });
+    await assert.rejects(fetch(url), /fetch failed/);
+    assert.equal(f.runtime.activeAgents.size, 0);
+    assert.equal(f.runtime.projectOperations.size, 0);
+    assert.equal(getEventListeners(f.launched[0].signal, "abort").length, 0);
+  }
+});
+
+async function runTrayExit(f: ReturnType<typeof fixture>, scenario: "hung-command" | "missing-command", other?: number) {
+  const root = f.location("project");
+  onBoard({ root, directory: join(root, ".tasks"), repository: null }, store => {
+    store.create(createTask(f.task.id, { actor: "user", title: f.task.title }));
+  });
+  const work = mkdtempSync(join(f.registry, "work tree "));
+  const dump = join(work, "command.json");
+  f.task.git!.worktree = work;
+  f.task.status = "in_progress";
+  f.task.execution = { provider: "kimi", model: "kimi-code/k3.1-pro", effort: "high" };
+  f.quota.snapshots.push({
+    provider: "Kimi", state: "ready", observedAt: Date.now(),
+    windows: [{ name: "limit5h", remaining: 1 }],
+  });
+  f.quota.client = {
+    path: process.execPath,
+    args: [fileURLToPath(new URL("./fixtures/fake-kimi.mjs", import.meta.url))],
+    version: "1.2.3",
+    env: { ...process.env, FAKE_KIMI_SCENARIO: scenario, FAKE_KIMI_DUMP: dump },
+  };
+  f.openBoard({ autoMode: true });
+  try {
     const result = await f.runtime.launchTask("project", f.task.id);
     assert.ok(result.ok, JSON.stringify(result.error));
-    await waitFor(() => existsSync(dump) && statSync(dump).size > 0, "command started");
+    await waitFor(() => existsSync(dump), "command started");
     const contents = readFileSync(dump, "utf8");
-    const [parent, command, url] = JSON.parse(contents);
+    const { parent, command, url, error } = JSON.parse(contents);
+    if (error) {
+      throw new Error(error);
+    }
     const thread = f.task.codexThreadId;
     assert.ok(thread && kimiSessionPattern.test(thread));
     const close = () => f.runtime.confirmProjectClose({ inTray: true }, [{ project: "project" }], 8000);
-    const remaining = new Set<number>([command, parent]);
-    try {
-      f.closeResponses.push(0, 1);
-      assert.equal(await close(), undefined);
-      assert.ok(f.slots.busy("project", f.task.id));
-      process.kill(parent, 0);
-      process.kill(command, 0);
-      const release = await close();
-      assert.ok(release, JSON.stringify(f.closeDialogs));
-      assert.equal(f.closeDialogs.length, 2);
-      for (const pid of remaining) {
-        assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
-        remaining.delete(pid);
-      }
-      await assert.rejects(fetch(url), /fetch failed/);
-      process.kill(other.pid!, 0);
-      assert.equal(readFileSync(dump, "utf8"), contents);
-      assert.equal(f.task.git!.worktree, work);
-      assert.equal(f.task.status, "in_progress");
-      assert.equal(f.task.codexThreadId, thread);
-      const entries = f.slots.entries("project");
-      assert.ok(!entries.some(entry => entry.kind === "slot"));
-      const pending = entries.find(entry => matchesQueuedExecutor(entry, f.task));
-      assert.ok(pending?.resumeOnReopen);
-      assert.equal(pending.restart?.threadId, thread);
-      assert.equal(pending.restart?.cwd, work);
-      assert.equal(f.runtime.activeAgents.size, 0);
-      assert.equal(f.runtime.projectOperations.size, 0);
-      assert.equal(getEventListeners(f.launched[0].signal, "abort").length, 0);
-      f.runtime.scheduleAgentWork();
-      await wait(50);
-      assert.equal(f.launched.length, 1);
-      release();
-    } finally {
-      for (const pid of remaining) {
-        try {
-          process.kill(pid);
-        } catch (error) {
-          assert.equal((error as NodeJS.ErrnoException).code, "ESRCH");
-        }
-      }
-      if (remaining.size) {
-        await waitFor(() => !f.runtime.projectOperations.size, "test cleanup");
-      }
+    f.closeResponses.push(0, 1);
+    assert.equal(await close(), undefined);
+    assert.ok(f.slots.busy("project", f.task.id));
+    process.kill(parent, 0);
+    process.kill(command, 0);
+    const release = await close();
+    assert.ok(release, JSON.stringify(f.closeDialogs));
+    assert.equal(f.closeDialogs.length, 2);
+    for (const pid of [command, parent]) {
+      assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+    }
+    await assert.rejects(fetch(url), /fetch failed/);
+    assert.ok(other);
+    process.kill(other, 0);
+    assert.equal(readFileSync(dump, "utf8"), contents);
+    assert.equal(f.task.git!.worktree, work);
+    assert.equal(f.task.status, "in_progress");
+    assert.equal(f.task.codexThreadId, thread);
+    const entries = f.slots.entries("project");
+    assert.ok(!entries.some(entry => entry.kind === "slot"));
+    const pending = entries.find(entry => matchesQueuedExecutor(entry, f.task));
+    assert.ok(pending?.resumeOnReopen);
+    assert.equal(pending.restart?.threadId, thread);
+    assert.equal(pending.restart?.cwd, work);
+    assert.equal(f.runtime.activeAgents.size, 0);
+    assert.equal(f.runtime.projectOperations.size, 0);
+    assert.equal(getEventListeners(f.launched[0].signal, "abort").length, 0);
+    f.runtime.scheduleAgentWork();
+    await wait(50);
+    assert.equal(f.launched.length, 1);
+    release();
+  } finally {
+    // The command may never publish its PID. Interrupt only this fixture's run.
+    const active = f.runtime.activeAgents.get("project\0" + f.task.id);
+    if (active) {
+      await active.control.interrupt();
+      await waitFor(() => !f.runtime.projectOperations.size, "test cleanup");
     }
   }
-});
+}
 
 test("closing a project leaves its tasks resumable during launch and execution", async () => {
   for (const outcome of ["closing", "started"] as const) {
