@@ -1769,6 +1769,7 @@ test("check-log reads the same failed attempt through the card and offline CLI a
   const failure = {
     runId, name: "Проверка хранилища", started: Date.parse("2026-03-01T09:00:00Z"),
     stage: "merge", command: "cargo test", platform: "WSL archlinux", durationMs: 230,
+    attempt: randomUUID(), remaining: ["Lint"], decision: "No matching verified result",
     environment: { host: "win32", versions: { token: "sensitive" } },
     passed: false, outcome: "failed", exitCode: 101, reason: "StorageFull", truncated: true,
     targetHead: "a".repeat(40), submitted: "b".repeat(40), tree: "c".repeat(40),
@@ -1810,7 +1811,10 @@ test("check-log reads the same failed attempt through the card and offline CLI a
     exitCode: 0, reason: null, truncated: false, tree: "d".repeat(40) }, "OK");
   const list = invoke(project, args, {});
   assert.equal(list.data.runs.length, 4);
-  assert.ok(invoke(project, args, {}, false).includes(failure.name));
+  const human = invoke(project, args, {}, false);
+  for (const field of [failure.name, failure.attempt, failure.decision, "Lint"]) {
+    assert.ok(human.includes(field), field);
+  }
   assert.deepEqual(await ui({}), list);
   assert.doesNotMatch(JSON.stringify(list), /sensitive/);
   const first = invoke(project, [...args, runId], {});
@@ -1844,7 +1848,8 @@ test("check-log reads the same failed attempt through the card and offline CLI a
   assert.equal(loadMore, undefined);
   const log = visible.join("");
   assert.ok(log.endsWith(masked));
-  for (const field of [failure.name, runId, failure.command, failure.platform, "exit=101", "StorageFull", "truncated=true"]) {
+  for (const field of [failure.name, runId, failure.command, failure.platform, "exit=101", "StorageFull", "truncated=true",
+    failure.attempt, failure.decision, "Lint"]) {
     assert.ok(log.slice(0, -masked.length).includes(field), field);
   }
   const verifyPage = (data: unknown) => assert.deepEqual(data, first.data);

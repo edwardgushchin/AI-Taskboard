@@ -87,6 +87,7 @@ const help = [
   "Usage: ai-taskboard [--project PATH] [--json] COMMAND [TASK-ID] [--stdin]",
   "  --project PATH rules list | rules add/update/delete --stdin (manager session, revision, authorization, 1-based index for update/delete)",
   'check-log TASK-ID [last-error|RUN-ID] [--stdin] lists names and outcomes or reads reason, exitCode and output.',
+  '  Series show attempt, sourceRunId, decision and remaining steps. Repeat preview with runChecks to resume.',
   '  Continue with the same runId and offset=nextOffset until nextOffset is absent.',
   '  ai-taskboard --project . check-log T-0001 last-error',
   '  ai-taskboard --project . --json check-log T-0001 --stdin  ({"runId":"…","offset":0,"limit":16384})',
@@ -2577,7 +2578,9 @@ async function main() {
       } else if (data.runs) {
         const rows = data.runs.map((run: Record<string, unknown>) => [
           run.runId, new Date(Number(run.started)).toISOString(), run.stage, run.name, run.platform, run.command,
-          run.outcome, run.reason, "tree=" + run.tree,
+          run.outcome, run.reason, run.decision, run.sourceRunId, run.attempt,
+          run.sourceAttempt && run.sourceAttempt !== run.attempt && "sourceAttempt=" + run.sourceAttempt,
+          run.remaining && "remaining=" + JSON.stringify(run.remaining), "tree=" + run.tree,
         ].filter(Boolean).join(" · "));
         process.stdout.write(rows.join("\n") + (rows.length ? "\n" : "No recorded checks.\n"));
       } else {

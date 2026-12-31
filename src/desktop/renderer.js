@@ -6825,7 +6825,8 @@ function checkHistory(project, id, open) {
     const select = element("select");
     select.setAttribute("aria-label", t("checks.title"));
     for (const run of result.data.runs) {
-      const label = [new Date(run.started).toLocaleString(), run.stage, run.name, run.outcome, run.runId].join(" · ");
+      const label = [new Date(run.started).toLocaleString(), run.stage, run.name, run.outcome,
+        run.decision, run.runId, run.attempt].filter(Boolean).join(" · ");
       const option = element("option", label);
       option.value = run.runId;
       select.append(option);

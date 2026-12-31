@@ -36,8 +36,11 @@ export function saveCheckLog(dir: string, task: string, info: {
       if (/password|secret|token|api[_-]?key/i.test(key)) return "[redacted]";
       return typeof value === "string" ? redactSecrets(value) : value;
     });
-    db.prepare("INSERT OR IGNORE INTO runs VALUES (?, ?, ?, ?, ?)").run(
-      task, info.runId, Number(!info.passed), metadata, redactSecrets(output).slice(0, maxOutput));
+    // An unfinished attempt survives a crash but is neither a success nor a command failure.
+    const failed = info.outcome === "unfinished" ? -1 : Number(!info.passed);
+    db.prepare(`INSERT INTO runs VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(task, id) DO UPDATE SET failed=excluded.failed, metadata=excluded.metadata, output=excluded.output
+      WHERE runs.failed=-1`).run(task, info.runId, failed, metadata, redactSecrets(output).slice(0, maxOutput));
     // Keep a second window of IDs to distinguish eviction from an unknown run.
     db.exec(`DELETE FROM runs WHERE rowid IN (SELECT rowid FROM runs ORDER BY rowid DESC LIMIT -1 OFFSET ${2 * retained});
       UPDATE runs SET output=NULL, metadata=NULL WHERE output IS NOT NULL AND rowid IN
