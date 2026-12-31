@@ -1424,12 +1424,31 @@ test("planned work and review enforce stage order, evidence and independent mail
   const result = { result: "Checked", outputs: { [work[0].outputs[0]]: "Evidence" } };
   report("analysis", "done", result);
   report("analysis", "done", result);
-  assert.equal(report("test", "running").dependencies[0].run.result, "Checked");
+  const initial = report("test", "running");
+  assert.equal(initial.dependencies[0].run.result, "Checked");
+  const { materialsRef } = initial;
+  assert.ok(materialsRef);
+  f.run(store => {
+    const repeat = (ref?: string, sessionId?: string) => updateExpertStage(store, task.id, "work", {
+      actor: "agent", revision, key: "test", state: "running", materialsRef: ref, sessionId,
+    });
+    for (const restored of [repeat(), repeat("lost"), repeat(materialsRef, "new-session")]) {
+      assert.deepEqual(JSON.parse(JSON.stringify(restored)), { ...initial, materialsRef: restored.materialsRef });
+    }
+    const delta = repeat(materialsRef);
+    assert.deepEqual(Object.keys(delta).sort(), ["address", "key", "materialsRef", "run", "state"]);
+    assert.deepEqual({ ...initial, ...JSON.parse(JSON.stringify(delta)) }, initial);
+  });
   const preview = command("preview");
   const submission = { token: preview.token, noChanges: true, summary: "Verified", checks: ["Check"] };
   command("submit", submission, "EXPERT_STAGES_INCOMPLETE");
   report("test", "done", { ...result, outputs: { [work[1].outputs[0]]: "Verified" } }, "INVALID_INPUT");
-  report("test", "done", { ...result, outputs: { [work[1].outputs[0]]: "Verified" }, fallback: "Provider did not expose native delegation" });
+  const finished = report("test", "done", {
+    ...result, materialsRef, outputs: { [work[1].outputs[0]]: "Verified" }, fallback: "Provider did not expose native delegation",
+  });
+  assert.equal(finished.materialsRef, materialsRef);
+  assert.equal(finished.run.outputs[work[1].outputs[0]], "Verified");
+  assert.equal("dependencies" in finished, false);
   revision = command("submit", submission).revision;
   const decision = { revision, targetHead: null, summary: "Reviewed", evidence: ["Verified"] };
   command("review-approve", decision, "EXPERT_STAGES_INCOMPLETE");
@@ -2386,7 +2405,11 @@ for (const mode of ["reviewer", "manager"] as const) {
     observe(report, "lead", { type: "collabAgentToolCall", tool: "wait", agentsStates: { child: { status: "completed" } } });
     await errorCode(report.report(complete), "EXPERT_STAGE_NOT_RUNNING");
     const bind = { revision, key: "verify", state: "running", agentId: "child" };
-    assert.ok((await report.report(bind)).ok);
+    const bound = await report.report({ ...bind, materialsRef: start.data.materialsRef });
+    assert.ok(bound.ok);
+    assert.equal(bound.data.run.agentId, "child");
+    assert.equal("package" in bound.data, false);
+    assert.equal("assignedSkills" in bound.data, false);
     begin(report, "lead", command);
     observe(report, "lead", command);
     await errorCode(report.report(complete), "SKILL_USE_REQUIRED");
@@ -2398,7 +2421,9 @@ for (const mode of ["reviewer", "manager"] as const) {
     await errorCode(report.report(complete), "SKILL_USE_REQUIRED");
     const previousAttempt = Date.now();
     assert.ok((await report.report({ revision, key: "verify", state: "blocked", result: "Retry the check" })).ok);
-    assert.ok((await report.report(bind)).ok);
+    const restored = await report.report(bind);
+    assert.ok(restored.ok);
+    assert.deepEqual(restored.data.assignedSkills, assigned);
     history = [{ item: command, startedAtMs: previousAttempt }, answer];
     await errorCode(report.report(complete), "SKILL_USE_REQUIRED");
     history = [{ item: command, startedAtMs: Date.now() }, answer];

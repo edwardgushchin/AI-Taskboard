@@ -4,7 +4,7 @@ import { draftOwnerQuestions } from "./draft-owner-answer.ts";
 import { latestTargetResponse, targetChangeQuestion, taskQuestionState, confirmedOwnerRelay } from "./task-messages.ts";
 import { recordDelivery } from "./timeline.ts";
 import { alive } from "./maintenance-state.ts";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { accessSync, constants, statSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import { taskReviewMode, taskReviewModeVersion, invalidateDraftDiscussion, member, object, strings, text, number, record, requireRevision, requireState, reviewsAcceptanceRepair, TaskboardError, usesIndependentReviewer } from "./model.ts";
@@ -25,7 +25,6 @@ import { autoQueuePaused } from "./auto-queue.ts";
 import { dependencyStatus, unfinishedDependencies } from "./dependencies.ts";
 import { changeTask } from "./tasks.ts";
 import { isDeepStrictEqual } from "node:util";
-import { createHash } from "node:crypto";
 
 type Phase = NonNullable<TaskEvent["expertPhase"]>;
 type StageRun = NonNullable<TaskEvent["expertStageRun"]>;
@@ -1055,7 +1054,19 @@ export function updateExpertStage(store: BoardStore, id: string, phase: Phase, i
   if (events.length) {
     store.save({ ...task, history: [...task.history, ...events] });
   }
-  return { ...stage, state, run, package: role, dependencies, ...(assignedSkills.length ? { assignedSkills } : {}) };
+  // Only the caller retains materials. Recompute their identity after all access and proof checks.
+  const { state: _state, run: _run, ...brief } = stage;
+  const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("base64url");
+  const version = digest([id, task.createdAt, task.revision, phase, targetHead, actor, input.sessionId, brief, role, dependencies]);
+  const materialsRef = version + "." + digest(assignedSkills);
+  const ref = input.materialsRef;
+  const reuse = stage.state === "running" && typeof ref === "string" && /^[\w-]{43}\.[\w-]{43}$/.test(ref)
+    && ref.startsWith(version + ".") && (state !== "running" || ref === materialsRef);
+  return {
+    ...(reuse ? { key: stage.key, address: stage.address } : { ...brief, package: role, dependencies }),
+    state, run, materialsRef: reuse ? ref : materialsRef,
+    ...(!reuse && assignedSkills.length ? { assignedSkills } : {}),
+  };
 }
 
 export function teamRoot(store: BoardStore, taskId: string) {
