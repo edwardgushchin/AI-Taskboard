@@ -2308,13 +2308,19 @@ function launchWaitRenderer<T extends { id: string }>(task: T, wait: { reason: s
   return runInNewContext(status + "\nrenderAgentRunStatus", {
     element: (_tag: string, textContent: string, className: string) => ({
       textContent, className,
-      setAttribute(name: string, value: string) { Object.assign(this, { [name]: value }); },
+      setAttribute(name: string, value: string) {
+        Object.assign(this, { [name]: value });
+      },
     }),
     bindLocalized: (node: object, key: string, text: () => string) => Object.assign(node, { [key]: text() }),
     frame, shortDate: String, t: (key: string) => key,
     icon: (glyph: string) => ({
-      glyph, classList: { add() {} }, removeAttribute() {},
-      setAttribute(name: string, value: string) { Object.assign(this, { [name]: value }); },
+      glyph,
+      classList: { add() {} },
+      removeAttribute() {},
+      setAttribute(name: string, value: string) {
+        Object.assign(this, { [name]: value });
+      },
     }),
   });
 }
@@ -2324,8 +2330,13 @@ test("compact cards keep quota details on the pause icon and in the task sheet",
   const wait = { reason: "quota", at: "30.12.2026, 16:23:02" };
   const render = launchWaitRenderer(task, wait);
   const target = {
-    hidden: true, textContent: "old wait", indicator: undefined as Record<string, string> | undefined,
-    replaceChildren(node: Record<string, string>) { this.indicator = node; this.textContent = ""; },
+    hidden: true,
+    textContent: "old wait",
+    indicator: undefined as Record<string, string> | undefined,
+    replaceChildren(node: Record<string, string>) {
+      this.indicator = node;
+      this.textContent = "";
+    },
   };
   for (const at of [wait.at, "31.12.2026, 08:00:00"]) {
     wait.at = at;
@@ -2333,11 +2344,13 @@ test("compact cards keep quota details on the pause icon and in the task sheet",
     assert.equal(target.hidden, false);
     assert.equal(target.textContent, "");
     assert.equal(target.indicator?.glyph, "debug-pause");
+    assert.equal(target.indicator?.role, "img");
     const full = "ui.waiting_for_provider_quota · " + at;
     assert.equal(target.indicator?.title, full);
     assert.equal(target.indicator?.["aria-label"], full);
     const sheet = { hidden: true, textContent: "" };
     render(sheet, task);
+    assert.equal(sheet.hidden, false);
     assert.equal(sheet.textContent, full);
   }
 });
@@ -2385,7 +2398,7 @@ test("compact cards keep slot details on the hourglass and in the sheet as the w
   assert.equal(target.textContent, "autoMode.held · 14:27:00");
 });
 
-test("compact cards keep owner question numbers in the tooltip only", () => {
+test("compact cards keep owner question numbers out of the visible badge", () => {
   const renderer = source("renderer.js");
   const start = renderer.indexOf("function card(task)");
   const setup = renderer.slice(renderer.indexOf("  const audience =", start), renderer.indexOf("  const open =", start));
@@ -2394,17 +2407,24 @@ test("compact cards keep owner question numbers in the tooltip only", () => {
     t: (key: string) => localization.text(key, {}, "ru"),
     taskStatusBadge: (_glyph: string, label: string) => ({
       textContent: localization.text(label, {}, "ru"),
-      append(text: string) { this.textContent += text; },
+      append(text: string) {
+        this.textContent += text;
+      },
     }),
     bindLocalized: (node: object, key: string, text: () => string) => Object.assign(node, { [key]: text() }),
-    meta: { append(badge: object) { Object.assign(this, { badge }); } },
+    meta: {
+      append(badge: object) {
+        Object.assign(this, { badge });
+      },
+    },
   });
-  for (const ids of [[153], [154, 153], []]) {
+  for (const ids of [[153], [154, 153], [154], [], [153]]) {
     const badge = render({ id: "T-0362", questionAudience: "owner", openOwnerQuestionSequences: ids });
     assert.equal(badge.textContent, "Есть вопрос");
-    assert.deepEqual(Array.from(badge.title.matchAll(/#(\d+)/g), (m: RegExpMatchArray) => Number(m[1])), ids);
+    const numbers = ids.length ? " · #" + ids.join(", #") : "";
+    assert.equal(badge.title, localization.text("task_question.open_dialogue", {}, "ru") + numbers);
   }
-  const manager = render({ questionAudience: "manager", openOwnerQuestionSequences: [] });
+  const manager = render({ questionAudience: "manager", openOwnerQuestionSequences: [153] });
   assert.equal(manager.textContent, "Ждёт менеджера");
   assert.equal(manager.title, "Ждёт менеджера");
 });
