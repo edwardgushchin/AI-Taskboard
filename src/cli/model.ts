@@ -496,6 +496,7 @@ export interface Task {
     attempts: number;
     revision: number;
     receipt: string;
+    originalReceipt?: string;
     turn?: string;
     intentHash?: string;
     fingerprint?: string;
@@ -769,10 +770,10 @@ export function record(
 ): Task {
   const recovery = task.submissionRecovery;
   if (recovery?.phase === "waiting") {
-    const { attempts, revision, receipt } = recovery;
+    const { attempts, revision, receipt, originalReceipt } = recovery;
     task = { ...task, submissionRecovery: action === "submit"
-      ? { attempts, revision, receipt, phase: "review", reason: "Submitted for review" }
-      : { attempts, revision, receipt, phase: "stopped", reason: "Task changed: " + action } };
+      ? { attempts, revision, receipt, originalReceipt, phase: "review", reason: "Submitted for review" }
+      : { attempts, revision, receipt, originalReceipt, phase: "stopped", reason: "Task changed: " + action } };
   } else if (recovery && (next !== task.status || action === "submit")) {
     task = { ...task, submissionRecovery: undefined };
   }

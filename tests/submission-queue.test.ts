@@ -30,6 +30,7 @@ for (const required of [false, true]) {
     if (required) {
       await rule(90, ["review"]);
     }
+    await cli(["auto-queue"], { revision: 1, paused: false, release: [id] });
     const { token } = await cli(["preview", id, "--compact"]);
     const input = { token, message: "fix: integrate", summary: "Updated", checks: ["Checked"] };
     const submit = (signal?: AbortSignal) =>
@@ -45,6 +46,8 @@ for (const required of [false, true]) {
     assert.equal((await cli(["show", id])).status, "in_progress");
     const restarted = await submit();
     assert.ok(restarted.ok, JSON.stringify(restarted));
+    const replay = await submit();
+    assert.ok(replay.ok, JSON.stringify(replay));
     const review = await cli(["review", id]);
     assert.equal(review.targetHead, git("rev-parse", "HEAD"));
     assert.equal(review.reviewMode, "reviewer");
@@ -107,6 +110,11 @@ for (const { phase, required } of [
     }
     const result = await recordExecutorResult(project, id, { action: "submit", input }, undefined, profile);
     assert.ok(result.ok, JSON.stringify(result));
+    const replay = await recordExecutorResult(project, id, { action: "submit", input }, undefined, profile);
+    assert.ok(replay.ok, JSON.stringify(replay));
+    const delivered = onBoard(locateBoard(project), store => store.card(id));
+    assert.deepEqual(replay.data, { status: "review", revision: delivered.revision });
+    assert.equal(delivered.history.filter(event => event.action === "submit").length, 1);
     assert.equal(existsSync(pending), false);
     assert.equal(git("-C", worktree, "status", "--porcelain"), "");
     assert.equal(git("-C", worktree, "rev-list", "--count", head + "..HEAD"), "1");
@@ -173,6 +181,15 @@ for (const git of [true, false]) {
     }
     const deliver = (request = input) => recordExecutorResult(project, id,
       { action: "submit", input: request }, undefined, env.AI_TASKBOARD_CHECK_PROFILE);
+    async function verifyStopped() {
+      const stopped = read();
+      assert.equal(stopped.submissionRecovery?.phase, "stopped");
+      await cli(["submit", id], input, "INVALID_TRANSITION");
+      const refused = await deliver();
+      assert.ok(!refused.ok && refused.error.code === "INVALID_TRANSITION", JSON.stringify(refused));
+      assert.deepEqual(read().submissionRecovery, stopped.submissionRecovery);
+      assert.equal(read().status, "in_progress");
+    }
     const original = read();
     interrupt();
     const queue = await cli(["auto-queue"]);
@@ -182,7 +199,10 @@ for (const git of [true, false]) {
     assert.ok(!paused.ok && paused.error.code === "AUTO_QUEUE_PAUSED");
     await recoverSubmission(project, id);
     assert.equal(read().submissionRecovery?.reason, "AUTO_QUEUE_PAUSED");
+    await verifyStopped();
     await cli(["auto-queue"], { revision: queue.revision + 1, paused: false });
+    await verifyStopped();
+    onBoard(location, store => store.save(original));
     if (git) {
       interrupt();
       const path = onBoard(location, store => store.pendingPath(id));
@@ -196,6 +216,7 @@ for (const git of [true, false]) {
         assert.equal(read().submissionRecovery?.reason, "STALE_SNAPSHOT");
       } finally {
         rmSync(path);
+        onBoard(location, store => store.save(original));
       }
     }
     for (const update of [
@@ -220,6 +241,8 @@ for (const git of [true, false]) {
     });
     await recoverSubmission(project, id);
     assert.match(read().submissionRecovery?.reason ?? "", /Retry limit/);
+    await verifyStopped();
+    onBoard(location, store => store.save(original));
     interrupt();
     onBoard(location, store => {
       const card = store.card(id);
@@ -229,11 +252,13 @@ for (const git of [true, false]) {
     });
     await recoverSubmission(project, id);
     assert.equal(read().submissionRecovery?.reason, "STALE_SNAPSHOT");
+    onBoard(location, store => store.save(original));
     interrupt();
     writeFileSync(file, "changed");
     await recoverSubmission(project, id);
     assert.equal(read().submissionRecovery?.reason, "STALE_SNAPSHOT");
     writeFileSync(file, "passed");
+    onBoard(location, store => store.save(original));
     interrupt();
     const waiting = await cli(["show", id, "--compact"]);
     assert.equal(waiting.submissionRecovery.phase, "waiting");

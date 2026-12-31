@@ -51,7 +51,7 @@ async function checkSubmission(project: string, id: string, input: Record<string
   const { rules } = readProjectChecks(profile, project);
   async function submit(token: unknown): Promise<CliReply<Result>> {
     const request = { ...input, token };
-    const saved = onBoard(location, store => prepareSubmission(store, store.card(id), request));
+    const saved = onBoard(location, store => prepareSubmission(store, store.card(id), request, input));
     const reply = await callCli<Result>(project, ["submit", id, "--compact"], request);
     if (!reply.ok && saved.submissionRecovery?.phase === "waiting" &&
         ["CLI_UNAVAILABLE", "BOARD_BUSY"].includes(reply.error.code)) {

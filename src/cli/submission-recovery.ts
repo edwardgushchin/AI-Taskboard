@@ -31,9 +31,23 @@ function executorTurn(store: BoardStore, id: string) {
     entry.task === id && entry.kind === "slot" && entry.role === "executor")?.turnRequest?.clientId;
 }
 
+function matchesRequest(recovery: NonNullable<Task["submissionRecovery"]>, input: Input) {
+  const hash = digest(input);
+  return recovery.receipt === hash || recovery.originalReceipt === hash;
+}
+
+function rejectStoppedDelivery(task: Task, input: Input) {
+  const recovery = task.submissionRecovery;
+  // Only watch claims attempts. Initial submissions can still refresh checks or a moved target.
+  if (recovery?.phase === "stopped" && recovery.attempts > 0 && matchesRequest(recovery, input)) {
+    throw new TaskboardError("INVALID_TRANSITION", "Submission stopped: " + recovery.reason);
+  }
+}
+
 export function matchingReceipt(task: Task, input: Input) {
-  return task.status === "review" && task.submissionRecovery?.phase === "review" &&
-    task.submissionRecovery.receipt === digest(input);
+  rejectStoppedDelivery(task, input);
+  const recovery = task.submissionRecovery;
+  return task.status === "review" && recovery?.phase === "review" && matchesRequest(recovery, input);
 }
 
 function requirePendingSubmission(store: BoardStore, task: Task, pending: NonNullable<Task["submissionRecovery"]>,
@@ -60,7 +74,8 @@ function requirePendingSubmission(store: BoardStore, task: Task, pending: NonNul
 }
 
 // Keep the revision used to sign preview. Only a confirmed submit can arm replay.
-export function prepareSubmission(store: BoardStore, task: Task, input: Input) {
+export function prepareSubmission(store: BoardStore, task: Task, input: Input, original = input) {
+  rejectStoppedDelivery(task, original);
   const prior = task.submissionRecovery;
   if (prior?.phase === "waiting") {
     requirePendingSubmission(store, task, prior, input);
@@ -70,12 +85,25 @@ export function prepareSubmission(store: BoardStore, task: Task, input: Input) {
     return task;
   }
   if (task.status !== "in_progress" || task.schedule || !input.token || !store.index.settings.autoMode ||
-      autoQueuePaused(store.index.settings, task.id) || exists(store.pendingPath(task.id))) {
+      exists(store.pendingPath(task.id))) {
     return task;
   }
   const receipt = digest(input);
+  const originalReceipt = input.token !== original.token ? digest(original)
+    : prior?.receipt === receipt ? prior.originalReceipt : undefined;
+  if (autoQueuePaused(store.index.settings, task.id)) {
+    // A manual delivery can refresh the token. Keep only the hashes, never a replayable request.
+    if (input.token !== original.token) {
+      return store.save({ ...task, submissionRecovery: {
+        phase: "stopped", reason: "AUTO_QUEUE_PAUSED", attempts: 0,
+        revision: task.revision, receipt, originalReceipt,
+      } });
+    }
+    return task;
+  }
   return store.save({ ...task, submissionRecovery: {
     phase: "waiting", reason: "Awaiting submission confirmation", revision: task.revision,
+    originalReceipt,
     receipt, input, turn: executorTurn(store, task.id), fingerprint: fingerprint(store, task, input), attempts: 0,
     nextAt: new Date(Date.now() + 10_000).toISOString(),
   } });
@@ -83,12 +111,12 @@ export function prepareSubmission(store: BoardStore, task: Task, input: Input) {
 
 function failed(store: BoardStore, task: Task, error: unknown) {
   const recovery = task.submissionRecovery!;
-  const { attempts, revision, receipt } = recovery;
+  const { attempts, revision, receipt, originalReceipt } = recovery;
   const code = (error as NodeJS.ErrnoException | null)?.code ?? "SUBMISSION_FAILED";
   const retry = ["BOARD_BUSY", "CLI_UNAVAILABLE", "EBUSY", "EAGAIN", "ETIMEDOUT"].includes(code);
   return store.save({ ...task, submissionRecovery: retry && attempts < 3
     ? { ...recovery, reason: code, nextAt: new Date(Date.now() + 10_000 * (attempts + 1)).toISOString() }
-    : { phase: "stopped", reason: retry ? "Retry limit: " + code : code, attempts, revision, receipt } });
+    : { phase: "stopped", reason: retry ? "Retry limit: " + code : code, attempts, revision, receipt, originalReceipt } });
 }
 
 export function confirmedSubmission(store: BoardStore, task: Task, input: Input,
@@ -98,6 +126,13 @@ export function confirmedSubmission(store: BoardStore, task: Task, input: Input,
   }
   const prepared = prepareSubmission(store, task, input);
   try {
+    const recovery = prepared.submissionRecovery;
+    if (recovery?.phase === "stopped" && recovery.attempts === 0 && recovery.originalReceipt &&
+        recovery.receipt === digest(input) && recovery.revision === prepared.revision) {
+      // Use the normal receipt transition without persisting a waiting request.
+      const manual: Task = { ...prepared, submissionRecovery: { ...recovery, phase: "waiting" } };
+      return submitTask(store, manual, input, environments);
+    }
     return submitTask(store, prepared, input, environments);
   } catch (error) {
     if (prepared.submissionRecovery?.phase === "waiting") {
