@@ -17,7 +17,7 @@ ai-taskboard --project . --json check-log T-0001 last-error
 | `source dailySection.sheet-section` | Статистика → день | `command daily-summary` | totals, gaps, workCalendar | Сменить дату и проверить пропуски |
 | `source loadDay` | День → карточка | `command daily-summary` | tasks и checkDetails по ID | Сравнить длительности за день |
 | `source projectOperations.sheet-section` | Резервные копии → Операции проекта | `command recover-test-data` | dryRun, cards, pending, nextId | Сверить отчёт до подтверждения и после удаления |
-| `source timeline` | Статистика проекта → хронология | `command timeline` | events, ranges, gaps | Ограничить период и сравнить причину остановки |
+| `source timeline` | Статистика проекта → хронология | `command timeline` | events, ranges, gaps | Сравнить [время сдачи, ожидания и запуска ревью](board.md#хронология-событий) |
 | `source worklog-read` | Статистика проекта → журнал работы | `command worklog-read` | id, day, text | Найти запись по месяцу и ID карточки |
 | `source laneTools.lane-filter` | Колонка → фильтр | `view.state` | lanePreferences | Изменить и сбросить фильтр |
 | `source draftComposer.board-goal` | Менеджер → цель | `bootstrap` | Цель и её состояние | Сверить после паузы |

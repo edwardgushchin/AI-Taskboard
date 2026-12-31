@@ -15,6 +15,7 @@ import { gzipSync } from "node:zlib";
 import { claimTeamMailNotification, finishTeamMailNotification, sendTeamMessage } from "../src/cli/expert-team.ts";
 import { initializeBoard, locateBoard, onBoard } from "../src/cli/storage.ts";
 import { recordCheck, recordProvider } from "../src/cli/timeline.ts";
+import { LaunchWaits } from "../src/desktop/launch-waits.ts";
 import { createAgentSlots } from "../src/desktop/agent-limits.ts";
 import { wslCargoWait } from "../src/desktop/project-check-runner.ts";
 import {
@@ -60,6 +61,37 @@ function fixture(t: TestContext) {
   }
   return { project, board, db, run, query };
 }
+
+test("review timeline separates submissions and retains the first attempt across restart", t => {
+  const { project, board, run, query } = fixture(t);
+  run(["create"], plannedDraft({ title: "Review" }));
+  const path = join(board, "tasks", task + ".json");
+  const card = JSON.parse(readFileSync(path, "utf8"));
+  card.history = [1, 2, 3].map(day => ({
+    action: "submit", to: "review", actor: "executor", at: "2026-11-0" + day + "T00:00:00.000Z",
+  }));
+  writeFileSync(path, JSON.stringify(card));
+  const current = { id: task, reviewSubmissionSequence: 2 };
+  for (let restart = 0; restart < 2; restart++) {
+    const waits = new LaunchWaits(project);
+    waits.review(current, "queued");
+    waits.review(current, "waiting", "queue-paused");
+    waits.review(current, "attempt");
+    waits.retainReviews(new Set());
+  }
+  const next = { ...current, reviewSubmissionSequence: 3 };
+  const waits = new LaunchWaits(project);
+  waits.review(next, "queued");
+  waits.review(next, "attempt");
+  waits.review(next, "started");
+  const rows = query(task).events;
+  assert.deepEqual(rows.filter(row => row.event === "submit").map(row => row.reason),
+    ["review-wait-unknown", undefined, undefined]);
+  assert.deepEqual(rows.filter(row => row.event.startsWith("review-")).map(row => [row.result, row.reason]), [
+    ["queued", "submit:2"], ["waiting", "submit:2 queue-paused"], ["attempt", "submit:2"],
+    ["queued", "submit:3"], ["attempt", "submit:3"], ["started", "submit:3"],
+  ]);
+});
 
 test("timeline reads pre-update cards and compressed runs in place, without inventing outcomes", t => {
   const { board, db, run, query } = fixture(t);
