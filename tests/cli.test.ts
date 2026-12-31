@@ -3813,11 +3813,13 @@ test("a manager acknowledgement leaves plan review pending and an unrelated ques
   };
   cli(root, ["chat", id], { ...reply, revision: running.revision }, "CHAT_CHANGED");
   const current: Task = cli(root, discuss, { revision: queued.revision, phase: "running" });
-  const confirmed: Task = cli(root, ["chat", id], { ...reply, revision: current.revision });
-  assert.equal(confirmed.draftConfirmed, true);
-  assert.equal(confirmed.history.some(event => event.expertMessage?.replyTo === other.sequence), false);
+  const pending: Task = cli(root, ["chat", id], { ...reply, revision: current.revision });
+  assert.equal(pending.draftConfirmed, false);
+  assert.equal(pending.awaitingAnswer, true);
+  assert.equal(pending.history.at(-1)?.action, "draft-discussion-settled");
+  assert.equal(pending.history.some(event => event.expertMessage?.replyTo === other.sequence), false);
   assert.equal(cli(root, ["show", id, "--compact"]).questionAudience, "manager");
-  cli(root, ["approve", id], { revision: confirmed.revision }, "TASK_AWAITING_ANSWER");
+  cli(root, ["approve", id], { revision: pending.revision }, "TASK_AWAITING_ANSWER");
 });
 
 test("expert reassessment waits for the current brief and applies new assignments at the next start", async t => {
@@ -4196,7 +4198,7 @@ test("the board tag catalog migrates older tasks and shares names and colors acr
   assert.deepEqual(updated.tags, [name]);
   cli(root, ["update", active.id], { tags: ["Stale tag"], revision: active.revision }, "REVISION_CONFLICT");
   cli(root, ["tag", "set"], { name: "ошибки", color: "#91B6F9" });
-  assert.deepEqual(cli(root, ["show", active.id]), { ...updated, artifacts: [],
+  assert.deepEqual(cli(root, ["show", active.id]), { ...updated, artifacts: [], skillCommandLimits: [],
     approvalRequirements: [], openOwnerQuestionSequences: [], expertStageStatus: { work: [], review: [] } });
   cli(root, ["update", active.id], { tags: [], revision: updated.revision });
   const empty = cli(root, ["list", "--tag", name]);
@@ -6595,6 +6597,8 @@ test("acceptance releases the board while Git automatic maintenance is still run
   git(root, "commit", "-am", "chore: advance target");
   git(root, "repack", "-d");
   git(root, "config", "gc.autoPackLimit", "1");
+  // The synchronization hook belongs to gc, not to other automatic maintenance tasks.
+  git(root, "config", "maintenance.gc.enabled", "true");
   git(root, "config", "maintenance.autoDetach", "false");
   git(root, "config", "gc.autoDetach", "false");
   git(root, "config", "maintenance.auto", "true");
