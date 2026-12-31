@@ -347,7 +347,16 @@ export interface DocumentScan {
   }[];
 }
 
-export type SkillCheck = { command: string; documentPolicy?: DocumentScan["policy"] } | { tool: string; server?: string; arguments?: Record<string, string | number | boolean | null> };
+export type SkillCheck = {
+  command: string;
+  timeoutSeconds?: 600;
+  timeoutReason?: string;
+  documentPolicy?: DocumentScan["policy"];
+} | {
+  tool: string;
+  server?: string;
+  arguments?: Record<string, string | number | boolean | null>;
+};
 
 export interface StageOutputSchema {
   names: string[];

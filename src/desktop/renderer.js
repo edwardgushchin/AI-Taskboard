@@ -7881,6 +7881,22 @@ function expertTeamSection(task, mailOpen) {
       reason.classList.add("expert-phase-reason");
       phaseArea.append(reason);
     }
+    function appendCommandLimits(scope, key) {
+      if (phase !== "work") {
+        return;
+      }
+      for (const limit of task.skillCommandLimits ?? []) {
+        if (limit.key !== key) {
+          continue;
+        }
+        const command = scope.skillChecks[limit.skill].command;
+        phaseArea.append(element("p", () => {
+          const reason = limit.timeoutSeconds === 120 ? t("ui.board_default_cdea75f4") : limit.timeoutReason;
+          return [limit.skill, command, t("checks.time") + " " + limit.timeoutSeconds, reason].join(" · ");
+        }, "expert-phase-reason"));
+      }
+    }
+    appendCommandLimits(plan);
     for (const stage of plan?.stages ?? []) {
       const state = task.expertStageStatus?.[phase]?.find(item => item.key === stage.key);
       const title = element("div", undefined, "expert-stage-row");
@@ -7893,6 +7909,7 @@ function expertTeamSection(task, mailOpen) {
         title.append(status);
       }
       phaseArea.append(title);
+      appendCommandLimits(stage, stage.key);
     }
     const legacy = phase === "work" ? task.expertStages ?? [] : [];
     for (const stage of legacy) {
