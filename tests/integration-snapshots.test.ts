@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import { suite, test } from "node:test";
@@ -12,6 +12,39 @@ import { recordExecutorResult } from "../src/desktop/executor-results.ts";
 import { readCheckLog } from "../src/cli/check-log.ts";
 
 suite("integration snapshots", { concurrency: 2 }, () => {
+  test("resume repeats missing and damaged reports and all steps on a changed tree", { skip }, async t => {
+    const { setup, project, env, cli } = fixture(t);
+    const { id, worktree } = await setup();
+    const profile = env.AI_TASKBOARD_CHECK_PROFILE;
+    for (const [index, name] of ["Damaged", "Missing", "Intact"].entries()) {
+      await projectChecks(profile, () => project, project, {
+        version: index, index, rule: {
+          name, program: "deslop-please", args: [], cwd: ".", patterns: [],
+          stages: ["review"], mode: "required", seconds: 30,
+        },
+      }, async () => true);
+    }
+    const preview = () => cli(["preview", id, "--compact"], { runChecks: true });
+    const first = await preview();
+    const dir = reports(profile, project);
+    writeFileSync(join(dir, first.checks[0].data.runId + ".json"), "{");
+    unlinkSync(join(dir, first.checks[1].data.runId + ".json"));
+    const repaired = await preview();
+    assert.equal(repaired.checks.length, 3);
+    for (const [index, check] of repaired.checks.entries()) {
+      assert.equal(check.data.outcome, "passed");
+      assert.equal(check.data.runId === first.checks[index].data.runId, index === 2);
+    }
+    writeFileSync(join(worktree, "app.ts"), "void 42;\n");
+    const changed = await preview();
+    assert.notEqual(changed.tree, first.tree);
+    assert.equal(changed.checks.length, 3);
+    for (const check of changed.checks) {
+      assert.equal(check.data.reuse, undefined);
+      assert.equal(check.data.outcome, "passed");
+    }
+  });
+
   for (const fromElectron of [false, true]) {
     for (const advance of [false, true]) {
       const direction = fromElectron ? "Electron to CLI" : "CLI to Electron";

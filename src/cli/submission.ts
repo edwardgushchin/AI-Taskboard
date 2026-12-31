@@ -505,7 +505,8 @@ function verifyChecks(store: BoardStore, task: Task, snapshot: Snapshot, targetH
     const outcome = !run ? "missing" : run.truncated ? "incomplete" :
       run.outcome === "passed" && !passed ? "findings" : run.outcome;
     const report = { name, mode, outcome, lintExceptions: exceptions.length ? exceptions : undefined, cwd: rule.cwd, command: [rule.program, ...rule.args.map(redactSecrets)],
-      expected: "Complete successful check with no new or worsened diagnostics", runId: run?.id, output: run?.output,
+      expected: "Complete successful check with no new or worsened diagnostics",
+      runId: run?.id, attempt: run?.attempt, output: run?.output,
       reuse: run?.reuse, exitCode: run?.exitCode, ...(usesRust(rule) && { environment: run?.environment }), version, preview };
     if (!passed && !pending && mode === "required") {
       failures.push(report);

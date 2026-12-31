@@ -1,5 +1,5 @@
 import { ChildProcess } from "node:child_process";
-import { appendFileSync } from "node:fs";
+import { appendFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { readCheckLog } from "../../src/cli/check-log.ts";
@@ -12,20 +12,24 @@ const profile = process.env.AI_TASKBOARD_CHECK_PROFILE;
 const controller = new AbortController();
 const spawn = ChildProcess.prototype.spawn;
 
-// Observe a real analyzer launch per rule. Stop after its version probe, before scanning.
+// Only the submitted tree contains the new file. Exclude the separate baseline scan.
 ChildProcess.prototype.spawn = function (options) {
   const result = spawn.call(this, options);
-  if (options.file === deslopBinary && options.args.includes("--version")) {
-    const [run] = readCheckLog(profile, project, snapshot.taskId, {}).runs;
-    appendFileSync(join(tmpdir(), "launches"), run.name + "\n");
-    if (run.name === "Second" && stop) {
-      this.prependOnceListener("close", () => {
-        if (stop === "board") {
-          process.exit(42);
-        }
+  if (options.file === deslopBinary && options.args.includes("--lang") &&
+      existsSync(join(options.cwd, "submitted.ts"))) {
+    this.once("spawn", () => {
+      const [run] = readCheckLog(profile, project, snapshot.taskId, {}).runs;
+      appendFileSync(join(tmpdir(), "launches"), run.name + "\n");
+      if (run.name !== "Second") {
+        return;
+      }
+      if (stop === "board") {
+        this.prependOnceListener("close", () => process.exit(42));
+        this.kill();
+      } else if (stop === "agent") {
         controller.abort();
-      });
-    }
+      }
+    });
   }
   return result;
 };

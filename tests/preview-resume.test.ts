@@ -1,12 +1,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { fixture, skip } from "./fixtures/integration.ts";
 import { projectChecks } from "../src/desktop/project-check-settings.ts";
-import { reports } from "../src/desktop/project-check-runner.ts";
 import { readCheckLog } from "../src/cli/check-log.ts";
 import { locateBoard, onBoard } from "../src/cli/storage.ts";
 
@@ -16,7 +15,8 @@ const names = ["First", "Second", "Third"];
 for (const stop of ["board", "agent"]) {
   test("resume preview after stopping " + stop, { skip }, async t => {
     const { setup, project, env, cli } = fixture(t);
-    const { id, worktree } = await setup();
+    const { id, worktree, submit } = await setup();
+    writeFileSync(join(worktree, "submitted.ts"), "void 42;\n");
     const profile = env.AI_TASKBOARD_CHECK_PROFILE;
     const location = locateBoard(project);
     const spent = { command: "deslop-please", state: "spent" as const, reason: "Timeout", condition: "Reviewed" };
@@ -68,14 +68,20 @@ for (const stop of ["board", "agent"]) {
     assert.notEqual(history.runs[2].attempt, first.attempt);
     assert.equal(history.runs[3].passed, false);
 
-    const dir = reports(profile, project);
-    writeFileSync(join(dir, first.runId + ".json"), "{");
-    unlinkSync(join(dir, results[1].data.runId + ".json"));
-    const repaired = await cli(preview, { runChecks: true });
-    assert.deepEqual(repaired.checks.map(({ data }: any) => Boolean(data.reuse)), [false, false, true]);
-    writeFileSync(join(worktree, "app.ts"), "void 42;\n");
-    const changed = await cli(preview, { runChecks: true });
-    assert.notEqual(changed.tree, tree);
-    assert.ok(changed.checks.every(({ data }: any) => !data.reuse && data.outcome === "passed"));
+    const task = await submit();
+    assert.equal(task.status, "review");
+    assert.equal(task.result.boardChecks.length, names.length);
+    for (const [index, check] of task.result.boardChecks.entries()) {
+      const { source, sha256 } = check;
+      const artifact = await cli(["review-artifact", id], {
+        revision: task.revision, source, sha256, format: "text",
+      });
+      const saved = JSON.parse(artifact.text);
+      assert.equal(saved.name, names[index]);
+      assert.equal(saved.outcome, "passed");
+      assert.equal(saved.runId, results[index].data.runId);
+      assert.equal(saved.attempt, index === 0 ? first.attempt : history.runs[0].attempt);
+      assert.ok(saved.attempt);
+    }
   });
 }
