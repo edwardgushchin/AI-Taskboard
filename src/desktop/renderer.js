@@ -7180,6 +7180,19 @@ function expertReassessmentStatus(id, revision, missing) {
 
 async function showReview(task, messageDraft, acceptanceError) {
   if (task.acceptanceRepair) {
+    if (task.acceptanceRepair.phase === "failed" && !task.result) {
+      const request = ++taskSheetRequest;
+      const project = projectGeneration;
+      const reply = await api.command("show", task.id).catch(() => undefined);
+      if (request !== taskSheetRequest || project !== projectGeneration || !sheet.open) {
+        return;
+      }
+      if (!reply?.ok || reply.data.revision !== task.revision || reply.data.createdAt !== task.createdAt) {
+        await showTask(task.id);
+        return;
+      }
+      task = { ...task, result: reply.data.result, artifacts: reply.data.artifacts };
+    }
     taskInSheet = task;
     const editor = form("review", () => t("ui.review_result_29ed25fb"), [], () => t("ui.cancel_4c6dcc32"), async () => {
       const cancelled = await command("accept", task.id, { revision: task.revision, cancelRepair: true });
@@ -9740,11 +9753,21 @@ function update(next) {
     const previous = previousBoard?.tasks.find(task => task.id === current?.id);
     if (current && (current.revision !== taskInSheet.revision || current.questionAudience !== previous?.questionAudience ||
         current.expertPlanPending !== previous?.expertPlanPending ||
-        (current.acceptanceRepair?.phase === "failed" && current.reviewTargetHead !== previous?.reviewTargetHead) ||
+        (current.acceptanceRepair?.phase === "failed" && !taskInSheet.result?.retention?.needsConfirmation &&
+          current.reviewTargetHead !== previous?.reviewTargetHead) ||
         current.expertPlanMissing !== previous?.expertPlanMissing ||
         JSON.stringify(current.acceptanceRepair) !== JSON.stringify(taskInSheet.acceptanceRepair))) {
-      if (current.acceptanceRepair) void showReview(current);
-      else void showTask(current.id);
+      if (current.acceptanceRepair) {
+        // The compact board omits submission details. A target move alone keeps them valid.
+        const sameRevision = current.revision === taskInSheet.revision && current.createdAt === taskInSheet.createdAt;
+        if (sameRevision && taskInSheet.result && !current.result) {
+          void showReview({ ...current, result: taskInSheet.result, artifacts: taskInSheet.artifacts });
+        } else {
+          void showReview(current);
+        }
+      } else {
+        void showTask(current.id);
+      }
     } else if (current?.acceptanceRepair) {
       const status = byId("acceptance-repair-status");
       const retry = byId("acceptance-repair-retry");

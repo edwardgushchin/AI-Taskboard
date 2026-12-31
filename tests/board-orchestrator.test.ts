@@ -14741,6 +14741,47 @@ for (const advance of ["clean", "conflict"] as const) {
     { timeout: 180_000 }, t => checkAcceptanceConflict(t, true, false, advance));
 }
 
+test("repair owner wait keeps the open retention form when the failed repair target moves", () => {
+  const renderer = source("renderer.js");
+  const start = renderer.indexOf('if (sheetKind === "review" && sheet.open && taskInSheet?.acceptanceRepair)');
+  const end = renderer.indexOf('if (sheetKind === "review" && sheet.open && taskInSheet &&', start);
+  const updateReview = renderer.slice(start, end);
+  const card = {
+    id: "T-0918",
+    createdAt: "2026-12-31T14:31:57.038Z",
+    revision: 3,
+    reviewTargetHead: "a",
+    acceptanceRepair: { phase: "failed" },
+  };
+  const result = { retention: { needsConfirmation: true, files: [{ source: "report" }] } };
+  const artifacts = [{ source: "report" }, { source: "other" }];
+  const next = { ...card, reviewTargetHead: "b" };
+  const opened: unknown[] = [];
+  const context = {
+    sheetKind: "review",
+    sheet: { open: true },
+    taskInSheet: { ...card, result, artifacts },
+    byId: () => undefined,
+    acceptanceRepairStatus: () => "failed",
+    previousBoard: { tasks: [card] },
+    frame: { board: { tasks: [next] } },
+    showReview(task: unknown) {
+      opened.push(task);
+    },
+  };
+  runInNewContext(updateReview, context);
+  assert.equal(opened.length, 0, "keep the form and unsaved selections");
+
+  result.retention.needsConfirmation = false;
+  runInNewContext(updateReview, context);
+  assert.deepEqual(structuredClone(opened), [{ ...next, result, artifacts }]);
+
+  result.retention.needsConfirmation = true;
+  next.revision++;
+  runInNewContext(updateReview, context);
+  assert.deepEqual(structuredClone(opened[1]), next, "never reuse materials from another revision");
+});
+
 test("repair owner wait tracks linked answers before showing the manager and queue pause", () => {
   const renderer = source("renderer.js");
   const status = renderer.slice(renderer.indexOf("function queuePauseLabel("), renderer.indexOf("function taskIndicator("));
