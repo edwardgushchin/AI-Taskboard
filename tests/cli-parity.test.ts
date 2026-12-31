@@ -2869,7 +2869,9 @@ test("desktop launch reconciles BOARD_BUSY with one executor and one deadline", 
       { ...slot, role: "reviewer" }, { ...queue, task: "T-9999" }, { ...queue, revision: revision - 1 },
       { ...slot, id: "maintenance", operation: "maintenance" }));
     let firstBusy = 0;
+    let lateQueue: NodeJS.Timeout;
     respond = () => {
+      assert.equal(calls, 6, "reconciliation must not resend launchTask");
       firstBusy = performance.now();
       for (const ms of [0, 1_200, 6_000]) {
         timers.push(setTimeout(() => lock.exec("BEGIN IMMEDIATE"), ms));
@@ -2877,19 +2879,22 @@ test("desktop launch reconciles BOARD_BUSY with one executor and one deadline", 
           timers.push(setTimeout(() => lock.exec("COMMIT"), ms + 700));
         }
       }
-      timers.push(setTimeout(() => {
+      lateQueue = setTimeout(() => {
         runtimeTransaction(root, entries => entries.push(queue));
         lock.exec("COMMIT");
-      }, 18_000));
+      }, 18_000);
+      timers.push(lateQueue);
       return busy;
     };
     let elapsed = 0;
     const reply = await desktopCli(root, profile, "launchTask", { args: [id] }, 1, () => {
       elapsed = performance.now() - firstBusy;
+      clearTimeout(lateQueue);
     });
+    const afterReply = performance.now() - firstBusy - elapsed;
+    t.diagnostic(`BOARD_BUSY to stdout: ${elapsed.toFixed(1)} ms, stdout to process close: ${afterReply.toFixed(1)} ms`);
     assert.deepEqual(reply, busy);
     assert.ok(elapsed >= 14_900 && elapsed < 17_000, String(elapsed));
-    clearTimeout(timers.at(-1));
     if (lock.isTransaction) {
       lock.exec("COMMIT");
     }
