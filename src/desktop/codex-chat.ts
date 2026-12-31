@@ -358,6 +358,27 @@ export function reviewerContext(assignment = unassignedReviewInstructions, {
   };
 }
 
+export function reviewAssignment(plan: ExpertPhase | undefined, context: string) {
+  if (!plan) return unassignedReviewInstructions;
+  const serialized = JSON.stringify(plan);
+  return [leadInstructions, JSON.stringify(JSON.parse(context).reviewTeam) === serialized
+    ? "Use reviewTeam in the current review context as your assigned review plan."
+    : "Assigned review plan: " + serialized];
+}
+
+type ReviewInbox = ReturnType<typeof import("../cli/expert-team.ts").teamInbox>;
+
+export function reviewInbox(data: ReviewInbox, plan: ExpertPhase) {
+  if (JSON.stringify(data.expertTeam?.review) !== JSON.stringify(plan)) return data;
+  const { expertTeam, stages, ...mail } = data;
+  return {
+    ...mail, expertTeam: { work: expertTeam?.work }, reviewPlanRef: "Assigned review plan",
+    stages: stages.map(stage => stage.address.startsWith("review:")
+      ? { address: stage.address, key: stage.key, state: stage.state, run: stage.run }
+      : stage),
+  };
+}
+
 export async function reviewWithCodex(profile: string, project: string, settings: BoardAgentSettings | null | undefined,
   context: string, tools: BoardMcpTool[], runAction: RunAction, signal: AbortSignal,
   onTokenUsage: UsageWriter, taskId?: string,
@@ -383,7 +404,7 @@ export async function reviewWithCodex(profile: string, project: string, settings
   if (lead && !lead.ok) throw new TaskboardError(lead.error.code, lead.error.message, lead.error.details);
   const skills = taskId && lead?.ok ? await leadSkillInstructions(project, taskId, lead.data[0], plan, "reviewer") : [];
   const assignment = [
-    ...(plan ? [leadInstructions, "Assigned review plan: " + JSON.stringify(plan)] : unassignedReviewInstructions),
+    ...reviewAssignment(plan, context),
     ...(lead?.ok ? ["Assigned review lead specialization: " + JSON.stringify(lead.data)] : []),
     ...skills,
   ];
@@ -424,6 +445,10 @@ export async function reviewWithCodex(profile: string, project: string, settings
     }
     if (name === "expert_verify_skills" && stages) {
       return stages.verify(args);
+    }
+    if (name === "team_inbox" && taskId && plan && !(args as { fullPlan?: boolean })?.fullPlan) {
+      const inbox = await callCli<ReviewInbox>(project, ["expert-inbox", taskId], { ...args as object, actor: "reviewer" });
+      return inbox.ok ? { ok: true, data: reviewInbox(inbox.data, plan) } : inbox;
     }
     const scoped = name.startsWith("team_") || name === "expert_skill";
     return callCli(project, [expertCommands[name], ...(taskId && scoped ? [taskId] : [])],
