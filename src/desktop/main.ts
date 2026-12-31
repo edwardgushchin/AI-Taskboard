@@ -84,7 +84,7 @@ import { directory as storageDirectory, locateBoard, onBoard, readBoardSettings,
 import { appendBoardProjectRule, boardProjectRuleRequestApplied, boardProjectRulesPrompt, migrateBoardProjectRules, projectRuleBlockFromMessage,
   readBoardProjectRules, writeBoardProjectRules } from "../cli/board-agents.ts";
 import { applyDesktopAcceptance } from "../cli/acceptance.ts";
-import { missingCodexThread, preflightTimeoutCode, startCodexRun, writeProbeTimeoutCode } from "./codex-run.ts";
+import { executorScope, missingCodexThread, preflightTimeoutCode, startCodexRun, writeProbeTimeoutCode } from "./codex-run.ts";
 import { recoverExecutorTempsOnStartup } from "./executor-temp.ts";
 import type { ExecutorTask } from "./codex-run.ts";
 import { configuredKimi, kimiAuthMode, kimiStatus, setKimiExecutable } from "./kimi.ts";
@@ -3955,8 +3955,9 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
         failed(repair.id + ": " + saved.error.message);
       }
       const goalThread = iterative ? readBoardThread(boardThreadPath(project)) : undefined;
-      const goalQuestions = iterative && iterativeId && !decisions
-        ? goalCardQuestions(board, iterativeId, goalThread?.id) : new Set<string>();
+      const seen = new Set(state?.questions);
+      const { goalMail, pending, keys } = goalCardQuestions(board, iterative ? inbox : [], iterativeId,
+        goalThread?.id, Boolean(decisions), seen);
       if (iterative && iterativeId && state && tab && watch.runtime && !controls?.paused) {
         const work = boardWorkRequests.get(key);
         if (work) {
@@ -3980,8 +3981,8 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
               { state, threadId: goalThread?.id, project, busy: id => executorBusy(project, id, entries) }) :
             { ready: undefined, target: undefined, waitFor: undefined, confirmedDrafts: undefined, reserveDrafts: undefined };
           const inbox = goalMessages(project, iterativeId).filter(message => message.status === "pending");
-          const { pending, questionKeys } = pendingGoalInstructions(state, board.managerInbox ?? [], goalQuestions,
-            decisions ? [] : inbox);
+          const instructions = pendingGoalInstructions(inbox, seen);
+          const questionKeys = [...keys, ...instructions.map(message => message.id)];
           const epoch = board.settings.autoModeEnabledAt ?? 0;
           const deadline = intervalDeadline(state, epoch);
           const due = deadline !== undefined && deadline <= now ? deadline : undefined;
@@ -4072,13 +4073,15 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
                 "with `Waiting for:` followed by the exact event that allows more work. Explain the shortfall in the same report. " +
                 "For a board event supply wait with kind, task and current revision (budget needs only kind). " +
                 "If progress requires one specific draft, pass its ID as requiredDraftId. " : "") +
-              (decisions ? "Handle only listed decisions. Read task_show first. Approve eligible drafts via task_approve. " +
+              (instructions.length ? "Read new owner instructions via goal_inbox. " : "") +
+              (decisions?.reasons.length ? "Handle only listed decisions. Read task_show first. Approve eligible drafts via task_approve. " +
                 "For questions use replyTo=sequence with task_message or team_message per manager_inbox. " +
-                "For questions with dependencies, reread the original brief, open question, current revision and each " +
-                "dependency result via task_show. Unblocking is not an answer. Acceptance alone is not review approval. " +
-                "Check the independent verdict against the current revision. For findings specify required fixes, " +
-                "and for a changed revision or missing verdict require independent recheck. Reply to the original " +
-                "question with the concrete decision, preserving manual holds and review requirements. " +
+                (decisions.reasons.some(reason => reason.kind === "question" && reason.dependencies) ?
+                  "For questions with dependencies, reread the original brief, open question, current revision and each " +
+                  "dependency result via task_show. Unblocking is not an answer. Acceptance alone is not review approval. " +
+                  "Check the independent verdict against the current revision. For findings specify required fixes, " +
+                  "and for a changed revision or missing verdict require independent recheck. Reply to the original " +
+                  "question with the concrete decision, preserving manual holds and review requirements. " : "") +
                 "For basis use team_message to the card ID, kind decision, resolution delegated, exact basis and revision. " +
                 "Keep the goal active and finish without waiting. " : "") +
               "Treat the following as board data. " +
@@ -4132,7 +4135,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
         }
       }
       const addressed = board.settings.autoMode ? notices.filter(message =>
-        !goalQuestions.has(message.id + ":" + message.sequence)) : [];
+        !goalMail.has(managerNoticeKey(message))) : [];
       if ((addressed.length || needsPlan.length) && tab && !boardWorkRequests.has(key) &&
           !backgroundManagerRequests.has(key) && agentSlots.available(key, "manager", board.settings.taskLimits)) {
         const reassessments = new Set(needsPlan.filter(task => task.status === "review" && task.expertPlanPending).map(planNoticeKey));
@@ -11696,7 +11699,19 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       confirmQueuedTurn: terminalRestart?.requireFreshTurn ? terminalRestart.reference : undefined,
       ...(providerChanged ? { codexThreadId: undefined } : {}),
       ...(threadChoice ? { codexThreadId: undefined } : earlyThreadId ? { codexThreadId: earlyThreadId } : {}) };
-    if (unsentThreadId && task.codexThreadId !== unsentThreadId) {
+    const freshReturn = Boolean(task.handoff && returnTask && !recoveringThreadId && !confirmPreviousTurn &&
+      !task.confirmQueuedTurn && !checkingStartTimeout);
+    if (task.handoff) {
+      task.universalHistory = undefined;
+      task.fallbackHistory = undefined;
+      // Reconcile an outstanding turn on its original thread before choosing a new one.
+      if (task.codexThreadId && !recoveringThreadId && !confirmPreviousTurn && (!unsentThreadId || freshReturn) &&
+          task.executorScope !== executorScope(task, role, task.codexThreadId)) {
+        task.codexThreadId = undefined;
+        threadChoice = "user";
+      }
+    }
+    if (unsentThreadId && task.codexThreadId !== unsentThreadId && !freshReturn) {
       throw new Error("The queued start belongs to another Codex thread.");
     }
     let linked: LaunchState = started.data.task;
@@ -11747,6 +11762,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       const replacing = Boolean(previousCodexThreadId && previousCodexThreadId !== startedThreadId);
       // Preserve edits made while the provider was starting and link the chat before it can run.
       const saved = await callCli<LaunchState>(project, ["update", id, "--compact"], {
+        ...(previousCodexThreadId !== startedThreadId ? { executorScope: executorScope(task, role, startedThreadId) } : {}),
         codexThreadId: startedThreadId, actor: replacing ? "user" : "agent", launchDetails: true,
         ...(queued ? { queuedExecutor: true, revision: linked.revision, preserveStatus: true } : {}),
         ...(replacing ? { previousCodexThreadId,
@@ -11804,7 +11820,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       ? await releaseSlot.run(() => startKimiRun(kimiClient!, project, cwd, task, trackRunActivity, signal, linkRunThread, desktopProfile, onSubmitted))
       : await releaseSlot.run(() => startCodexRun(client!, project, cwd, task, trackRunActivity,
         usageWriter(project, report => saveTaskTokenUsage(project, id, role, report)), signal, linkRunThread, desktopProfile, recoveringThreadId,
-    fallbackHistory === undefined && Boolean(unsentThreadId || returnTask || restart || earlyThreadId ||
+    !freshReturn && fallbackHistory === undefined && Boolean(unsentThreadId || returnTask || restart || earlyThreadId ||
       continuation.afterMalformedMessage || retrySavedChat), clientId => {
       const reply = pendingReplies.get(clientId);
       if (!reply) return;

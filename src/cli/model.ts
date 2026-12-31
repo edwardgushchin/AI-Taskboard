@@ -481,6 +481,7 @@ export interface Task {
   coverAttachment?: string;
   status: TaskState;
   codexThreadId?: string;
+  executorScope?: string;
   /** Saved discussion binding on older cards. */
   discussionThread?: string;
   codexServiceThreads?: string[];

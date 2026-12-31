@@ -959,7 +959,7 @@ function rendererBindings() {
     ["savedChangesSection", "command restore-changes", "ui.restore_in_15dbe6f3 ui.restore_in_a_separate_worktree_194c39a7"],
     ["expertReassessmentStatus", "retryExpertReassessment", "retry"],
     ["showReview", "retryReview", "retry"],
-    ["showReview", "view.task", "ui.work_activity_e01957b7"],
+    ["showReview", "view.task", "ui.work_activity_e01957b7 task_question.open_dialogue_button"],
     ["showReview", "view.review", "refresh ui.retry_loading_d44dbc69"],
     ["showReview", "command accept", "resume ui.recover_interrupted_acceptance ui.use_an_existing_acceptance_commit_90cb1c90"],
     ["showReview", "command review", "ui.copy_request_for_agent_867df7ad"],

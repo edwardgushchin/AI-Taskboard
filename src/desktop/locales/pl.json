@@ -192,6 +192,7 @@
   "backup.retention": "Kopie wygasają po 24 godzinach od utworzenia. Przywrócona tablica otworzy się w nowym folderze z wyłączonym trybem automatycznym.",
   "backup.confirm": "Przywrócić tablicę z {project} z kopii utworzonej {date}?",
   "task_question.approval_blocked": "Szkic można zatwierdzić, gdy agent zamknie pytanie w dialogu zadania.",
+  "task_question.resume_review": "Aby kontynuować przegląd, trzeba odpowiedzieć na każde pytanie w dialogu.",
   "task_question.open_dialogue_button": "Otwórz dialog",
   "task_question.needs_answer": "Otwarte pytanie",
   "task_question.open_dialogue": "Otwarte pytanie. Otwórz dialog zadania",

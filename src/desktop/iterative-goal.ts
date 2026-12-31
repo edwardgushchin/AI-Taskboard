@@ -468,32 +468,37 @@ export function goalReserveTarget(rule: Extract<GoalRule, { kind: "reserve" }>, 
 type GoalInbox = NonNullable<Parameters<typeof boardDecisions>[1]["managerInbox"]>;
 
 export function goalCardQuestions(board: {
-  tasks: Pick<Task, "id" | "managerGoalId" | "goalThreadId">[];
-  managerInbox?: GoalInbox;
-}, goalId: string, threadId?: string) {
-  const keys = new Set<string>();
-  if (!board.managerInbox?.length) return keys;
-  const cards = new Set(board.tasks.filter(task => task.managerGoalId
+  tasks: Pick<Task, "id" | "managerGoalId" | "goalThreadId" | "schedule">[];
+  settings: BoardSettings;
+}, inbox: GoalInbox, goalId: string | undefined, threadId: string | undefined, decisions: boolean,
+  seen: ReadonlySet<string>) {
+  const goalMail = new Set<string>();
+  const pending: GoalInbox = [];
+  const keys: string[] = [];
+  if (!inbox.length) return { goalMail, pending, keys };
+  const cards = new Map(board.tasks.filter(task => task.managerGoalId
     ? task.managerGoalId === goalId
-    : task.goalThreadId && task.goalThreadId === threadId).map(task => task.id));
-  for (const message of board.managerInbox) {
-    if (!message.draftQuestion && (message.kind === "question" || message.kind === "decision") && cards.has(message.id)) {
-      keys.add(message.id + ":" + message.sequence);
+    : task.goalThreadId && task.goalThreadId === threadId).map(task => [task.id, task]));
+  for (const message of inbox) {
+    const task = cards.get(message.id);
+    if (!task || message.draftQuestion || message.postMerge || message.targetChanged) {
+      continue;
+    }
+    if (message.kind === "decision" || (!decisions && message.kind === "question")) {
+      const receipt = message.id + ":" + message.sequence + (message.dependencyState ? ":" + message.dependencyState : "");
+      if (!goalMail.has(receipt) && !seen.has(receipt) &&
+          !autoQueuePaused(board.settings, task.id) && !task.schedule?.paused) {
+        pending.push(message);
+        keys.push(receipt);
+      }
+      goalMail.add(receipt);
     }
   }
-  return keys;
+  return { goalMail, pending, keys };
 }
 
-export function pendingGoalInstructions(state: IterativeGoalState, messages: GoalInbox, questions: Set<string>,
-  inbox: { id: string; status: string }[]) {
-  const handled = new Set(state.questions);
-  const pending = messages.filter(message => {
-    const key = message.id + ":" + message.sequence;
-    return questions.has(key) && !handled.has(key);
-  });
-  const owner = inbox.filter(message => message.status === "pending" && !handled.has(message.id));
-  const questionKeys = [...pending.map(message => message.id + ":" + message.sequence), ...owner.map(message => message.id)];
-  return { pending, questionKeys };
+export function pendingGoalInstructions(inbox: { id: string; status: string }[], seen: ReadonlySet<string>) {
+  return inbox.filter(message => message.status === "pending" && !seen.has(message.id));
 }
 
 export function boardDecisions(state: IterativeGoalState, board: {
@@ -541,6 +546,9 @@ export function boardDecisions(state: IterativeGoalState, board: {
           message.draftDependencyPending || message.draftDependencies || message.targetChanged ||
           (task.status === "draft" && !message.draftQuestion)) continue;
       const key = id + ":" + sequence;
+      if (routed.has(key)) {
+        continue;
+      }
       routed.add(key);
       const receipt = "manager:" + key;
       const paused = autoQueuePaused(board.settings, id) || task.schedule?.paused;

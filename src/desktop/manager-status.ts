@@ -49,9 +49,11 @@ export function managerStatus(board: { project: string; settings: BoardSettings;
   const events = state.rules?.length ? goalEventConditions(state, tasks, settings.autoModeEnabledAt ?? 0, now) : undefined;
   const trigger = events?.reasons.find(reason => "scope" in reason);
   const decisions = boardDecisions(state, board, busy);
-  const instructions = decisions || !goal.iterativeGoalId ? undefined : pendingGoalInstructions(state,
-    board.managerInbox ?? [], goalCardQuestions(board, goal.id, goal.threadId), readGoalMessages(project, goal.id));
-  const instruction = instructions?.questionKeys[0];
+  const seen = new Set(state.questions);
+  const inbox = (board.managerInbox ?? []).filter(message => !decisions?.routed.has(message.id + ":" + message.sequence));
+  const { pending: mail } = goalCardQuestions(board, inbox, goal.id, goal.threadId, Boolean(decisions), seen);
+  const owner = goal.iterativeGoalId ? pendingGoalInstructions(readGoalMessages(project, goal.id), seen) : [];
+  const instruction = mail[0]?.id ?? owner[0]?.id;
   const decision = decisions?.reasons.find(reason =>
     reason.kind === "draft" || reason.kind === "question");
   const watched = trigger ?? state.rules?.find(rule => rule.kind !== "reserve");
@@ -73,7 +75,7 @@ export function managerStatus(board: { project: string; settings: BoardSettings;
     satisfied = true;
   } else if (instruction) {
     conditionKind = "instructions";
-    event = instructions.pending[0]?.id ?? instruction;
+    event = instruction;
     satisfied = true;
   } else if (draft) {
     conditionKind = "draft";
@@ -123,8 +125,8 @@ export function managerStatus(board: { project: string; settings: BoardSettings;
       reason = state.planningProblem || "Попытки исчерпаны";
     } else if (pendingAction) {
       status = "pending";
-      if (instruction) {
-        reason = instructions.pending.length ? "Новое сообщение по карточке цели" : "Новое указание владельца";
+      if (conditionKind === "instructions") {
+        reason = mail.length ? "Новое сообщение по карточке цели" : "Новое указание владельца";
         next = "Проверить возможность хода по сообщению";
       } else if (conditionKind === "draft") {
         reason = "Черновик доступен для утверждения";

@@ -192,6 +192,7 @@
   "backup.retention": "Back-ups verlopen 24 uur na het maken. De herstelde kopie opent in een nieuwe map met de automatische modus uitgeschakeld.",
   "backup.confirm": "Het bord op {project} herstellen vanuit de back-up van {date}?",
   "task_question.approval_blocked": "Je kunt het concept goedkeuren zodra de agent de vraag in de taakdialoog sluit.",
+  "task_question.resume_review": "Voor de beoordeling is een antwoord op elke vraag in de dialoog nodig.",
   "task_question.open_dialogue_button": "Dialoog openen",
   "task_question.needs_answer": "Open vraag",
   "task_question.open_dialogue": "Open vraag. Taakdialoog openen",
