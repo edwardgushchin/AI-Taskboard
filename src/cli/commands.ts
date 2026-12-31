@@ -145,6 +145,7 @@ const help = [
   "          server-drain BOARD-ID --stdin (local executable and args for pending queue items)",
   "          message TASK-ID --stdin (text, optional kind), messages TASK-ID (optional afterSequence with --stdin), manager-inbox",
   "          create --stdin (tags required for agent (default) and manager, optional for user)",
+  "          expert-plan TASK-ID --stdin (work skillChecks command: default 120 s, optional timeoutSeconds 600 with timeoutReason; see show skillCommandLimits)",
   "          create/update: optional writePlan {target?, files: [{path, area?}]}. Clear with null. See show for writeWarnings.",
   "          spawn-child PARENT --stdin (key, basis, existingId or title, description, criteria, tags, expertTeam and optional dependencies)",
   "          tool-request TASK-ID --stdin (server, tool, reason), tool-grant TASK-ID --stdin (revision, server, tool; restart required)",
