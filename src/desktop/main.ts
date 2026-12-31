@@ -218,7 +218,7 @@ function reserveWait(text: string, completed?: ReadonlySet<string>) {
     if (completed) {
       // A completed card may only be context for another dependency, such as external approval.
       const event = value.replace(/^(?:waiting (?:for|on)|awaiting|жд[её]м|жду|ожида[её]м|ожидаю)\s+/iu, "");
-      const card = /^(?:(.+)\s+)?(T-\d+)$/iu.exec(event);
+      const card = /^(?:(.+?)\s+)?(T-\d+)(?:\s+(?:в|into|to)\s+(?:ветку\s+|branch\s+)?`?[-\w./]+`?)?$/iu.exec(event);
       const action = card?.[1];
       const completion = !action || /^(?:the )?(?:review and )?(?:merge|acceptance|completion|review)(?: of)?$/iu.test(action) ||
         /^(?:при[её]мк[аиу]|слияни[ея]|завершени[ея]|ревью(?: и слияни[ея])?)$/iu.test(action);
@@ -4001,34 +4001,35 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           const missed = reserve && ready === 0 && freeExecutorSlots > 0 && state.reserveTurn?.waiting &&
             state.lastRun?.some(completed) && !state.lastRun.some(reason => reason.kind === "reserve");
           let retryReserve = Boolean(sameReserve && !accepted && (missed || state.reserveAttempt === "retry-pending"));
-          if (!accepted && sameReserve && state.reserveAttempt === "started" && !resetReserve &&
-              !state.reserveTurn?.waiting &&
-              state.lastRun?.some(reason => reason.kind === "reserve" && !reason.confirmedDrafts?.length &&
-                reason.ready === ready && reason.target === target)) {
-            const key = state.reserveTurn?.file ?? JSON.stringify([state.goalId, waitFor, state.step]);
-            if (state.reserveTurn && !state.reserveTurn.completed) {
-              // Another writer may still be publishing this run. Never cache a missing answer.
-              const step = completedReserveTurn(project, state);
-              if (step) {
-                const decision = goalDecision(board, state, goalThread?.id, app.getPath("userData"), entries, limit);
-                const restored: IterativeGoalState = {
-                  ...state, step, observation: decision.facts, reserveAttempt: "retry-pending",
-                  reserveTurn: { ...state.reserveTurn, completed: true },
-                };
-                onBoard(runtimeLocation(project), store => {
-                  verifyGoalDecision(store, decision, state, currentActiveGoal(project), readBoardThread(boardThreadPath(project))?.id,
-                    runtimeEntries(project), store.index.settings.taskLimits?.executor ?? agentSlots.inherited(project).executor);
-                  saveIterativeGoal(project, restored);
-                }, 0);
-                Object.assign(state, restored);
-                retryReserve = true;
-              }
-            } else {
-              if (watch.reserveRecovery?.key !== key) {
-                watch.reserveRecovery = { key, completed: Boolean(completedReserveTurn(project, state)) };
-              }
-              retryReserve = watch.reserveRecovery.completed;
+          const canRetry = !accepted && sameReserve && state.reserveAttempt === "started" && !resetReserve &&
+            !state.reserveTurn?.waiting &&
+            state.lastRun?.some(reason => reason.kind === "reserve" && !reason.confirmedDrafts?.length &&
+              reason.ready === ready && reason.target === target);
+          if (state.reserveTurn && !state.reserveTurn.completed &&
+              (state.reserveAttempt === "started" || state.reserveAttempt === "retry-used")) {
+            // Another writer may still be publishing this run. Never cache a missing answer.
+            const step = completedReserveTurn(project, state);
+            if (step) {
+              const decision = goalDecision(board, state, goalThread?.id, app.getPath("userData"), entries, limit);
+              const restored: IterativeGoalState = {
+                ...state, step, observation: decision.facts,
+                reserveAttempt: canRetry ? "retry-pending" : state.reserveAttempt,
+                reserveTurn: { ...state.reserveTurn, completed: true },
+              };
+              onBoard(runtimeLocation(project), store => {
+                verifyGoalDecision(store, decision, state, currentActiveGoal(project), readBoardThread(boardThreadPath(project))?.id,
+                  runtimeEntries(project), store.index.settings.taskLimits?.executor ?? agentSlots.inherited(project).executor);
+                saveIterativeGoal(project, restored);
+              }, 0);
+              Object.assign(state, restored);
+              retryReserve = Boolean(canRetry);
             }
+          } else if (canRetry) {
+            const key = state.reserveTurn?.file ?? JSON.stringify([state.goalId, waitFor, state.step]);
+            if (watch.reserveRecovery?.key !== key) {
+              watch.reserveRecovery = { key, completed: Boolean(completedReserveTurn(project, state)) };
+            }
+            retryReserve = watch.reserveRecovery.completed;
           }
           // Older snapshots could record observations without a reserve turn.
           const observedOnly = !state.reserveAttempt && !state.lastRun?.some(reason => reason.kind === "reserve");

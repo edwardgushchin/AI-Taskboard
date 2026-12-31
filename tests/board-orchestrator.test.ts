@@ -3633,7 +3633,8 @@ test("last merge resumes empty reserve planning once across restart", { timeout:
   const reserve = { kind: "reserve", ready: 0, target: 4, freeExecutorSlots: 4 };
   const promise = "Merge verified. I will plan the next slice.";
   await f.iterate(turn.board, turn.step, async act => {
-    assert.ok((await act("goal_report", { text: waiting })).ok);
+    const merged = "Ждём ревью и слияния " + id + " в main";
+    assert.ok((await act("goal_report", { text: merged })).ok);
     assert.equal(state().reserveTurn?.waiting, false);
     f.busyDecisions.set("list --compact", 3);
     return { text: promise, goalStatus: "active" };
@@ -3653,23 +3654,41 @@ test("last merge resumes empty reserve planning once across restart", { timeout:
   const retry = recovered.turns[0];
   assert.deepEqual(reasons(retry.prompt), [reserve]);
   assert.ok(retry.prompt.includes(promise));
-  const done = await f.iterate(retry.board, retry.step, async () => {
-    f.busyDecisions.set("list --compact", 1);
-    f.afterList(async () => {
-      await cli(["update", draft.id], { revision: draft.revision, priority: "high" });
-    });
+  await f.iterate(retry.board, retry.step, async () => {
+    f.busyDecisions.set("list --compact", 3);
     return { text: "Planning resumed", goalStatus: "active" };
   });
-  assert.ok(done.ok, JSON.stringify(done));
-  assert.equal(state().step, "Planning resumed");
-  assert.equal((await cli(["show", draft.id])).priority, "high");
+  assert.equal(f.busyDecisions.get("list --compact"), 0);
+  assert.equal(state().step, promise);
+  assert.equal(state().reserveAttempt, "retry-used");
+  assert.equal(state().reserveTurn?.completed, undefined);
   const restarted = await reserveDispatcher(f, cli);
   await restarted.tick(now + 60000);
+  assert.equal(state().step, "Planning resumed");
+  assert.equal(state().reserveTurn?.completed, true);
+  assert.equal(state().reserveAttempt, "retry-used");
+  await restarted.tick(now + 61000);
   const times = [first, second, recovered, restarted].flatMap(dispatch => dispatch.observations);
-  assert.deepEqual(times.map(time => time - now), [0, 1000, 2000, 3000, 60000]);
+  assert.deepEqual(times.map(time => time - now), [0, 1000, 2000, 3000, 60000, 61000]);
   assert.equal(restarted.turns.length, 0);
   assert.deepEqual(restarted.watch.board.settings.autoQueue.held, [draft.id]);
   assert.equal((await cli(["show", draft.id])).status, "draft");
+});
+
+test("a goal iteration saves the final step after contention and a revision change", async t => {
+  const { f, id, draft, board, step } = await goalIterationFixture(t, false);
+  const result = await f.iterate(board, step, async () => {
+    f.busyDecisions.set("list --compact", 1);
+    f.afterList(async () => {
+      const current = (await f.cli(["show", draft.id])).data;
+      const updated = await f.cli(["update", draft.id], { revision: current.revision, priority: "high" });
+      assert.ok(updated.ok, JSON.stringify(updated));
+    });
+    return { text: "Planning resumed", goalStatus: "active" };
+  });
+  assert.ok(result.ok, JSON.stringify(result));
+  assert.equal(readIterativeGoal(f.project, id).step, "Planning resumed");
+  assert.equal((await f.cli(["show", draft.id])).data.priority, "high");
 });
 
 test("external approval after an accepted card keeps the reserve waiting across restart", async t => {
