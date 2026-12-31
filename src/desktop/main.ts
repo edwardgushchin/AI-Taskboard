@@ -2203,6 +2203,7 @@ interface ChatRequest {
   replaceSettings?: boolean;
   requestId?: string;
   ownerQuestionSequence?: number;
+  revision?: number;
 }
 
 type ChatUpdate = { type: "saved"; requestId?: string } | { type: "changed" } | { type: "commentary"; text: string };
@@ -2735,6 +2736,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
       reply = await callCli<Task>(project, ["chat", id], {
         text, model, effort, provider: request.provider, attachmentSources: sources, waitForLimit, requestId: request.requestId,
         ownerQuestionSequence: request.ownerQuestionSequence,
+        revision: request.ownerQuestionSequence === undefined ? undefined : request.revision,
       });
       saved = reply.ok;
       if (saved) notify({ type: "saved", requestId: request.requestId });
