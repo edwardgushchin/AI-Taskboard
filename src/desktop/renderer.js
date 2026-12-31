@@ -1648,8 +1648,9 @@ function renderAgentRunStatus(target, task, { compactQueue = false, meta } = {})
   if (review === "accepting" || review === "checking" || review === "merging") {
     const status = boardTask.reviewApproved && review === "checking" ? "ui.approved_checking" :
       boardTask.reviewApproved && review === "merging" ? "ui.approved_merging" : "ui.accepting_task_39473c27";
-    if (compactQueue) showQueueHourglass(target, () => t(status));
-    else {
+    if (compactQueue) {
+      showQueueHourglass(target, () => t(status));
+    } else {
       target.textContent = t(status);
       target.hidden = false;
     }
@@ -1661,8 +1662,11 @@ function renderAgentRunStatus(target, task, { compactQueue = false, meta } = {})
       !boardTask.acceptanceRepair && !boardTask.acceptanceWaitUnchanged) {
     const queue = settings.autoQueue;
     const paused = queue?.paused || queue?.held?.includes(task.id) || boardTask.schedule?.paused;
-    target.textContent = t(paused ? "ui.approved_paused" :
-      review === "acceptance-error" ? "ui.approved_failed" : "ui.approved_queued");
+    if (review === "acceptance-error") {
+      target.textContent = t("ui.approved_failed");
+    } else {
+      target.textContent = t(paused ? "ui.approved_paused" : "ui.approved_queued");
+    }
     target.hidden = false;
     return;
   }
